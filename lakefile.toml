@@ -1,0 +1,66 @@
+name = "chord"
+license = "Apache-2.0"
+defaultTargets = ["Chord"]
+lintDriver = "batteries/runLinter"
+lintDriverArgs = ["Chord"]
+testDriver = "chordAudit"
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "d13f23b723b8a846827a245b89c10fc7d3f11612"
+
+[[lean_lib]]
+name = "Chord"
+globs = ["Chord", "Chord.+"]
+moreLeanArgs = [
+  "--trust=0",
+  "-Dlinter.deprecated.module=true",
+  "-Dlinter.deprecated.options=true",
+]
+
+[lean_lib.leanOptions]
+warningAsError = true
+warn.sorry = true
+autoImplicit = false
+relaxedAutoImplicit = false
+debug.skipKernelTC = false
+debug.proofAsSorry = false
+debug.byAsSorry = false
+linter.unusedVariables = true
+linter.unusedSectionVars = true
+linter.unusedSimpArgs = true
+linter.deprecated = true
+linter.deprecatedCoercions = true
+linter.extra = true
+linter.checkUnivs = true
+linter.ambiguousOpen = true
+linter.defProp = true
+weak.linter.unusedTactic = true
+weak.linter.style.admit = true
+weak.linter.style.nativeDecide = true
+weak.linter.style.native = true
+weak.linter.style.setOption = true
+weak.linter.style.maxHeartbeats = true
+weak.linter.style.openClassical = true
+weak.linter.style.missingEnd = true
+weak.linter.style.multiGoal = true
+weak.linter.style.haveILetI = true
+weak.linter.overlappingInstances = true
+weak.linter.globalAttributeIn = true
+weak.linter.unusedDecidableInType = true
+weak.linter.unusedFintypeInType = true
+weak.linter.oldObtain = true
+weak.linter.auxLemma = true
+
+[[lean_exe]]
+name = "chordAudit"
+srcDir = "scripts"
+root = "Audit"
+supportInterpreter = true
+moreLeanArgs = ["--trust=0"]
+
+[lean_exe.leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false

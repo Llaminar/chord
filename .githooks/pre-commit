@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under Apache 2.0 license as described in the file LICENSE.
+# SPDX-License-Identifier: Apache-2.0
+# Source: https://github.com/Llaminar/chord
+#
+# Pre-commit hook validating staged README.md for GFM table integrity,
+# zero raw LaTeX ($...$ / \macros outside code blocks), and valid local links.
+# Activate locally with: git config core.hooksPath .githooks
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+if git diff --cached --name-only --diff-filter=ACMR | grep -qx "README.md"; then
+  git show :README.md | python3 -B -Werror \
+    "$REPO_ROOT/scripts/check_readme_markdown.py" \
+    --stdin --label "README.md (staged)" --repo-root "$REPO_ROOT"
+fi

@@ -1,0 +1,33 @@
+name: Chord CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      LEAN_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check README.md GFM tables, links, and zero raw LaTeX
+        run: python3 -B -Werror scripts/check_readme_markdown.py README.md
+      - name: Set up the pinned Lean toolchain
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          auto-config: false
+          use-mathlib-cache: false
+          use-github-cache: false
+      - name: Fetch prebuilt Mathlib imports
+        run: |
+          find Chord.lean Chord -name '*.lean' -exec awk '/^import Mathlib/ { print $2 }' {} + | sort -u | xargs -r lake exe cache get
+      - name: Build all modules in strict paranoid mode
+        run: lake build --wfail
+      - name: Run Batteries environment linters
+        run: lake lint
+      - name: Run paranoid axiom, kernel, and source-hygiene audit
+        run: lake test
+      - name: Re-verify umbrella module with trust level 0
+        run: lake env lean --trust=0 -DwarningAsError=true Chord.lean
