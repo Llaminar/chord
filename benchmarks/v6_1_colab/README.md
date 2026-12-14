@@ -44,26 +44,35 @@ All five architectures (`StdDense`, `RevDense`, `ChordV61`, `ChordV61_Mon2`, `Ch
 
 ### T4 TinyStories & `96 / 160 / 400`-token counterfactuals (`1,500` steps = `24.58M` tokens, `d=256, L=6`)
 
-`StdDense` and `ChordV61` completed all `1,500` steps (`micro_batch=32`, AMP FP16, `0` skipped updates; `ChordV61` ran with stored activations for throughput). Colab reclaimed the detached VM during the third arm (`ChordV61_NoPtr`) before it wrote its checkpoint, so `ChordV61_NoPtr` TinyStories remains to be run cleanly in a follow-up session. Phase 1 `2,500`-step dense runs (`40.96M` tokens) are included for counterfactual reference.
+All three arms (`StdDense`, `ChordV61`, `ChordV61_NoPtr`) completed all `1,500` steps on bit-for-bit identical code and TinyStories cache SHA-256 (`micro_batch=32`, AMP FP16, `0` skipped updates; Chord arms ran with stored activations for throughput). Phase 1 `2,500`-step dense (`40.96M` tokens) is shown for counterfactual reference.
 
-| Metric | StdDense (1,500 st) | ChordV61 (1,500 st) | Phase 1 StdDense (2,500 st) |
-|---|---:|---:|---:|
-| Total / Body parameters (`emb = 1.05M`) | 5,870,336 / 4,821,760 | 2,027,326 / 978,750 (`4.93×` smaller) | 5,870,336 / 4,821,760 |
-| Q/K/V/O & FFN compression vs StdDense | `1.00×` / `1.00×` | `5.33×` / `4.89×` | `1.00×` / `1.00×` |
-| Wall-clock (eager PyTorch, T4) | `375.7 s` | `1,481.7 s` (`3.94×` slower) | `622.7 s` |
-| TinyStories val PPL `N=512` (`CE`) | **7.899** (`2.0668`) | 11.648 (`2.4551`) | **6.664** (`1.8967`) |
-| TinyStories val PPL `N=1024` (`CE`) | **10.722** (`2.3723`) | 11.429 (`2.4362`) | 10.367 (`2.3386`) |
-| Length extrapolation `N=512 -> 1024` | `+2.823` PPL (`+35.7%` worse) | **`-0.219` PPL (`-1.9%` better)** | `+3.703` PPL (`+55.6%` worse) |
-| Gap `96` `ΔD` (`both_agent` / `P(diff<0)`) | `-1.395 ± 0.904` (`0%` / `100%`) | `-1.365 ± 0.429` (`0%` / `100%`) | `+1.529 ± 1.193` (`48%` / `3%`) |
-| Gap `160` `ΔD` (`both_agent` / `P(diff<0)`) | `+0.051 ± 0.171` (`5%` / `38%`) | **`-1.216 ± 0.373`** (`0%` / `100%`) | — |
-| Gap `400` `ΔD` (`both_agent` / `P(diff<0)`) | `+0.006 ± 0.005` (`0%` / `10%`) | **`-0.774 ± 0.245`** (`0%` / `100%`) | `+0.003 ± 0.005` (`0%` / `32%`) |
+| Metric | StdDense (1,500 st) | ChordV61 (1,500 st) | ChordV61_NoPtr (1,500 st) | Phase 1 StdDense (2,500 st) |
+|---|---:|---:|---:|---:|
+| Total / Body params (`emb = 1.05M`) | 5.87M / 4.82M | 2.03M / 0.98M (`4.93×`) | 2.02M / 0.98M (`4.94×`) | 5.87M / 4.82M |
+| Q/K/V/O & FFN compression | `1.00×` / `1.00×` | `5.33×` / `4.89×` | `5.33×` / `4.89×` | `1.00×` / `1.00×` |
+| Wall-clock (eager PyTorch, T4) | `375.7 s` | `1,481.7 s` (`3.94×`) | `1,315.2 s` (`3.50×`) | `622.7 s` |
+| Val PPL `N=512` (`CE`) | **7.899** (`2.0668`) | **11.648** (`2.4551`) | 12.335 (`2.5124`) | **6.664** (`1.8967`) |
+| Val PPL `N=1024` (`CE`) | **10.722** (`2.3723`) | **11.429** (`2.4362`) | 12.140 (`2.4965`) | 10.367 (`2.3386`) |
+| Extrapolation `N=512 -> 1024` | `+2.823` (`+35.7%` worse) | **`-0.219` (`-1.9%` better)** | **`-0.195` (`-1.6%` better)** | `+3.703` (`+55.6%` worse) |
+| Gap `96` `ΔD` (`both_agent` / `P(diff<0)`) | `-1.395 ± 0.904` (`0%` / `100%`) | `-1.365 ± 0.429` (`0%` / `100%`) | `-0.699 ± 0.296` (`0%` / `100%`) | `+1.529 ± 1.193` (`48%` / `3%`) |
+| Gap `160` `ΔD` (`both_agent` / `P(diff<0)`) | `+0.051 ± 0.171` (`5%` / `38%`) | **`-1.216 ± 0.373`** (`0%` / `100%`) | **`-0.589 ± 0.277`** (`0%` / `100%`) | — |
+| Gap `400` `ΔD` (`both_agent` / `P(diff<0)`) | `+0.006 ± 0.005` (`0%` / `10%`) | **`-0.774 ± 0.245`** (`0%` / `100%`) | **`-0.322 ± 0.151`** (`0%` / `100%`) | `+0.003 ± 0.005` (`0%` / `32%`) |
 
-**Honest takeaways from the T4 TinyStories test:**
+### T4 per-operator CUDA profile (`B=32, N=512, d=256, L=6`, AMP FP16, fwd+bwd)
 
-1. **Equal-width `d=256` penalized `ChordV61` with `4.93×` fewer body parameters:** Because `ChordV61` applied `O(d^(3/2))` Clos-Monarch to both `Q/K/V/O` (`5.33×`) and SwiGLU FFN (`4.89×`), its non-embedding body had only `0.98M` parameters vs `4.82M` for `StdDense`, driving a real `+0.388`-nat (`11.65` vs `7.90` PPL) short-context gap at `N=512`. An equal-parameter comparison should widen `ChordV61` to `d=512–576` (`4.65M–5.59M` total / `2.56M–3.23M` body — still smaller than `StdDense` at `d=256`).
-2. **Genuine `2×` length extrapolation win:** `StdDense` degraded sharply from `N=512 -> 1024` (`7.90 -> 10.72` PPL), whereas `ChordV61` improved (`11.65 -> 11.43` PPL), erasing `81%` of the PPL gap (`+3.75 -> +0.71` PPL) at `N=1024` despite `4.93×` fewer body parameters.
-3. **Long-range entity transport vs semantic role binding:** At `1,500` steps (`24.58M` tokens), neither `StdDense` nor `ChordV61` had crossed the `2,500`-step threshold where `StdDense` flips from recipient-recency (`ΔD = -1.395`) to true agent role binding (`ΔD = +1.529`, `both_agent = 48%`). Crucially, however, `StdDense`'s directional signal collapsed `27×` by gap `160` (`+0.051`) and disappeared by gap `400` (`+0.006`, and `+0.003` even at `2,500` steps), whereas `ChordV61` (`W=24`, 6-layer stacked window span `138`) maintained **`100/100`** consistent directional separation at both gap `160` (`-1.216`) and gap `400` (`-0.774`, `31.5σ`). This proves the `O(N)` recurrent state carries entity-order memory `2.9×` beyond its local window horizon — but **positive semantic agent-vs-recipient binding in prose remains unproven** until an equal-parameter `2,500`-step run (`d=512–576`) flips the sign of `ΔD` positive.
-4. **Eager PyTorch kernel gap:** Without custom fused Triton/CUDA kernels for Clos-Monarch and chunkwise WY Delta, `ChordV61` ran `3.94×` slower per step than `StdDense` (cuBLAS + Flash/SDPA) on T4.
+| Operator (`×6` layers) | StdDense | ChordV61 | Observation |
+|---|---:|---:|---|
+| `StructSwiGLU_FFN` vs `Dense_SwiGLU_FFN` | `28.2 ms` | **`280.7 ms`** | **`10.0×` slower** for `4.89×` fewer FLOPs (`16×16` tiles + 3× HBM transposes) |
+| `ClosMonarch_QKVO` | *(in `Dense_Attn`)* | **`238.1 ms`** | Combined Clos-Monarch = `518.8 ms` (`60%` of body runtime) |
+| `ChunkDelta` (`cs=16` / `cs=32`) | — | `221.8 ms` / `174.1 ms` | `cs=32` cuts `48 ms`; FP32 `solve_triangular` + serial chunk loop |
+| `WindowRead_W24` vs `Dense_Attn` | `155.0 ms` | `82.0 ms` | Competitive even in eager FP32 |
+| `Pointer_S1` (+ CPU `last_2_successors`) | — | `48.0 ms` (+ `~28 ms` sync) | `ids.tolist()` Python loop stalls GPU every step |
+
+**Honest takeaways from the complete 3-arm T4 TinyStories test:**
+
+1. **Zero pointer drag at BPE prose scale (reversing Track D's byte-level result):** Removing the erasable `S=1` Copy Pointer (`-3,086` params = `0.15%`) **hurt** TinyStories validation PPL at both lengths (`11.648 -> 12.335` at `N=512`, `11.429 -> 12.140` at `N=1024`, `+0.057/+0.060` nats worse) and halved long-range directional retention (`-1.365 -> -0.699` at gap 96, `-0.774 -> -0.322` at gap 400). Unlike byte-level `V=256` where ASCII collisions dominate, BPE `V=4096` content tokens make the erasable `S=1` pointer a net win on real language modeling.
+2. **Delta alone carries 400-token memory (`100/100` pairs):** Even with **zero pointer** (`ChordV61_NoPtr`), `W=24` sliding window + `O(N)` Contractive Gated Delta retained `100/100` consistent directional separation at gap `160` (`-0.589`, `11.5×` `StdDense`) and gap `400` (`-0.322`, `21.2σ`, `54×` `StdDense` `+0.006` and `119×` 2,500-step `StdDense` `+0.003`), while improving on `N=512 -> 1024` extrapolation (`12.335 -> 12.140`). Adding the pointer doubled that signal (`-0.774`, `31.5σ`) and cut PPL by `0.69`.
+3. **True root causes of the `N=512` PPL gap (`11.65` vs `7.90`) & `3.94×` slowdown:** With pointer drag ruled out, the gap decomposes into (i) **`4.93×` fewer body parameters** at fixed `d=256` (`0.98M` vs `4.82M`), (ii) **unbalanced `Clos3` initialization (`b3 *= 0.32` vs unit `b1, b2`) + `3.65×` AdamW effective-LR deficit + `3×` weight-decay Schatten-`2/3` amplification**, (iii) **`CausalKeyConv` disabled in prose** + unnormalized/ungated `window + delta` sum, and (iv) **tiny `16×16` unfused `ClosMonarch` GEMMs (`518.8 ms` = `60%` of runtime)**. Positive semantic agent-vs-recipient binding (`ΔD > 0`) in prose also remains unproven until an equal-parameter `2,500`-step run flips the sign of `ΔD` positive.
 
 ## CPU findings
 
