@@ -506,7 +506,18 @@ def generate_mad_dataset(task, cfg, mad_instances, seed=12345):
         # and explicit default_rng (used by all other instance functions).
         np.random.seed(split_seed)
         rng = np.random.default_rng(split_seed)
-        kw = dict(cfg)
+        # Mirror exact upstream MADConfig defaults (mad/configs.py:34-42) before task overrides
+        kw = {
+            "vocab_size": 16,
+            "seq_len": 128,
+            "frac_noise": 0.0,
+            "noise_vocab_size": 0,
+            "num_tokens_to_copy": 0,
+            "k_motif_size": 1,
+            "v_motif_size": 1,
+            "multi_query": True,
+        }
+        kw.update(cfg)
         kw.pop("num_train_examples", None)
         kw.pop("num_test_examples", None)
         kw["is_training"] = is_training
