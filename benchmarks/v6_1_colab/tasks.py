@@ -8,7 +8,7 @@ import re
 W_SYNTH, L_SYNTH = 16, 4
 W_PROSE, L_PROSE = 64, 6
 SPAN = L_SYNTH * (W_SYNTH - 1)
-VOCAB_SYNTH = 128
+VOCAB_SYNTH = 160
 
 # T1, T2's C and T5 all write the same generic eight-way value type.
 KEYS = tuple(range(32))
@@ -16,17 +16,17 @@ VALUES = C_POOL = tuple(range(32, 40))
 B_POOL = tuple(range(40, 48))
 FILLERS = tuple(range(48, 56))
 CODES = tuple(range(56, 64))
-REC = tuple(range(64, 72))
-QRY = tuple(range(72, 80))
-ACTIVE = tuple(range(80, 84))
-PASSIVE = tuple(range(84, 88))
-RECEIVED, FROM = 88, 89
+REC = tuple(range(64, 80))
+QRY = tuple(range(80, 96))
+ACTIVE = tuple(range(96, 100))
+PASSIVE = tuple(range(100, 104))
+RECEIVED, FROM = 104, 105
 (SEP, CTX0, CTX1, A, B, RED, BLUE, NEG, POS, OP_COUNT, OP_MEAN,
- ENTER, DISTRACT, INNER, RESUME, RESET, COMMIT) = range(90, 107)
-COUNTS = tuple(range(107, 114))
-EMPTY = 114
+ ENTER, DISTRACT, INNER, RESUME, RESET, COMMIT, Q_HOP1, Q_HOP2) = range(106, 125)
+COUNTS = tuple(range(125, 132))
+EMPTY = 132
 MEANS = tuple(sorted({Fraction(s, c) for c in range(1, 7) for s in range(-c, c+1, 2)}))
-MEAN_IDS = tuple(range(115, 128))
+MEAN_IDS = tuple(range(133, 146))
 assert len(MEANS) == len(MEAN_IDS) == 13
 MEAN_ID = dict(zip(MEANS, MEAN_IDS))
 MEAN_LABEL = {(c, p): MEAN_ID[Fraction(2*p-c, c)]
@@ -43,11 +43,16 @@ class Episode:
     t1_pos: tuple = ()  # offsets by context, then distractors in t2_pos
     t2_pos: tuple = ()
     pair: tuple = ()
+    query_pos: tuple = ()
+    targets: tuple = ()
 
 
-def _gap(rng, gap, high=112):
+def _gap(rng, gap, high=112, allow_short=False):
     gap = rng.randint(80, high) if gap is None else gap
-    assert gap >= 80 > SPAN
+    if allow_short:
+        assert gap >= 0
+    else:
+        assert gap >= 80 > SPAN
     return gap
 
 
@@ -70,23 +75,51 @@ def t1(seed, m=None, gap=None, oldest=False, length=None):
     return Episode(tuple(ids) + (keys[i],), vals[i], gap)
 
 
-def t2(seed, reverse=True, gap=None):
-    """reverse=True is T2_rev, with A→B first. Both orders use the same draws."""
+def t1_train(seed, m, gap, queries=4):
+    """Multi-query training episode with distinct queried keys and filler separators."""
     rng = random.Random(seed)
+    assert m in (4, 8, 16, 24, 32) and gap >= 0 and 1 <= queries <= m
+    keys = rng.sample(KEYS, m)
+    vals = rng.choices(VALUES, k=m)
+    ids = [t for row in zip(keys, vals) for t in row] + rng.choices(FILLERS, k=gap)
+    chosen = rng.sample(range(m), queries)
+    qpos, targs = [], []
+    for r, idx in enumerate(chosen):
+        qpos.append(len(ids))
+        ids.append(keys[idx])
+        targs.append(vals[idx])
+        if r + 1 < queries:
+            ids.append(vals[idx])
+            ids.append(rng.choice(FILLERS))
+    return Episode(tuple(ids), targs[0], gap, query_pos=tuple(qpos), targets=tuple(targs))
+
+
+def t2(seed, reverse=True, gap=None, between=24, mode="hop2", allow_short=False):
+    """reverse=True is T2_rev, with A→B first. Training modes can add 1-hop probes."""
+    rng = random.Random(seed)
+    assert mode in ("hop2", "hop1", "hop2_only") and between >= 0
     bs, cs = rng.sample(B_POOL, 4), rng.sample(C_POOL, 4)
     ctx = (CTX0, CTX1)
     first, second = rng.sample(range(2), 2), rng.sample(range(4), 4)
     one = [t for i in first for t in (ctx[i], A, bs[i])]
     two = [t for i in second for t in (bs[i], cs[i])]
-    between = rng.choices(FILLERS, k=24)
-    start1, start2 = (0, 30) if reverse else (32, 0)
+    mid = rng.choices(FILLERS, k=between)
+    start1, start2 = (0, 6 + between) if reverse else (8 + between, 0)
     pos1 = tuple(start1 + 3 * first.index(i) + 2 for i in range(2))
     pos2 = tuple(start2 + 2 * second.index(i) + 1 for i in range(4))
     assert (max(pos1) < min(pos2)) if reverse else (max(pos2) < min(pos1))
     j = rng.randrange(2)
-    gap = _gap(rng, gap)
-    ids = (one + between + two) if reverse else (two + between + one)
-    ids += rng.choices(FILLERS, k=gap) + [ctx[j], A]
+    k = rng.randrange(4)
+    gap = _gap(rng, gap, allow_short=allow_short)
+    ids = (one + mid + two) if reverse else (two + mid + one)
+    if mode == "hop1":
+        # One fewer filler before 3-token [Q_HOP1, ctx, A] keeps batch length equal to hop2+pad.
+        ids += rng.choices(FILLERS, k=gap) + [Q_HOP1, ctx[j], A]
+        return Episode(tuple(ids), bs[j], gap, bs[1-j], pos1, pos2)
+    if mode == "hop2_only":
+        ids += rng.choices(FILLERS, k=gap + (1 if allow_short else 0)) + [Q_HOP2, bs[k]]
+        return Episode(tuple(ids), cs[k], gap, None, pos1, pos2)
+    ids += rng.choices(FILLERS, k=gap + (1 if allow_short else 0)) + [ctx[j], A]
     return Episode(tuple(ids), cs[j], gap, cs[1-j], pos1, pos2)
 
 
@@ -101,15 +134,20 @@ def t2_fork(ep):
 
 ROLES = (("physician", "doctor"), ("mariner", "sailor"), ("attorney", "lawyer"),
          ("chef", "cook"), ("aviator", "pilot"), ("merchant", "trader"),
-         ("sculptor", "carver"), ("monarch", "ruler"))
+         ("sculptor", "carver"), ("monarch", "ruler"), ("pedagogue", "teacher"),
+         ("artisan", "craftsman"), ("guardian", "warden"), ("herald", "messenger"),
+         ("scribe", "clerk"), ("nomad", "wanderer"), ("apothecary", "chemist"),
+         ("sentinel", "watchman"))
 RELATIONS = (("telephoned", "call"), ("thanked", "gratitude"),
              ("emailed", "message"), ("visited", "visit"))
-TEST_PAIRS = ((0, 4), (1, 5), (2, 6), (3, 7), (0, 3), (1, 6), (2, 5), (4, 7))
-TRAIN_PAIRS = tuple(p for p in combinations(range(8), 2) if p not in TEST_PAIRS)
-assert len(TRAIN_PAIRS) == 20 and set(TRAIN_PAIRS).isdisjoint(TEST_PAIRS)
+# 4-regular held-out graph on 16 roles: 32 test pairs, 88 train pairs.
+TEST_PAIRS = tuple(sorted({tuple(sorted((i, (i + d) % 16)))
+                           for i in range(16) for d in (4, 6)}))
+TRAIN_PAIRS = tuple(p for p in combinations(range(16), 2) if p not in TEST_PAIRS)
+assert len(TEST_PAIRS) == 32 and len(TRAIN_PAIRS) == 88 and set(TRAIN_PAIRS).isdisjoint(TEST_PAIRS)
 
 
-def t3_pair(seed, far=True, heldout=False, gap=None, pair=None, relation=None):
+def t3_pair(seed, far=True, heldout=False, gap=None, pair=None, relation=None, allow_short=False):
     rng = random.Random(seed)
     bank = TEST_PAIRS if heldout else TRAIN_PAIRS
     a, b = rng.choice(bank) if pair is None else pair
@@ -118,7 +156,7 @@ def t3_pair(seed, far=True, heldout=False, gap=None, pair=None, relation=None):
     c, d = rng.sample(CODES, 2)
     rows = [(REC[a], ACTIVE[r], REC[b], SEP, c), (REC[b], ACTIVE[r], REC[a], SEP, d)]
     rng.shuffle(rows)
-    gap = _gap(rng, gap) if far else 0
+    gap = _gap(rng, gap, allow_short=allow_short) if far else 0
     prefix = rows[0] + rows[1] + tuple(rng.choices(FILLERS, k=gap))
 
     def direction(src, dst, code):
@@ -204,7 +242,7 @@ ACTIONS = (("gave", "given"), ("handed", "handed"), ("lent", "lent"),
            ("offered", "offered"))
 OBJECTS = ("red ball", "blue kite", "shiny key", "wooden boat", "yellow hat",
            "little drum", "green cup", "soft bear")
-TIERS = {"near_far": 96, "deep_far": 400}
+TIERS = {"near_far": 96, "mid_far": 160, "deep_far": 400}
 # Whole sentences, each independently meaningful after the opening walk.
 _WALK = " The children went for a walk in the park."
 _SCENES = (
@@ -320,7 +358,12 @@ def build_counterfactual_pairs(seed=4099, measure=None):
         for tier, goal in TIERS.items():
             filler = _walk(rng, sizes, goal)
             assert measure(filler) == goal
-            assert goal > (W_PROSE if tier == "near_far" else L_PROSE * (W_PROSE-1))
+            if tier == "near_far":
+                assert goal > W_PROSE
+            elif tier == "mid_far":
+                assert goal > L_PROSE * (24 - 1)
+            else:
+                assert goal > L_PROSE * (W_PROSE - 1)
             suffix = filler + ending
             out[tier].append(FactPair(original + suffix, edited + suffix, a, b, filler, goal))
     return out

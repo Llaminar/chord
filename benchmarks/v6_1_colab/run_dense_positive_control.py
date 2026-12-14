@@ -19,8 +19,8 @@ else:
     import tasks as t
 
 
-SCHEDULE = {"T1": 2000, "T2_rev": 3000, "T2_fwd": 1500, "T3": 4000,
-            "T4": 3500, "T5": 2000}
+SCHEDULE = {"T1": 2500, "T2_rev": 3500, "T2_fwd": 2000, "T3": 5000,
+            "T4": 2000, "T5": 1500}
 MODELS = {"StdDense": md.StdDense, "RevDense": md.RevDense}
 PROSE_VOCAB = 4096
 CACHE_SPEC = {"version": 1, "source": "roneneldan/TinyStories", "train_cap": 200_000,
@@ -142,14 +142,21 @@ def synthetic_batch(task, start, size, rng):
     """Bucket each independent batch by length. Every training seed is even."""
     seeds = [2*(start + i) for i in range(size)]
     if task == "T1":
-        m, gap = rng.choice((16, 24, 32)), rng.randint(80, 128)
-        return [t.t1(s, m, gap) for s in seeds]
-    gap = rng.randint(80, 112)
+        m = rng.choice((4, 8, 16, 24, 32))
+        gap = rng.randint(0, 16) if rng.random() < 0.35 else rng.randint(64, 128)
+        return [t.t1_train(s, m, gap, queries=4) for s in seeds]
     if task.startswith("T2"):
-        return [t.t2(s, task == "T2_rev", gap) for s in seeds]
+        between = rng.randint(0, 24)
+        gap = rng.randint(0, 16) if rng.random() < 0.35 else rng.randint(64, 112)
+        modes = ("hop2", "hop2", "hop2", "hop1", "hop2_only")
+        return [t.t2(s, task == "T2_rev", gap=gap, between=between,
+                     mode=modes[i % 5], allow_short=True)
+                for i, s in enumerate(seeds)]
     if task == "T3":
         far = bool(rng.randrange(2))
-        return [e for s in seeds[::2] for e in t.t3_pair(s, far, gap=gap)][:size]
+        gap = rng.randint(64, 112)
+        return [e for s in seeds[::2] for e in t.t3_pair(s, far, gap=gap, allow_short=True)][:size]
+    gap = rng.randint(80, 112)
     if task == "T4":
         return [t.t4_training(start+i, gap) for i in range(size)]
     if task == "T5":
@@ -160,8 +167,12 @@ def synthetic_batch(task, start, size, rng):
 
 def tensor_batch(episodes, device):
     ids = torch.tensor([e.ids for e in episodes], dtype=torch.long, device=device)
+    if episodes[0].query_pos:
+        positions = episodes[0].query_pos
+        targets = torch.tensor([e.targets for e in episodes], dtype=torch.long, device=device)
+        return ids, targets, positions
     targets = torch.tensor([e.target for e in episodes], dtype=torch.long, device=device)
-    return ids, targets
+    return ids, targets, -1
 
 
 @torch.no_grad()
@@ -185,7 +196,7 @@ def bridge(model, examples, device):
                                      "swap_table1_B", "swap_table2_C")}
     for part in batches(examples, 32):
         forks = [t.t2_fork(e) for e in part]
-        ids, _ = tensor_batch(part + forks, device)
+        ids, _, _ = tensor_batch(part + forks, device)
         states = model.states(ids, stop=2)
         original, donor = zip(*(x.chunk(2, dim=0) for x in states))
 
@@ -249,9 +260,10 @@ def evaluate_synthetic(model, task, device, n=256, final=True):
         return {"accuracy": rate(hits(examples))}
     if task == "T3":
         scores = {}
+        n_pairs = len(t.TEST_PAIRS)
         for far, key in ((False, "near"), (True, "far")):
             examples = [e for i, s in enumerate(seeds)
-                        for e in t.t3_pair(s, far, True, 96, t.TEST_PAIRS[i % 8], i//8 % 4)]
+                        for e in t.t3_pair(s, far, True, 96, t.TEST_PAIRS[i % n_pairs], i//n_pairs % 4)]
             ok = hits(examples).view(n, 2)
             scores[key] = {"accuracy": rate(ok), "pair": rate(ok.all(1))}
         return scores
@@ -402,15 +414,16 @@ def make_model(name, shape, seed, device, args):
 
 def train(model, task, steps, seed, device, args, train_data=None, smoke=False):
     prose = task == "TinyStories"
-    amp = prose and device.type == "cuda"
-    peak = 1e-3 if prose else 1.5e-3
+    amp = (prose or not args.synth_fp32) and device.type == "cuda"
+    peak = 1e-3 if prose else (2e-3 if task in ("T1", "T2_rev", "T2_fwd", "T3") else 1.5e-3)
+    wd = 0.1 if (prose or task == "T3") else (0.05 if task in ("T1", "T2_rev", "T2_fwd") else 0.01)
     warmup = min(150, max(1, steps//10)) if prose else max(1, steps//10)
     batch = (32 if prose else 64) if not smoke else 4
     micro = min(args.micro_batch, batch) if prose else batch
     length = 32 if smoke else 512
     rng = random.Random(seed)
     offsets = np.random.default_rng(seed)
-    optim = torch.optim.AdamW(model.parameters(), lr=peak, weight_decay=0.1 if prose else 0.01,
+    optim = torch.optim.AdamW(model.parameters(), lr=peak, weight_decay=wd,
                               foreach=True)
     scaler = md.make_scaler(amp)
     # Record every step without synchronizing the GPU for every scalar.
@@ -428,14 +441,15 @@ def train(model, task, steps, seed, device, args, train_data=None, smoke=False):
         optim.zero_grad(set_to_none=True)
         if prose:
             x, y = lm_batch(train_data, offsets, batch, length, device)
+            pos = None
         else:
             episodes = synthetic_batch(task, seed*(1 << 32) + (step-1)*batch, batch, rng)
-            x, y = tensor_batch(episodes, device)
+            x, y, pos = tensor_batch(episodes, device)
         loss_sum = torch.zeros((), device=device)
         for j in range(0, batch, micro):
             xi, yi = x[j:j+micro], y[j:j+micro]
             with md.autocast_fp16(amp):
-                logits = model(xi, positions=None if prose else -1)
+                logits = model(xi, positions=pos)
                 loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), yi.reshape(-1))
                 loss = loss * (len(xi)/batch)
             scaler.scale(loss).backward()
@@ -548,9 +562,11 @@ def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--suite", choices=("smoke", "synth", "prose", "all"), default="all")
     p.add_argument("--models", nargs="+", choices=list(MODELS), default=list(MODELS))
+    p.add_argument("--tasks", nargs="+", choices=list(SCHEDULE), default=list(SCHEDULE))
     p.add_argument("--seed", type=int, default=4099)
     p.add_argument("--synth-steps", type=int, help="Override the fixed step count for each task")
     p.add_argument("--synth-steps-scale", type=float, default=1.)
+    p.add_argument("--synth-fp32", action="store_true", help="Disable FP16 AMP on synthetic tasks")
     p.add_argument("--prose-steps", type=int, default=2500)
     p.add_argument("--out", type=Path, default=Path("results_phase1_dense.json"))
     p.add_argument("--cache-dir", type=Path, default=Path("/tmp/chord_v6_1_cache"))
@@ -607,10 +623,13 @@ def main():
         return model, record
 
     if args.suite in ("synth", "all", "smoke"):
-        shape = (128, 32, 4, 4, 384) if smoke else (128, 128, 4, 4, 384)
+        shape = (t.VOCAB_SYNTH, 32, 4, 4, 384) if smoke else (t.VOCAB_SYNTH, 128, 4, 4, 384)
         assert md.count_params(md.StdDense(*shape)) == md.count_params(md.RevDense(*shape))
+        all_tasks = list(SCHEDULE)
         for name in args.models:
-            for i, (task, default) in enumerate(SCHEDULE.items()):
+            for task in args.tasks:
+                i = all_tasks.index(task)
+                default = SCHEDULE[task]
                 steps = max(1, round((args.synth_steps or default)*args.synth_steps_scale))
                 model, record = fit(name, task, shape, 2 if smoke else steps, args.seed+i)
                 record["eval_n"] = 8 if smoke else 256

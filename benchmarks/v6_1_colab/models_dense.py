@@ -168,7 +168,7 @@ class _Dense(nn.Module):
     def read(self, state, positions=None):
         x = state[0] if len(state) == 1 else (state[0] + state[1]) * 0.5
         # Project only selected queries for classification and continuation scoring.
-        if isinstance(positions, int):
+        if isinstance(positions, (int, tuple, list)):
             x = x[:, positions]
         elif positions is not None:
             x = x[torch.arange(x.size(0), device=x.device), positions]
@@ -276,8 +276,8 @@ def self_test():
         torch.set_num_threads(min(4, torch.get_num_threads()))
     else:
         torch.backends.cuda.matmul.allow_tf32 = False
-    ids = torch.randint(128, (3, 31), device=device)
-    args = (128, 128, 4, 4, 384)
+    ids = torch.randint(160, (3, 31), device=device)
+    args = (160, 128, 4, 4, 384)
     std = StdDense(*args).to(device)
     rev = RevDense(*args, use_reversible_backward=True).to(device)
     assert count_params(std) == count_params(rev)
@@ -290,10 +290,13 @@ def self_test():
     for model in (std, rev):
         with torch.no_grad():
             altered = ids.clone()
-            altered[:, 13:] = (altered[:, 13:] + 1) % 128
+            altered[:, 13:] = (altered[:, 13:] + 1) % 160
             logits = model(ids)
             torch.testing.assert_close(logits[:, :13], model(altered)[:, :13], atol=0, rtol=0)
-            assert logits.shape == (3, 31, 128)
+            assert logits.shape == (3, 31, 160)
+            multi = model(ids, positions=(5, 10, 20, 30))
+            assert multi.shape == (3, 4, 160)
+            torch.testing.assert_close(multi, logits[:, (5, 10, 20, 30)], atol=0, rtol=0)
         for amp in ((False, True) if device.type == "cuda" else (False,)):
             opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
             opt.zero_grad(set_to_none=True)

@@ -16,10 +16,12 @@ def check_vocab():
     banks = (t.KEYS, t.VALUES, t.B_POOL, t.FILLERS, t.CODES, t.REC, t.QRY,
              t.ACTIVE, t.PASSIVE, (t.RECEIVED, t.FROM, t.SEP, t.CTX0, t.CTX1,
              t.A, t.B, t.RED, t.BLUE, t.NEG, t.POS, t.OP_COUNT, t.OP_MEAN, t.ENTER,
-             t.DISTRACT, t.INNER, t.RESUME, t.RESET, t.COMMIT), t.COUNTS, (t.EMPTY,),
-             t.MEAN_IDS)
-    assert sorted(x for bank in banks for x in bank) == list(range(128))
-    assert t.VOCAB_SYNTH == 128 and len(t.KEYS) == 32
+             t.DISTRACT, t.INNER, t.RESUME, t.RESET, t.COMMIT, t.Q_HOP1, t.Q_HOP2),
+             t.COUNTS, (t.EMPTY,), t.MEAN_IDS)
+    used = sorted(x for bank in banks for x in bank)
+    assert used == list(range(len(used))) and len(used) == 146 < t.VOCAB_SYNTH == 160
+    assert t.VOCAB_SYNTH % 32 == 0 and len(t.KEYS) == 32
+    assert len(t.REC) == len(t.QRY) == 16
     assert all(len(b) == 8 for b in (t.VALUES, t.B_POOL, t.C_POOL, t.CODES))
     assert t.SPAN == 60 and t.W_SYNTH == 16 and t.L_SYNTH == 4
     assert t.W_PROSE == 64 and t.L_PROSE * (t.W_PROSE - 1) == 378
@@ -32,7 +34,7 @@ def check_vocab():
 
 
 def bounds(ep, before, query, high=112):
-    assert all(type(x) is int and 0 <= x < 128 for x in ep.ids + (ep.target,))
+    assert all(type(x) is int and 0 <= x < t.VOCAB_SYNTH for x in ep.ids + (ep.target,))
     assert 60 < 80 <= ep.gap <= high
     assert len(ep.ids) == before + ep.gap + query
     assert set(ep.ids[before:-query]) <= set(t.FILLERS)
@@ -91,17 +93,48 @@ def check_lookup():
         seen[2].add(rev.target)
         seen[3].add(rev.gap)
     assert seen == [set(t.VALUES), set(range(80, 129)), set(t.C_POOL), set(range(80, 113))]
+    # Verify multi-query T1 training episodes and mixed-mode T2 training batch parity.
+    for m in (4, 8, 16, 24, 32):
+        for gap in (0, 8, 96, 128):
+            ep = t.t1_train(1000 + m * 31 + gap, m, gap, queries=4)
+            assert len(ep.ids) == 2 * m + gap + 10
+            assert ep.query_pos == tuple(2 * m + gap + 3 * r for r in range(4))
+            assert len(ep.targets) == 4 and ep.targets[0] == ep.target
+            table = ep.ids[:2 * m]
+            mapping = dict(zip(table[::2], table[1::2]))
+            qkeys = [ep.ids[p] for p in ep.query_pos]
+            assert len(set(qkeys)) == 4
+            for r, (p, y) in enumerate(zip(ep.query_pos, ep.targets)):
+                assert mapping[ep.ids[p]] == y
+                if r > 0:
+                    assert ep.ids[p - 1] in t.FILLERS
+                    assert ep.ids[p - 2] == ep.targets[r - 1]
+    for rev_flag in (True, False):
+        for between in (0, 12, 24):
+            for gap in (0, 10, 96):
+                batch = [t.t2(2000 + i, rev_flag, gap=gap, between=between,
+                              mode=("hop2", "hop2", "hop2", "hop1", "hop2_only")[i % 5],
+                              allow_short=True) for i in range(15)]
+                assert len({len(e.ids) for e in batch}) == 1
+                assert len(batch[0].ids) == 17 + between + gap
+                for e in batch:
+                    if e.ids[-3] == t.Q_HOP1:
+                        assert e.target in t.B_POOL and e.ids[-1] == t.A
+                    elif e.ids[-2] == t.Q_HOP2:
+                        assert e.target in t.C_POOL and e.ids[-1] in t.B_POOL
+                    else:
+                        assert e.target in t.C_POOL and e.ids[-1] == t.A and e.ids[-3] in t.FILLERS
 
 
 def check_roles():
     train, test = set(t.TRAIN_PAIRS), set(t.TEST_PAIRS)
-    assert train.isdisjoint(test) and train | test == set(combinations(range(8), 2))
-    assert test == {(0, 4), (1, 5), (2, 6), (3, 7), (0, 3), (1, 6), (2, 5), (4, 7)}
-    assert len(set(w for pair in t.ROLES for w in pair)) == 16
+    assert train.isdisjoint(test) and train | test == set(combinations(range(16), 2))
+    assert len(test) == 32 and len(train) == 88
+    assert len(set(w for pair in t.ROLES for w in pair)) == 32
     assert len(set(w for pair in t.RELATIONS for w in pair)) == 8
-    for held, bank, degree in ((False, train, 5), (True, test, 2)):
-        assert Counter(i for p in bank for i in p) == {i: degree for i in range(8)}
-        for pair, rel, far, seed in product(sorted(bank), range(4), (False, True), range(8)):
+    for held, bank, degree in ((False, train, 11), (True, test, 4)):
+        assert Counter(i for p in bank for i in p) == {i: degree for i in range(16)}
+        for pair, rel, far, seed in product(sorted(bank), range(4), (False, True), range(2)):
             x, y = t.t3_pair(seed, far, held, pair=pair, relation=rel)
             assert x.ids[:-5] == y.ids[:-5] and x.target != y.target
             assert x.ids[-5] == y.ids[-1] and x.ids[-1] == y.ids[-5]
@@ -197,7 +230,7 @@ def check_forks():
 
 def check_stories():
     pairs = t.build_counterfactual_pairs()
-    assert set(pairs) == {"near_far", "deep_far"}
+    assert set(pairs) == {"near_far", "mid_far", "deep_far"}
     banned = {v for row in t.ACTIONS for v in row} | set(
         "gift gifts give giveaway giving bring send hand pass lend offer took take got receive".split())
     for level, stories in pairs.items():
@@ -213,9 +246,11 @@ def check_stories():
             assert a.lower() not in p.filler.lower() and b.lower() not in p.filler.lower()
             assert set(re.findall("[a-z]+", p.filler.lower())).isdisjoint(banned)
             assert len(re.findall(r"\w+|[^\w\s]", p.filler)) == p.gap
-            assert p.gap == (96 if level == "near_far" else 400)
-    for near, deep in zip(*pairs.values()):
-        assert near.original.replace(near.filler, "") == deep.original.replace(deep.filler, "")
+            assert p.gap == t.TIERS[level]
+    for near, mid, deep in zip(*pairs.values()):
+        base = near.original.replace(near.filler, "")
+        assert mid.original.replace(mid.filler, "") == base
+        assert deep.original.replace(deep.filler, "") == base
 
 
 def digest():
@@ -241,5 +276,5 @@ if __name__ == "__main__":
     check_stories()
     fingerprint = digest()
     assert digest() == fingerprint and random.getstate() == state
-    print("PASS T1–T5, paired interventions, 13 means, 100 facts at two gaps")
+    print("PASS T1–T5 (16-role T3, multi-query T1, 1+2-hop T2), 13 means, 100 facts at three gaps")
     print("episode SHA-256", fingerprint)

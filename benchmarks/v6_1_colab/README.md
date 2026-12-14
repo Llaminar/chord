@@ -25,8 +25,8 @@ python3 -B run_dense_positive_control.py --suite synth --out phase1_synth.json
 python3 -B run_dense_positive_control.py --suite prose --merge-from phase1_synth.json --out results_phase1_dense.json
 ```
 
-- `--models StdDense RevDense` and `--seed 4099` are the defaults. Each synthetic task gets a new fit with the base seed plus its zero-based position in the table below. Both arms share initialization seeds and data. Training episode seeds are even and evaluation seeds are fixed and odd.
-- `--synth-steps-scale 1.5` multiplies the schedule. `--synth-steps N` overrides the base count for every synthetic fit. `--prose-steps 2500` sets the LM budget.
+- `--models StdDense RevDense`, `--tasks T1 T2_rev T2_fwd T3 T4 T5`, and `--seed 4099` are the defaults. Each synthetic task gets a new fit with the base seed plus its zero-based position in the table below. Both arms share initialization seeds and data. Training episode seeds are even and evaluation seeds are fixed and odd.
+- `--synth-steps-scale 1.5` multiplies the schedule. `--synth-steps N` overrides the base count for every synthetic fit. `--synth-fp32` disables FP16 AMP on synthetic tasks (CUDA defaults to FP16 AMP with FP32 attention logits/softmax and FP32 rails). `--prose-steps 2500` sets the LM budget.
 - `--micro-batch 8` lowers prose training memory by accumulating gradients to the same effective batch of 32. The default is 32. Validation uses at most 4,096 input tokens per batch.
 - `--reversible-backward` enables block replay for RevDense. The default uses ordinary autograd for both fits. `--alpha` overrides the RevDense scale of 1/√depth.
 - `--cache-dir` defaults to `/tmp/chord_v6_1_cache`. A manifest records the tokenizer and token file hashes, sample sizes, filtering counts and preparation times.
@@ -35,13 +35,13 @@ python3 -B run_dense_positive_control.py --suite prose --merge-from phase1_synth
 
 | Fit | Steps per model | Final pass rule |
 |---|---:|---|
-| T1 | 2,000 | Oldest and random accuracy each ≥98% at each of 16, 24 and 32 keys |
-| T2_rev | 3,000 | Accuracy ≥95% |
-| T2_fwd | 1,500 | Ordering diagnostic |
-| T3 | 4,000 | Near and far each ≥95% single and ≥90% both directions |
-| T4 | 3,500 | Count and nonempty mean each ≥95%, empty FP ≤2%, both duplicate metrics ≥90% |
-| T5 | 2,000 | Each of the seven forks ≥98% |
-| TinyStories | 2,500 | Report CE, PPL and signed edit metrics at both gaps |
+| T1 | 2,500 | Oldest and random accuracy each ≥98% at each of 16, 24 and 32 keys |
+| T2_rev | 3,500 | Accuracy ≥95% |
+| T2_fwd | 2,000 | Ordering diagnostic |
+| T3 | 5,000 | Near and far each ≥95% single and ≥90% both directions (32 held-out pairs) |
+| T4 | 2,000 | Count and nonempty mean each ≥95%, empty FP ≤2%, both duplicate metrics ≥90% |
+| T5 | 1,500 | Each of the seven forks ≥98% |
+| TinyStories | 2,500 | Report CE, PPL and signed edit metrics at 96, 160 and 400 token gaps |
 
 Every 500 steps the runner logs recent loss and, on synthetic fits, a fixed smaller evaluation. The final evaluation uses 256 histories per probe, with T4 stratified over seven counts. JSON contains individual gates, the rendered Markdown table, hardware, source SHA-256 hashes, per-step loss, learning rate, unclipped gradient norm, skipped updates and evaluation checkpoints. Each completed fit updates the report atomically.
 
@@ -49,9 +49,9 @@ Every 500 steps the runner logs recent loss and, on synthetic fits, a fixed smal
 
 Four future local layers with width 16 can cover 60 positions. All distant synthetic episodes have at least 80 intervening fillers. A training batch shares its sampled gap to avoid padding. Standard distant evaluations use 96 fillers. Classification uses the entire 128-token vocabulary. For eight equiprobable answers, a uniform guess within the answer bank scores 12.5%.
 
-- **T1** uses random key order and independent eight-way values. The 384-token probes query the oldest of 24 records. One increases the intervening gap to 335. The other prepends 239 neutral tokens and keeps the gap at 96.
-- **T2_rev** places A→B before B→C so the first B positions cannot pre-read C. T2_fwd reverses the tables. The paired donor swaps only the two first-table B writes. After block two, the runner separately patches the two query states, their average across worlds, the first-table B states or all second-table C states, then reruns the remaining blocks. Both rails are patched in RevDense. `gold_to_alt` is the fraction of all examples that move from a correct original prediction to the alternate target. Margin drop is measured in gold-minus-alternate logits. These interventions test dependence on specific states. Other causal paths remain possible.
-- **T3** tests all eight held-out unordered role pairs and four relations. Each near and far pair requires both passive queries to recover opposite codes from identical records. The two directions share every token before the query.
+- **T1** trains on `m ∈ {4, 8, 16, 24, 32}` with short-and-long gaps (`35%` `[0,16]`, `65%` `[64,128]`) and 4 distinct queried keys per sequence to break the induction-head saddle point, while evaluating strictly on single-query `M ∈ {16, 24, 32}` at `gap = 96 > 60` plus `N = 384`.
+- **T2_rev** places A→B before B→C so the first B positions cannot pre-read C. Training mixes `60%` pure 2-hop `[ctx, A] → C`, `20%` 1-hop `[Q_HOP1, ctx, A] → B`, and `20%` 1-hop `[Q_HOP2, B] → C` at matched length across short-and-long gaps (`between ∈ [0,24]`), while evaluating strictly on pure 2-hop `between = 24, gap = 96 > 60` plus the Layer-2 donor bridge intervention.
+- **T3** expands to 16 synonym role pairs (88 train pairs, 32 held-out pairs in a 4-regular graph, zero lexical overlap) with `weight_decay = 0.1` to force compositional alignment instead of pair memorization. Each near and far pair requires both passive queries to recover opposite codes from identical records.
 - **T4** cycles through all count and opcode combinations and balances the number of positives for each count. Exact accuracy distinguishes 13 rational means and EMPTY. MAE uses the expected mean conditional on numeric labels. Empty FP counts any answer other than EMPTY on empty mean queries. The duplicate probes require both counts or both zero means on matched balanced subsets of size two and four.
 - **T5** varies all three stored payloads with identical suffixes. The reset shift averages the maximum absolute change over vocabulary logits for each history and reset key. Correct EMPTY predictions alone do not establish erasure.
 
