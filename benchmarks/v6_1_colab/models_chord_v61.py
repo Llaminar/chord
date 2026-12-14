@@ -179,8 +179,10 @@ class CopyPointer(nn.Module):
 
     def forward(self, x, slots):
         weights = self.weights(x, slots)
-        mix = sum(weights[..., i:i+1] * _gather(x, slots[..., i]) for i in range(2))
-        return self.read(x).float().sigmoid() * mix
+        with md.autocast_fp16(False):
+            xf = x.float()
+            mix = sum(weights[..., i:i+1] * _gather(xf, slots[..., i]) for i in range(2))
+            return self.read(xf).sigmoid() * mix
 
 
 class Mixer(nn.Module):
@@ -265,7 +267,8 @@ class Mixer(nn.Module):
         q, raw, v = self.split(self.wq(x)), self.wk(x), self.split(self.wv(x))
         k = self.split(self.key_conv(raw) if self.key_conv is not None else raw)
         window = self.window_read(q, k, v, raw)
-        a, beta = self.delta_gates(x).float().transpose(1, 2).sigmoid().chunk(2, dim=1)
+        with md.autocast_fp16(False):
+            a, beta = self.delta_gates(x.float()).transpose(1, 2).sigmoid().chunk(2, dim=1)
         delta = chunkwise_gated_delta(F.normalize(q.float(), dim=-1, eps=1e-6),
                                       F.normalize(k.float(), dim=-1, eps=1e-6),
                                       v.float().tanh(), CAP*a, beta, self.chunk_size)
@@ -708,18 +711,23 @@ def check_rails(model, ids, amp=False):
                 loss = loss * 4096.
         return logits.detach(), torch.autograd.grad(loss, (u, v, *params))
 
-    peak, worst_name = 0., ""
+    peak, worst_name, global_rel = 0., "", 0.
     for split in (False, True):
         logits, ref = vjp(False, split)
         replay, grads = vjp(True, split)
         assert torch.equal(logits, replay)
+        diff_sq = sum((a.float() - b.float()).square().sum() for a, b in zip(ref, grads))
+        ref_sq = sum(a.float().square().sum() for a in ref).clamp_min(1e-20)
+        global_rel = max(global_rel, float((diff_sq / ref_sq).sqrt()))
+        # Under FP16 AMP, a single-element zero-mean bias can cancel near zero; floor only relative to overall grad scale.
+        floor = 1e-2 * float((ref_sq / sum(a.numel() for a in ref)).sqrt()) if amp else 1e-10
         for name, a, b in zip(pnames, ref, grads):
-            rel = float((a-b).abs().max() / a.abs().max().clamp_min(1e-10))
+            rel = float((a-b).abs().max() / max(float(a.abs().max()), floor))
             if rel > peak:
                 peak, worst_name = rel, f"{name}(split={split})"
     limit = 5e-3 if amp else 1e-4
-    assert peak < limit, f"{worst_name}: {peak} >= {limit}"
-    return {"changed_integers": counts, "grad_max_rel": peak, "worst_param": worst_name}
+    assert peak < limit and (not amp or global_rel < 1e-3), f"{worst_name}: peak={peak}, global_rel={global_rel}"
+    return {"changed_integers": counts, "grad_max_rel": peak, "global_rel": global_rel, "worst_param": worst_name}
 
 
 def check_models(device):
