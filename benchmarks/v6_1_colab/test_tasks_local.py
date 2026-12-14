@@ -59,7 +59,7 @@ def check_lookup():
             mapping = dict(zip(table[::2], table[1::2]))
             assert len(mapping) == size and mapping.keys() <= set(t.KEYS)
             assert set(mapping.values()) <= set(t.VALUES)
-            assert mapping[e.ids[-1]] == e.target
+            assert mapping[e.ids[-1]] == e.target and not e.query_pos and not e.targets
             assert not oldest or e.ids[-1] == table[0]
             seen[0].add(e.target)
             if not length and gap is None:
@@ -87,6 +87,8 @@ def check_lookup():
                 for j, i in enumerate(x.t1_pos):
                     assert ids[i-2:i] == ((t.CTX0, t.CTX1)[j], t.A)
                     assert ids[i] == ids[x.t2_pos[j]-1]
+                assert not {t.Q_HOP1, t.Q_HOP2}.intersection(ids)
+                assert t.t2_intermediate(x) == one[ids[-2]]
                 assert x.target == two[one[ids[-2]]]
                 other = (one.keys() - {ids[-2]}).pop()
                 assert x.target != x.alt_target == two[one[other]]
@@ -96,14 +98,15 @@ def check_lookup():
     # Verify multi-query T1 training episodes and mixed-mode T2 training batch parity.
     for m in (4, 8, 16, 24, 32):
         for gap in (0, 8, 96, 128):
-            ep = t.t1_train(1000 + m * 31 + gap, m, gap, queries=4)
-            assert len(ep.ids) == 2 * m + gap + 10
-            assert ep.query_pos == tuple(2 * m + gap + 3 * r for r in range(4))
-            assert len(ep.targets) == 4 and ep.targets[0] == ep.target
+            n = min(m, 8)
+            ep = t.t1_train(1000 + m * 31 + gap, m, gap, queries=n)
+            assert len(ep.ids) == 2 * m + gap + 3*n - 2
+            assert ep.query_pos == tuple(2 * m + gap + 3 * r for r in range(n))
+            assert len(ep.targets) == n and ep.targets[0] == ep.target
             table = ep.ids[:2 * m]
             mapping = dict(zip(table[::2], table[1::2]))
             qkeys = [ep.ids[p] for p in ep.query_pos]
-            assert len(set(qkeys)) == 4
+            assert len(set(qkeys)) == n
             for r, (p, y) in enumerate(zip(ep.query_pos, ep.targets)):
                 assert mapping[ep.ids[p]] == y
                 if r > 0:
@@ -124,6 +127,43 @@ def check_lookup():
                         assert e.target in t.C_POOL and e.ids[-1] in t.B_POOL
                     else:
                         assert e.target in t.C_POOL and e.ids[-1] == t.A and e.ids[-3] in t.FILLERS
+
+
+def check_training():
+    # Recreate independent, identically seeded training streams for both arms.
+    for offset, task in enumerate(("T1", "T2_rev", "T2_fwd", "T3", "T4", "T5")):
+        seed = 4099 + offset
+        left, right = random.Random(seed), random.Random(seed)
+        sizes, gaps = set(), set()
+        for step in range(100):
+            start = seed*(1 << 32) + 8*step
+            batch = t.synthetic_batch(task, start, 8, left)
+            assert batch == t.synthetic_batch(task, start, 8, right)
+            assert len(batch) == 8 and len({len(e.ids) for e in batch}) == 1
+            for e in batch:
+                gaps.add(e.gap > t.SPAN)
+                assert max(e.ids + (e.target,)) < t.VOCAB_SYNTH
+                if task == "T1":
+                    m = (e.query_pos[0]-e.gap)//2
+                    sizes.add(m)
+                    assert len(e.targets) == min(8, m)
+                elif task.startswith("T2"):
+                    assert not {t.Q_HOP1, t.Q_HOP2}.intersection(e.ids)
+                    assert (max(e.t1_pos) < min(e.t2_pos)) == (task == "T2_rev")
+                    assert e.ids[-2] in (t.CTX0, t.CTX1) and e.ids[-1] == t.A
+                    assert len(e.ids)-max(*e.t1_pos, *e.t2_pos)-3 == e.gap
+                    two = {e.ids[i-1]: e.ids[i] for i in e.t2_pos}
+                    assert two[t.t2_intermediate(e)] == e.target
+                    assert two[t.t2_intermediate(t.t2_fork(e))] == e.alt_target
+                elif task == "T3":
+                    assert e.pair in t.TRAIN_PAIRS and e.pair not in t.TEST_PAIRS
+                    assert set(e.ids[:10]).isdisjoint(e.ids[-5:])
+            if task == "T3":
+                for x, y in zip(batch[::2], batch[1::2]):
+                    assert x.ids[:-5] == y.ids[:-5] and x.target != y.target
+        assert gaps == {False, True}
+        if task == "T1":
+            assert sizes == {4, 8, 16, 24, 32}
 
 
 def check_roles():
@@ -270,11 +310,14 @@ if __name__ == "__main__":
     state = random.getstate()
     check_vocab()
     check_lookup()
+    check_training()
     check_roles()
     check_arithmetic()
     check_forks()
     check_stories()
     fingerprint = digest()
+    # Pin the existing evaluation examples, independently of training changes.
+    assert fingerprint == "c516a8f9e55e251e58239ecbad25cf677efcabd46fd50273d75fc79d126ef52b"
     assert digest() == fingerprint and random.getstate() == state
-    print("PASS T1–T5 (16-role T3, multi-query T1, 1+2-hop T2), 13 means, 100 facts at three gaps")
+    print("PASS T1–T5 (matched streams, multi-query T1, two-hop T2, 16-role T3), 13 means, 100 facts at three gaps")
     print("episode SHA-256", fingerprint)

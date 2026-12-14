@@ -39,8 +39,23 @@ def apply_rope(x, cos, sin):
     return torch.stack((a*c - b*s, a*s + b*c), dim=-1).flatten(-2)
 
 
+class CausalKeyConv(nn.Conv1d):
+    """Depthwise temporal mixing before key rotation. No future padding is read."""
+    def __init__(self, dim, heads):
+        super().__init__(dim, dim, kernel_size=heads+1, groups=dim, bias=False)
+        # Start each head at a different lag. Every tap remains trainable.
+        with torch.no_grad():
+            self.weight.mul_(0.1)
+            for i, head in enumerate(self.weight.chunk(heads)):
+                head[:, 0, -(i+2)].add_(1.)
+
+    def forward(self, x):
+        padded = F.pad(x.transpose(1, 2), (self.kernel_size[0]-1, 0))
+        return super().forward(padded).transpose(1, 2)
+
+
 class CausalMultiHeadAttention(nn.Module):
-    def __init__(self, dim, n_heads, max_len):
+    def __init__(self, dim, n_heads, max_len, contextual_keys=False):
         super().__init__()
         if dim % (2*n_heads):
             raise ValueError("Each head must have even width for RoPE")
@@ -48,11 +63,15 @@ class CausalMultiHeadAttention(nn.Module):
         self.scale = self.head_dim ** -0.5
         self.wq = nn.Linear(dim, dim, bias=False)
         self.wk = nn.Linear(dim, dim, bias=False)
+        self.key_conv = CausalKeyConv(dim, n_heads) if contextual_keys else None
         self.wv = nn.Linear(dim, dim, bias=False)
         self.wo = nn.Linear(dim, dim, bias=False)
         self.null_key = nn.Parameter(torch.zeros(n_heads, self.head_dim))
         freq = 10000. ** (-torch.arange(0, self.head_dim, 2, dtype=torch.float64)
                           / self.head_dim)
+        if contextual_keys:
+            # Partial RoPE keeps a content subspace independent of distance.
+            freq[max(1, self.head_dim // 8):] = 0.
         theta = torch.outer(torch.arange(max_len, dtype=torch.float64), freq)
         self.register_buffer("cos", theta.cos(), persistent=False)
         self.register_buffer("sin", theta.sin(), persistent=False)
@@ -66,11 +85,23 @@ class CausalMultiHeadAttention(nn.Module):
             raise ValueError(f"Sequence length {n} exceeds RoPE table")
 
         def project(layer):
-            return layer(x).view(b, n, self.n_heads, self.head_dim).transpose(1, 2)
+            y = layer(x)
+            if layer is self.wk and self.key_conv is not None:
+                y = self.key_conv(y)
+            return y.reshape(b, n, self.n_heads, self.head_dim).transpose(1, 2)
 
         q = apply_rope(project(self.wq), self.cos, self.sin)
         k = apply_rope(project(self.wk), self.cos, self.sin)
         v = project(self.wv)
+        if self.key_conv is not None and q.dtype == torch.float32:
+            # Align real queries and keys after prepending the null column.
+            # The disposable first query makes the ordinary causal mask exact.
+            zero = torch.zeros_like(v[:, :, :1])
+            null = self.null_key[None, :, None, :].expand(b, -1, -1, -1)
+            out = F.scaled_dot_product_attention(torch.cat((zero, q), dim=2),
+                                                  torch.cat((null, k), dim=2),
+                                                  torch.cat((zero, v), dim=2), is_causal=True)
+            return self.wo(out[:, :, 1:].transpose(1, 2).reshape(b, n, d))
         # Casting operands alone is insufficient under autocast for matmul.
         with autocast_fp16(False):
             qf = q.float()
@@ -96,10 +127,10 @@ class SwiGLUFFN(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, dim, n_heads, max_len):
+    def __init__(self, dim, n_heads, max_len, contextual_keys=False):
         super().__init__()
         self.norm1 = RMSNorm(dim)
-        self.attn = CausalMultiHeadAttention(dim, n_heads, max_len)
+        self.attn = CausalMultiHeadAttention(dim, n_heads, max_len, contextual_keys)
         self.norm2 = RMSNorm(dim)
         self.ffn = SwiGLUFFN(dim, 32 * math.ceil(8 * dim / 96))
 
@@ -153,17 +184,27 @@ class _Reversible(torch.autograd.Function):
 
 
 class _Dense(nn.Module):
-    def __init__(self, vocab, dim, depth, n_heads, max_len, tie_embeddings=True):
+    def __init__(self, vocab, dim, depth, n_heads, max_len, tie_embeddings=True,
+                 contextual_keys=False, scaled_init=False):
         super().__init__()
         self.emb = nn.Embedding(vocab, dim)
-        self.blocks = nn.ModuleList(Block(dim, n_heads, max_len) for _ in range(depth))
+        self.blocks = nn.ModuleList(Block(dim, n_heads, max_len, contextual_keys)
+                                    for _ in range(depth))
         self.norm_f = RMSNorm(dim)
         self.head = nn.Linear(dim, vocab, bias=False)
         if tie_embeddings:
             self.head.weight = self.emb.weight
         for name, p in self.named_parameters():
             if p.ndim == 2 and not name.endswith("null_key"):
-                nn.init.normal_(p, std=0.02)
+                std = p.size(1)**-0.5 if scaled_init else 0.02
+                if scaled_init and name.endswith(("wo.weight", "down.weight")):
+                    std /= math.sqrt(2*depth)
+                nn.init.normal_(p, std=std)
+        if contextual_keys:
+            # Aligned initial projections, with independent parameters from step 1.
+            with torch.no_grad():
+                for block in self.blocks:
+                    block.attn.wk.weight.copy_(block.attn.wq.weight)
 
     def read(self, state, positions=None):
         x = state[0] if len(state) == 1 else (state[0] + state[1]) * 0.5
@@ -193,23 +234,25 @@ class StdDense(_Dense):
 
 class RevDense(_Dense):
     def __init__(self, vocab, dim, depth, n_heads, max_len, tie_embeddings=True,
-                 alpha=None, use_reversible_backward=False):
-        super().__init__(vocab, dim, depth, n_heads, max_len, tie_embeddings)
+                 alpha=None, use_reversible_backward=False, contextual_keys=False,
+                 scaled_init=False):
+        super().__init__(vocab, dim, depth, n_heads, max_len, tie_embeddings,
+                         contextual_keys, scaled_init)
         self.alpha = 1 / math.sqrt(depth) if alpha is None else alpha
         self.use_reversible_backward = use_reversible_backward
 
     def advance(self, state, start=0, stop=None):
         u, v = state
-        for i in range(start, len(self.blocks) if stop is None else stop):
-            u, v = self.blocks[i].shear(u, v, self.alpha)
+        blocks = self.blocks if start == 0 and stop is None else self.blocks[start:stop]
+        if self.use_reversible_backward and torch.is_grad_enabled() and blocks:
+            return _Reversible.apply(u, v, blocks, self.alpha, *blocks.parameters())
+        for block in blocks:
+            u, v = block.shear(u, v, self.alpha)
         return u, v
 
     def states(self, ids, stop=None):
         u = self.emb(ids)
-        v = u.clone()
-        if self.use_reversible_backward and torch.is_grad_enabled() and stop is None:
-            return _Reversible.apply(u, v, self.blocks, self.alpha, *self.blocks.parameters())
-        return self.advance((u, v), stop=stop)
+        return self.advance((u, u.clone()), stop=stop)
 
     @torch.no_grad()
     def invert(self, u, v):
@@ -217,6 +260,9 @@ class RevDense(_Dense):
             v = v - self.alpha * block.g(u).float()
             u = u - self.alpha * block.f(v).float()
         return u, v
+
+
+SYNTHETIC = dict(tie_embeddings=False, contextual_keys=True, scaled_init=True)
 
 
 def count_params(model):
@@ -228,10 +274,16 @@ def verify_reversibility(model, ids):
     previous = model.use_reversible_backward
     params = tuple(p for p in model.parameters() if p.requires_grad)
 
-    def gradients(reversible):
+    def gradients(reversible, split=False):
         model.use_reversible_backward = reversible
-        logits = model(ids)
+        if split:
+            mid = model.states(ids, stop=2)
+            logits = model.read(model.advance(mid, start=2))
+        else:
+            logits = model(ids)
         loss = F.cross_entropy(logits[:, :-1].flatten(0, 1), ids[:, 1:].reshape(-1))
+        if split:
+            loss = loss + sum(x.square().mean() for x in mid)
         return torch.autograd.grad(loss, params)
 
     try:
@@ -240,10 +292,13 @@ def verify_reversibility(model, ids):
                 x0 = model.emb(ids)
                 u, v = model.invert(*model.states(ids))
                 errors = torch.stack([(r - x0).abs().max() for r in (u, v)])
-            ref, replay = gradients(False), gradients(True)
-            # Relative infinity norm per tensor avoids division by tiny coordinates.
-            rel = torch.stack([(a-b).abs().max() / a.abs().max().clamp_min(1e-10)
-                               for a, b in zip(ref, replay)])
+            # Check replay both end to end and with an auxiliary loss at the split.
+            rel = []
+            for split in (False, True):
+                ref, replay = gradients(False, split), gradients(True, split)
+                rel.extend((a-b).abs().max() / a.abs().max().clamp_min(1e-10)
+                           for a, b in zip(ref, replay))
+            rel = torch.stack(rel)
             vals = torch.cat((errors, rel.max().view(1))).tolist()
         result = dict(zip(("u_max_abs", "v_max_abs", "grad_max_rel"), vals))
         if not (max(vals[:2]) < 1e-5 and vals[2] < 1e-3 and all(map(math.isfinite, vals))):
@@ -254,9 +309,9 @@ def verify_reversibility(model, ids):
 
 
 @torch.no_grad()
-def check_attention(device):
+def check_attention(device, contextual_keys=False):
     # Equal logits give mass 1/(t+2) to every key, including the zero null.
-    layer = CausalMultiHeadAttention(8, 2, 5).to(device)
+    layer = CausalMultiHeadAttention(8, 2, 5, contextual_keys).to(device)
     layer.wq.weight.zero_()
     layer.wk.weight.zero_()
     layer.wv.weight.copy_(torch.eye(8, device=device))
@@ -278,12 +333,24 @@ def self_test():
         torch.backends.cuda.matmul.allow_tf32 = False
     ids = torch.randint(160, (3, 31), device=device)
     args = (160, 128, 4, 4, 384)
-    std = StdDense(*args).to(device)
-    rev = RevDense(*args, use_reversible_backward=True).to(device)
+    torch.manual_seed(4099)
+    std = StdDense(*args, **SYNTHETIC).to(device)
+    torch.manual_seed(4099)
+    rev = RevDense(*args, use_reversible_backward=True, **SYNTHETIC).to(device)
     assert count_params(std) == count_params(rev)
+    torch.testing.assert_close(std.state_dict(), rev.state_dict(), atol=0, rtol=0)
     prose_params = count_params(StdDense(4096, 256, 6, 4, 1024))
     assert prose_params == count_params(RevDense(4096, 256, 6, 4, 1024))
     check_attention(device)
+    check_attention(device, contextual_keys=True)
+    assert count_params(std) == 848_000
+    for model in (std, rev):
+        assert model.head.weight is not model.emb.weight
+        for block in model.blocks:
+            a = block.attn
+            assert a.wq.weight is not a.wk.weight and torch.equal(a.wq.weight, a.wk.weight)
+            assert a.key_conv.groups == 128 and a.key_conv.kernel_size == (5,)
+            assert (a.sin[:, 4:] == 0).all()
     checks = {"device": str(device), "parameters": count_params(std),
               "prose_parameters": prose_params,
               "reversibility": verify_reversibility(rev, ids)}
@@ -294,6 +361,9 @@ def self_test():
             logits = model(ids)
             torch.testing.assert_close(logits[:, :13], model(altered)[:, :13], atol=0, rtol=0)
             assert logits.shape == (3, 31, 160)
+            mid = model.states(ids, stop=2)
+            resumed = model.read(model.advance(mid, start=2))
+            torch.testing.assert_close(logits, resumed, atol=0, rtol=0)
             multi = model(ids, positions=(5, 10, 20, 30))
             assert multi.shape == (3, 4, 160)
             # Slicing before the head changes GEMM M (93 vs 12), altering FP32 cuBLAS reduction order by ~1e-7.
