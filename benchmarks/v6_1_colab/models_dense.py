@@ -296,7 +296,8 @@ def self_test():
             assert logits.shape == (3, 31, 160)
             multi = model(ids, positions=(5, 10, 20, 30))
             assert multi.shape == (3, 4, 160)
-            torch.testing.assert_close(multi, logits[:, (5, 10, 20, 30)], atol=0, rtol=0)
+            # Slicing before the head changes GEMM M (93 vs 12), altering FP32 cuBLAS reduction order by ~1e-7.
+            torch.testing.assert_close(multi, logits[:, (5, 10, 20, 30)], atol=1e-5, rtol=1e-5)
         for amp in ((False, True) if device.type == "cuda" else (False,)):
             opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
             opt.zero_grad(set_to_none=True)
