@@ -377,6 +377,7 @@ def run_zoology_arm(model_name, zoo_data, lr, args, device):
 
     best_eval = None
     best_epoch = -1
+    no_improve = 0
     history = []
     global_step = 0
     t0 = time.time()
@@ -415,15 +416,21 @@ def run_zoology_arm(model_name, zoo_data, lr, args, device):
             "extrap_acc": ev["extrap_acc"],
             "elapsed_sec": round(ep_sec, 1),
         })
-        if best_eval is None or ev["overall_acc"] > best_eval["overall_acc"]:
+        if best_eval is None or ev["overall_acc"] > best_eval["overall_acc"] + 1e-3:
             best_eval = ev
             best_epoch = epoch
+            no_improve = 0
+        else:
+            no_improve += 1
         print(f"  [Zoology {model_name} lr={lr:.1e}] ep {epoch:02d}/{args.zoology_epochs} "
               f"loss={ep_loss/steps_per_epoch:.4f} overall={ev['overall_acc']*100:.2f}% "
               f"(in={ev['in_dist_acc']*100:.2f}%, extrap={ev['extrap_acc']*100:.2f}%) "
               f"[{ep_sec:.1f}s]", flush=True)
         if ev["overall_acc"] >= 0.998:
             print(f"  [Zoology {model_name} lr={lr:.1e}] Early stop at ep {epoch} (>=99.8%)", flush=True)
+            break
+        if args.zoology_patience > 0 and epoch >= 6 and no_improve >= args.zoology_patience:
+            print(f"  [Zoology {model_name} lr={lr:.1e}] Patience stop at ep {epoch}", flush=True)
             break
 
     peak_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == "cuda" else 0.0
@@ -787,6 +794,7 @@ def main():
     # Zoology MQAR hyperparameters
     p.add_argument("--zoology-scale", type=float, default=1.0)
     p.add_argument("--zoology-epochs", type=int, default=16)
+    p.add_argument("--zoology-patience", type=int, default=4)
     p.add_argument("--zoology-batch-size", type=int, default=256)
     p.add_argument("--zoology-lrs", nargs="+", type=float, default=[3e-3, 1e-2])
     p.add_argument("--zoology-wd", type=float, default=0.1)
