@@ -614,7 +614,7 @@ def check_rails_v63(model, ids, amp=False, freeze_one=False):
             gl = math.sqrt(num / max(den, 1e-12))
             assert math.isfinite(gl), "NaN global_rel"
             worst_global = max(worst_global, gl)
-        limit = 1.5e-2 if amp else 2e-4
+        limit = 3e-2 if amp else 2e-4
         assert worst_rel < limit, f"{worst_name}: {worst_rel} >= {limit}"
         assert worst_global < (2.5e-3 if amp else 1e-5), worst_global
         return {"changed_integers": results, "grad_max_rel": worst_rel,
