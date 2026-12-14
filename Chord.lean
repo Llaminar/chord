@@ -11,3 +11,8 @@ import Chord.ActiveComputeAndMoE
 import Chord.HeterogeneousRigBounds
 import Chord.RecallVocabAndDyadic
 import Chord.L1BIBOScanInvariance
+import Chord.ClosMonarch
+import Chord.HouseholderDelta
+import Chord.WindowAndPointer
+import Chord.ModularLatticeRails
+import Chord.ArchitectureV63

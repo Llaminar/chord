@@ -1,6 +1,6 @@
 # Chord formal proofs
 
-[Chord.lean](../Chord.lean) imports all six files. This index covers the 94 named theorems. The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py) and [optimizer report](../benchmarks/v5_opt/report.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and binary64 implementation conformance remain empirical questions.
+[Chord.lean](../Chord.lean) imports all 11 files (`6` v5 core modules + `5` v6.3 architecture modules). This index covers all **249 named theorems** (`912` verified declarations at `trustLevel = 0`). The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py), [optimizer report](../benchmarks/v5_opt/report.md), and [v6.1/v6.2/v6.3 Colab benchmarks](../benchmarks/v6_1_colab/README.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and floating-point implementation conformance remain empirical questions.
 
 **Three limits matter when applying the results.** The $2t$ floor assumes simultaneous exact access to independent residual and adjoint payloads. The checkpoint bound charges independent prefix replays from fixed anchors. Uniform scan gain allows a nonzero transient shift, whose size depends on both persistence and settling.
 
@@ -238,6 +238,65 @@ Use the finite-coordinate sup norm, for example on token-by-channel arrays of an
 | `Chord.depth_bounds` | For $L>0$, both input norms at most $E$, scale $1/L$, the specified mixers and a coordinatewise tanh second update, $\lVert v_L\rVert_\infty\le E+1$ and $\lVert u_L\rVert_\infty\le E+2(E+1)L^{-1}\sum_{i<L}P_i$. |
 
 The induction controls the right prefix by $E+i/L$, the coarser right bound $E+1$, the accumulated left bound and the next mixer norm. The constants are independent of sequence length for fixed operator bounds. They imply no uniform bound on trained weights or loss.
+
+## [Chord/ClosMonarch.lean](../Chord/ClosMonarch.lean) (20 theorems)
+
+Formalizes 3-factor Clos-Monarch (`B_3 P^T B_2 P B_1`) and 2-factor Hadamard-Clos (`H_a P^T B_2 P B_1`) `O(d^(3/2))` projections, the `T7` strided slice-rank obstruction/recovery separation, symmetric `g^(1/k)` leg balance, and exact `k`-factor decoupled weight-decay matching:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.clos3Params_eq`, `Chord.hmon2Params_eq` | Exact parameter counts `d(2a+b)` and `d(a+b)` (`3k^3` and `2k^3` at square `a=b=k`). |
+| `Chord.hmon2_amgm`, `Chord.hmon2_amgm_eq_iff`, `Chord.clos3_amgm` | Exact AM-GM lower bounds `2 d^(3/2)` (sharp iff `a=b`) and `2√2 d^(3/2)`. |
+| `Chord.clos3_beats_dense_iff`, `Chord.clos3_square_threshold`, `Chord.clos3_compression_witnesses` | Dense crossover `2a+b < ab` (`k > 3` square) and concrete ratios `4×` (`d=128`), `16/3×` (`d=256`), `64/3×` (`d=4096`). |
+| `Chord.mon2Slice_det2_zero`, `Chord.rank1_id2_frobenius_lower_bound`, `Chord.mon2_T7_obstruction` | Every 2-factor Monarch `T7` slice has vanishing `2×2` minors (rank `≤ 1`) and squared Frobenius distance `≥ 1` from `I_2`. |
+| `Chord.clos3_T7_exact_recovery`, `Chord.hmon2_T7_exact_recovery` | Both 3-factor Clos-Monarch and 2-factor Hadamard-Clos (`H(c_0, s) ≠ 0`, only 2 learnable legs) recover **any** `a × a` target slice with `0` residual. |
+| `Chord.balanced_leg_product`, `Chord.unbalanced_vs_balanced_sensitivity` | Symmetric `g^(1/k)` init preserves exact gain `g` with equal leg sensitivity `g^(2/3)` vs `1/g` imbalance under `(1, 1, g)`. |
+| `Chord.exact_k_factor_weight_decay`, `Chord.first_order_k_factor_decay_bernoulli`, `Chord.uncorrected_k_factor_overdecay` | Exact `k`-factor decoupled weight-decay formula `wd_leg = (1 - (1 - η wd)^(1/k)) / (η m)`, Bernoulli bound on first-order `wd/k`, and proof that uncorrected dense decay strictly over-decays for `k ≥ 2`. |
+
+## [Chord/HouseholderDelta.lean](../Chord/HouseholderDelta.lean) (24 theorems)
+
+Formalizes Contractive Householder Gated Delta (`β ∈ [0, 2]`), the exact forced-response resonance blow-up as `β → 2`, the certified safe cap `β ≤ 3/2`, direction-preserving soft-ball value bounding, exact WY chunkwise equivalence (even at `a_t = 0`), and the Block-Doubling Schur inverse:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.householder_normSq_exact`, `Chord.householder_contraction`, `Chord.householder_on_key`, `Chord.householder_eigenvalue_separation` | Exact Pythagorean identity `‖a(I - βkk^T)x‖^2 = a^2(‖x‖^2 - β(2-β)⟨x,k⟩^2)`, spectral contraction `≤ a` on `[0, 2]`, and negative-eigenvalue unlock on `(1, 2]`. |
+| `Chord.delta_sos_identity`, `Chord.householder_delta_energy_step`, `Chord.householder_delta_uniform_bound` | Exact SOS identity `(β/(2-β))‖a(2-β)s - (1-β)v‖^2 ≥ 0` yielding `‖S'‖_F^2 ≤ a^2‖S‖_F^2 + (β/(2-β))‖v‖^2` and uniform bound `(β_max/(2-β_max)) R^2 / (1 - a_max^2)`. |
+| `Chord.safe_beta_cap_multiplier`, `Chord.resonance_orbit_exact`, `Chord.resonance_witnesses_and_safe_cap`, `Chord.resonance_unbounded` | Exact period-2 resonance orbit `Z* = β / (1 - a(β-1))` reaching `4000` at `a=0.9995, β=2` and unbounded as `β → 2`, contrasted with unconditional `Z* < 3` and multiplier `≤ 3` under certified cap `β ≤ 3/2`. |
+| `Chord.softBall_direction_preserving`, `Chord.softBall_normSq_lt` | `softBall R v = v / √(1 + ‖v‖^2/R^2)` preserves exact direction (`c > 0`) with strict uniform bound `‖softBall R v‖^2 < R^2`. |
+| `Chord.chunkwise_state_unroll`, `Chord.wy_triangular_system_exact`, `Chord.block_doubling_schur_inverse` | Exact WY triangular equivalence to sequential Delta without division (valid at `a_t = 0` resets and `β ∈ [0, 2]`) and exact two-sided Block-Doubling Schur inverse of `[[A, 0], [C, B]]`. |
+
+## [Chord/WindowAndPointer.lean](../Chord/WindowAndPointer.lean) (56 theorems)
+
+Formalizes strict sliding-window locality with null-key safety, truncated boundary convolution locality, erasable `S=1` pointer reset attenuation, and exact online-to-radix-sort equivalence for `last_2_successors`:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.windowDenom_pos`, `Chord.windowAttn_empty`, `Chord.window_outside_zero`, `Chord.window_abs_le_max`, `Chord.window_abs_lt_max` | Strictly positive denominator (zero `0/0` NaN), exact `0` empty output, exact `0` outside-window sensitivity, and strict simplex bound `< M`. |
+| `Chord.stacked_window_horizon`, `Chord.stacked_window_horizon_L4_W16`, `Chord.stacked_window_horizon_L6_W24`, `Chord.truncCausalConv_locality` | Exact `L * (W - 1)` stacked causal receptive field (`60` for `L=4, W=16`; `138` for `L=6, W=24`) and zero pre-window leak for truncated boundary conv taps. |
+| `Chord.eraseWeight_eq_exp_logPrefix`, `Chord.eraseWeight_reset_bound`, `Chord.eraseWeight_post_reset`, `Chord.eraseWeight_two_slot_bounds` | Exact log-prefix identity, attenuation `≤ ε` whenever a reset `k_r ≤ ε` lies in `(s, t]`, post-reset immunity `(1 - δ)^(t - s)`, and convex 2-slot bounds. |
+| `Chord.last2Online_eq_last2Spec`, `Chord.packKey_lt_iff`, `Chord.packKey_injective`, `Chord.last2_within_offset3`, `Chord.last2Online_eq_offset3_on_sorted` | Exact equivalence of online `O(1)` tracking, declarative `last2Spec`, and GPU sorted offset-3 lookup, plus exact 20-bit key-packing injectivity for `N < 2^20`. |
+
+## [Chord/ModularLatticeRails.lean](../Chord/ModularLatticeRails.lean) (49 theorems)
+
+Formalizes bitwise-exact `BitVec 64` modular-lattice reversibility, `O(1)`-depth ResFormer anchors, general `AB = 0` dynamic bitwise-reversible Hyper-Connections, direct cross-rail shear (`rHC-Shear`), exact attenuation/Fibonacci path counts, `RMSNorm` scale invariance, and formal proofs of all four Astra 6.3 `SO(2)` critiques:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.bitvec64_lattice_exact_bijection`, `Chord.bitvec64_wraparound_zero_bit_flips`, `Chord.bitvec64_anchored_exact_bijection` | Exact `0`-bit-flip two-sided bijection on `Fin d → BitVec 64` across arbitrary depth `L` and wraparound (`INT64_MAX+1`, `UINT64_MAX+1`), plus constant `1`-anchor ResFormer `V_0` replay. |
+| `Chord.ab_zero_hc_bijective`, `Chord.hcReverse_comp_hcForward`, `Chord.crossRail_bitvec64_exact_bijection`, `Chord.crossRailStep_zero_coupling`, `Chord.crossRail_breaks_parity_isolation` | General `AB = 0` dynamic reversible HC theorem (zero routing tape) and zero-init direct cross-rail shear `u' = u + Q(α_f F(v) + γ_f v)` breaking parity isolation while preserving exact `BitVec 64` inversion. |
+| `Chord.rev_mean_readout_exact`, `Chord.attenuation_L6_exact`, `Chord.revPathCount_depth`, `Chord.revPathCount_L6_exact`, `Chord.rmsnorm_half_eq_four_eps` | Exact attenuation coefficients (`α/2 = 1/(2√6)`, `α^2/2 = 1/12` at `L=6`), exact Fibonacci path count `Nat.fib (2L+3) - 1` (`609` vs `4096` at `L=6`), and `RMSNorm_ε((u+v)/2) = RMSNorm_{4ε}(u+v)`. |
+| `Chord.three_shear_eq_rot_bounded`, `Chord.int_three_shear_not_isometry`, `Chord.twelve_rotations_cancel_shortcut`, `Chord.asymmetric_zero_rail_dead_branch` | Bounded `t = tanh r` `SO(2)` lifting over `ℝ`, explicit integer counterexample `(1,0) ↦ (1,1)` breaking norm conservation (`1 ≠ 2`), `12 × 7.5°` identity-shortcut annihilation, and dead Layer-0 branch at `(e, 0)`. |
+
+## [Chord/ArchitectureV63.lean](../Chord/ArchitectureV63.lean) (6 theorems)
+
+End-to-end unified specification composing all v6.3 pillars and Astra audit fixes:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.delta_gate_calibration` | Exact `1:1` Window-vs-Delta output calibration `sigmoid(log(σ/(1-σ))) = σ`. |
+| `Chord.factored_delta_gate_beats_dense` | Rank-`r` Delta gate projection `r(d + 2d/d_h)` strictly beats dense `Θ(d^2)` gate iff `r(d_h + 2) < 2d`. |
+| `Chord.chordV63_delta_certified` | Uniform `≤ 3 d_h / (1 - a_max^2)` Frobenius state bound and `Z* < 3` resonance immunity for any `ChordV63Config`. |
+| `Chord.chordV63_end_to_end_certified`, `Chord.v63_scale_witnesses` | Master composition theorem combining `BitVec 64` anchored bijection, `O(d^(3/2))` `Clos3`/`T7` recovery, `N < 2^20` radix-sort pointer equivalence, and reset attenuation across concrete scales `d ∈ {128, 256, 512, 4096}`. |
 
 ## Verification
 
