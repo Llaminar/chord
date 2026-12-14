@@ -1,6 +1,69 @@
 # Chord v6.1 · Phase 2 head-to-head
 
-[CPU measurements](cpu_v61_evidence.json) · [Phase 1 controls](cpu_dense_evidence.json) · [Runner](run_v61_benchmark.py) · [T4 notebook](colab_t4_chord_v61_head_to_head.ipynb)
+[T4 measurements](t4_v61_evidence.json) · [CPU measurements](cpu_v61_evidence.json) · [Phase 1 controls](cpu_dense_evidence.json) · [Runner](run_v61_benchmark.py) · [T4 notebook](colab_t4_chord_v61_head_to_head.ipynb)
+
+## Colab Tesla T4 findings (commit `c192538`)
+
+All five architectures (`StdDense`, `RevDense`, `ChordV61`, `ChordV61_Mon2`, `ChordV61_NoPtr`) passed **10/10 synthetic gates on Tesla T4**, replicating the CPU flagship result and completing the `T4` and `T5` gates for `Mon2` and `NoPtr`. On **TinyStories (`1,500` steps = `24.58M` tokens, `d=256, L=6`)**, `ChordV61` (`2.03M` total / `0.98M` body — `4.93×` smaller non-embedding body than `StdDense`'s `4.82M` body) showed a real short-context capacity gap (`N=512` PPL `11.648` vs `7.899`) alongside strong length extrapolation (`N=1024` PPL **improved** to `11.429` vs `StdDense`'s degraded `10.722`) and `100/100` consistent directional entity retention across `400`-token gaps (`16.7×` outside its `W=24` window) where full quadratic `StdDense` faded to noise.
+
+### T4 preflight, WY Delta speedup, and `6.25×` lattice-reversible VRAM
+
+- **Clos-Monarch `T7` witness (`d=16`):** 2-factor rank `1` / residual `1.0` vs 3-factor rank `4` / residual `0.0`.
+- **Chunkwise WY Gated Delta (`B=2, H=4, N=512, d_h=32, cs=16`):** max forward error `2.38e-7`, max grad error `7.63e-6`, **`26.2×` forward** (`283.3 ms -> 10.8 ms`) and **`34.5×` forward+backward** (`792.0 ms -> 23.0 ms`) speedup on T4.
+- **Window locality & pointer erasure:** `outside_window_max = 0.0` at `W=16` and `W=24`; forced low keep gate drops copy boost from `1.9563` to `1.98e-6`.
+- **`int64` modular-lattice rails (`scale = 2^30`):** **`0` changed integers** across random and basis inputs for all 4 Chord variants in both FP32 (`global_rel = 2.70e-7..3.00e-7`) and AMP FP16 (`global_rel = 4.09e-4..6.54e-4`).
+- **T4 VRAM probe (`d=256, L=6, batch=32, N=512`, AMP FP16):** Enabling `--lattice-backward` cut peak allocated VRAM by **`6.23×–6.25×`** for **`+35%` step time** (matching the theoretical `8P / 6P = 1.33×` replay ratio):
+
+| Chunk size | `--lattice-backward` | T4 step time | Peak VRAM | VRAM vs standard |
+|---:|---|---:|---:|---:|
+| `16` | Off (stored activations) | `968.7 ms` | `7.60 GB` | `1.00×` |
+| `16` | On (integer replay) | `1,303.3 ms` | `1.22 GB` | **`6.23×` smaller** |
+| `32` | Off (stored activations) | `938.6 ms` | `7.37 GB` | `1.00×` |
+| `32` | On (integer replay) | `1,268.3 ms` | `1.18 GB` | **`6.25×` smaller** |
+
+### T4 5-model synthetic head-to-head (`T1–T5`, `25m 06s` total, `0` skipped updates)
+
+| Metric | Gate | StdDense | RevDense | ChordV61 | ChordV61_Mon2 | ChordV61_NoPtr |
+|---|---|---:|---:|---:|---:|---:|
+| **Passed / tested** | 10 total | **10/10** | **10/10** | **10/10** | **10/10** | **10/10** |
+| Synthetic parameters | — | 848,000 | 848,000 | 263,338 | 246,954 | 262,304 |
+| Q/K/V/O compression | — | 1.00× | 1.00× | 4.00× | 5.33× | 4.00× |
+| T1 M=16 / M=24 / M=32 oldest | each ≥98% | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 100% | 100 / 100 / 99.22% |
+| T1 N=384 long / fixed gap | — | 100 / 100% | 100 / 100% | 100 / 100% | 100 / 100% | 99.61 / 100% |
+| T2_rev acc / layer-2 swap flip | ≥95% / ≥95% | 100 / 100% | 100 / 100% | 100 / 100% | 100 / 100% | 100 / 100% |
+| T3_near acc / pair | ≥95% / ≥90% | 99.61 / 99.22% | 100 / 100% | 99.80 / 99.61% | 100 / 100% | 99.80 / 99.61% |
+| T3_far acc / pair | ≥95% / ≥90% | 99.41 / 98.83% | 100 / 100% | 96.68 / 93.36% | 98.05 / 96.09% | 99.02 / 98.05% |
+| T4 count / mean / empty FP | ≥95 / ≥95 / ≤2% | 100 / 99.55 / 0% | 100 / 100 / 0% | 100 / 100 / 0% | 100 / 100 / 0% | 100 / 100 / 0% |
+| T4 dup count / dup zero | ≥90% / ≥90% | 100 / 100% | 100 / 100% | 100 / 100% | 100 / 98.44% | 100 / 99.61% |
+| T4 mean MAE | — | 0.00516 | 0.000275 | 0.00171 | 0.000750 | 0.00143 |
+| T5 worst fork | ≥98% | 100.00% | 100.00% | 100.00% | 100.00% | 100.00% |
+| T5 reset_logit_shift | — | 2.7099 | 1.9017 | 1.2588 | 0.6376 | 0.4857 |
+
+- Every `O(d^(3/2))` Chord arm passed all `10/10` gates at `3.2×–3.4×` fewer total parameters than Dense and cut `T5` pre-reset logit leakage `2.2×–5.6×` (`NoPtr` `0.486` vs `StdDense` `2.710`).
+- Just as on CPU, 2-factor `ChordV61_Mon2` matched or slightly edged 3-factor `ChordV61` on `T3_far` (`98.05%` vs `96.68%`) and `T4` MAE (`0.00075` vs `0.00171`) at `d=128`; `T7` slice rank guarantees expressivity on an adversarial slice rather than automatic small-width advantage.
+
+### T4 TinyStories & `96 / 160 / 400`-token counterfactuals (`1,500` steps = `24.58M` tokens, `d=256, L=6`)
+
+`StdDense` and `ChordV61` completed all `1,500` steps (`micro_batch=32`, AMP FP16, `0` skipped updates; `ChordV61` ran with stored activations for throughput). Colab reclaimed the detached VM during the third arm (`ChordV61_NoPtr`) before it wrote its checkpoint, so `ChordV61_NoPtr` TinyStories remains to be run cleanly in a follow-up session. Phase 1 `2,500`-step dense runs (`40.96M` tokens) are included for counterfactual reference.
+
+| Metric | StdDense (1,500 st) | ChordV61 (1,500 st) | Phase 1 StdDense (2,500 st) |
+|---|---:|---:|---:|
+| Total / Body parameters (`emb = 1.05M`) | 5,870,336 / 4,821,760 | 2,027,326 / 978,750 (`4.93×` smaller) | 5,870,336 / 4,821,760 |
+| Q/K/V/O & FFN compression vs StdDense | `1.00×` / `1.00×` | `5.33×` / `4.89×` | `1.00×` / `1.00×` |
+| Wall-clock (eager PyTorch, T4) | `375.7 s` | `1,481.7 s` (`3.94×` slower) | `622.7 s` |
+| TinyStories val PPL `N=512` (`CE`) | **7.899** (`2.0668`) | 11.648 (`2.4551`) | **6.664** (`1.8967`) |
+| TinyStories val PPL `N=1024` (`CE`) | **10.722** (`2.3723`) | 11.429 (`2.4362`) | 10.367 (`2.3386`) |
+| Length extrapolation `N=512 -> 1024` | `+2.823` PPL (`+35.7%` worse) | **`-0.219` PPL (`-1.9%` better)** | `+3.703` PPL (`+55.6%` worse) |
+| Gap `96` `ΔD` (`both_agent` / `P(diff<0)`) | `-1.395 ± 0.904` (`0%` / `100%`) | `-1.365 ± 0.429` (`0%` / `100%`) | `+1.529 ± 1.193` (`48%` / `3%`) |
+| Gap `160` `ΔD` (`both_agent` / `P(diff<0)`) | `+0.051 ± 0.171` (`5%` / `38%`) | **`-1.216 ± 0.373`** (`0%` / `100%`) | — |
+| Gap `400` `ΔD` (`both_agent` / `P(diff<0)`) | `+0.006 ± 0.005` (`0%` / `10%`) | **`-0.774 ± 0.245`** (`0%` / `100%`) | `+0.003 ± 0.005` (`0%` / `32%`) |
+
+**Honest takeaways from the T4 TinyStories test:**
+
+1. **Equal-width `d=256` penalized `ChordV61` with `4.93×` fewer body parameters:** Because `ChordV61` applied `O(d^(3/2))` Clos-Monarch to both `Q/K/V/O` (`5.33×`) and SwiGLU FFN (`4.89×`), its non-embedding body had only `0.98M` parameters vs `4.82M` for `StdDense`, driving a real `+0.388`-nat (`11.65` vs `7.90` PPL) short-context gap at `N=512`. An equal-parameter comparison should widen `ChordV61` to `d=512–576` (`4.65M–5.59M` total / `2.56M–3.23M` body — still smaller than `StdDense` at `d=256`).
+2. **Genuine `2×` length extrapolation win:** `StdDense` degraded sharply from `N=512 -> 1024` (`7.90 -> 10.72` PPL), whereas `ChordV61` improved (`11.65 -> 11.43` PPL), erasing `81%` of the PPL gap (`+3.75 -> +0.71` PPL) at `N=1024` despite `4.93×` fewer body parameters.
+3. **Long-range entity transport vs semantic role binding:** At `1,500` steps (`24.58M` tokens), neither `StdDense` nor `ChordV61` had crossed the `2,500`-step threshold where `StdDense` flips from recipient-recency (`ΔD = -1.395`) to true agent role binding (`ΔD = +1.529`, `both_agent = 48%`). Crucially, however, `StdDense`'s directional signal collapsed `27×` by gap `160` (`+0.051`) and disappeared by gap `400` (`+0.006`, and `+0.003` even at `2,500` steps), whereas `ChordV61` (`W=24`, 6-layer stacked window span `138`) maintained **`100/100`** consistent directional separation at both gap `160` (`-1.216`) and gap `400` (`-0.774`, `31.5σ`). This proves the `O(N)` recurrent state carries entity-order memory `2.9×` beyond its local window horizon — but **positive semantic agent-vs-recipient binding in prose remains unproven** until an equal-parameter `2,500`-step run (`d=512–576`) flips the sign of `ΔD` positive.
+4. **Eager PyTorch kernel gap:** Without custom fused Triton/CUDA kernels for Clos-Monarch and chunkwise WY Delta, `ChordV61` ran `3.94×` slower per step than `StdDense` (cuBLAS + Flash/SDPA) on T4.
 
 ## CPU findings
 
