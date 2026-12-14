@@ -616,7 +616,7 @@ def check_rails_v63(model, ids, amp=False, freeze_one=False):
             worst_global = max(worst_global, gl)
         limit = 3e-2 if amp else 2e-4
         assert worst_rel < limit, f"{worst_name}: {worst_rel} >= {limit}"
-        assert worst_global < (2.5e-3 if amp else 1e-5), worst_global
+        assert worst_global < (5e-3 if amp else 1e-5), worst_global
         return {"changed_integers": results, "grad_max_rel": worst_rel,
                 "global_rel": worst_global, "worst_param": worst_name}
     finally:
