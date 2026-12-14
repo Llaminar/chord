@@ -1,0 +1,253 @@
+# Chord formal proofs
+
+[Chord.lean](../Chord.lean) imports all six files. This index covers the 94 named theorems. The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py) and [optimizer report](../benchmarks/v5_opt/report.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and binary64 implementation conformance remain empirical questions.
+
+**Three limits matter when applying the results.** The $2t$ floor assumes simultaneous exact access to independent residual and adjoint payloads. The checkpoint bound charges independent prefix replays from fixed anchors. Uniform scan gain allows a nonzero transient shift, whose size depends on both persistence and settling.
+
+## [Chord/Prelude.lean](../Chord/Prelude.lean)
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.lossless_slots` | A left-invertible encoder of every length-$n$ word into $m$ slots over the same alphabet of size $q>1$ requires $n\le m$. The identity attains equality. |
+
+## [Chord/ReversibleBarrier.lean](../Chord/ReversibleBarrier.lean)
+
+### Exact inverse and boundary storage
+
+A `RoutedLayer` updates $u'=u+\alpha F(v)$ and $v'=v+\alpha G(u')$ on an additive commutative group with a real scalar action. Here $G(x)=G_{\rm shared}(x)+\sum_{e\in S(x)}w_e(x)E_e(x)$, with at most $K$ of $E$ experts selected. All functions may be discontinuous. Replay uses the same functions and weights, including deterministic tie breaking. The updated first rail supplies the routing input.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.reverseNetwork_comp_forwardNetwork` | Reversing after forwarding gives the identity for any list of layers, including the empty list. Subtract the selected second update, then the first. |
+| `Chord.forwardNetwork_comp_reverseNetwork` | Forwarding after reversing also gives the identity. Together the two laws establish bijectivity without a per-layer routing or expert tape. |
+| `Chord.replay_cost` | Executing the instrumented reverse fold on the forward result returns the input, exactly $L$ inverse layer calls and a peak of $2t$ full-payload slots. Each call re-evaluates both shears. |
+| `Chord.boundary_floor` | Encoding all pairs of independent $t$-slot words losslessly in $m$ slots over one alphabet of size $q>1$ requires $m\ge 2t$, by $q^{2t}\le q^m$. |
+| `Chord.residual_collision` | On integers $G(x)=-\lvert x\rvert$ agrees at $1,-1$. The residual $x+G(x)$ agrees at $0,1$ and has no left inverse. Extra information or replay is necessary in this example. |
+
+The [architecture ledger](../benchmarks/v5_arch/report.md#resource-model-and-scale-grid) counts the **two rails together** as one $t$-slot residual. Its adjoint occupies the other $t$. The instrumented model charges those buffers throughout. It excludes tile and block scratch, IDs, plans, parameter tensors and optimizer state. The cardinality floor applies to simultaneous independent payloads. It does not establish a minimum for every possible gradient schedule.
+
+### Checkpoint segments
+
+For $C>0$ stored segment inputs, let integer lengths $s_i$ sum to depth $L$. To recover offset $j$ the model replays $j$ layers from the anchor and discards the temporary states. Add $L$ initial evaluations to the replay counts. Adaptive checkpoint placement during reverse execution lies outside this model.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.prefixReplays_exact` | One segment costs $\sum_{0\le j<s}j=s(s-1)/2$ extra evaluations. |
+| `Chord.checkpoint_floor` | Cauchy–Schwarz gives $\sum_i s_i(s_i-1)/2\ge L(L/C-1)/2$, with real division. |
+| `Chord.checkpoint_tradeoff` | For fixed $L>0$ and $0<C<D$, the real lower bound at $D$ is strictly smaller than at $C$. |
+| `Chord.checkpoint_strict` | $0<C<L$ forces positive replay work for every such partition. |
+| `Chord.zero_replay_storage` | Zero replay implies $Ct\ge Lt$. Storing every layer input realizes this with unit segments. |
+| `Chord.uniform_checkpoint_sharp` | When $L=Cs$, equal segments attain the Cauchy–Schwarz floor exactly. |
+| `Chord.segment_exchange` | For $s>t$, changing lengths $(s+1,t)$ to $(s,t+1)$ saves exactly $s-t>0$ replays. Thus an integer optimum cannot have a gap of two or more. |
+
+### Realized reconstruction error
+
+Index zero denotes the common terminal buffer. For each write, $a,b$ are the realized forward and recomputed increments. The two addition errors must be bounded by $u,v$. The benchmark uses ULP radii. An untouched coordinate can use zero increments and radii. Let $D_i=\lvert a_i-b_i\rvert+u_i+v_i$.
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.shear_roundoff` | From $\lvert x^+-(x+a)\rvert\le u$ and $\lvert y-(y^+-b)\rvert\le v$, derive $\lvert y-x\rvert\le\lvert y^+-x^+\rvert+\lvert a-b\rvert+u+v$. |
+| `Chord.sweep_certificate` | At any reverse prefix $n$, the coordinate discrepancy is at most $\sum_{i<n}D_i$ by induction. |
+| `Chord.boundary_certificate` | Summing the preceding bound over any finite coordinate set controls the entrywise absolute error by $B_T=\sum_j\sum_{i<n}D_{ji}$. |
+| `Chord.certificate_no_drift` | Matching all increments leaves exactly $\sum_i(u_i+v_i)$ in that coordinate's certificate. |
+| `Chord.certificate_strict` | One mismatching increment makes the certificate strictly larger than the pure rounding sum at fixed radii. |
+| `Chord.dyadic_certificate` | For integer increments and radii in a common unit $d\ge0$, real accumulation equals $d$ times the integer sum. Taking $d=2^{-1074}$ matches `increment_bound`. |
+
+## [Chord/ActiveComputeAndMoE.lean](../Chord/ActiveComputeAndMoE.lean)
+
+### Direct multiply-add accounting
+
+A call covers one pass, token and active weight, charged as a multiply and an addition. The compulsory passes are forward, input VJP and weight VJP. Each additional pass repeats the primal. This is a coverage bound in the direct algorithm. It excludes nonlinear operations, data movement and alternative bilinear algorithms.
+
+| Lean theorem | Statement and sharp case |
+|---|---|
+| `Chord.direct_work_floor` | Any finite schedule covering all required incidences costs at least $(6+2r)P_{\rm act}N$ FLOPs with $r$ additional passes. |
+| `Chord.direct_work_exact` | Enumerating each incidence once costs $6P_{\rm act}N$ without replay and $8P_{\rm act}N$ with one replay. |
+| `Chord.replay_work_memory` | With $P$ active weights per layer, $L>2$ and $t>0$, reverse replay matches the one-recompute checkpoint schedule's work and uses $2t<Lt$ full-payload slots. |
+| `Chord.expert_fraction` | Selecting exactly $K<E$ equal positive-cost private experts costs strictly less than all $E$, in ratio $K/E$. Shared experts are excluded. |
+| `Chord.router_dominated_iff` | For $d>0$, $2dE<2Kdw$ iff $E<Kw$, with $w=d_{\rm ff}$. This compares the router with the selected experts. |
+| `Chord.routed_speedup_iff` | Router plus selected experts beat the unrouted all-expert pass iff $E<(E-K)w$. The two comparisons have different baselines. |
+
+### Monarch legs and per-path v5-Opt
+
+A half-width $h=ab$ gives $h(a+b)$ weights in two legs. One direct evaluation costs twice that count. The optimum concerns this family of two-leg shapes. Integer widths achieve the real optimum at square $h$.
+
+| Lean theorem | Statement and sharp case |
+|---|---|
+| `Chord.monarch_optimum` | For $a,b>0$, $2h(a+b)\ge4h\sqrt h$, with equality iff $a=b=\sqrt h$. |
+| `Chord.monarch_beats_dense` | For $h>0$, the pair beats $2h^2$ iff $a+b<h$. |
+| `Chord.balanced_threshold` | Balanced legs beat dense iff $h>4$. Equality at $4$ gives the crossover. |
+| `Chord.path_slots` | Summing over $h$ paths gives AdamW $2h(a+b)$ state slots and per-path v5-Opt $h(a+b)+2h$, with one second moment per leg per path. |
+| `Chord.saving_exact` | For $h>0$ and $a+b>0$, the saved fraction of AdamW **optimizer slots** is $(a+b-2)/(2(a+b))$. |
+| `Chord.balanced_saving` | At $a=b=k>0$ and $h=k^2$, the fraction is $(k-1)/(2k)$. |
+| `Chord.saving_strict` | For $0<j<k$ the balanced saving strictly increases and remains below $1/2$. |
+| `Chord.saving_limit` | The positive integer sequence $k=1,2,\ldots$ converges to $1/2$ in saved fraction. |
+| `Chord.saving_8192` | $d=8192$, $h=4096$, $k=64$ gives $63/128=49.21875\%$. |
+
+### Event-clock updates
+
+Only decoupled decay acts on an idle weight. Write $p_i=1-\eta_i\lambda$. The algebra uses exact real arithmetic.
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.lazy_decay` | Starting at $t$, $n$ eager idle steps equal $w_t\prod_{t\le i<t+n}p_i$, including empty intervals and zero factors. |
+| `Chord.lazy_prefix_clock` | For $P(t)=\prod_{i<t}p_i\ne0$, two shared clock reads yield $w_tP(t+n)/P(t)$. |
+| `Chord.lazy_constant` | A constant rate yields $(1-\eta\lambda)^n w_t$. |
+| `Chord.lazy_traffic` | Touching $m>0$ state slots per selected expert costs $Km<Em$ when $K<E$. Product maintenance and router work are separate. |
+| `Chord.momentum_separation` | A single extra update $-\eta m$ with nonzero rate and moment changes the weight. Zero current gradient alone therefore cannot justify decay-only replay of AdamW. |
+
+## [Chord/HeterogeneousRigBounds.lean](../Chord/HeterogeneousRigBounds.lean)
+
+### Consumer capacity
+
+`HeterogeneousRig` has positive memory pools, accelerator compute rates, switch and host bandwidths, and one shared cross-vendor uplink. `consumerRig` uses $2\times24$ GB for the RTX 3090 trunk A, $4\times32$ GB for the MI50 clique B and $2\times128$ GB for NUMA host H. All rates remain symbolic.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.residency_iff` | With pinned loads $a,b,h$ and divisible GPU-only load $m\ge0$, a split exists iff $a\le M_A$, $b\le M_B$, $h\le M_H$ and $a+b+m\le M_A+M_B$. Allocate $\min(m,M_A-a)$ extra to A. |
+| `Chord.consumer_separation` | A 14B-parameter checkpointed AdamW example exceeds even pooled GPU capacity. The stated v5-MoE allocation fits strictly on every tier. See the arithmetic below. |
+| `Chord.pinned_separation` | Pinning $M_A+M_B/2$ to A fails despite aggregate GPU slack. |
+
+The witness uses decimal GB, two bytes each for weights and gradients, and two four-byte AdamW moments. It models 32 checkpoints of 1 GB each. All GPU weights, gradients and optimizer slots stay resident.
+
+| Model or tier | GB calculation | Load | Capacity |
+|---|---|---:|---:|
+| Checkpointed AdamW on pooled GPUs | $14(2+2+8)+32$ | 200 | 176 |
+| A, 2B hot AdamW weights, residual and adjoint, scratch | $2(2+2+8)+2+8$ | 34 | 48 |
+| B, 12B expert weights at balanced path saving, scratch | $12(2+2+8(1-63/128))+16$ | 112.75 | 128 |
+| H, two four-byte host arrays per parameter | $14\cdot2\cdot4$ | 112 | 256 |
+
+This is a capacity example with chosen reserves. It assumes pooling within islands, homogeneous expert state ratios and no additional GPU master copy. Device-by-device packing, allocator behavior, offload alternatives and sustained training rates require separate evidence.
+
+### PCIe cut and replay placement
+
+Let $J=\phi MK$ be the number of remote token-expert assignments for $M$ tokens and top-$K$ routing. This identifies a fraction of work with a fraction of assignments for equal-cost experts. Each carries a $d$-wide vector with $b$ bytes per entry in each direction. The shared cut charges the sum of both directions. There is no direct CUDA–ROCm bypass. Coalescing multiple assignments, compression and independent full-duplex budgets would change the premises.
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.uplink_floor` | If every dispatch and return has at least $db$ bytes and total bytes fit in $TB_{\rm up}$, then traffic is at least $2\phi MKdb$ and $T\ge2\phi MKdb/B_{\rm up}$. |
+| `Chord.redispatch_penalty` | For positive jobs, width and bytes, repeating the same dispatch and return doubles saturated serialization time relative to retaining the data on B. This compares only these transfers. |
+| `Chord.overlap_iff` | For $J,d,b>0$, ideal cut time is at most $JF/C_B$ iff $F/(2db)\ge C_B/B_{\rm up}$. Equality is the sharp boundary for ideal overlap. |
+| `Chord.critical_width` | With $F=2dw$, the maximum of ideal cut and compute times equals compute time iff $w\ge C_B b/B_{\rm up}$. Host and switch limits can add time. |
+| `Chord.same_island` | Identical inputs, routing and deterministic vendor kernels, with the same island for every selected expert, give identical aggregate increments and the pure rounding certificate. Weights can be absorbed into the kernels. |
+| `Chord.placement_improvement` | At fixed radii, eliminating any nonzero aggregate replay discrepancy strictly decreases $B_T$. A vendor change alone need not change the aggregate. |
+| `Chord.input_drift_witness` | A single identity expert on the same island returns different increments on inputs zero and one. Placement alone cannot guarantee bitwise replay. |
+
+## [Chord/RecallVocabAndDyadic.lean](../Chord/RecallVocabAndDyadic.lean)
+
+### Binding capacity and the causal index
+
+A table assigns one of $q$ values to each of $k$ keys. Independent targets allow repetitions. If targets must be distinct, the domain consists of injections. The finite bounds concern exact recovery on every permitted table. Linear bounds concern real vectors.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.recall_capacity` | Exact query recovery forces at least $q^k$ states. Storing the table attains this count. For a $q$-ary slot model with $q>1$, this requires at least $k$ slots. |
+| `Chord.recall_collision` | Below $q^k$ states there are two tables with the same encoding and a specific key on which their answers differ. |
+| `Chord.linear_recall_floor` | A real linear encoder from $k$ to $m$ coordinates with any exact decoder requires $k\le m$ by finite rank. |
+| `Chord.linear_recall_collision` | For $m<k$ the linear map identifies two inputs differing on some query coordinate. |
+| `Chord.distinct_recall_capacity` | For pairwise distinct targets the floor is the falling factorial $q(q-1)\cdots(q-k+1)$. The domain is empty when $k>q$. |
+| `Chord.lastIndex_spec` | At query position $n$, the single stored index for key $i$ equals $j$ iff $j<n$, key $j$ is $i$ and no intervening position has key $i$. The current token cannot leak in. This establishes the $S=1$ index rule assuming accessible history and correct keys. |
+
+### ATG §8 and the hybrid vocabulary
+
+Write $E=S+UP$, with $V$ rows, width $d$ and inner dimension $r$. `portPermutation` enumerates the complement of a common interval of size $g$, then that interval. Its start is $0$ for output ports and $d/2$ for input ports, assuming the interval fits. Each token can use the common coordinates and $f$ cyclic ports on the complement. For $V\ge d$ the first $d$ rows provide a matching. Unused allowed entries may be zero.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.factor_barrier` | If $r<d$, then $\operatorname{rank}(UP)\le r<d$, so multiplication by $UP$ cannot distinguish all real directions. |
+| `Chord.cyclic_support` | For $f\ge1$ every nonzero entry in `cyclicBank` is common or uses cyclic offset zero, for any coordinate permutation. |
+| `Chord.cyclic_minor` | Ordering the first $d$ rows by the inverse permutation produces an identity minor. This construction works for both port layouts. |
+| `Chord.cyclic_full_rank` | The reordered minor has determinant $+1$, hence the sparse witness has rank $d$. |
+| `Chord.filled_positive` | Adding $UP$ with inner width one and both factors all ones makes every entry strictly positive. |
+| `Chord.filled_full_rank` | The same filled bank has rank $d$ for $V\ge d$. Its selected minor maps $x$ to $x+(\sum_j x_j)\mathbf{1}$, which is injective. |
+
+These are existence results. An arbitrary learned fill could cancel a sparse direction. The benchmark checks specific trained matrices independently.
+
+### Rational bit bound and identity probe
+
+For $0\le\delta<1$, put $x=\delta^2$. Write $D(R)=\sum_{ij}(I_{ij}-R_{ij})^2$. The rank argument uses every column of the identity table.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.logTwoLower_bounds` | For $n>0$, $0<\ell_n=2\sum_{k<n}1/((2k+1)3^{2k+1})<\ln 2$ by the positive series. |
+| `Chord.bit_deficit` | $-\ln(1-x)/\ln 2\le x/((1-x)\ln 2)$ by applying $\ln t\le t-1$ to $t=(1-x)^{-1}$. Equality holds at zero. |
+| `Chord.rational_bit_bound` | For rational $\delta$ the deficit is bounded by the exact rational $x/((1-x)\ell_{21})$, using odd exponents through 41 as in `bit_bound`. |
+| `Chord.probe_kernel` | If $D(R)<1$ and $Rx=0$, then $x=0$. Rowwise Cauchy–Schwarz gives $\sum x_i^2\le D(R)\sum x_i^2$. |
+| `Chord.probe_invertible` | A real square $n$-matrix with $D(R)<1$ is a unit and has rank $n$. |
+| `Chord.probe_entry_bound` | If the entrywise absolute error sum is at most $B$, then $D(R)\le B^2$. |
+| `Chord.probe64` | For the 64-dimensional probe, the entrywise bound and $\delta=B/8<1/8$ give $B<1$, invertibility and rank 64. |
+| `Chord.sweep_rank64` | The local forward and reverse error bounds, common terminal table, identity input, recovered table $R$ and summed certificate $B_T/8<1/8$ imply invertibility and rank 64 directly. |
+| `Chord.probe_sharp` | The one-dimensional zero matrix has $D=1$ and rank zero. A non-strict threshold would fail. |
+
+The bit inequality bounds the analytic expression. Its information-theoretic interpretation still requires the report's spectral assumptions. The rational proof ends before conversion to binary64. The rank result certifies the recovered probe table alone.
+
+## [Chord/L1BIBOScanInvariance.lean](../Chord/L1BIBOScanInvariance.lean)
+
+### Finite gain
+
+`scan` counts tokens. It starts at zero, so its value after $N\ge1$ tokens is $z_{N-1}$ under $z_0=av_0$, $z_{k+1}=\rho z_k+av_{k+1}$. Write $A_N=\sum_{j<N}\lvert a\rho^j\rvert$, $T=\lvert\tanh w\rvert$ and $a_1=g(1-\rho)\tanh w$. Unless weakened in the table, $g>0$ and $0<\rho<1$.
+
+| Lean theorem | Statement and sharp case |
+|---|---|
+| `Chord.phase_range` | $\rho=\sigma(s\theta+\xi)$ lies strictly between zero and one for any real parameters, covering $\xi\in\{-\Delta,0,+\Delta\}$. |
+| `Chord.response_step` | For $\rho>0$ and arbitrary $a$, $A_{N+1}=\rho A_N+\lvert a\rvert$. |
+| `Chord.response_exact` | With $a_1$, induction gives $A_N=gT(1-\rho^N)$, including the empty prefix. |
+| `Chord.response_lt` | $A_N<g$ for every finite horizon and finite logit. |
+| `Chord.phase_gain` | The exact formula and strict bound hold after every real logit shift. |
+| `Chord.scan_bound` | If $\lvert v_i\rvert\le B$ for $i<N$ and $\rho>0$, the absolute output is at most $A_N B$ for arbitrary $a$. |
+| `Chord.scan_uniform` | With $a_1$ and $B\ge0$, the bound becomes $gB$ for all lengths. One may take $B$ to be the input sup norm. |
+| `Chord.scan_attained` | A constant unit sign matching $a$ attains $A_N$ exactly. Either sign works at zero gain. |
+| `Chord.unit_context` | With constant input $+1$, the signed state equals $g\tanh w(1-\rho^N)$. |
+| `Chord.tanh_amplitude` | $w\ne0$ implies $T>0$ by injectivity of the exponential. |
+
+### Settling time
+
+Let $\Delta_{m,n}$ denote the absolute difference in unit-context outputs at horizons $m<n$. The [length bounds](../benchmarks/v5_arch/report.md#length-bounds-and-checkpoint-correctness) control amplitude but allow this shift.
+
+| Lean theorem | Statement and witness |
+|---|---|
+| `Chord.gap_exact` | $\Delta_{m,n}=gT(\rho^m-\rho^n)$. |
+| `Chord.gap_strict` | The gap is strictly positive for $w\ne0$. |
+| `Chord.gap_zero` | At $w=0$ the gap vanishes at all lengths. |
+| `Chord.gap_doubling` | If $m>0$, $n\ge2m$ and $x=\rho^m$, then $\Delta_{m,n}\ge gTx(1-x)$. The exact formula gives equality at $n=2m$. |
+| `Chord.gap_window` | Under the same length condition, $c\le x\le1-c$ suffices for $\Delta_{m,n}\ge gTc(1-c)$. |
+| `Chord.gap_counterexample` | With $g=w=m=1$, $n=2$, $\rho=0.9$ and $c=0.5$, persistence exceeds $c$ but the gap is $0.09T<0.25T$. |
+
+**A lower persistence bound alone is insufficient.** At $n=2m$, $x(1-x)$ approaches zero as $x$ approaches one. The extra upper bound in `gap_window` controls this case. Phase dilation changes the training decays while retaining the gain guarantee. Whether it improves extrapolation is empirical.
+
+### Energy normalization and derivatives
+
+The older coefficient is $a_2=\sqrt{1-\rho^2}\tanh w$. Derivatives below are with respect to $\rho$.
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.derivative_L1` | $a_1'=-g\tanh w$, with magnitude strictly below $g$ for every real $\rho$. |
+| `Chord.derivative_L2` | $\lvert a_2'\rvert=\rho T/\sqrt{1-\rho^2}$ on the open unit interval. |
+| `Chord.energy_response` | The infinite absolute impulse series for $a_2$ sums to $T\sqrt{(1+\rho)/(1-\rho)}$. |
+| `Chord.energy_blowup` | For $w\ne0$ and every ceiling $M$, both the infinite gain and derivative magnitude exceed $M$ throughout some left neighborhood of one. |
+| `Chord.energy_witness` | A common $\rho\in(0,1)$ exceeding both ceilings exists. This explains the effect of capping decay. It does not single out the benchmark's $0.85$ cap. |
+
+### Reversible depth
+
+Use the finite-coordinate sup norm, for example on token-by-channel arrays of any length. Each mixer coordinate is a substochastic route or a scan with $g=2$. Let $P_i$ be the product of the two linear legs' induced operator norms.
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.mixer_bound` | Nonnegative route weights summing to at most one and the scan estimate yield $\lVert z\rVert_\infty\le2\lVert v\rVert_\infty$ for every mixture of lanes. |
+| `Chord.legs_bound` | If $\lVert z\rVert_\infty\le C$, the composed legs have output norm at most $CP_i$. |
+| `Chord.depth_bounds` | For $L>0$, both input norms at most $E$, scale $1/L$, the specified mixers and a coordinatewise tanh second update, $\lVert v_L\rVert_\infty\le E+1$ and $\lVert u_L\rVert_\infty\le E+2(E+1)L^{-1}\sum_{i<L}P_i$. |
+
+The induction controls the right prefix by $E+i/L$, the coarser right bound $E+1$, the accumulated left bound and the next mixer norm. The constants are independent of sequence length for fixed operator bounds. They imply no uniform bound on trained weights or loss.
+
+## Verification
+
+From the repository root, with Lean 4.34.1 on the path, run
+
+```bash
+lake build --wfail
+lake lint
+lake test
+lake env lean --trust=0 -DwarningAsError=true Chord.lean
+```
+
+The [audit driver](../scripts/Audit.lean) checks source hygiene, imports and transitive dependencies at trust level zero. The allowed foundational dependencies are `propext`, `Classical.choice` and `Quot.sound`.

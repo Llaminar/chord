@@ -6,3 +6,8 @@ Source: https://github.com/Llaminar/chord
 -/
 
 import Chord.Prelude
+import Chord.ReversibleBarrier
+import Chord.ActiveComputeAndMoE
+import Chord.HeterogeneousRigBounds
+import Chord.RecallVocabAndDyadic
+import Chord.L1BIBOScanInvariance

@@ -5,17 +5,28 @@ SPDX-License-Identifier: Apache-2.0
 Source: https://github.com/Llaminar/chord
 -/
 
-/-!
-# Chord Formalization Prelude
+import Mathlib.Analysis.Real.Sqrt
+import Mathlib.Data.Fintype.Pi
+import Mathlib.Tactic.FieldSimp
+import Mathlib.Tactic.Linarith
+import Mathlib.Tactic.Positivity
+import Mathlib.Tactic.Ring
 
-Shared namespace and basic invariants for the Chord architecture and
-Arithmetic Tensor Geometry lower-bound formalization.
+/-!
+# Information capacity of exact storage
+
+A slot carries one symbol of a fixed finite alphabet. Independent words must
+remain distinguishable even if the encoder is nonlinear.
 -/
 
 namespace Chord
 
-/-- Sanity invariant confirming the paranoid Lean 4 verification harness is live. -/
-theorem two_rail_boundary_slots (t : Nat) : t + t = 2 * t := by
-  omega
+/-- Exact recovery of every word requires at least its original slot count. -/
+theorem lossless_slots {q n m : ℕ} (hq : 1 < q)
+    (encode : (Fin n → Fin q) → Fin m → Fin q)
+    (decode : (Fin m → Fin q) → Fin n → Fin q)
+    (recover : Function.LeftInverse decode encode) : n ≤ m := by
+  have h := Fintype.card_le_of_injective encode recover.injective
+  simpa [Fintype.card_fun, pow_le_pow_iff_right₀ hq] using h
 
 end Chord
