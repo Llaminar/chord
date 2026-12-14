@@ -16,3 +16,4 @@ import Chord.HouseholderDelta
 import Chord.WindowAndPointer
 import Chord.ModularLatticeRails
 import Chord.ArchitectureV63
+import Chord.V63ResourceBounds

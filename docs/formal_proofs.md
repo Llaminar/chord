@@ -1,6 +1,6 @@
 # Chord formal proofs
 
-[Chord.lean](../Chord.lean) imports all 11 files (`6` v5 core modules + `5` v6.3 architecture modules). This index covers all **249 named theorems** (`912` verified declarations at `trustLevel = 0`). The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py), [optimizer report](../benchmarks/v5_opt/report.md), and [v6.1/v6.2/v6.3 Colab benchmarks](../benchmarks/v6_1_colab/README.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and floating-point implementation conformance remain empirical questions.
+[Chord.lean](../Chord.lean) imports all 12 files (`6` v5 core modules + `6` v6.3 architecture & resource modules). This index covers all **262 named theorems** (`971` verified declarations at `trustLevel = 0`). The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py), [optimizer report](../benchmarks/v5_opt/report.md), and [v6.1/v6.2/v6.3 Colab benchmarks](../benchmarks/v6_1_colab/README.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and floating-point implementation conformance remain empirical questions.
 
 **Three limits matter when applying the results.** The $2t$ floor assumes simultaneous exact access to independent residual and adjoint payloads. The checkpoint bound charges independent prefix replays from fixed anchors. Uniform scan gain allows a nonzero transient shift, whose size depends on both persistence and settling.
 
@@ -297,6 +297,17 @@ End-to-end unified specification composing all v6.3 pillars and Astra audit fixe
 | `Chord.factored_delta_gate_beats_dense` | Rank-`r` Delta gate projection `r(d + 2d/d_h)` strictly beats dense `Θ(d^2)` gate iff `r(d_h + 2) < 2d`. |
 | `Chord.chordV63_delta_certified` | Uniform `≤ 3 d_h / (1 - a_max^2)` Frobenius state bound and `Z* < 3` resonance immunity for any `ChordV63Config`. |
 | `Chord.chordV63_end_to_end_certified`, `Chord.v63_scale_witnesses` | Master composition theorem combining `BitVec 64` anchored bijection, `O(d^(3/2))` `Clos3`/`T7` recovery, `N < 2^20` radix-sort pointer equivalence, and reset attenuation across concrete scales `d ∈ {128, 256, 512, 4096}`. |
+
+## [Chord/V63ResourceBounds.lean](../Chord/V63ResourceBounds.lean) (13 theorems)
+
+Formalizes the exact per-step FLOP ledger, hardware roofline arithmetic intensity, and peak-VRAM decomposition for `Chord v6.3` versus a dense Transformer:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.v63_flops_linear_in_N`, `Chord.v63_beats_dense_flops_iff`, `Chord.v63_strict_crossover_horizon` | Exact `O(B·N)` training FLOPs (`Param + Window + ChunkwiseDelta`) and explicit context-length crossover `N*` beating dense `O(B·N^2)` attention. |
+| `Chord.v63_t4_prose_flop_witness`, `Chord.v63_frontier_32k_flop_witness` | Certified `> 2.6×` (`mult=6`) / `> 2.1×` (`mult=8`) FLOP reduction on T4 (`d=256, N=512`) and `> 15×` reduction at frontier (`d=4096, N=32768`, even counting `8P` replay). |
+| `Chord.clos3_unfused_ai`, `Chord.clos3_fused_ai`, `Chord.roofline_fused_le_unfused`, `Chord.clos3_ai_hardware_witnesses` | Exact unfused (`√d/2`) vs SRAM-fused (`3√d/2`) Clos-Monarch arithmetic intensity (`3×` HBM traffic reduction; `8 -> 24` at `d=256`, `96` at `d=4096`). |
+| `Chord.chunked_ce_vram_ratio`, `Chord.rail_int32_saves_one_third`, `Chord.reversible_vram_beats_stored_iff`, `Chord.v63_t4_vram_floor_witness` | Exact `B·N / T_chunk` logit-VRAM reduction via chunked cross-entropy, `1/3` rail savings from `int64` to `int32`, depth-`L` reversible crossover, and certified `< 265 MB` T4 reversible floor (`6×` below eager `1,590 MB`). |
 
 ## Verification
 
