@@ -22,6 +22,9 @@ The goal of Chord is to train frontier-capable language models affordably on con
 | **Chord v5-Arch (v3)** | Equal-depth `L = 4`, zero `lag`, L1-BIBO scan + 3-phase cycling + Hybrid Vocab + `v5-Opt` | Certified (`8/8` fresh SHA-256 replay shards + `48/48` embedded hashes matched bit-for-bit) | [chord_v5_arch_benchmark.py](benchmarks/v5_arch/chord_v5_arch_benchmark.py), [report.md](benchmarks/v5_arch/report.md) |
 | **Chord v5-MoE & Rig Roofline** | Reversible `G`-branch Sparse MoE + event-clock `v5-Opt` + `4x MI50 + 2x 3090 + 2x CPU` megakernel roofline | Certified (`7/7` fresh commands + combined SHA-256 `83fe425e...` matched bit-for-bit) | [chord_v5_moe_benchmark.py](benchmarks/v5_moe/chord_v5_moe_benchmark.py), [report.md](benchmarks/v5_moe/report.md) |
 | **Lean 4 Lower-Bound Suite** | `94` named theorems (`293` declarations) across `6` modules at `trustLevel = 0` | Certified (`lake build --wfail`, `lake lint`, `lake test`, `--trust=0` all PASS) | [Chord.lean](Chord.lean), [Chord/](Chord/), [docs/formal_proofs.md](docs/formal_proofs.md) |
+| **Track C1 (Training Accelerators: Curvature / ALS / MTP)** | Block-KFAC (`BKFAC`), Block-Shampoo (`BSHAMP`), Polar (`BPOLAR`), analytical `ALS`, and `MTP` vs `v5-Opt` (`240` targets) | Verified negative (`audit` SHA-256 `2d11ca87...`, `27,388` FD coords 0 skips matched bit-for-bit) | [train_accel_opt_benchmark.py](benchmarks/train_accel_opt/train_accel_opt_benchmark.py), [report.md](benchmarks/train_accel_opt/report.md) |
+| **Track C2 (Compute Reduction & 14-GPU Rig)** | Selective backward (`SEL-BWD`), reversible `REV-MoD`, algebraic growth (`GROW`), and `2x 3090 + 12x MI50 (3x PEX) + 768 GB RAM` (`rig14`) | Verified (`lock`, `audit`, `fd`, `rig14` matched bit-for-bit; `23,400` FD coords 0 skips) | [train_accel_compute_benchmark.py](benchmarks/train_accel_compute/train_accel_compute_benchmark.py), [report.md](benchmarks/train_accel_compute/report.md) |
+| **Track D (`Chord v6` Option 2 Reality Check)** | Full unsimplified `Chord v6` (Sliding-Window RoPE+Null Softmax + Contractive Gated Delta + `S=1` Pointer + Repeated Depth Reads + Lattice Rails) vs `Dense`, `v5`, `Opt4`, `LSH`, `DenseQK` on `T0-T8` + real prose (`396` fits) | Verified (`7/7` fresh C++17 hashes + combined `5fd2d98f...` matched bit-for-bit; `286,636` FD coords 0 skips; GPU pilot `py_compile` clean) | [chord_v6_semantic.cpp](benchmarks/v6_semantic/chord_v6_semantic.cpp), [chord_v6_gpu_pilot.py](benchmarks/v6_semantic/chord_v6_gpu_pilot.py), [report.md](benchmarks/v6_semantic/report.md) |
 
 ## Key Certified Results & Honest Scope
 
@@ -53,6 +56,23 @@ See [docs/formal_proofs.md](docs/formal_proofs.md) for the complete theorem-by-t
 | [Chord/RecallVocabAndDyadic.lean](Chord/RecallVocabAndDyadic.lean) | `21` | Finite (`q^k`) & linear (`k <= m`) associative-recall floors, inductive `S = 1` causal index spec, ATG low-rank barrier (`rank(U*P) <= r < d`) vs constructive strictly positive full-rank Hybrid Bank, 21-term `2 atanh(1/3)` rational bit-deficit bound, and end-to-end `sweep_rank64` invertibility certificate. |
 | [Chord/L1BIBOScanInvariance.lean](Chord/L1BIBOScanInvariance.lean) | `24` | Exact uniform L1-BIBO bound `g * abs(tanh w) * (1 - rho^N) < g` + unit-sign attainment, simultaneous L2-gain & derivative blow-up in a left neighborhood of `1`, depth-`L` length-independent state bounds, and exact doubling settling-time window (`c <= rho^m <= 1 - c`) with counterexample to one-sided persistence. |
 
+### 5. Track C1 — Training Process Accelerators (Negative Result: Keep `v5-Opt`)
+- **Result:** No curvature, ridge, or MTP accelerator passed the dev selection rule (`COMBO = v5-Opt`). Across `240` held-out confirmation targets (`100%` recall everywhere), `v5-Opt` (`230/240` hits, `8.15B` FLOPs) beat every candidate on at least `210/240` paired comparisons: `BKFAC` `+13.48%`, `BSHAMP` `+45.66%`, `BPOLAR` `+4.33%`, `ALS` `+0.42%`, `MTP` `+13.20%`, `AdamW` `+2.48%` (though `AdamW` achieved the lowest Hard-V64 endpoint CE `2.3036` vs `2.3506`).
+- **Large-scale overhead:** At `d = 8192, N = 4096`, `T = 4` refresh still adds `5.39%` FLOPs for `BKFAC` and `13.33%` for `BSHAMP`.
+
+### 6. Track C2 — Compute-Reduction & `14`-GPU Rig (`2x 3090 + 12x MI50 + 768 GB RAM`)
+- **`SEL-BWD` (Selective Backward):** Packed gradients matched masked full backward bit-for-bit (`0` diff across `69,848` coefficients), but keeping `42/64` (`65%`) head rows still executed `90-93%` of `F` and `G` row VJPs on deeper layers because the transposed prefix scan and causal successor scatter propagate nonzero cotangents back onto skipped prefix tokens (`+12.88%` certified FLOPs).
+- **`REV-MoD` (Reversible Mixture-of-Depths):** Disqualified for causal next-token claims — sequence-wide top-`C` routing leaked future tokens (`3,093/5,120` prefix logit rows changed, `max delta = 2.347` in `78/80` fits; all non-MoD controls were strictly `0.0`).
+- **`GROW` (Reversible Depth/Expert Homotopy):** Exact `0.0` logit/CE boundary change across all `160` lifts (using a ranking-only sibling deadband), `60/60` hits, `100%` endpoint recall, and `-36.47%` FLOPs to first hit (`53/60` wins), **but** `50/60` first hits occurred before growth (`L/2`); requiring the post-lift full-depth model to hit costs `+9.36%` overall (`-15.40%` on Hetero alone, `-20.7%` fixed-horizon work).
+- **Exact rational `rig14` (`1.0x` C2 multiplier, `3.06 B/p` compressed state, `4K x 32` microbatches, `35%` sustained MFU, days per `100B` tokens):** `30B / 0.8B` active: `80.1d` FP16 pipe -> `59.9d` mixed pipe -> `55.3d` INT8 pipe; `30B / 3B` active: `214.8d` FP16 ping -> `131.3d` mixed ping (`152.7d` mixed pipe) -> `110.7d` INT8 ping; `80B / 1.5B`: `133.0d` mixed pipe (`128.1d` INT8 pipe); `90B / 3B`: `201.3d` mixed ping / `205.0d` mixed pipe (`179.7d` INT8 pipe). Above `90B` (`120B` / `180B`), FP32 host state OOMs and compressed GPU gradient accumulators overflow, forcing per-microbatch PCIe streaming (`1,892d` / `2,836d`).
+
+### 7. Track D — `Chord v6` ("Option 2") Empirical Reality Check (`T0-T8` + Real Prose)
+- **Full unsimplified `Chord v6` (`d = 32, L = 4, W = 16`, `286,636` 5-point FD coords `0` skips, `max rel err = 7.32e-7`):** Combines reversible two-rail shears, RoPE + zero-null sliding-window softmax, contractive `8x16` Gated Delta matrix memory (`a_t <= 0.995`) with chunked replay, discrete `S = 1` copy pointer with repeated contextual depth reads, and Monarch `F/G/Q/K` legs — tested against parameter-matched `Dense`, `v5`, `noWin`, `noDelta`, `noPtr`, `DenseQK`, `MonoRaw`, `Opt4`, `LSH`, and `noBoost`.
+- **Verdict (Reject promotion to dense-attention substitute):**
+  - **Bitwise modular-lattice rails are mandatory:** Floating-point reversibility failed all `36/36` `v6` basis probes (`delta = 0.70-2.18 > 1/8`, actual Frobenius error up to `14.4%` due to unit-norm `Q/K` sensitivity near zero), whereas `2^(-40)` unsigned modular-lattice rails recovered `1,051,392 / 1,051,392` rail words with `0` bit flips, `0` increment mismatches, and `0.0` VJP drift.
+  - **Operator & architecture findings:** Contractive Gated Delta crushed `v5` scan and `Fix A` on `T6` 2x2 continuous regression (`0.000012` vs `1.59` at `90` deg; `0.25-0.38` vs `1.32-1.49` at `45` deg); trained `LSH` failed oldest-key survival (`18.4% / 16.0% / 11.3%` joint admission per depth); `DenseQK` beat Monarch `v6` on real prose (`-0.0215 / -0.0221` nats/byte, and `-0.0163 / -0.0154` vs same-`G` `MonoRaw`) matching the `T7` rank-1 slice obstruction; `noPtr` achieved the best real prose CE (`2.4136 / 2.4113` vs `v6` `2.4535 / 2.4536` and `Dense` `2.4625 / 2.5495` with `64.4%` fewer forward FLOPs at `512`) while sacrificing exact retrieval (`T1 46.9%`, `T5 25%`).
+  - **Structural bugs & methodological caveat:** `T2` (`100%`) exploited a layer-0 pre-read shortcut (`B` read `C` before `A` queried `B`; reversing table order dropped `v6` to `50%`); `T5` failed true erasure because the immutable ID-successor cell retained pre-reset payloads on `100%` of reset probes (`3.473` logit shift vs `0.651` Dense and `0.027` `noPtr`); and on `T1-T5` + counterfactual prose, the small CPU budget (`128` 1-bit episodes / `32 KB` technical docs) left even the `Dense` positive control at chance (`T3 50%` near/far, `T2 50%`, `counterfactual 0/48` vs `v6 1/48`). Ready for multi-GPU scaling via [chord_v6_gpu_pilot.py](benchmarks/v6_semantic/chord_v6_gpu_pilot.py).
+
 ## Verification & Reproduction
 
 Enable the local README Markdown guard hook:
@@ -71,12 +91,15 @@ lake test
 lake env lean --trust=0 -DwarningAsError=true Chord.lean
 ```
 
-Reproduce certified Python benchmarks (exact command digests in each report):
+Reproduce certified Python & C++17 benchmarks (exact command digests in each report):
 
 ```bash
 python3 -B -Werror benchmarks/v5_opt/chord_v5_opt_benchmark.py --workers 4 audit
 python3 -B -Werror benchmarks/v5_arch/chord_v5_arch_benchmark.py lock --stamp ea413b3550c6697aa0c54a78dc1b8b23796ed928481040887ad6952f669976d8
 python3 -B -Werror benchmarks/v5_moe/chord_v5_moe_benchmark.py lock --workers 8
+python3 -B -Werror benchmarks/train_accel_opt/train_accel_opt_benchmark.py audit --workers 4
+python3 -B -Werror benchmarks/train_accel_compute/train_accel_compute_benchmark.py lock --workers 8
+g++ -O3 -std=c++17 -fno-fast-math -Wall -Wextra -Werror benchmarks/v6_semantic/chord_v6_semantic.cpp -o /tmp/chord_v6_semantic && /tmp/chord_v6_semantic audit && rm -f /tmp/chord_v6_semantic
 ```
 
 ## License
