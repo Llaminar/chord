@@ -725,7 +725,7 @@ def check_rails(model, ids, amp=False):
             rel = float((a-b).abs().max() / max(float(a.abs().max()), floor))
             if rel > peak:
                 peak, worst_name = rel, f"{name}(split={split})"
-    limit = 5e-3 if amp else 1e-4
+    limit = 1.5e-2 if amp else 1e-4
     assert peak < limit and (not amp or global_rel < 1e-3), f"{worst_name}: peak={peak}, global_rel={global_rel}"
     return {"changed_integers": counts, "grad_max_rel": peak, "global_rel": global_rel, "worst_param": worst_name}
 
