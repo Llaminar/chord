@@ -603,8 +603,8 @@ def main():
     if args.merge_from:
         report = json.loads(args.merge_from.read_text(encoding="utf-8"))
         if any(report[k] != v for k, v in config.items()) or any(
-                set(fits) != set(SCHEDULE) for fits in report["results"].values()):
-            raise ValueError("Need a completed synthetic report with matching code, seed and models")
+                not fits or not (set(fits) <= set(SCHEDULE)) for fits in report["results"].values()):
+            raise ValueError("Need a synthetic report with matching code, seed, models, and valid tasks")
     report["runs"].append({"args": {k: str(v) if isinstance(v, Path) else v
                                      for k, v in vars(args).items()}, "hardware": hardware(device)})
     print(json.dumps(report["runs"][-1]), flush=True)
