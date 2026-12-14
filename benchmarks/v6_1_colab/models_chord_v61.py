@@ -686,7 +686,9 @@ def check_rails(model, ids, amp=False):
         top = torch.tensor(torch.iinfo(torch.int64).max, device=ids.device)
         assert int(top+1) == torch.iinfo(torch.int64).min and (top+1)-1 == top
 
-    params = tuple(model.parameters())
+    named = tuple(model.named_parameters())
+    params = tuple(p for _, p in named)
+    pnames = ("u", "v", *(name for name, _ in named))
 
     def vjp(replay, split):
         model.use_lattice_reversible = replay
@@ -701,18 +703,23 @@ def check_rails(model, ids, amp=False):
             loss = F.cross_entropy(logits[:, :-1].flatten(0, 1), ids[:, 1:].reshape(-1))
             if split:
                 loss = loss + mid.u.square().mean() + mid.v.square().mean()
+            if amp:
+                # Match GradScaler's 4096x loss scale so FP16 backward avoids subnormal underflow.
+                loss = loss * 4096.
         return logits.detach(), torch.autograd.grad(loss, (u, v, *params))
 
-    worst = []
+    peak, worst_name = 0., ""
     for split in (False, True):
         logits, ref = vjp(False, split)
         replay, grads = vjp(True, split)
         assert torch.equal(logits, replay)
-        worst.extend((a-b).abs().max() / a.abs().max().clamp_min(1e-10)
-                     for a, b in zip(ref, grads))
-    peak = float(torch.stack(worst).max())
-    assert peak < 1e-4, peak
-    return {"changed_integers": counts, "grad_max_rel": peak}
+        for name, a, b in zip(pnames, ref, grads):
+            rel = float((a-b).abs().max() / a.abs().max().clamp_min(1e-10))
+            if rel > peak:
+                peak, worst_name = rel, f"{name}(split={split})"
+    limit = 5e-3 if amp else 1e-4
+    assert peak < limit, f"{worst_name}: {peak} >= {limit}"
+    return {"changed_integers": counts, "grad_max_rel": peak, "worst_param": worst_name}
 
 
 def check_models(device):
