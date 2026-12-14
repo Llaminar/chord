@@ -608,7 +608,7 @@ class _LatticeReversible(torch.autograd.Function):
 def _select(x, positions):
     if positions is None:
         return x
-    if isinstance(positions, int):
+    if isinstance(positions, (int, tuple, list)):
         return x[:, positions]
     return x[torch.arange(x.size(0), device=x.device), positions]
 
