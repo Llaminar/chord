@@ -1,130 +1,446 @@
-# Chord
+# Chord v6.5
 
-**Chord** is an Arithmetic Tensor Geometry (ATG) native neural architecture, geometry-aware optimizer, reversible Sparse MoE scale-up design, and machine-verified Lean 4 lower-bound theorem suite developed under [Llaminar](https://github.com/Llaminar).
+**A Machine-Verified, Linear-Backbone Bit-Reversible Sequence Architecture Co-Designed via Arithmetic Tensor Geometry (ATG)**
 
-The goal of Chord is to train frontier-capable language models affordably on consumer heterogeneous hardware (e.g., `2x RTX 3090` + `4x` to `12x AMD MI50` on PEX PCIe switch cliques + dual-socket Xeon NUMA RAM / TieredOverlay) using persistent Llaminar-style megakernels.
+> **Formal Verification Status:** `15` Lean 4.34.1 modules · **`389` public named theorems** (`1,738` verified declarations at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0`) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [Apache-2.0 License](LICENSE)
+>
+> **Empirical Status:** Architectural predecessors (`v5` through `v6.4`) are benchmarked on CPU and Colab Tesla T4; **`Chord v6.5` PyTorch implementation and unified empirical evaluations are pending** (see [Pending `Chord v6.5` Evaluations](#pending-chord-v65-evaluations)).
 
-## Core Design Principles
+---
 
-1. **Separated Irreducible Sequence Channels (ATG wire compression + permutation routing):**
-   - Strictly `O(N)` **L1-BIBO bounded multi-timescale causal scan** with training-only 3-phase decay log-odds cycling (prevents transient settling-time distribution shift on length extrapolation).
-   - **`O(1)` exact causal index/permutation router (`S = 1`)** with learned alias/homonym context disambiguation and a direct copy-logit path — zero `O(N^2)` attention matrix and zero KV cache.
-2. **Factorized `O(d^(3/2))` Linear Mixing:** Monarch block-shuffled legs (`h = d/2 = a * b`) replacing dense `O(d^2)` projections.
-3. **Exact `O(1)`-Depth Reversibility (`2.0t` Activation Barrier):** Two-rail symplectic shears (`u' = u + (1/L) F(v)`, `v' = v + (1/L) G(u')`) reconstruct every layer input to binary64 machine precision during backward, keeping live boundary activation storage constant in depth `L` even when `G(u')` houses Sparse Top-K MoE experts.
-4. **Full-Rank Chunked Hybrid Vocabulary Bank:** Respects the ATG shared-index two-error rank floor (`rank(U * P) <= r < d`) while avoiding dense `O(B * N * V * d)` logit materialization.
-5. **Geometry-Aware Path Optimizer (`Chord v5-Opt`):** Per-path shared second moments on Monarch legs (`63/128 = 49.21875%` smaller leg optimizer state at `d = 8192`), direct `[-1/beta, +1/beta]` categorical logit-box routing updates, and lazy event-clock sparse updates.
+## Why Chord Exists (The Plain-English Intuition)
 
-## Verified Tracks & Artifacts
+A standard Transformer relies on a single dense `O(N²)` softmax attention mechanism to handle three very different sequence-modeling jobs at once:
 
-| Track | Scope | Verification Status | Primary Artifacts |
+1. **Read local grammar and syntax** over the last few dozen tokens.
+2. **Track evolving semantic state** across paragraphs and stories.
+3. **Remember and copy exact names, facts, and multi-token phrases** from thousands of tokens earlier.
+
+Meanwhile, conventional stored-activation backpropagation saves every layer's intermediate activations in GPU memory (`O(L·B·N·d)` VRAM, though Transformers can trade extra recomputation for memory via gradient checkpointing). Combined with dense `O(d²)` projection weights and `O(L·N·d)` inference KV caches, dense attention hits steep compute, parameter, and memory walls as sequence length `N` and depth `L` scale.
+
+**Chord v6.5** separates these responsibilities from first principles in **Arithmetic Tensor Geometry (ATG)** and formalizes the resulting mathematical models in Lean 4 before writing `v6.5` training code:
+
+- **Split sequence memory into three specialized linear-in-`N` backbone channels** — a *local sliding window* for syntax, a *compressed associative matrix scratchpad* for evolving state, and an *exact suffix-backoff bookmark* for verbatim and fuzzy recall (fed by a parameter-free integer sort planner).
+- **Run every layer on two bit-exact integer rails** so per-layer activations do not need to be saved across depth `L`: during backpropagation, Chord runs the backbone in reverse and recovers every layer's exact input with **0 bit flips** (`O(1)` boundary activation storage in depth `L`), even when `G` contains discontinuous Top-K Sparse MoE routing.
+- **Replace dense `O(d²)` projections with `O(d^(3/2))` 3-factor Clos-Monarch layers** that break the 2-factor Monarch rank-1 slice obstruction (`0`-residual recovery of arbitrary individual square `T7` slices) while shrinking `Q/K/V/O` weights by **`4×` to `21.33×`**.
+- **Unify prose and exact recall in a single regime** — moving the vocabulary copy head off Layer-0 embeddings onto the final normalized hidden state (strictly outside reversible inversion) and upgrading the pointer from a collision-prone 1-token index to a **3-order suffix-backoff planner with a learned null/abstain gate**. Zero prose-vs-synthetic toggles, zero blanket pointer dropout.
+
+The long-term engineering goal of Chord is to make **frontier-scale language model training affordable on consumer heterogeneous hardware** (for example, `2× RTX 3090` + `4×` to `12× AMD MI50` on PEX PCIe switches + dual-socket Xeon NUMA RAM) using persistent [Llaminar](https://github.com/Llaminar)-style megakernels.
+
+---
+
+## Architecture at a Glance
+
+### End-to-End `Chord v6.5` Pipeline
+
+In plain English, a sequence flows through Chord v6.5 along **two coordinated paths**:
+
+1. **The Reversible Backbone (center):** Token embeddings are quantized onto a Q30 integer lattice (`2^30` scale) and packed after validation into two shared-residue rails `(u, v)`. Each block dequantizes the active rail (`x = dequant(src) = src / 2^30`), computes a **Sequential Single Shear** (`f = Q30(F(x, plan))`, `g = Q30(G(dequant(src + f)))`), and updates **one rail per layer** (`dst' = dst + f + g mod 2^64`). During backpropagation, subtracting `f + g` in reverse order reconstructs the exact initial 64-bit rails bit-for-bit without storing per-layer activations.
+2. **The Deterministic Suffix Planner (left) & Deep Terminal Readout (right):** A parameter-free 3-order integer sort computes the top-2 causal `(slot, matchLen)` suffix matches once per sequence and passes that identical plan to both forward and reverse replay. At the very end — **strictly outside `invert()`** — Chord dequantizes the final rail midpoint into `H_L = norm_f((u_L + v_L) / (2 · 2^30))`, then adds a deep contextual copy bonus on top of the standard vocabulary head `W_head · H_L`.
+
+```mermaid
+flowchart TB
+    IDS["Input tokens at positions 0 .. N-1"]
+
+    subgraph PLAN["Phase 4A - Parameter-Free 3-Order Suffix-Backoff Planner"]
+        P1["Pack m = 1, 2, 3 suffixes into nonnegative 62-bit signed int64 keys"]
+        P2["Signed argsort + offset-3 lookup + prefix mask"]
+        P3["Global top-2 merge: rank by (longest m, most recent slot)"]
+        P1 --> P2 --> P3
+    end
+
+    subgraph BACKBONE["Phase 0 - Bit-Exact Reversible Backbone (O(1) boundary storage in depth L)"]
+        EMB["Embed → Q30 quantize → checkedPackInitial (9/16 bytes or int64 fallback)"]
+        BLK["L SeqSingleShear blocks: f = Q30(F(dequant(src), plan)), g = Q30(G(dequant(src + f))), dst' = dst + f + g"]
+        REV["packedInvert: subtract f + g in reverse → 0 bit flips, zero layer cache"]
+        EMB --> BLK
+        BLK -. Identical saved plan - zero routing tape .-> REV
+    end
+
+    subgraph READOUT["Phase 5 - Deep Terminal Readout (Strictly Outside invert)"]
+        UNP["Unpack & dequantize → H_L = norm_f((u_L + v_L) / (2 * 2^30))"]
+        HEAD["Base vocab head: W_head · H_L(t)"]
+        COPY["v6.5 deep copy bonus: masked null softmax + clipped erasure on H_L"]
+        OUT["Final logits = W_head · H_L(t) + B_65(H_L, plan)"]
+        UNP --> HEAD --> OUT
+        UNP --> COPY --> OUT
+    end
+
+    IDS --> P1
+    IDS --> EMB
+    P3 --> BLK
+    P3 --> COPY
+    BLK --> UNP
+
+    classDef io fill:#1e293b,stroke:#64748b,color:#f8fafc,stroke-width:1.5px
+    classDef plan fill:#1e3a5f,stroke:#60a5fa,color:#eff6ff,stroke-width:1.5px
+    classDef rail fill:#14532d,stroke:#4ade80,color:#f0fdf4,stroke-width:1.5px
+    classDef read fill:#4c1d95,stroke:#c084fc,color:#faf5ff,stroke-width:1.5px
+    class IDS,OUT io
+    class P1,P2,P3 plan
+    class EMB,BLK,REV rail
+    class UNP,HEAD,COPY read
+```
+
+---
+
+### Inside One `Chord v6.5` Mixer Block (`F`): Three Specialized Linear-in-`N` Channels
+
+Rather than asking a quadratic attention layer to juggle local syntax, running context, and verbatim memory, each Chord mixer `F(x, plan)` projects the dequantized active rail through a shared **`O(d^(3/2))` 3-factor Clos-Monarch** `W_qkv`, distributes the work across **three complementary linear-in-`N` memory channels**, and merges them through a `Clos-Monarch` output projection `W_o`:
+
+```mermaid
+flowchart TB
+    X["Dequantized active rail x (T x d)"] --> QKV["Clos-Monarch W_qkv — O(d^(3/2))"]
+    PLAN["Saved 3-order suffix plan"] --> S1
+
+    QKV --> W1["Ch 1: Sliding-Window RoPE + Null Key (W = 16 or 24)"]
+    QKV --> D1["Ch 2: ConjunctiveShortConv + Householder Delta (β ≤ 1.5)"]
+    X --> S1["Ch 3: Masked-Null Suffix Pointer (0/1/2 slots + Clipped Erasure)"]
+
+    W1 --> SUM["Channel Sum (1:1 RMS init target)"]
+    D1 --> SUM
+    S1 --> SUM
+    SUM --> WO["Clos-Monarch W_o — O(d^(3/2))"] --> DF["Mixer increment f = Q30(F(x, plan))"]
+
+    classDef proj fill:#312e81,stroke:#818cf8,color:#eef2ff,stroke-width:1.5px
+    classDef win fill:#0f4c5c,stroke:#22d3ee,color:#ecfeff,stroke-width:1.5px
+    classDef delta fill:#7c2d12,stroke:#fb923c,color:#fff7ed,stroke-width:1.5px
+    classDef ptr fill:#4c1d95,stroke:#c084fc,color:#faf5ff,stroke-width:1.5px
+    classDef neutral fill:#1e293b,stroke:#94a3b8,color:#f8fafc,stroke-width:1.5px
+    class QKV,WO proj
+    class W1 win
+    class D1 delta
+    class S1,PLAN ptr
+    class X,SUM,DF neutral
+```
+
+| Channel | Human Analogy | What It Handles | Per-Layer Work in `N` | Core Proven Property |
+|---|---|---|---|---|
+| **1. Null-Key Sliding Window** | Short-term working memory | Local syntax, punctuation, nearby pronouns (at most `L·(W − 1)` tokens back) | `O(N·W·d)` | Strictly positive real denominator, `0` outside-window sensitivity, `0` empty output |
+| **2. Conjunctive Householder Delta** | Compressed associative scratchpad | Evolving entity roles, continuous state updates, signed contractions | `O(N·d·d_h)` | Contractive on `β ∈ [0, 2]` (unit keys), `Z* < 3` at `β ≤ 3/2`, odd-in-anchor conjunctive keys |
+| **3. Suffix-Backoff Masked-Null Pointer** | Exact long-range bookmark | Verbatim copying (MQAR) AND multi-token fuzzy recall over arbitrary distance | `O(N·d)` read (after 1 planner pass: 3 integer sorts) | Global top-2 `(m, slot)` match + null/abstain gate + clipped erasure |
+
+*(Note on total backbone vs planner complexity: projections cost `O(N·d^(3/2))` per layer, so the three-channel backbone scales linearly in `N` as `O(N·(d^(3/2) + W·d + d·d_h))`. The parameter-free suffix planner runs once per sequence via 3 integer sorts — `O(N)` work under fixed-width radix sorting on a word RAM, or `O(N log N)` under comparison sorting; Lean's `gpuSuffixPlan_eq_spec` certifies exact retrieval correctness given signed-key `argsort` semantics rather than runtime.)*
+
+---
+
+## Layer-by-Layer Architectural Walkthrough & Lean 4 Proofs
+
+Every architectural phase below pairs a natural-English explanation with exact links to the machine-verified Lean 4 theorems certifying its behavior and scope boundaries.
+
+---
+
+### Phase 0 — Bit-Exact Reversible Backbone: Modular-Lattice Rails, `SeqSingleShear`, & Checked FP16 Packing
+
+#### Why Floating-Point Reversibility Fails in Practice
+Classic reversible Transformers compute `u' = u + F(v)` in floating point and attempt to recover `u = u' − F(v)` during backpropagation. Because floating-point addition is non-associative, rounding errors compound backward through depth. In our Track D tests on floating-point `v6`, all `36/36` basis probes failed the reversibility certificate (`4/36` exceeded `1/8` actual relative Frobenius error, peaking at `14.4102%`), whereas modular-lattice integer rails recovered `1,051,392 / 1,051,392` words across the `v6` and `LSH` probes with `0` bit flips.
+
+#### How Chord Solves It
+1. **Modular-Lattice Integer Rails (`BitVec 64`):** Chord quantizes every layer increment onto a Q30 integer lattice (`2^30` scale), dequantizes rail inputs via `dequant(z) = z / 2^30` before `F` and `G`, and adds increments modulo `2^64` in two's-complement integer arithmetic. Even across `INT64_MAX + 1` wraparound, subtraction recovers the exact initial bits with **0 bit flips** across arbitrary depth `L` — with zero invertibility assumptions on `F` or `G` (even if `G` contains discontinuous Top-K Sparse MoE routing).
+2. **Sequential Single Shear (`SeqSingleShear`):** Instead of updating both rails in every layer (`v6.3` leapfrog), each layer updates **one rail** using the provisional post-mixer state `t = src + f` as input to `G`:
+   - Even layer `idx`: `f = Q30(F(dequant(v), plan))`, `g = Q30(G(dequant(v + f)))`, `u' = u + f + g`, `v' = v`
+   - Odd layer `idx`: `f = Q30(F(dequant(u), plan))`, `g = Q30(G(dequant(u + f)))`, `v' = v + f + g`, `u' = u`
+   - **Why it helps:** Because `src` is untouched during the update, `f` and `g` recompute identically in reverse to subtract `f + g`. This cuts **logical** training rail traffic in half (`120d -> 60d`), enables direct Layer-0 → Layer-1 composition at `L = 2` (eliminating leapfrog parity isolation), and increases compositional paths at `L = 6` from `609` (leapfrog) to **`2,017`** (`> 3.3×`).
+3. **Checked FP16 Shared-Residue Packing (`9/16` Remaining Primal Bytes = `43.75%` Savings):** Every one of the `63,488` finite IEEE-754 binary16 encodings (`61,440` normals, `2,046` subnormals, and `2` signed zeros) multiplied by `2^30` is an **exact multiple of `64`** (`dq &&& 63 = 0`). Starting from equal initial low-6-bit residues (`r_u = r_v`), any sequence of FP16 updates leaves the shared residue `r` identically invariant (`u = 64·U + r`, `v = 64·V + r`). Chord packs `(U : int32, V : int32, r : uint8)` into **9 bytes per channel** instead of 16 (`9/16` remaining primal bytes = `43.75%` reduction; `19/60` remaining combined logical rail traffic with `SeqSingleShear` = `68.33%` reduction). At initialization (`checkedPackInitial`), Chord checks `r_u = r_v` and signed `int32` range on both initial quotients; at every update (`checkedUpdateRail`), it checks `dq &&& 63 = 0` and signed `int32` range on the updated quotient — **automatically widening losslessly to `int64`** if any check fails. *(Physical HBM savings require fused kernels.)*
+
+```mermaid
+flowchart LR
+    subgraph FWD["Forward Even Layer (idx mod 2 = 0)"]
+        U0["u (int64)"] --> ADD["u' = u + (f + g) mod 2^64"]
+        V0["v (fixed)"] --> F1["f = Q30(F(dequant(v), plan))"]
+        V0 --> T1["t = v + f"]
+        F1 --> T1
+        T1 --> G1["g = Q30(G(dequant(t)))"]
+        F1 --> ADD
+        G1 --> ADD
+        ADD --> U1["u'"]
+        V0 --> V1["v' = v"]
+    end
+
+    subgraph REV["Reverse Even Layer (0 Bit Flips)"]
+        U1R["u'"] --> SUB["u = u' - (f + g) mod 2^64"]
+        V1R["v' = v"] --> F2["Recompute f = Q30(F(dequant(v), plan))"]
+        V1R --> T2["t = v + f"]
+        F2 --> T2
+        T2 --> G2["Recompute g = Q30(G(dequant(t)))"]
+        F2 --> SUB
+        G2 --> SUB
+        SUB --> U0R["Exact u (0 flips)"]
+        V1R --> V0R["Exact v (0 flips)"]
+    end
+
+    U1 -.-> U1R
+    V1 -.-> V1R
+
+    classDef state fill:#14532d,stroke:#4ade80,color:#f0fdf4,stroke-width:1.5px
+    classDef op fill:#1e3a5f,stroke:#60a5fa,color:#eff6ff,stroke-width:1.5px
+    class U0,V0,U1,V1,U1R,V1R,U0R,V0R state
+    class F1,T1,G1,ADD,F2,T2,G2,SUB op
+```
+
+```text
+Checked FP16 Shared-Residue Packing (9 bytes/channel vs 16 bytes/channel -> 9/16 remaining):
+
+  Unpacked rail u (64 bits): [ sign-extended quotient U (58 bits) | low residue r (6 bits)  ]
+  Unpacked rail v (64 bits): [ sign-extended quotient V (58 bits) | SAME residue r (6 bits) ]
+                                            │
+         checkedPackInitial (if r_u == r_v and U, V fit in signed int32; else lossless .wide int64)
+                                            ▼
+  PackedRailState (9 bytes): [ U : BitVec 32 (4 B) ] [ V : BitVec 32 (4 B) ] [ r : BitVec 8 < 64 (1 B) ]
+  Bitwise-OR unpack:         u = (U.signExtend 64 <<< 6) ||| r.zeroExtend 64   (exact mod 2^64)
+```
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`reverseNetwork_comp_forwardNetwork`](Chord/ReversibleBarrier.lean#L69), [`replay_cost`](Chord/ReversibleBarrier.lean#L95), [`boundary_floor`](Chord/ReversibleBarrier.lean#L107), [`checkpoint_floor`](Chord/ReversibleBarrier.lean#L140) | Arbitrary-depth Sparse MoE shear bijection (zero routing tape), `2t` lossless boundary floor (for independent buffers over a common alphabet), and Cauchy-Schwarz checkpoint pebbling lower bound. |
+| [`bitvec64_lattice_exact_bijection`](Chord/ModularLatticeRails.lean#L135), [`bitvec64_wraparound_zero_bit_flips`](Chord/ModularLatticeRails.lean#L148), [`bitvec64_anchored_exact_bijection`](Chord/ModularLatticeRails.lean#L204), [`ab_zero_hc_bijective`](Chord/ModularLatticeRails.lean#L277) | Exact `0`-bit-flip `BitVec 64` bijection across wraparound, `O(1)` ResFormer `V_0` anchor replay, and general `AB = 0` dynamic Hyper-Connections. |
+| [`seqShearForward_bijective`](Chord/ArchitectureV64.lean#L175), [`seqShear_L2_direct_composition`](Chord/ArchitectureV64.lean#L209), [`seqShear_halves_rail_traffic`](Chord/ArchitectureV64.lean#L229), [`path_separation_L6_exact`](Chord/ArchitectureV64.lean#L296), [`shared_residue_invariant_exact`](Chord/ArchitectureV64.lean#L408), [`fp16_packed_and_seqShear_traffic_bounds`](Chord/ArchitectureV64.lean#L440) | `SeqSingleShear` bijectivity on `BitVec 64`/`32` (even when `x + F(x) = 0`), direct `L = 2` composition, `-50%` logical rail traffic (`120d -> 60d`), `L = 6` path count `2,017` vs `609`, inductive shared-residue invariance, and exact `9/16` primal / `19/60` combined remaining byte ratios. |
+| [`fp16_decode_q30_multiple64`](Chord/PipelineDynamicsV65.lean#L1363), [`checkedPackInitial_exact`](Chord/PipelineDynamicsV65.lean#L1567), [`checkedPackedUpdate_commutes_unpacked`](Chord/PipelineDynamicsV65.lean#L1604), [`packedAdvance_eq_wideAdvance`](Chord/PipelineDynamicsV65.lean#L1676), [`v65_invert_advance`](Chord/PipelineDynamicsV65.lean#L1722), [`v65_advance_invert`](Chord/PipelineDynamicsV65.lean#L1738) | Every finite binary16 encoding scales to `64·m` in Q30; checked initial packing and checked updates commute identically with 64-bit unpacked arithmetic (including automatic `.wide` fallback); two-sided unpacked `0`-bit-flip reversal under saved `suffixBackoffSpec` plans (widening tag may persist). |
+
+---
+
+### Phase 1 — Sub-Quadratic Linear Mixing: `O(d^(3/2))` 3-Factor Clos-Monarch
+
+#### The Plain-English Idea
+Dense linear layers (`W_qkv`, `W_o`, FFN) cost `O(d²)` parameters and FLOPs. A naive 2-factor Monarch matrix cuts this to `O(d^(3/2))`, **but hits a structural rank-1 slice obstruction** (`T7`): every cross-block slice of a 2-factor Monarch matrix has rank at most `1`, forcing squared Frobenius distance `≥ 1` from a simple `2 × 2` identity slice `I_2` — an obstruction associated with the real-prose gap observed in our Track D ablations.
+
+Adding a **third factorized leg** (`Clos3`, a Clos rearrangeable structure) — or sandwiching a fixed Hadamard mix with a nonzero row between two learnable legs (`HMon2`) — **recovers any individual square `a × a` `T7` slice (`a = b`) with `0` residual** while keeping **`O(d^(3/2))`** scaling *(note: this certifies arbitrary single-slice `T7` recovery rather than arbitrary dense-matrix expressivity or simultaneous recovery of all slices)*:
+
+- **Parameter compression vs dense `d × d`:** `4.0×` at `d = 128`, `16/3× = 5.33×` at `d = 256`, and **`64/3× = 21.33×`** at `d = 4096`.
+- **SRAM-fused roofline boost:** Fusing the 3 block-diagonal legs in SRAM raises modeled arithmetic intensity from `√d / 2` (unfused) to **`3√d / 2`** (**`3×` lower modeled HBM traffic**; `24` FLOPs/byte at `d = 256`, `96` FLOPs/byte at `d = 4096`).
+- **Training stability:** Balanced `g^(1/k)` leg initialization preserves exact gain `g` with equal leg sensitivity `g^(2/3)` (avoiding `1/g` imbalance), and exact `k`-factor decoupled weight decay `wd_leg = (1 − (1 − η·wd)^(1/k)) / (η·m)` removes the over-decay bias of applying dense weight decay to factorized legs.
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`clos3_amgm`](Chord/ClosMonarch.lean#L94), [`clos3_beats_dense_iff`](Chord/ClosMonarch.lean#L106), [`clos3_compression_witnesses`](Chord/ClosMonarch.lean#L120), [`mon2_T7_obstruction`](Chord/ClosMonarch.lean#L158), [`clos3_T7_exact_recovery`](Chord/ClosMonarch.lean#L184), [`hmon2_T7_exact_recovery`](Chord/ClosMonarch.lean#L204) | `Ω(d^(3/2))` AM-GM lower bound (attained as `O(d^(3/2))` by balanced factors), dense crossover ratios (`4×`, `16/3×`, `64/3×`), 2-factor rank-1 `T7` obstruction (`dist² ≥ 1`), and `0`-residual individual square `T7` slice recovery for `Clos3` and `HMon2` (with nonzero fixed Hadamard row). |
+| [`balanced_leg_product`](Chord/ClosMonarch.lean#L225), [`unbalanced_vs_balanced_sensitivity`](Chord/ClosMonarch.lean#L234), [`exact_k_factor_weight_decay`](Chord/ClosMonarch.lean#L247), [`clos3_unfused_ai`](Chord/V63ResourceBounds.lean#L137), [`clos3_fused_ai`](Chord/V63ResourceBounds.lean#L146), [`monarch_optimum`](Chord/ActiveComputeAndMoE.lean#L82) | Balanced `g^(1/k)` initialization & equal leg sensitivity, exact `k`-factor decoupled weight decay, and exact `3×` SRAM-fused vs unfused roofline arithmetic intensity boost. |
+
+---
+
+### Phase 2 — Local Working Memory: Null-Key Sliding-Window RoPE Attention
+
+#### The Plain-English Idea
+Local grammar, punctuation, and nearby syntax are overwhelmingly local. Chord uses a fixed causal sliding window of width `W` (`W = 16` or `W = 24`) with Rotary Position Embeddings (RoPE) — **augmented with a single learned null key** in the softmax denominator.
+
+That null key provides two concrete mathematical properties:
+1. **Strictly positive real denominator** (`windowDenom_pos`) with exact `0` output when the causal window is empty (`windowAttn_empty`).
+2. **Smooth local attenuation:** when local context is irrelevant, a large finite null logit attenuates the valid window contributions arbitrarily close to `0`, reducing forced local noise without a hard branch.
+
+Across `L` stacked layers, the causal dependency horizon is **at most `L · (W − 1)` positions back** (`≤ 60` tokens at `L = 4, W = 16`; `≤ 138` tokens at `L = 6, W = 24`) with provably `0` sensitivity outside the window.
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`windowDenom_pos`](Chord/WindowAndPointer.lean#L97), [`window_outside_zero`](Chord/WindowAndPointer.lean#L129), [`stacked_window_horizon`](Chord/WindowAndPointer.lean#L235), [`stacked_window_horizon_L4_W16`](Chord/WindowAndPointer.lean#L251), [`stacked_window_horizon_L6_W24`](Chord/WindowAndPointer.lean#L258) | Strictly positive real denominator, exact `0` outside-window sensitivity, and exact causal dependency upper bound `≤ L·(W − 1)` (`60` / `138`). |
+
+---
+
+### Phase 3 — Associative State Memory: Conjunctive Contractive Householder Delta (`β ≤ 1.5`)
+
+#### The Plain-English Idea
+To track evolving state across hundreds or thousands of tokens in fixed per-layer state (`d · d_h` floats per layer), each head maintains a `d_h × d_h` associative matrix `S_t` updated by a **Contractive Householder Gated Delta** rule:
+
+```text
+S_{t+1} = a_t · S_t · (I - β_t · k_t · k_tᵀ) + β_t · v_t · k_tᵀ     (‖k_t‖² = 1, 0 ≤ a_t < 1)
+```
+
+In plain English: to store a new `(key k_t, value v_t)` association along unit key `k_t`, the matrix scales older memories by decay `a_t`, erases or sign-flips whatever old value sat along `k_t`, and writes `β_t · v_t` in its place. Four Lean-certified design guarantees govern this recurrence:
+
+1. **Certified Resonance Cap (`β ≤ 3/2`):** For unit keys `‖k‖² = 1` and `0 < a < 1`, allowing `β ∈ (1, 2]` unlocks **strictly negative eigenvalues** along `k_t` (signed contractions, reaching an exact Householder reflection before decay `a` at `β = 2`; at `a = 0`, the eigenvalue is `0`). However, we proved in Lean that letting **`a → 1` and `β → 2` jointly** triggers **unbounded period-2 forced-response resonance** (`Z* = β / (1 − a(β − 1)) = 4,000` at `a = 0.9995, β = 2`, whereas fixed `a < 1` gives finite `2 / (1 − a)` as `β → 2`). Capping **`β ≤ 3/2`** keeps signed contractions active while locking resonance unconditionally to **`Z* < 3`**.
+2. **Signed Degree-3 Conjunctive Keys (`ConjunctiveShortConv`):** Standard `SiLU` short convolutions bias keys into the positive orthant (`SiLU(x) + SiLU(-x) > 0` for all `x ≠ 0`), crowding unrelated n-gram keys together. Replacing `SiLU` with a degree-3 conjunctive map `a + m_2·a·tanh(b) + m_3·a·tanh(b)·tanh(c)` (odd in anchor `a`, with exact cross-sign cancellation on the pure trigram term) dropped off-diagonal `R^32` key overlap from `+0.1175` to **`-0.0012`**; in `v6.4`, the `ConjKey` ablation arm (which also replaces the value conv and enables packed rails) gained `+11.26` points over `v6.4 Control` on `MAD fuzzy-in-context-recall`.
+3. **Soft-Ball Value Bounding, Zero-Division WY Chunking, & Calibrated Gates:** Passing values through `softBall(√d_h)` bounds `‖v‖² < d_h` without distorting direction; an exact zero-division WY triangular system (valid even at `a_t = 0` resets) gave a **`34.5×`** forward+backward speedup on T4 in `v6.1` (and a matmul-only Block-Doubling Schur inverse matches it algebraically while measuring `866.2 ms` vs `839.2 ms` at chunk size 32 in `v6.3`). `CalibratedDeltaGate` uses `sigmoid(log(σ / (1 − σ))) = σ` to target `1:1` Window/Delta RMS at init (measured **Window `0.064061`, Delta `0.064902`** in `v6.3`) and caps gate rank to `O(√d)` (`4×` smaller at `d = 4096`).
+4. **Lag-1 Write-Key Alignment (Isolated Experimental Option):** On next-token prediction, writing `(k_{t-1}, v_t)` aligns a key at position `t − 1` directly with its successor value at position `t`. Our Python-faithful integrated Lean witness (`projConjKey4` projecting before `conjConv4Vec` + `max(norm, 10^-6)` + signed value conv + `softBall(√2)` into `HouseholderDelta.deltaRun`) proves lag-1 reduces squared recovery error from **`181/150`** (`≈ 1.2067`, reproduced on CPU as `1.2066666`) to **`0`**, while honestly proving two caveats: width-4 lag-0 `conjConv4` *can* already learn a 1-step shift, and lag-1 *can* hurt pure same-position associations — so lag-1 is slated for an isolated A/B eval in Stage 4.
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`householder_normSq_exact`](Chord/HouseholderDelta.lean#L72), [`householder_contraction`](Chord/HouseholderDelta.lean#L92), [`householder_eigenvalue_separation`](Chord/HouseholderDelta.lean#L112), [`householder_delta_energy_step`](Chord/HouseholderDelta.lean#L166), [`resonance_witnesses_and_safe_cap`](Chord/HouseholderDelta.lean#L265), [`resonance_unbounded`](Chord/HouseholderDelta.lean#L280) | Pythagorean contraction on `[0, 2]` (unit keys), strictly negative-eigenvalue signed contraction on `(1, 2]` for `a > 0`, SOS Frobenius energy bound, joint `(a → 1, β → 2)` unbounded resonance (`Z* = 4000` witness), and unconditional `Z* < 3` cap at `β ≤ 3/2`. |
+| [`softBall_normSq_lt`](Chord/HouseholderDelta.lean#L347), [`chunkwise_state_unroll`](Chord/HouseholderDelta.lean#L408), [`wy_triangular_system_exact`](Chord/HouseholderDelta.lean#L450), [`block_doubling_schur_inverse`](Chord/HouseholderDelta.lean#L497) | Direction-preserving `‖softBall R v‖² < R²`, exact zero-division WY triangular equivalence (valid at `a_t = 0`), and two-sided Block-Doubling Schur inverse. |
+| [`delta_gate_calibration`](Chord/ArchitectureV63.lean#L45), [`chordV63_delta_certified`](Chord/ArchitectureV63.lean#L122), [`conj3_trigram_sign_cancellation`](Chord/ArchitectureV64.lean#L472), [`silu_positive_orthant_bias`](Chord/ArchitectureV64.lean#L482), [`cappedGateRank_le_sqrt`](Chord/ArchitectureV64.lean#L512), [`cappedGateRank_scale_witnesses`](Chord/ArchitectureV64.lean#L529) | Sigmoid/logit calibration identity (`1:1` RMS init target), uniform state certification, trigram cross-sign cancellation vs `SiLU` crowding, and `O(√d)` gate-rank cap (`4×` cut at `d = 4096`). |
+| [`conjConv4_causal`](Chord/PipelineDynamicsV65.lean#L1009), [`conjConv4_lag0_can_encode_previous`](Chord/PipelineDynamicsV65.lean#L1024), [`delta_prewrite_read_unroll`](Chord/PipelineDynamicsV65.lean#L1071), [`delta_integrated_conjConv4_separation`](Chord/PipelineDynamicsV65.lean#L1135), [`delta_lagged_recovery_error_bound`](Chord/PipelineDynamicsV65.lean#L1265), [`delta_lagged_can_hurt_same_position`](Chord/PipelineDynamicsV65.lean#L1311) | Width-4 causality, lag-0 shift capability, exact multi-step unroll, Python-faithful integrated witness (`‖r65 − v_1‖² = 0 < 181/150 = ‖r64 − v_1‖²`), coordinatewise recovery bound, and honest same-position counterexample. |
+
+---
+
+### Phase 4 — Long-Range Exact & Fuzzy Recall: 3-Order Suffix-Backoff Planner + Masked-Null Pointer
+
+#### Why `v6.4` Failed Multi-Token Fuzzy Recall (Reproduced in Lean)
+In `v6.4`, the pointer indexed only the **last 2 occurrences of the current 1-token ID** (`last2Spec`). On a 3-token fuzzy recall episode like `A B C 10 · D B C 11 · E B C 12 · A B C`:
+1. **Unigram Eviction:** The two intervening occurrences of token `C` (`D B C` and `E B C`) completely **evict** the true match `A B C -> 10` from the 2-slot buffer (`v6.4` only sees distractors `12` and `11`, giving target `10` a bonus of identically `0`).
+2. **Forced Copying & Candidate Blindness:** Even when the true slot survives (e.g., only one distractor `D B C -> 11`), `v6.4`'s 2-slot selector `σ(a_1 − a_2)` is **invariant to shifting both scores down by `-100`** and its outer read gate `g(X_t)` inspects only query state `X_t` — so it cannot cleanly abstain based on candidate mismatch, and token-determined Layer-0 embeddings score identical-predecessor slots (`B C`) identically, letting recency decay hand the win to distractor `11`.
+
+#### How `Chord v6.5` Fixes Both in One Unified Mechanism
+1. **3-Order Variable-Length Suffix-Backoff (`m ∈ {1, 2, 3}`):**
+   - For each position `t`, Chord packs 14-bit token lanes (`id + 1`, reserving `0` for invalid prefixes `t < m − 1`) into **14-bit (`m = 1`), 28-bit (`m = 2`), and 42-bit (`m = 3`)** prefix-masked codes (supporting zero-indexed vocabularies `V ≤ 16,383` and sequence lengths `N < 2^20`).
+   - Each order packs `(code <<< 20) ||| pos` into a **nonnegative 62-bit signed `int64` key**, runs a signed-key sort + offset-3 lookup + prefix mask to collect at most 2 causal candidates per order (`≤ 6` total), and merges them via `insertTop2` to obtain the **exact global top-2 distinct slots ranked by `(longest match m, most recent position)`**.
+   - **Result:** On `A B C 10 · D B C 11 · E B C 12 · A B C`, the 3-gram match `A B C -> 10` (`m = 3`) beats every 2-gram/1-gram collision and jumps straight to **Rank-1** — while on unique-key 1-token MQAR, `m = 1` falls back seamlessly with `100%` singleton preservation.
+2. **Masked-Null Contextual Softmax (`0/1/2` Slots) + Clipped Erasure:**
+   - Instead of a shift-invariant 2-slot sigmoid and a candidate-blind outer gate, `v6.5` competes valid candidates directly against an explicit **null/abstain logit `0`**:
+     - `c = 0` valid slots: `(π_0, π_1, π_2) = (1, 0, 0)` (pure abstain)
+     - `c = 1` valid slot: `(1 − σ(a_1), σ(a_1), 0)` (rejects bad singletons `< ε` iff `a_1 < log(ε / (1 − ε))`; accepts confident MQAR singletons `> 1 − ε` iff `a_1 > log((1 − ε) / ε)`)
+     - `c = 2` valid slots: `softmax(0, a_1, a_2)`
+   - Each candidate score `a_{ts} = w_rᵀ H_t + B[m − 1, c − 1] + ρ_{ts}` combines query state `H_t`, a learned `3 × 2` `(match order × candidate count)` bias table `B`, and outside-suffix contextual agreement `ρ_{ts} = ⟨H_{t − m}, H_{s − 1 − m}⟩ / d` (guarded to `ρ_{ts} = 0` whenever `t < m` or `s < m + 1`), then multiplies by **implementation-faithful clipped log-prefix retention** `E_s = exp(clamp_{[-30, 0]}(∑_{s < i ≤ t} log max(k_i, 10^-6)))` **without renormalizing after erasure** — so whenever any reset step `r ∈ (s, t]` satisfies `k_r ≤ ε` (with `k_i ≤ 1`), the slot weight is bounded by `≤ max(ε, 10^-6, e^-30)`.
+
+```mermaid
+flowchart TB
+    EP["Episode: A B C 10 · D B C 11 · E B C 12 · Query: A B C (t = 14)"]
+
+    subgraph OLD["Chord v6.4 — Unigram 2-Slot Pointer (Constructed Witness)"]
+        O1["Match 1-gram 'C' → slots (11, 7) = tokens (12, 11)"]
+        O2["Slot 3 (token 10) evicted → bonus = 0; witness (baseLogit = 0, boost = 1) favors 12 over 10"]
+        O1 --> O2
+    end
+
+    subgraph NEW["Chord v6.5 — 3-Order Suffix-Backoff + Masked-Null (Constructed Witness)"]
+        N1["Merge m = 3, 2, 1 → Rank-1 (slot 3, m = 3 → 10), Rank-2 (slot 11, m = 2 → 12)"]
+        N2["Same witness (baseLogit = 0, B[2,1] = 2, B[1,1] = 0, k = 0.9) → unique argmax 10"]
+        N1 --> N2
+    end
+
+    EP --> O1
+    EP --> N1
+
+    classDef ep fill:#1e293b,stroke:#94a3b8,color:#f8fafc,stroke-width:1.5px
+    classDef bad fill:#7f1d1d,stroke:#f87171,color:#fef2f2,stroke-width:1.5px
+    classDef good fill:#14532d,stroke:#4ade80,color:#f0fdf4,stroke-width:1.5px
+    class EP ep
+    class O1,O2 bad
+    class N1,N2 good
+```
+
+```text
+Nonnegative 62-Bit Signed int64 Radix Key (m = 3 example; N < 2^20 = 1,048,576; V <= 16,383):
+
+  Bit:  [ 63 ] [ 62 ] [  61 .. 48   ] [  47 .. 34   ] [  33 .. 20   ] [  19 .. 0  ]
+        [  0 ] [  0 ] [ id(t-2) + 1 ] [ id(t-1) + 1 ] [  id(t) + 1  ] [   pos t   ]
+         sign   pad    14-bit lane 3   14-bit lane 2   14-bit lane 1   20-bit pos
+                                                                      (code = 0 if t < m - 1)
+  Exact arithmetic equality: packSuffixKeyBV(code, pos) = code * 2^20 + pos  in [0, 2^62) < 2^63
+```
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`insertTop2_correct`](Chord/SuffixPointerV65.lean#L463), [`suffixBackoffMerge_eq_spec`](Chord/SuffixPointerV65.lean#L658), [`suffixBackoffSpec_causal`](Chord/SuffixPointerV65.lean#L531), [`v65_general_fuzzy_dominance`](Chord/SuffixPointerV65.lean#L752), [`v65_preserves_mqar_unigram`](Chord/SuffixPointerV65.lean#L797) | **Universal** Rank-1 & Rank-2 equality `suffixBackoffMerge = suffixBackoffSpec` across all sequences, strict causality, latest-trigram Rank-1 dominance, and unique-key MQAR preservation. |
+| [`packedSuffixKey_bitvec_exact`](Chord/SuffixPointerV65.lean#L942), [`orderTop2_eq_offset3`](Chord/SuffixPointerV65.lean#L1226), [`exists_sortedKeyOrder`](Chord/SuffixPointerV65.lean#L1331), [`gpuSuffixPlan_eq_spec`](Chord/SuffixPointerV65.lean#L1362) | Nonnegative 62-bit `BitVec 64` key packing, per-order offset-3 extraction, non-vacuity of `SortedKeyOrder` via `Tuple.sort`, and exact bounded GPU planner equivalence given signed-key `argsort` semantics (`N < 2^20, V ≤ 16,383`). |
+| [`v64_unigram_evicts_after_two_collisions`](Chord/SuffixPointerV65.lean#L1433), [`clippedEraseWeight_reset_bound`](Chord/SuffixPointerV65.lean#L1472), [`v64_clipped_erasure_counterexample`](Chord/SuffixPointerV65.lean#L1506), [`v64_readGate_candidate_substitution_invariant`](Chord/SuffixPointerV65.lean#L1613), [`v64_selector_shift_invariant`](Chord/SuffixPointerV65.lean#L1635) | Universal 2-collision `v6.4` eviction, clipped erasure bound (for reset `r ∈ (s, t]` with `k_r ≤ ε`) + routed `10^-8` counterexample to ideal unclipped `< ε`, candidate-blind outer gate, and shift-invariant 2-slot selector. |
+| [`v65_maskedNull_cases`](Chord/SuffixPointerV65.lean#L1765), [`v65_copy_mass_strictly_increases`](Chord/SuffixPointerV65.lean#L1799), [`v65_singleton_accepts_rejects`](Chord/SuffixPointerV65.lean#L1837), [`v65_clipped_erasure_bound`](Chord/SuffixPointerV65.lean#L1907) | Exact `0/1/2`-slot masked null softmax (`B : Fin 3 → Fin 2 → ℝ`), strict copy-mass increase under positive shift, exact iff singleton acceptance/rejection thresholds, and clipped erasure attenuation. |
+| [`v65_positive_base_margin_separation`](Chord/SuffixPointerV65.lean#L2033), [`v65_fuzzy_episode_recovers_target`](Chord/SuffixPointerV65.lean#L2056), [`v64_v65_eviction_forward_separation`](Chord/SuffixPointerV65.lean#L2074), [`v64_v65_same_candidates_separation`](Chord/SuffixPointerV65.lean#L2229), [`v64_v65_same_candidates_witness`](Chord/SuffixPointerV65.lean#L2316), [`v65_defeated_counterexamples`](Chord/SuffixPointerV65.lean#L2417), [`v65_pointer_param_delta`](Chord/SuffixPointerV65.lean#L2676) | Effective-state `ImplementationDerived` (distinct `E0`-derived `keep64` & `H`-derived `keep65`, finite `k = 0.9`) eviction & controlled same-candidate argmax separation witnesses (`a_3 − a_7 > log(E_7 / E_3)`), defeat counterexamples, and exact `+272` MAD / `+548` prose parameter delta over `v6.4`. |
+
+---
+
+### Phase 5 — Deep Terminal Readout (Outside `invert()`) & Clipped Gradient Routing
+
+#### The Plain-English Idea
+In `v6.4`, the vocabulary copy bonus was computed directly from **Layer-0 embeddings** (`E0`). That meant the `v6.4` copy-bonus path itself had **identically zero Fréchet derivative with respect to the deep terminal hidden state `H_L`** (the backbone still received gradients through the base linear head `W_head · H_L`, but could not learn to score, gate, or suppress copy candidates through `copy_boost`).
+
+In **`Chord v6.5`**, we delete the Layer-0 `copy_boost` and place the contextual vocabulary readout on **`H_L = norm_f((u_L + v_L) / (2 · 2^30))` strictly outside `packedInvert()`**:
+
+- **Zero impact on bit-exact reversibility:** `v65RunAndRead` runs `checkedPackInitial -> packedAdvance`, returns both the preserved terminal `PackedRailState` and the observable `forward65` logits, and proves `packedInvert` recovers `(u_0, v_0)` identically with zero readout inputs.
+- **Exact clipped gradient routing (routed matching singleton, interior AND saturated):** We differentiate the **actual clipped `v65DeepBonus`** directly with respect to query state `H_t` (`v65DeepBonusAtQuery`) — proving exact `HasFDerivAt` for a routed matching singleton on the strict interior (`10^-6 < k_t(h)` and `-30 < logPrefixPrev + log k_t(h)`), on **both** saturated retention branches (`k_t(h) < 10^-6` and log-sum `< -30`, where the `w_k` derivative vanishes while the read-channel term `(γ·E_sat·π_1·(1 − π_1)) • dotCLM w_r` remains), and on a concrete `V = 2` cross-entropy pullback witness proving `fderiv(ceLoss) ≠ 0` even at `W_head = 0`.
+- **Honest scope (no overclaiming):** We also explicitly prove that finite-vocabulary CE residual shrinkage `(1 − p_y) / (1 + p_y(e^a − 1)) < 1 − p_y` (for a positive target-only bonus and `V > 1`) holds **symmetrically for both `v6.4` and `v6.5`**, formalize the `k_t = 10^-8` clipped-vs-smooth derivative divergence, cover all 0/1/2-slot current-query zero-gradient boundary cases, and exhibit a concrete witness where even at `w_r = w_k = 0`, a preceding contextual state `H_0` still receives nonzero derivative `1/8` via outside-suffix agreement `ρ_{3,2}`.
+- **Tiny parameter overhead over `v6.4`:** Moving from `v6.4`'s unigram pointer (`L·(2d + 2) + 2` params) to `v6.5`'s unified masked-null mixer + deep terminal pointer (`(L + 1)·(2d + 7) + 1` params) adds only `2d + 5L + 6` extra parameters (**`+272`** at `d = 128, L = 2`; **`+548`** at `d = 256, L = 6`).
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`ce_target_bonus_residual`](Chord/PipelineDynamicsV65.lean#L137), [`v64_copyBoost_fderiv_terminal_zero`](Chord/PipelineDynamicsV65.lean#L224) | Symmetric finite-vocab CE residual shrinkage (for positive target-only bonus, `V > 1`, both `v6.4` and `v6.5`) and identically zero terminal-state Fréchet derivative for the `v6.4` Layer-0 `copy_boost` path. |
+| [`v65_deepBonus_actual_fderiv_interior`](Chord/PipelineDynamicsV65.lean#L479), [`v65_deepBonus_actual_fderiv_keep_saturated`](Chord/PipelineDynamicsV65.lean#L521), [`v65_deepBonus_actual_fderiv_logsum_saturated`](Chord/PipelineDynamicsV65.lean#L560), [`v65_deepBonus_saturated_keep_diverges_from_smooth`](Chord/PipelineDynamicsV65.lean#L606) | Exact `HasFDerivAt` of the **actual clipped `v65DeepBonusAtQuery`** for a routed matching singleton on strict interior and both saturated branches (`10^-6`, `-30`; kinks excluded), plus the `k_t = 10^-8` clipped (`0`) vs smooth (`≠ 0`) counterexample. |
+| [`v65_deepBonus_actual_zero_cases`](Chord/PipelineDynamicsV65.lean#L674), [`v65_deepBonus_preceding_context_nonzero_deriv`](Chord/PipelineDynamicsV65.lean#L755), [`combinedCE_backbone_chain_rule`](Chord/PipelineDynamicsV65.lean#L849), [`combinedCE_nonzero_copy_pullback_witness`](Chord/PipelineDynamicsV65.lean#L866) | All-plan (0/1/2-slot) current-query zero-gradient cases (empty, non-match, `γ = 0`, `w_r = w_k = 0`), concrete `1/8` preceding-context derivative witness via `ρ_{3,2}`, exact CE chain rule, and concrete `V = 2` nonzero CE copy-pullback witness at `W_head = 0`. |
+| [`v65_run_and_read_reversible`](Chord/PipelineDynamicsV65.lean#L1809) | End-to-end integrated theorem: `checkedPackInitial -> packedAdvance -> v65TerminalReadout` produces `ImplementationDerived` `forward65` logits while `packedInvert` recovers `(u_0, v_0)` identically with zero readout inputs. |
+
+---
+
+### Phase 6 — Scale-Up & Systems Co-Design: Reversible Sparse MoE, `v5-Opt`, & Consumer Rigs
+
+Because the `G`-branch in every reversible block requires only deterministic forward evaluation (never invertibility), Chord houses **Sparse Top-K MoE experts** directly inside `G(t)` while keeping live boundary activation storage **`O(1)` in depth `L`** (`2.0t` barrier, zero per-layer expert routing tape). Paired with the **geometry-aware `v5-Opt` optimizer** (shared per-path second moments saving `63/128 = 49.22%` of Monarch leg state at `d = 8192` + lazy event-clock updates on idle experts) and **Chunked Hybrid Vocabulary Banks** (respecting the ATG low-rank barrier `rank(U·P) ≤ r < d`), Chord's compute, PCIe uplink, and host-RAM residency limits are formalized for heterogeneous consumer rigs (`2× RTX 3090 + 4×–12× MI50 + dual Xeon NUMA`).
+
+| Machine-Verified Lean 4 Theorem | What It Proves |
+|---|---|
+| [`direct_work_floor`](Chord/ActiveComputeAndMoE.lean#L30), [`saving_8192`](Chord/ActiveComputeAndMoE.lean#L155), [`lazy_prefix_clock`](Chord/ActiveComputeAndMoE.lean#L174), [`momentum_separation`](Chord/ActiveComputeAndMoE.lean#L195) | Bilinear active-compute floors (`6 P_act N` / `8 P_act N`), exact `63/128` (`49.22%`) `v5-Opt` state saving at `d = 8192`, exact lazy event-clock updates, and dense-momentum divergence witness. |
+| [`residency_iff`](Chord/HeterogeneousRigBounds.lean#L54), [`uplink_floor`](Chord/HeterogeneousRigBounds.lean#L111), [`overlap_iff`](Chord/HeterogeneousRigBounds.lean#L143), [`same_island`](Chord/HeterogeneousRigBounds.lean#L174) | Exact VRAM/RAM residency, PCIe uplink floor `2·φ·M·K·d·b / B_up`, modeled compute-communication overlap threshold, and same-island drift elimination. |
+| [`factor_barrier`](Chord/RecallVocabAndDyadic.lean#L117), [`filled_full_rank`](Chord/RecallVocabAndDyadic.lean#L186), [`v63_flops_linear_in_N`](Chord/V63ResourceBounds.lean#L58), [`v63_t4_prose_flop_witness`](Chord/V63ResourceBounds.lean#L94), [`v63_frontier_32k_flop_witness`](Chord/V63ResourceBounds.lean#L110), [`v63_t4_vram_floor_witness`](Chord/V63ResourceBounds.lean#L229) | ATG vocabulary low-rank barrier vs constructive full-rank Hybrid Bank; `Chord v6.3` `O(B·N)` FLOP ledger (`> 2.6×` without replay / `> 2.1×` with `8P` replay at `d=256, N=512`; `> 15×` with `8P` replay at `d=4096, N=32K, V=32,768` — noting `V=32,768` exceeds `v6.5`'s current 14-bit `V ≤ 16,383` planner bound); and conditional modeled `264.6 MB` (`< 265 MB`) T4 reversible VRAM total. |
+
+---
+
+## Theoretical Advantages Over Traditional Dense Transformers
+
+| Dimension | Traditional Dense Transformer (Baseline) | Chord v6.5 (Modeled & Proven Properties) | Formal & Empirical Backing |
 |---|---|---|---|
-| **Chord v5-Opt (v2)** | Pure optimizer on unmodified `Chord v2` and `v4a` | Certified (`4/4` fresh SHA-256 replay shards matched bit-for-bit) | [chord_v5_opt_benchmark.py](benchmarks/v5_opt/chord_v5_opt_benchmark.py), [freeze.json](benchmarks/v5_opt/freeze.json), [report.md](benchmarks/v5_opt/report.md) |
-| **Chord v5-Arch (v3)** | Equal-depth `L = 4`, zero `lag`, L1-BIBO scan + 3-phase cycling + Hybrid Vocab + `v5-Opt` | Certified (`8/8` fresh SHA-256 replay shards + `48/48` embedded hashes matched bit-for-bit) | [chord_v5_arch_benchmark.py](benchmarks/v5_arch/chord_v5_arch_benchmark.py), [report.md](benchmarks/v5_arch/report.md) |
-| **Chord v5-MoE & Rig Roofline** | Reversible `G`-branch Sparse MoE + event-clock `v5-Opt` + `4x MI50 + 2x 3090 + 2x CPU` megakernel roofline | Certified (`7/7` fresh commands + combined SHA-256 `83fe425e...` matched bit-for-bit) | [chord_v5_moe_benchmark.py](benchmarks/v5_moe/chord_v5_moe_benchmark.py), [report.md](benchmarks/v5_moe/report.md) |
-| **Lean 4 Formalization Suite (`v5` + `v6.3` + `v6.4` + `v6.5`)** | **`389` named theorems (`1,738` declarations) across `15` modules at `trustLevel = 0`** covering reversible MoE, `ClosMonarch`/`T7`, Householder Delta + resonance cap, sliding window + radix pointer, `BitVec 64` rails + `AB = 0` HC, `Chord v6.3` + FLOP/VRAM bounds, `Chord v6.4` (`SeqSingleShear`, FP16 `mod 64` packing, conjunctive keys, `O(sqrt(d))` gate cap), and **`v6.4`-vs-`v6.5` P0/P1 formalization** (universal suffix-backoff + bounded `BitVec 64` GPU planner given signed-key `argsort` semantics, clipped erasure, `0/1/2`-slot masked null softmax, effective-state `ImplementationDerived` finite-sigmoid shared-forward argmax separations & counterexamples, actual clipped `v65DeepBonus` routed-singleton interior/saturated `HasFDerivAt` + all-plan zero-gradient cases + nonzero CE copy-pullback witness, Python-faithful integrated `conjConv4` + `softBall(sqrt(2))` + `HouseholderDelta` separation, and checked initial-packing / FP16 reversible execution with observable terminal readout) | Certified (`lake build --wfail`, `lake lint`, `lake test`, `--trust=0` all PASS; `0` sorry/admit/unsafe/custom axioms) | [Chord.lean](Chord.lean), [Chord/](Chord/), [docs/formal_proofs.md](docs/formal_proofs.md) |
-| **Track C1 (Training Accelerators: Curvature / ALS / MTP)** | Block-KFAC (`BKFAC`), Block-Shampoo (`BSHAMP`), Polar (`BPOLAR`), analytical `ALS`, and `MTP` vs `v5-Opt` (`240` targets) | Verified negative (`audit` SHA-256 `2d11ca87...`, `27,388` FD coords 0 skips matched bit-for-bit) | [train_accel_opt_benchmark.py](benchmarks/train_accel_opt/train_accel_opt_benchmark.py), [report.md](benchmarks/train_accel_opt/report.md) |
-| **Track C2 (Compute Reduction & 14-GPU Rig)** | Selective backward (`SEL-BWD`), reversible `REV-MoD`, algebraic growth (`GROW`), and `2x 3090 + 12x MI50 (3x PEX) + 768 GB RAM` (`rig14`) | Verified (`lock`, `audit`, `fd`, `rig14` matched bit-for-bit; `23,400` FD coords 0 skips) | [train_accel_compute_benchmark.py](benchmarks/train_accel_compute/train_accel_compute_benchmark.py), [report.md](benchmarks/train_accel_compute/report.md) |
-| **Track D (`Chord v6` Option 2 Reality Check)** | Full unsimplified `Chord v6` (Sliding-Window RoPE+Null Softmax + Contractive Gated Delta + `S=1` Pointer + Repeated Depth Reads + Lattice Rails) vs `Dense`, `v5`, `Opt4`, `LSH`, `DenseQK` on `T0-T8` + real prose (`396` fits) | Verified (`7/7` fresh C++17 hashes + combined `5fd2d98f...` matched bit-for-bit; `286,636` FD coords 0 skips; GPU pilot `py_compile` clean) | [chord_v6_semantic.cpp](benchmarks/v6_semantic/chord_v6_semantic.cpp), [chord_v6_gpu_pilot.py](benchmarks/v6_semantic/chord_v6_gpu_pilot.py), [report.md](benchmarks/v6_semantic/report.md) |
-| **Phase 1 Colab T4 Dense Positive Controls** | Converged `StdDense` + exact parameter-matched `RevDense` (`848,000` synth / `5,870,336` prose) on anti-shortcut `T1-T5` + TinyStories (`40.96M` tok) + `100`-pair `96`/`160`/`400`-token counterfactuals | Verified `10/10` synthetic gates on CPU (`d=128`, `CausalKeyConv` + partial RoPE + Layer-2 `T2` supervision) + TinyStories T4 PPL `6.664`/`7.123` | [colab_t4_dense_positive_control.ipynb](benchmarks/v6_1_colab/colab_t4_dense_positive_control.ipynb), [run_dense_positive_control.py](benchmarks/v6_1_colab/run_dense_positive_control.py), [models_dense.py](benchmarks/v6_1_colab/models_dense.py), [cpu_dense_evidence.json](benchmarks/v6_1_colab/cpu_dense_evidence.json) |
-| **Phase 2 `Chord v6.1` (`O(d^(3/2))` Clos-Monarch) Head-to-Head** | Full `ChordV61` (`263,338` synth / `2.03M` LM params, `4.0x`/`5.33x` smaller `Q/K/V/O`) + `Mon2`, `NoPtr`, `DenseProj` ablations | **Verified on Colab Tesla T4 (`c192538`):** ALL `5` models `10/10` synthetic; `0` bit flips; `34.5x` WY Delta speedup; `6.25x` T4 VRAM cut (`7.37 GB -> 1.18 GB`); `NoPtr` confirmed zero pointer drag on BPE prose | [t4_v61_evidence.json](benchmarks/v6_1_colab/t4_v61_evidence.json), [models_chord_v61.py](benchmarks/v6_1_colab/models_chord_v61.py), [run_v61_benchmark.py](benchmarks/v6_1_colab/run_v61_benchmark.py), [README.md](benchmarks/v6_1_colab/README.md) |
-| **Phase 2.3 Lean-Certified `Chord v6.3` Head-to-Head** | `ChordV63` (`alpha = 1.0`, `beta <= 1.5`, calibrated `1:1` Window/Delta RMS, factored Delta gates, exact `k`-factor WD, `BitVec 64` rails, `2.10M` / `1.05M` body) + `RevDense` `alpha = 1.0` control | **Verified on Colab Tesla T4 (`6ab6319`):** `10/10` synthetic (`T3_near 100%`, `T3_far 97.85%`, **`T5 shift 0.343`** = `7.9x` cleaner than `StdDense`); TinyStories `N=512 PPL 9.674`, **`N=1024 PPL 9.475`** (beats `StdDense` `10.722` & `RevDense alpha=1.0` `11.096`), **positive** gap-96 (`+0.269`, `9%`) & gap-160 (`+0.133`, `8%`) | [t4_v63_evidence.json](benchmarks/v6_1_colab/t4_v63_evidence.json), [models_chord_v63.py](benchmarks/v6_1_colab/models_chord_v63.py), [run_v63_benchmark.py](benchmarks/v6_1_colab/run_v63_benchmark.py) |
-| **External HazyResearch Yardstick (Zoology MQAR + MAD-Lab)** | Unmodified upstream `HazyResearch/zoology` (`1ad20d19`, `V=8192`, `N=64..1024`, `KV=4..256`) + `athms/mad-lab` (`0f49a452`, all 6 baseline tasks incl. `AutoEncoder` compression), `d=128, L=2`, `BitVec 64` reversible backward active (`3.29x` smaller body, `4.00x` QKVO comp) | **Verified on Colab Tesla T4 (`3e49591`):** Zoology 7-slice overall **`ChordV63 99.89%`** (ep 1, `99.65%` @ `1024/256KV`), **`ChordV63_NoPtr 82.96%`** (`99.12%` in-dist, beats `StdDense` @ `1024/256KV`: `20.59%` vs `18.04%`) vs `StdDense 86.08%`; MAD 6-task baseline **`ChordV63 89.17%`** / **`NoPtr 85.17%`** vs `StdDense 96.53%` (matches/beats `StdDense` on `5/6` tasks incl. `selective-copying 99.98%` & `compression 80.83%`; isolated gap on `fuzzy-in-context-recall 54.26% / 30.58%` vs `98.84%`) | [benchmarks/hazy_yardstick/README.md](benchmarks/hazy_yardstick/README.md), [t4_hazy_v63_evidence.json](benchmarks/hazy_yardstick/t4_hazy_v63_evidence.json), [run_hazy_yardstick.py](benchmarks/hazy_yardstick/run_hazy_yardstick.py) |
-| **Phase 2.4 `Chord v6.4` (`SeqShear` + FP16 Packed Rails + `ConjKey`)** | Astra 6.3 Sequential Single Shear (`y' = y + f + g`, `2,017` paths, `-50%` logical rail traffic), bit-exact FP16 shared-residue lattice packing (`9/16` primal bytes, `0.0` diff), signed conjunctive degree-3 Delta keys, and `O(sqrt(d))` `CalibratedDeltaGate` cap | **Verified on Colab Tesla T4 (`1b98839` / `cf47db7`, all arms `use_lattice_reversible = True`):** `0` int/logit/grad diff on FP16 packing; `MAD fuzzy-in-context-recall` **`NoPtr` `30.58% -> 72.64%`** (`+42.1 pts`), full `43.6% -> 56.1%` (`+12.5 pts`); TinyStories **`N=512 PPL 9.683 -> 9.283`**, **`N=1024 PPL 9.487 -> 9.095`** (`-1.63` ahead of `StdDense`), **`+8.85σ / +9.42σ / +9.15σ`** positive role binding at `96 / 160 / 400` tokens (`27% / 19% / 7%` `both_correct`) | [benchmarks/v6_4_colab/README.md](benchmarks/v6_4_colab/README.md), [t4_v64_evidence.json](benchmarks/v6_4_colab/t4_v64_evidence.json), [models_chord_v64.py](benchmarks/v6_4_colab/models_chord_v64.py) |
+| **Sequence Compute** | `O(N²·d + N·d²)` quadratic attention + dense projections | **Linear-in-`N` backbone `O(N·(d^(3/2) + W·d + d·d_h))`** + one 3-order planner invocation (3 integer sorts: `O(N)` fixed-width radix model / `O(N log N)` comparison sort) | [`v63_flops_linear_in_N`](Chord/V63ResourceBounds.lean#L58): `v6.3` FLOP ledger gives `> 2.6×` (`6P`) / `> 2.1×` (`8P` replay) fewer FLOPs at `d=256, N=512`, and `> 15×` (`8P`) at `d=4096, N=32K, V=32,768` |
+| **Training Activation VRAM** | Conventional stored activations `O(L·B·N·d)` (reducible via checkpointing at `O(L)` replay tradeoff) | **`O(1)` boundary storage in depth `L`** (`2t` bit-exact modular-lattice rails + `9/16` remaining FP16 packed primal bytes = `43.75%` reduction) | [`boundary_floor`](Chord/ReversibleBarrier.lean#L107), [`checkedPackInitial_exact`](Chord/PipelineDynamicsV65.lean#L1567), [`v65_run_and_read_reversible`](Chord/PipelineDynamicsV65.lean#L1809); `6.25×` T4 VRAM cut measured on `v6.1`, `264.6 MB` modeled T4 total |
+| **Decode Bandwidth & Inference State** | Streams full `O(L·N·d)` K+V cache from HBM on **every** generated token (`O(N)` bandwidth/token) | **Fixed `O(L·(d·d_h + W·d))` Window+Delta decode traffic** + `O(1)` random gather of at most 2 pointer slots (`O(1)` total state in `NoPtr`; single `X` tape + online suffix index when pointer is active — indexing cost is an engineering assumption) | [`householder_delta_energy_step`](Chord/HouseholderDelta.lean#L166), [`stacked_window_horizon`](Chord/WindowAndPointer.lean#L235), [`gpuSuffixPlan_eq_spec`](Chord/SuffixPointerV65.lean#L1362) |
+| **Projection Parameters** | `O(d²)` dense `Q/K/V/O` and FFN matrices | **`O(d^(3/2))` 3-factor Clos-Monarch** (`0`-residual individual square `T7` slice recovery; `3×` higher modeled SRAM-fused AI) | [`clos3_compression_witnesses`](Chord/ClosMonarch.lean#L120), [`clos3_T7_exact_recovery`](Chord/ClosMonarch.lean#L184), [`clos3_fused_ai`](Chord/V63ResourceBounds.lean#L146): **`4×` / `5.33×` / `21.33×`** smaller at `d = 128 / 256 / 4096` |
+| **Exact & Fuzzy Long-Range Recall** | Full KV attention excels inside training length, degrades beyond RoPE horizon (`+35.7%` PPL on `512 -> 1024`) | **3-order suffix-backoff (`m ∈ {1,2,3}`, `N < 2^20`, `V ≤ 16,383`)** + masked-null contextual scoring + clipped erasure | [`suffixBackoffMerge_eq_spec`](Chord/SuffixPointerV65.lean#L658), [`v64_v65_eviction_forward_separation`](Chord/SuffixPointerV65.lean#L2074), [`v64_v65_same_candidates_separation`](Chord/SuffixPointerV65.lean#L2229); `v6.4` improved `-0.19` PPL on `512 -> 1024` (`9.283 -> 9.095`) |
+| **Sparse MoE Reversibility** | Conventional backprop stores per-layer activations / routing tapes | **Zero routing tape** — deterministic `G(t)` replay reconstructs exact integer rails even with Top-K MoE | [`reverseNetwork_comp_forwardNetwork`](Chord/ReversibleBarrier.lean#L69), [`v65_invert_advance`](Chord/PipelineDynamicsV65.lean#L1722) |
 
-## Key Certified Results & Honest Scope
+### Honest Scope & Proven Limitations
+Our Lean suite explicitly certifies where the mathematical model can fail and where engineering assumptions remain:
 
-### 1. `Chord v5-Opt v2` (Pure Optimizer)
-- **`Chord v2` (held-out):** `36/36` joint hits (vs AdamW `29/36`), `100%` (`36/36`) held-out `N = 128` recall, `-40%` to `-50%` CE FLOPs, and `49.22%` smaller leg optimizer state at `d = 8192`.
-- **`Chord v4a` transfer:** `60/60` (`100%`) perfect alias/homonym/conflict retrieval across both cohorts and all 3 schedules (`-25%` to `-40%` recall-hit work vs AdamW).
+- **Eager PyTorch vs Fused Kernels:** The `3×` Clos-Monarch arithmetic-intensity boost and `19/60` remaining combined logical rail traffic (`68.33%` reduction) are modeled hardware bounds. In eager PyTorch on T4, `v6.1` ran `3.94×` slower per step than dense attention (`280.7 ms` unfused `ClosMonarch` FFN vs `28.2 ms` dense SwiGLU; `518.8 ms` combined unfused `ClosMonarch` QKVO + FFN), and `ChordV64_Full` ran at `1,358 ms/step` vs `1,235 ms/step` for `ChordV64_Control` (both using Chord projections). Realizing physical HBM/wall-clock speedup requires custom fused CUDA/Triton kernels (Stage 5).
+- **Proven `v6.5` Pointer Defeat Modes ([`v65_defeated_counterexamples`](Chord/SuffixPointerV65.lean#L2417)):** `v6.5` is not infallible — a newer conflicting 3-gram `(A, B, C) ↦ 12` wins Rank-1 and defeats `(A, B, C) ↦ 10`; aggressive retention resets (`k_4 = 1/1000`) can defeat a positive raw score margin; and on `controlledScoringEpisode` at `t = 10` (`0 ≤ γ_65`), any strict adverse base-logit margin `> γ_65` overrides the copy bonus.
+- **Gradient, Alignment, & Model Boundaries:** Finite-vocab CE residual shrinkage (positive target-only bonus, `V > 1`) applies symmetrically to both `v6.4` and `v6.5` ([`ce_target_bonus_residual`](Chord/PipelineDynamicsV65.lean#L137)); for a routed matching singleton under saturated retention (`k_t < 10^-6` or log-sum `< -30`), the current-query retention-channel (`w_k`) derivative contribution vanishes; lag-1 Delta keys can hurt same-position recall ([`delta_lagged_can_hurt_same_position`](Chord/PipelineDynamicsV65.lean#L1311)); the current 14-bit suffix planner requires `V ≤ 16,383` (larger vocabularies need wider key packing or hashing); and Lean certifies mathematical models over effective states (Q30 STE backward dynamics, CUDA determinism, actual PCIe overlap, and training convergence remain empirical).
 
-### 2. `Chord v5-Arch v3` (Unified Architecture + Optimizer)
-- **Fixed-ID:** `60/60` validation `J` (both selected and common `v2` base rates; Dense controls `0/120`), `60/60` fresh `N = 64 J`, `60/60` fresh `N = 128 J`, and `14,400/14,400` (`100.00%`) fresh recall (including virgin seeds `15013` and `17389`).
-- **Semantic routing:** `30/30` perfect `V = 24` (short CE `1.1234` vs `v4a` `1.1428`; honest caveat: `N = 128` filler CE is `0.9908` vs `v4a` `0.8679`); `4/4` perfect `V = 512` beating `v4a` at both `N = 64` (`2.079` vs `2.149`) and `N = 128` (`2.737` vs `2.809`) with `-46.4%` work and `-31.2%` peak slots.
-- **Work & memory:** `60/60` CE-work, `60/60` equal-horizon work, and `60/60` peak-memory wins over both `Chord v2` AdamW and `Chord v5` AdamW.
+---
 
-### 3. `Chord v5-MoE` & Heterogeneous Rig Roofline (`4x MI50 + 2x 3090 + 2x CPU`)
-- **Reversible Sparse MoE (`2.0t` boundary payload):** `23,604` five-point finite-difference coordinates passed with `0` skips; `192/192` trained endpoints passed exact integer-dyadic reversibility (`max delta = 4.72e-14`); `7,680/7,680` (`100%`) fixed-ID recall (`32/32` reached `J`, `31/32` final validation `J`, `32/32` fresh `J` at both lengths); `100%` (`1,728/1,728` aliases, `576/576` homonyms, `220/220` older conflicts) on `V = 24`.
-- **Event-clock sparse `v5-Opt`:** Lazy catch-up matches eager event semantics to `< 2.67e-15` with zero optimizer writes on idle experts (while honestly documenting that ordinary dense momentum steps diverge under idle decay alone, matching Lean's `Chord.momentum_separation`).
-- **Multi-domain mixture capacity (toy `d = 16`, `E = 8, K = 2`):** Held-out `MO` beat active-matched dense `DO` (`1.47636` vs `1.48444` on `N = 64`, `5/6` seeds; modest/inconclusive at `N = 128`: `1.19716` vs `1.19986`), beat `MA` by `-0.112` / `-0.095` nats, cut total-matched `WO` network ops by `47.64%`, and beat Transformer MoE `TA` (`0/8` hits, `6.5x` larger peak).
-- **Hardware roofline (`4x MI50 + 2x 3090 + 2x CPU`):** With FP32 host masters and moments (`8.06 B/param`), `30B` (`3B` active) is the largest fitting model in the sweep (`5.4-6.6 GB/card` on 3090, `14.2 GB/card` on MI50, `243.9 GB` host RAM even at `128K` context; `2,845-4,877 tok/s` Gen4 roof / `945-1,840 tok/s` serialized at `32K-128K`). `4K`-token updates are PCIe-bound across all fitting cases (`>= 32K-64K` tokens/step required to hide PCIe), and `80B-235B` OOM host RAM strictly due to FP32 state even while fitting GPU VRAM.
+## Complete Machine-Verified Lean 4 Proof Atlas
 
-### 4. Machine-Verified Lean 4 Formalization (`389` Theorems, `1,738` Declarations, `15` Modules, `--trust=0`)
+All **15 modules**, **389 public named theorems**, and **1,738 declarations** are verified by [scripts/Audit.lean](scripts/Audit.lean) at `trustLevel = 0` with axioms restricted strictly to `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides. See [docs/formal_proofs.md](docs/formal_proofs.md) for the grouped overview of principal theorems, scope limits, and counterexamples.
 
-See [docs/formal_proofs.md](docs/formal_proofs.md) for the grouped overview of principal theorems, scope limits, and counterexamples.
-
-| Module | Theorems | Core Proven Bounds & Separation Witnesses |
+| Module | Theorems | Phase & Principal Proven Results |
 |---|---:|---|
-| [Chord/Prelude.lean](Chord/Prelude.lean) | `1` | Information-theoretic lossless slot lower bound (`n <= m`). |
-| [Chord/ReversibleBarrier.lean](Chord/ReversibleBarrier.lean) | `18` | Arbitrary-depth Sparse MoE shear bijection, `2 * t <= m` boundary floor, residual collision counterexample, Cauchy-Schwarz checkpoint pebbling barrier (`L * t <= C * t` for zero replay), exact `2^(-1074)` dyadic ULP telescoping certificate. |
-| [Chord/ActiveComputeAndMoE.lean](Chord/ActiveComputeAndMoE.lean) | `20` | Surjective `6 P_act N` / `8 P_act N` bilinear work floors, sharp AM-GM Monarch `4 h sqrt(h)` optimality, exact per-path `v5-Opt` state saving `(k-1)/(2k)` (`63/128` at `d = 8192`, limit `1/2`), lazy event-clock equivalence, and momentum separation witness. |
-| [Chord/HeterogeneousRigBounds.lean](Chord/HeterogeneousRigBounds.lean) | `10` | Exact residency characterization, `4x MI50 + 2x 3090 + 2x CPU` capacity separation, `2 phi M K d b / B_up` PCIe uplink floor, `100%` overlap / critical expert-width threshold, same-island drift elimination, and input-drift witness. |
-| [Chord/RecallVocabAndDyadic.lean](Chord/RecallVocabAndDyadic.lean) | `21` | Finite (`q^k`) & linear (`k <= m`) associative-recall floors, inductive `S = 1` causal index spec, ATG low-rank barrier (`rank(U*P) <= r < d`) vs constructive strictly positive full-rank Hybrid Bank, 21-term `2 atanh(1/3)` rational bit-deficit bound, and end-to-end `sweep_rank64` invertibility certificate. |
-| [Chord/L1BIBOScanInvariance.lean](Chord/L1BIBOScanInvariance.lean) | `24` | Exact uniform L1-BIBO bound `g * abs(tanh w) * (1 - rho^N) < g` + unit-sign attainment, simultaneous L2-gain & derivative blow-up in a left neighborhood of `1`, depth-`L` length-independent state bounds, and exact doubling settling-time window (`c <= rho^m <= 1 - c`) with counterexample to one-sided persistence. |
-| [Chord/ClosMonarch.lean](Chord/ClosMonarch.lean) | `20` | `O(d^(3/2))` 3-factor Clos-Monarch & 2-factor Hadamard-Clos AM-GM optimality, `T7` 2-factor `det2 = 0` & `>= 1` Frobenius obstruction vs exact arbitrary-slice recovery for both `Clos3` and `HMon2`, symmetric `g^(1/k)` leg balance, exact `k`-factor decoupled weight-decay matching, and Bernoulli bound. |
-| [Chord/HouseholderDelta.lean](Chord/HouseholderDelta.lean) | `24` | Exact Pythagorean Householder contraction on `[0, 2]`, negative-eigenvalue separation, exact SOS Frobenius energy step (`beta / (2 - beta)`), uniform length-independent bound, unbounded `beta -> 2` forced-response resonance (`Z* = 4000` at `0.9995, 2`) vs unconditional `Z* < 3` at certified cap `beta <= 3/2`, direction-preserving soft-ball bound, zero-division WY chunkwise equivalence, and exact Block-Doubling Schur inverse. |
-| [Chord/WindowAndPointer.lean](Chord/WindowAndPointer.lean) | `56` | Strictly positive null-key softmax denominator, `0` outside-window leak, exact `L*(W-1)` stacked horizon (`60` / `138`), truncated boundary conv locality, ideal unclipped `S = 1` pointer reset attenuation `<= eps` & post-reset preservation (see `SuffixPointerV65.lean` for the clipped `10^-6`/`exp(-30)` floor model), and exact online-to-GPU-radix-sort `last_2_successors` equivalence with `N < 2^20` key-packing injectivity. |
-| [Chord/ModularLatticeRails.lean](Chord/ModularLatticeRails.lean) | `49` | Exact `BitVec 64` modular-lattice `0`-bit-flip bijection across arbitrary depth & wraparound (`INT64_MAX+1`, `UINT64_MAX+1`), `O(1)` ResFormer `V_0` anchor replay, general `AB = 0` dynamic bitwise-reversible Hyper-Connections, zero-init direct cross-rail shear breaking parity isolation, exact `L = 6` attenuation (`1/(2 sqrt 6)`, `1/12`) & Fibonacci path count (`609` vs `4096`), `RMSNorm` scale invariance, bounded `t = tanh r` `SO(2)` lifting, and formal witnesses of integer non-norm-conservation `(1,0) -> (1,1)`, `12 x 7.5 deg` shortcut cancellation, and `(e, 0)` dead Layer-0 branch. |
-| [Chord/ArchitectureV63.lean](Chord/ArchitectureV63.lean) | `6` | Exact `1:1` Delta-to-Window gate calibration (`sigmoid(log(sigma/(1-sigma))) = sigma`), sub-quadratic factored Delta gate threshold, uniform `ChordV63Config` Delta certification, and end-to-end master composition theorem across `d in {128, 256, 512, 4096}`. |
-| [Chord/V63ResourceBounds.lean](Chord/V63ResourceBounds.lean) | `13` | Exact `O(B*N)` `Chord v6.3` training FLOPs (`Param + Window + Delta`), dense crossover `N*` (`> 2.6x` T4 prose, `> 15x` frontier 32K), unfused (`sqrt(d)/2`) vs SRAM-fused (`3 sqrt(d)/2`) `3x` Clos-Monarch roofline AI boost, chunked CE `B*N/T_chunk` logit savings, `int32` `1/3` rail savings, and certified `< 265 MB` T4 reversible VRAM floor. |
-| [Chord/ArchitectureV64.lean](Chord/ArchitectureV64.lean) | `31` | Exact `BitVec 64`/`BitVec 32` `SeqSingleShear` bijection (even with non-invertible `t = x + F(x) = 0`), direct `L=2` composition, `50%` rail-traffic cut (`120d -> 60d`), `L=6` path separation (`parallel 337 < leapfrog 609 < seq_shear 2,017`), periodic-averaging annihilation counterexample, bit-exact FP16 `mod 64` shared-residue packing (`9/16` primal, `19/60` combined), conjunctive trigram sign cancellation vs `SiLU` positive-orthant crowding, `O(sqrt(d))` `CalibratedDeltaGate` cap (`4x` cut at `d=4096`), and master `Chord v6.4` theorem. |
-| [Chord/SuffixPointerV65.lean](Chord/SuffixPointerV65.lean) | `54` | P0 `v6.4`-vs-`v6.5` retrieval & shared-forward models: universal `IsTop2` merge equivalence (`suffixBackoffMerge = suffixBackoffSpec` on both ranks), bounded `BitVec 64` GPU radix-sort + offset-3 + scatter + prefix-mask planner correctness given signed-key `argsort` semantics (`N < 2^20`, `V <= 16,383`, nonnegative keys, `exists_sortedKeyOrder`), implementation-faithful clipped erasure (`[-30, 0]`, `10^-6` floor + routed finite-sigmoid counterexample), `v6.4` mixer pointer & outer-gate substitution invariance, `0/1/2`-slot masked null softmax (`B : Fin 3 -> Fin 2 -> R`, exact iff singleton thresholds, `v65_copy_mass_strictly_increases`), effective-state `ImplementationDerived` (distinct `E0`-derived `keep64` and `H`-derived `keep65`, finite-sigmoid `k = 0.9`) shared-forward argmax separations (eviction, controlled same-candidate scoring with exact `a_3 - a_7 > log(E_7 / E_3)` threshold, and general base-logit margin), `ImplementationDerived` defeat counterexamples, and exact `+272` MAD / `+548` prose pointer parameter delta. |
-| [Chord/PipelineDynamicsV65.lean](Chord/PipelineDynamicsV65.lean) | `42` | P1 actual clipped gradient routing, Python-faithful integrated Delta, & checked packed execution: finite-vocab softmax CE residual shrinkage (symmetric across `v6.4`/`v6.5`), zero terminal-state `HasFDerivAt` for `v6.4` `copy_boost` vs actual clipped `v65DeepBonusAtQuery` `HasFDerivAt` on routed-singleton interior & saturated retention branches (retaining read-channel coefficient; `k_t = 10^-8` counterexample separating clipped vs unclipped `fderiv`; all-plan 0/1/2-slot non-match & current-query zero-gradient cases; nonzero `1/8` preceding-context derivative through `rho_{3,2}`; concrete `V = 2` nonzero CE copy-pullback witness), abstract shared-mask `drop50` raw-bonus expectation, width-4 `ConjunctiveShortConv` causality & lag-0 capability, Python-faithful integrated `conjConv4` + `max(norm, 10^-6)` key + `softBall(sqrt(2))` value + `HouseholderDelta.deltaRun` witness (`r64 != r65`, exact `0 < 181/150` squared error) + error bound + same-position limitation, exact IEEE-754 FP16 Q30 `mod 64` divisibility, checked initial packing (`checkedPackInitial_exact`) & packed-update commutation, two-sided unpacked `BitVec 64` reversal, and integrated observable `v65RunAndRead` terminal readout + initial-state recovery. |
+| [Chord/Prelude.lean](Chord/Prelude.lean) | `1` | Information-theoretic lossless slot lower bound (`n ≤ m`). |
+| [Chord/ReversibleBarrier.lean](Chord/ReversibleBarrier.lean) | `18` | Phase 0/6: Arbitrary-depth Sparse MoE shear bijection, `2t` boundary floor, residual collision counterexample, Cauchy-Schwarz checkpoint pebbling barrier, `2^(-1074)` dyadic telescoping certificate. |
+| [Chord/ActiveComputeAndMoE.lean](Chord/ActiveComputeAndMoE.lean) | `20` | Phase 1/6: `6 P_act N` / `8 P_act N` work floors, sharp AM-GM Monarch optimality, `v5-Opt` `63/128` (`49.22%`) state saving at `d = 8192`, lazy event-clock equivalence, dense-momentum divergence witness. |
+| [Chord/HeterogeneousRigBounds.lean](Chord/HeterogeneousRigBounds.lean) | `10` | Phase 6: Residency characterization, `4× MI50 + 2× 3090 + 2× CPU` separation, PCIe uplink floor, modeled overlap threshold, same-island drift elimination. |
+| [Chord/RecallVocabAndDyadic.lean](Chord/RecallVocabAndDyadic.lean) | `21` | Phase 6: Associative-recall capacity floors, inductive `S = 1` causal index, ATG vocabulary low-rank barrier vs constructive full-rank Hybrid Bank, 21-term `2·atanh(1/3)` rational bit-deficit bound, `sweep_rank64`. |
+| [Chord/L1BIBOScanInvariance.lean](Chord/L1BIBOScanInvariance.lean) | `24` | Foundation (`v5`): Uniform L1-BIBO scan bound, L2-gain & derivative blow-up near `1`, depth-`L` length-independent bounds, exact doubling settling-time window. |
+| [Chord/ClosMonarch.lean](Chord/ClosMonarch.lean) | `20` | Phase 1: `Ω(d^(3/2))` AM-GM lower bound (`O(d^(3/2))` balanced `Clos3` / `HMon2`) & compression witnesses (`4×`, `16/3×`, `64/3×`), 2-factor `T7` rank-1 obstruction (`dist² ≥ 1`) vs `0`-residual single-slice recovery, balanced `g^(1/k)` init, exact `k`-factor weight decay. |
+| [Chord/HouseholderDelta.lean](Chord/HouseholderDelta.lean) | `24` | Phase 3: Pythagorean Householder contraction on `[0, 2]` (unit keys), strictly negative-eigenvalue signed contraction on `(1, 2]` (`a > 0`), SOS Frobenius energy step, joint `(a → 1, β → 2)` unbounded resonance (`Z* = 4000`) vs `Z* < 3` cap at `β ≤ 3/2`, `softBall`, zero-division WY triangular equivalence, Block-Doubling Schur inverse. |
+| [Chord/WindowAndPointer.lean](Chord/WindowAndPointer.lean) | `56` | Phase 2/4: Strictly positive real null-key denominator, `0` outside-window sensitivity, `≤ L·(W − 1)` stacked horizon (`60` / `138`), truncated conv locality, ideal unclipped reset bound `≤ ε` (see `SuffixPointerV65.lean` for clipped floor), online-to-GPU-sort `last_2_successors` equivalence (`N < 2^20`). |
+| [Chord/ModularLatticeRails.lean](Chord/ModularLatticeRails.lean) | `49` | Phase 0: `BitVec 64` `0`-bit-flip bijection across wraparound, `O(1)` ResFormer `V_0` anchor, `AB = 0` dynamic Hyper-Connections, cross-rail shear breaking parity isolation, exact `L = 6` attenuation & Fibonacci path count (`609`), `RMSNorm` scaling, `SO(2)` integer non-isometry counterexamples. |
+| [Chord/ArchitectureV63.lean](Chord/ArchitectureV63.lean) | `6` | Phase 3: Sigmoid/logit Delta gate calibration, factored gate threshold, uniform `ChordV63Config` Delta certification, multi-scale master composition (`d ∈ {128, 256, 512, 4096}`). |
+| [Chord/V63ResourceBounds.lean](Chord/V63ResourceBounds.lean) | `13` | Theory/Systems (`v6.3`): `O(B·N)` FLOP ledger (`> 2.6×` / `> 2.1×` T4 prose; `> 15×` frontier `32K, V=32,768`), unfused vs `3×` SRAM-fused Clos-Monarch AI, chunked CE logit savings, `int32` rail savings, conditional modeled `264.6 MB` T4 VRAM total. |
+| [Chord/ArchitectureV64.lean](Chord/ArchitectureV64.lean) | `31` | Phase 0/3: `BitVec 64`/`32` `SeqSingleShear` bijection, `L = 2` direct composition, `-50%` logical rail traffic (`120d -> 60d`), `L = 6` path count `2,017` vs `609`, periodic-sync annihilation counterexample, FP16 `mod 64` shared-residue packing (`9/16` primal, `19/60` combined remaining), trigram sign cancellation vs `SiLU` crowding, `O(√d)` gate cap. |
+| [Chord/SuffixPointerV65.lean](Chord/SuffixPointerV65.lean) | `54` | Phase 4 (`P0`): Universal Rank-1/2 `suffixBackoffMerge = suffixBackoffSpec`; bounded `BitVec 64` GPU planner given signed-key `argsort` (`N < 2^20`, `V ≤ 16,383`, nonnegative keys, `exists_sortedKeyOrder`); clipped erasure (`10^-6`/`e^-30` + routed finite-sigmoid counterexample); `v6.4` mixer pointer & outer-gate invariance; `0/1/2`-slot masked null softmax (`B : Fin 3 → Fin 2 → ℝ`, exact iff singleton thresholds); effective-state `ImplementationDerived` (`keep64` from `E0`, `keep65` from `H`, finite `k = 0.9`) eviction & controlled same-candidate separation witnesses; defeat counterexamples; `+272` / `+548` param delta. |
+| [Chord/PipelineDynamicsV65.lean](Chord/PipelineDynamicsV65.lean) | `42` | Phase 0/3/5 (`P1`): Symmetric finite-vocab CE residual shrinkage; zero terminal `HasFDerivAt` for `v6.4` `copy_boost` vs actual clipped `v65DeepBonusAtQuery` `HasFDerivAt` (routed matching singleton interior & saturated branches, `k_t = 10^-8` divergence counterexample, all-plan 0/1/2-slot zero-grad cases, concrete `1/8` preceding-context witness, `V = 2` nonzero CE copy-pullback witness); abstract shared-mask `drop50` expectation; Python-faithful integrated `conjConv4` + `max(norm, 10^-6)` + `softBall(√2)` + `deltaRun` witness (`0 < 181/150`) + error bound + same-position counterexample; binary16 Q30 `mod 64` divisibility; checked initial packing (`checkedPackInitial_exact`) & packed updates; two-sided unpacked `BitVec 64` reversal; integrated observable `v65RunAndRead`. |
 
-### 5. Track C1 — Training Process Accelerators (Negative Result: Keep `v5-Opt`)
-- **Result:** No curvature, ridge, or MTP accelerator passed the dev selection rule (`COMBO = v5-Opt`). Across `240` held-out confirmation targets (`100%` recall everywhere), `v5-Opt` (`230/240` hits, `8.15B` FLOPs) beat every candidate on at least `210/240` paired comparisons: `BKFAC` `+13.48%`, `BSHAMP` `+45.66%`, `BPOLAR` `+4.33%`, `ALS` `+0.42%`, `MTP` `+13.20%`, `AdamW` `+2.48%` (though `AdamW` achieved the lowest Hard-V64 endpoint CE `2.3036` vs `2.3506`).
-- **Large-scale overhead:** At `d = 8192, N = 4096`, `T = 4` refresh still adds `5.39%` FLOPs for `BKFAC` and `13.33%` for `BSHAMP`.
+---
 
-### 6. Track C2 — Compute-Reduction & `14`-GPU Rig (`2x 3090 + 12x MI50 + 768 GB RAM`)
-- **`SEL-BWD` (Selective Backward):** Packed gradients matched masked full backward bit-for-bit (`0` diff across `69,848` coefficients), but keeping `42/64` (`65%`) head rows still executed `90-93%` of `F` and `G` row VJPs on deeper layers because the transposed prefix scan and causal successor scatter propagate nonzero cotangents back onto skipped prefix tokens (`+12.88%` certified FLOPs).
-- **`REV-MoD` (Reversible Mixture-of-Depths):** Disqualified for causal next-token claims — sequence-wide top-`C` routing leaked future tokens (`3,093/5,120` prefix logit rows changed, `max delta = 2.347` in `78/80` fits; all non-MoD controls were strictly `0.0`).
-- **`GROW` (Reversible Depth/Expert Homotopy):** Exact `0.0` logit/CE boundary change across all `160` lifts (using a ranking-only sibling deadband), `60/60` hits, `100%` endpoint recall, and `-36.47%` FLOPs to first hit (`53/60` wins), **but** `50/60` first hits occurred before growth (`L/2`); requiring the post-lift full-depth model to hit costs `+9.36%` overall (`-15.40%` on Hetero alone, `-20.7%` fixed-horizon work).
-- **Exact rational `rig14` (`1.0x` C2 multiplier, `3.06 B/p` compressed state, `4K x 32` microbatches, `35%` sustained MFU, days per `100B` tokens):** `30B / 0.8B` active: `80.1d` FP16 pipe -> `59.9d` mixed pipe -> `55.3d` INT8 pipe; `30B / 3B` active: `214.8d` FP16 ping -> `131.3d` mixed ping (`152.7d` mixed pipe) -> `110.7d` INT8 ping; `80B / 1.5B`: `133.0d` mixed pipe (`128.1d` INT8 pipe); `90B / 3B`: `201.3d` mixed ping / `205.0d` mixed pipe (`179.7d` INT8 pipe). Above `90B` (`120B` / `180B`), FP32 host state OOMs and compressed GPU gradient accumulators overflow, forcing per-microbatch PCIe streaming (`1,892d` / `2,836d`).
+## Pending `Chord v6.5` Evaluations
 
-### 7. Track D — `Chord v6` ("Option 2") Empirical Reality Check (`T0-T8` + Real Prose)
-- **Full unsimplified `Chord v6` (`d = 32, L = 4, W = 16`, `286,636` 5-point FD coords `0` skips, `max rel err = 7.32e-7`):** Combines reversible two-rail shears, RoPE + zero-null sliding-window softmax, contractive `8x16` Gated Delta matrix memory (`a_t <= 0.995`) with chunked replay, discrete `S = 1` copy pointer with repeated contextual depth reads, and Monarch `F/G/Q/K` legs — tested against parameter-matched `Dense`, `v5`, `noWin`, `noDelta`, `noPtr`, `DenseQK`, `MonoRaw`, `Opt4`, `LSH`, and `noBoost`.
-- **Verdict (Reject promotion to dense-attention substitute):**
-  - **Bitwise modular-lattice rails are mandatory:** Floating-point reversibility failed all `36/36` `v6` basis probes (`delta = 0.70-2.18 > 1/8`, actual Frobenius error up to `14.4%` due to unit-norm `Q/K` sensitivity near zero), whereas `2^(-40)` unsigned modular-lattice rails recovered `1,051,392 / 1,051,392` rail words with `0` bit flips, `0` increment mismatches, and `0.0` VJP drift.
-  - **Operator & architecture findings:** Contractive Gated Delta crushed `v5` scan and `Fix A` on `T6` 2x2 continuous regression (`0.000012` vs `1.59` at `90` deg; `0.25-0.38` vs `1.32-1.49` at `45` deg); trained `LSH` failed oldest-key survival (`18.4% / 16.0% / 11.3%` joint admission per depth); `DenseQK` beat Monarch `v6` on real prose (`-0.0215 / -0.0221` nats/byte, and `-0.0163 / -0.0154` vs same-`G` `MonoRaw`) matching the `T7` rank-1 slice obstruction; `noPtr` achieved the best real prose CE (`2.4136 / 2.4113` vs `v6` `2.4535 / 2.4536` and `Dense` `2.4625 / 2.5495` with `64.4%` fewer forward FLOPs at `512`) while sacrificing exact retrieval (`T1 46.9%`, `T5 25%`).
-  - **Structural bugs & methodological caveat:** `T2` (`100%`) exploited a layer-0 pre-read shortcut (`B` read `C` before `A` queried `B`; reversing table order dropped `v6` to `50%`); `T5` failed true erasure because the immutable ID-successor cell retained pre-reset payloads on `100%` of reset probes (`3.473` logit shift vs `0.651` Dense and `0.027` `noPtr`); and on `T1-T5` + counterfactual prose, the small CPU budget (`128` 1-bit episodes / `32 KB` technical docs) left even the `Dense` positive control at chance (`T3 50%` near/far, `T2 50%`, `counterfactual 0/48` vs `v6 1/48`). Ready for multi-GPU scaling via [chord_v6_gpu_pilot.py](benchmarks/v6_semantic/chord_v6_gpu_pilot.py).
+Now that the `Chord v6.5` Lean 4 formalization is verified and pushed (`501ed8e`), the evaluation campaign below will run under **one unified configuration** (zero prose-vs-synthetic toggles, zero blanket `ptr_drop`) and be populated here with exact evidence JSONs and SHA-256 hashes as each stage lands:
 
-### 8. Phase 2 Colab Tesla T4 Head-to-Head (`Chord v6.1`, `O(d^(3/2))` Clos-Monarch)
-- **Preflight & hardware reality (`c192538`, Tesla T4):** `T7` slice theorem verified (`2`-factor rank `1/4` residual `1.0` -> `3`-factor rank `4/4` residual `0.0`); chunkwise WY Gated Delta achieved **`26.2x` fwd / `34.5x` fwd+bwd** speedup (`max fwd err = 2.38e-7`); `int64` modular-lattice rails had **`0` bit flips** in both FP32 and AMP FP16 across all 4 variants; and enabling `--lattice-backward` at `d=256, L=6, batch=32, N=512` cut peak T4 VRAM **`6.25x`** (`7.37 GB -> 1.18 GB`, `cs=32`) for `+35%` step time.
-- **T4 Synthetic Head-to-Head (`T1-T5`, `d=128, L=4`):** ALL FIVE models (`StdDense`, `RevDense`, `ChordV61`, `ChordV61_Mon2`, `ChordV61_NoPtr`) passed **`10/10` gates** (`0` skipped updates). Every `O(d^(3/2))` Chord arm used `3.2x-3.4x` fewer total params (`4.0x-5.33x` smaller `Q/K/V/O`) and cut `T5` reset leakage `2.2x-5.6x` (`NoPtr` `0.486` vs `StdDense` `2.710`).
-- **T4 TinyStories & `96/160/400`-token counterfactuals (`1,500` steps = `24.58M` tokens, `d=256, L=6`):**
-  - **Pointer ablation (reversing Track D's byte-level drag):** Removing the erasable `S=1` Copy Pointer (`ChordV61_NoPtr`, `-0.15%` params) **hurt** TinyStories PPL at both lengths (`11.648 -> 12.335` at `N=512`, `11.429 -> 12.140` at `N=1024`) and halved long-range directional retention (`-0.774 -> -0.322` at gap `400`). Even with zero pointer, pure `W=24` + Gated Delta still kept **`100/100`** consistent gap-400 retention (`-0.322`, `21.2σ`, `54x` `StdDense` `+0.006`).
-  - **Honest short-context & kernel gaps:** At equal width `d=256`, `ChordV61` (`2.03M` total / `0.98M` body — **`4.93x` fewer non-embedding params** than `StdDense`'s `4.82M` body) landed at `N=512 PPL = 11.648` vs `StdDense 7.899`, and ran `3.94x` slower per step in eager PyTorch (T4 CUDA profile pinned `60%` of body time — `518.8 ms` — to unfused `16x16` `ClosMonarch` tiles + HBM transposes, `10.0x` slower than Dense SwiGLU `28.2 ms`).
-  - **Length extrapolation & `400`-token memory retention:** On `N=512 -> 1024`, `StdDense` degraded `+35.7%` (`7.899 -> 10.722` PPL) while both `ChordV61` (`11.648 -> 11.429`, `-1.9%`) and `ChordV61_NoPtr` (`12.335 -> 12.140`, `-1.6%`) **improved**. Neither model had crossed the `2,500`-step agent-role inversion threshold (so gap `96` showed negative recency `ΔD`), **but** `StdDense` collapsed `27x` at gap `160` (`+0.051`) and vanished at gap `400` (`+0.006`; `+0.003` at `2,500` steps), whereas `ChordV61` preserved **`100/100`** consistent directional separation at gap `160` (`-1.216`) and gap `400` (`-0.774`, `31.5σ`). See [benchmarks/v6_1_colab/README.md](benchmarks/v6_1_colab/README.md) and [t4_v61_evidence.json](benchmarks/v6_1_colab/t4_v61_evidence.json).
+| Eval Stage | Target Suite & Scale | Unified Regime Success Gate (vs Prior Baselines) | Status | Artifacts |
+|---|---|---|---|---|
+| **Stage 0 — Lean-to-PyTorch Conformance & Code Audit** | `models_chord_v65.py` CPU + CUDA `--self-test` | `0` discrepancies vs brute-force `suffixBackoffSpec`, masked null softmax, clipped erasure, interior/saturated autograd vs Lean `HasFDerivAt`, `checkedPackInitial` + `0`-bit-flip reversal, train-vs-inference equivalence, fixed shared-seed RNG init alignment, and independent code-vs-Lean audit PASS | **Pending** | *TBD (`benchmarks/v6_5_colab/`)* |
+| **Stage 1 — Synthetic Stress Suite (`T1–T5`)** | `d = 128, L = 4`, Colab T4, `use_lattice_reversible = True` | `10/10` synthetic gates, `0` skipped updates, `0` bit flips, `T5` reset shift `≤ 0.35` (`v6.3`: `0.343`, `StdDense`: `2.710`) | **Pending** | *TBD* |
+| **Stage 2 — External HazyResearch Yardstick (`Zoology MQAR` + `MAD-Lab`)** | Upstream `zoology` (`V = 8192, N = 64..1024, KV = 4..256`) + `mad-lab` 6 tasks (`d = 128, L = 2`, reversible) | Preserve `~99.9%` 7-slice MQAR (`v6.3`: `99.89%`, `StdDense`: `86.08%`) AND close `MAD fuzzy-in-context-recall` (`v6.4 Full`: `56.10%` -> target `≥ 72.64%` `NoPtr` toward `98.84%` `StdDense`) under the **same unified config** | **Pending** | *TBD* |
+| **Stage 3 — TinyStories Prose & Long-Range Counterfactual Role Binding** | `d = 256, L = 6`, `24.58M` tokens, `N = 512 -> 1024`, `96/160/400`-token role pairs (reversible) | Match or beat `ChordV64_Full` (`N=512 PPL 9.283`, `N=1024 PPL 9.095` vs `StdDense 10.722`; standardized paired-effect stats `+8.85σ / +9.42σ / +9.15σ`, `27% / 19% / 7%` both-correct) with **zero `ptr_drop` prose degradation** | **Pending** | *TBD* |
+| **Stage 4 — Isolated Delta Lag-1 Ablation** | Matched 1-variable A/B on both MAD fuzzy recall & TinyStories (identical init weights) | Quantify exact MAD vs prose tradeoff of lag-1 write-key alignment (testing [`delta_integrated_conjConv4_separation`](Chord/PipelineDynamicsV65.lean#L1135) vs [`delta_lagged_can_hurt_same_position`](Chord/PipelineDynamicsV65.lean#L1311)) | **Pending** | *TBD* |
+| **Stage 5 — Fused CUDA/Triton Kernels & Heterogeneous Rig Scale-Up** | Custom SRAM-fused `ClosMonarch` + packed `SeqSingleShear` kernels on `2× 3090 + 4×–12× MI50 + dual Xeon` | Translate the modeled `3×` Clos-Monarch AI boost and `68.33%` logical rail-traffic cut into wall-clock step throughput beyond dense FlashAttention/SwiGLU | **Deferred (post-eval)** | *TBD* |
 
-### 9. Phase 2.3 Lean-Certified `Chord v6.3` & Residual Scalar Control (Colab Tesla T4, `6ab6319`)
-- **`RevDense` residual scalar control (`5.87M`, `1,500` steps):** Changing ONLY `alpha = 1/sqrt(6) -> 1.0` cut `RevDense` `N=512` PPL from `8.351 -> 8.104` (erasing `55%` of the gap vs `StdDense` `7.899`) and jumped gap-96 role binding to **`66.0%` `both_agent` (`ΔD = +4.239`)**, while `N=1024` PPL degraded (`9.780 -> 11.096`) as out-of-range RoPE was no longer damped.
-- **Lean-certified `ChordV63` (`alpha = 1.0`, `beta <= 1.5`, exact `1:1` Window/Delta RMS `0.0641 vs 0.0649`, factored gates, exact `k`-factor WD, `2.10M` / `1.05M` body — `4.58x` smaller body than `StdDense`):**
-  - **Synthetic `10/10` gates restored (`0` skipped updates):** `T1 = 100%` (incl. `N=384`), `T2_rev = 100% / 100%`, `T3_near = 100% / 100%`, `T3_far = 97.85% / 95.70%` (`+6.05%` over `v6.2`), `T4 = 100% / 99.55% / 0%`, **`T5 reset_logit_shift = 0.343`** (`7.9x` cleaner than `StdDense` `2.710`, even beating `NoPtr` `0.486` with pointer active).
-  - **TinyStories (`1,500` steps, `d=256, L=6`):** `N=512 PPL = 9.674` (`-1.97` PPL better than `v6.1`), **`N=1024 PPL = 9.475`** (improved `-0.20` PPL at `2x` length *even at `alpha = 1.0`*, beating both `StdDense` `10.722` and `RevDense alpha=1.0` `11.096`!), AND flipped **positive** on both gap-96 (`9.0%` `both_agent`, `ΔD = +0.269` vs `StdDense` `0% / -1.395`) and gap-160 (`8.0%` `both_agent`, `ΔD = +0.133` vs `StdDense` `5% / +0.051`). See [t4_v63_evidence.json](benchmarks/v6_1_colab/t4_v63_evidence.json).
+---
 
-### 10. External HazyResearch Yardstick (`Zoology` MQAR + `MAD-Lab`, Colab Tesla T4, `3e49591`)
-- **Unmodified upstream suites (`d = 128, L = 2, H = 4`, full `BitVec 64` reversible backward active; `ChordV63` `122k` body / `32.8k` QKVO = `3.29x` smaller body & `4.00x` QKVO compression vs `StdDense` `402k` body / `131k` QKVO):**
-  - **HazyResearch Zoology MQAR (`1ad20d19`, `V = 8,192`, `36k` train / full `7k` test across 7 slices `N = 64..1024, KV = 4..256`):** **`ChordV63`** solved all 7 slices in epoch 1 (**`99.89%`** overall, **`99.65%`** at `N=1024 / 256 KV` via its `O(1)` erasable `S = 1` pointer); **`ChordV63_NoPtr`** (zero pointer — pure `O(d^(3/2))` Clos-Monarch + `W = 24` Window + Householder Delta `beta <= 1.5`) matched quadratic `StdDense` in-distribution (**`99.12%`** / `99.31%` @ `3e-3` vs `99.49%`) and **beat `StdDense` at `N=1024 / 256 KV` (`20.59%` vs `18.04%`)** (`82.96%` overall vs `86.08%`, `-1.6 GB` peak VRAM).
-  - **MAD-Lab 6-Task Baseline (`0f49a452`, full upstream `12,800/1,280` splits + exact `AutoEncoder` bottleneck on `compression`):** Both `ChordV63` and `ChordV63_NoPtr` matched or beat quadratic `StdDense` on **`5/6` tasks** (`in-context-recall 100%`, `noisy-in-context-recall 100%`, `selective-copying 99.94% / 99.98%` vs `99.96%`, `compression AutoEncoder 80.83% / 80.49%` vs `80.41%`, `memorization 99.97% / 99.99%` vs `100%`), while cleanly isolating **`fuzzy-in-context-recall` (`k=3, v=3`: `54.26%` / `30.58%` vs `98.84%`)** as `100%` of the remaining 6-task gap (`89.17%` / `85.17%` vs `96.53%`). See [benchmarks/hazy_yardstick/README.md](benchmarks/hazy_yardstick/README.md) and [t4_hazy_v63_evidence.json](benchmarks/hazy_yardstick/t4_hazy_v63_evidence.json).
+## Prior Certified Empirical Baselines (`v5` – `v6.4`)
 
-### 11. Phase 2.4 `Chord v6.4` (`SeqShear` + FP16 Packed Rails + `ConjKey`, Colab Tesla T4, `1b98839` / `cf47db7`)
-- **Bit-exact self-test certificate (`cf47db7`):** FP16 shared-residue packing (`q_0 = 64*U_0 + r`) passed on both `leapfrog` and `seq_shear` with **`0` int diffs, `0.0` logit diff, `0.0` grad diff, `0` fallbacks**, and exact `9/16` primal rail bytes; `ConjunctiveShortConv` dropped off-diagonal `R^32` key overlap from `+0.1175` (`SiLU`) to **`-0.0012`**; all `5` variants passed `[0, 0]` changed integers in FP32, frozen FP32, and AMP FP16.
-- **1-variable `MAD fuzzy-in-context-recall` ablation (up to `25` epochs, `d = 128, L = 2`, reversible backward active):** `Control` `43.60%` -> `SeqShear` `45.00%` -> `ConjKey` `54.86%` (`+11.26 pts`) -> `Full` `56.10%` (`+12.51 pts`) -> **`Full_NoPtr` `72.64%`** (**`+42.07 pts`** over `v6.3_NoPtr` `30.58%`, observing a `16.54`-point gap between `Full` and `Full_NoPtr`; note that `31/67` shared parameter tensors differed at initialization under the same seed due to pointer RNG consumption, so this arm comparison does not isolate pointer reliance as the sole causal mechanism).
-- **Matched TinyStories reversible head-to-head (`d = 256, L = 6`, `1,500` steps = `24.58M` tokens, `use_lattice_reversible = True` on all arms, `0` skipped updates):**
-  - `SeqShear` alone cut PPL `9.683 -> 9.326` (`N=512`) and `9.487 -> 9.142` (`N=1024`) at **zero extra parameters** (`1.05M` body).
-  - **`ChordV64_Full`** (`SeqShear` + `ConjKey`, `1.07M` body = `4.5x` fewer body params than `StdDense`, `5.33x` QKVO comp) reached **`N=512 PPL = 9.283`** (`-0.400` vs `v6.3`), **`N=1024 PPL = 9.095`** (`-1.63` PPL ahead of `StdDense` `10.722`), and achieved **`+8.85σ / +9.42σ / +9.15σ`** positive semantic role binding across **all three gaps (`96 / 160 / 400` tokens: `27% / 19% / 7%` `both_correct`, `85/100`, `85/100`, `84/100` positive pairs, `ΔD = +1.415 / +1.228 / +0.412`)**. Honest eager PyTorch caveat: physical HBM speedup requires kernel fusion (`1,358 ms/step` / `1,828 MB` eager vs `1,235 ms/step` / `1,377 MB` control).
-- **Bit-reversible pointer regularization A/B (`4837624`):** `ptr_drop = 0.50` improved `MAD fuzzy-in-context-recall` `+4.80 pts` (`56.10% -> 60.91%`, whereas hard warmup failed at `45.3%`/`43.6%`) while achieving **`99.95%`** on 7-slice `Zoology MQAR` in epoch 1 (`99.94%` @ `1024/256KV`), **but** hurt TinyStories (`9.500 / 9.321` PPL, `+1.2–2.2σ` role binding) — confirming blanket `ptr_drop = 0.50` trades off prose quality for small-vocab synthetic gains rather than providing a unified regime. See [benchmarks/v6_4_colab/README.md](benchmarks/v6_4_colab/README.md), [t4_v64_evidence.json](benchmarks/v6_4_colab/t4_v64_evidence.json), and [t4_v64_ptr_evidence.json](benchmarks/v6_4_colab/t4_v64_ptr_evidence.json).
+The `Chord v6.5` design draws directly on earlier controlled, SHA-256-audited ablations across `v5` through `v6.4`:
+
+| Track / Generation | Scope | Verified Results & Honest Caveats | Primary Artifacts |
+|---|---|---|---|
+| **`Chord v5-Opt` & `v5-Arch`** | Geometry-aware optimizer (`49.22%` smaller leg state at `d=8192`) + L1-BIBO scan + Hybrid Vocab | `12/12` fresh SHA-256 shards bit-for-bit: `100%` (`14,400/14,400`) fresh recall; `60/60` wins vs AdamW on selected-rate CE work, equal-horizon work, and peak memory (joint-hit work had losses); `4/4` `V=512` semantic wins (`-46.35%` work vs `v4a`) | [v5_opt/report.md](benchmarks/v5_opt/report.md), [v5_arch/report.md](benchmarks/v5_arch/report.md) |
+| **`Chord v5-MoE` & Rig Roofline** | Reversible `G`-branch Sparse MoE + event-clock `v5-Opt` + `4× MI50 + 2× 3090 + 2× CPU` roofline | `7/7` cmds, `23,604` FD coords `0` skips; `192/192` endpoints passed dyadic reversibility (`max δ = 4.72e-14` on `MO`, `1.13e-13` overall on `MA`); `30B` (`3B` active) fits `243.9 GB` RAM @ `128K` (`2,845–4,877 tok/s` Gen4 roof) | [v5_moe/report.md](benchmarks/v5_moe/report.md), [chord_v5_moe_benchmark.py](benchmarks/v5_moe/chord_v5_moe_benchmark.py) |
+| **Tracks C1 & C2 (`rig14`)** | Curvature (`BKFAC`/`BSHAMP`/`BPOLAR`)/`ALS`/`MTP` + `SEL-BWD`/`REV-MoD`/`GROW` + `14`-GPU rig | Negative C1 result (`v5-Opt` beat all candidates on `≥ 210/240` pairs); `REV-MoD` disqualified for causal leak; `rig14` (`35%` MFU, `3.06 B/p` state): `55–205d` per `100B` tok on selected `30B/0.8B–90B/3B` mixed/INT8 runs (`331.5d` for `90B/6B` mixed pipe) | [train_accel_opt/report.md](benchmarks/train_accel_opt/report.md), [train_accel_compute/report.md](benchmarks/train_accel_compute/report.md) |
+| **Track D (`Chord v6` Reality Check)** | Full unsimplified `v6` (`286,636` FD coords `0` skips) vs Dense / `DenseQK` / `noPtr` / `LSH` | In tested FP `v6`, `36/36` basis certificates failed (`4/36` rel Frobenius error `> 1/8`, max `14.4102%`) vs `1,051,392/1,051,392` `0`-bit-flip lattice words (`v6` + `LSH`); exposed `2`-factor Monarch `T7` prose gap and unerasable pointer leakage | [v6_semantic/report.md](benchmarks/v6_semantic/report.md), [chord_v6_semantic.cpp](benchmarks/v6_semantic/chord_v6_semantic.cpp) |
+| **Phase 1 & 2 (`Dense` + `Chord v6.1`)** | Colab T4 `StdDense`/`RevDense` controls + `O(d^(3/2))` 3-factor `Clos-Monarch` (`c192538`) | All `5` arms `10/10` synthetic; `0` bit flips; `34.5×` WY triangular Delta speedup; **`6.25×` T4 VRAM cut** (`7.37 GB -> 1.18 GB`); removing pointer (`NoPtr`) worsened TinyStories PPL (`11.648 -> 12.335` @ `512`, `11.429 -> 12.140` @ `1024`) | [v6_1_colab/README.md](benchmarks/v6_1_colab/README.md), [t4_v61_evidence.json](benchmarks/v6_1_colab/t4_v61_evidence.json) |
+| **Phase 2.3 (`Chord v6.3`, `6ab6319`)** | `α = 1.0`, `β ≤ 1.5`, calibrated Window/Delta RMS (`0.0641` vs `0.0649`), exact `k`-factor WD (`1.05M` body) | `10/10` synthetic (`T5 shift 0.343` = `7.9×` cleaner than `StdDense`); TinyStories `N=512 PPL 9.674`, **`N=1024 PPL 9.475`** (beats `StdDense 10.722` & `RevDense 11.096`) | [models_chord_v63.py](benchmarks/v6_1_colab/models_chord_v63.py), [t4_v63_evidence.json](benchmarks/v6_1_colab/t4_v63_evidence.json) |
+| **HazyResearch Yardstick (`v6.3`, `3e49591`)** | Upstream `Zoology MQAR` (`V=8192`) + `MAD-Lab` 6-task suite (`d=128, L=2`, reversible) | Zoology 7-slice **`ChordV63 99.89%`** (ep 1, `99.65%` @ `1024/256KV`) vs `StdDense 86.08%`; MAD competitive on `5/6` tasks (beat `StdDense` on 3, narrowly trailed selective-copying `99.94%` vs `99.96%` & memorization `99.97%` vs `100%`), isolating `fuzzy-in-context-recall` (`54.26%` / `30.58%` vs `98.84%`) | [hazy_yardstick/README.md](benchmarks/hazy_yardstick/README.md), [t4_hazy_v63_evidence.json](benchmarks/hazy_yardstick/t4_hazy_v63_evidence.json) |
+| **Phase 2.4 (`Chord v6.4`, `1b98839` / `cf47db7` / `4837624`)** | `SeqSingleShear` + FP16 `mod 64` packed rails + `ConjunctiveShortConv` + `O(√d)` gate cap (all arms reversible) | `0` int/logit/grad diff on FP16 packing; TinyStories **`N=512 PPL 9.283`**, **`N=1024 PPL 9.095`** (`-1.63` ahead of `StdDense`), standardized paired-effect role binding **`+8.85σ / +9.42σ / +9.15σ`** (`27% / 19% / 7%` both-correct at `96/160/400` tok); see `v6.4` MAD & `ptr_drop` breakdown below | [v6_4_colab/README.md](benchmarks/v6_4_colab/README.md), [models_chord_v64.py](benchmarks/v6_4_colab/models_chord_v64.py), [t4_v64_evidence.json](benchmarks/v6_4_colab/t4_v64_evidence.json), [t4_v64_ptr_evidence.json](benchmarks/v6_4_colab/t4_v64_ptr_evidence.json) |
+
+#### `Chord v6.4` MAD & Pointer-Dropout Findings (Motivating Unified `v6.5`)
+- **MAD `fuzzy-in-context-recall` ablation (up to `25` epochs — `18 / 20 / 23 / 25 / 25`, `d = 128, L = 2`, reversible):** `Control 43.60%` → `SeqShear 45.00%` → `ConjKey 54.86%` (`+11.26 pts`, also switching the value conv and enabling packed rails) → `Full 56.10%` (`+12.51 pts`) → **`Full_NoPtr 72.64%`** (`+42.07 pts` over `v6.3_NoPtr` `30.58%` across generations/schedules, observing a `16.54`-point gap between `Full` and `Full_NoPtr`; note `31/67` shared parameter tensors differed at initialization under the same seed due to pointer RNG consumption, so this arm comparison does not isolate pointer reliance as the sole causal mechanism).
+- **Bit-reversible `ptr_drop = 0.50` A/B (`4837624`):** Improved MAD `fuzzy-in-context-recall` by `+4.80 pts` (`56.10% -> 60.91%`, whereas hard warmup failed at `45.3%` / `43.6%`) and achieved **`99.95%`** on 7-slice `Zoology MQAR` (`99.94%` @ `1024/256KV`), **but** hurt TinyStories (`9.500 / 9.321` PPL, `+1.2–2.2σ` role binding) — motivating the unified `v6.5` suffix-backoff + masked-null deep readout without blanket dropout.
+
+---
 
 ## Verification & Reproduction
 
-Enable the local README Markdown guard hook:
-
-```bash
-git config core.hooksPath .githooks
-python3 -B -Werror scripts/check_readme_markdown.py README.md
-```
-
-Run the paranoid Lean 4 verification pipeline (`--trust=0`, `warningAsError`, zero `sorry`, axioms restricted to `{propext, Classical.choice, Quot.sound}`):
-
+### 1. Paranoid Lean 4 Formal Verification (`--trust=0`, Zero `sorry`)
 ```bash
 lake build --wfail
 lake lint
@@ -132,8 +448,13 @@ lake test
 lake env lean --trust=0 -DwarningAsError=true Chord.lean
 ```
 
-Reproduce certified Python & C++17 benchmarks (exact command digests in each report):
+### 2. README Markdown & Link Integrity Guard
+```bash
+git config core.hooksPath .githooks
+python3 -B -Werror scripts/check_readme_markdown.py README.md
+```
 
+### 3. Prior Certified Python & C++17 Audits
 ```bash
 python3 -B -Werror benchmarks/v5_opt/chord_v5_opt_benchmark.py --workers 4 audit
 python3 -B -Werror benchmarks/v5_arch/chord_v5_arch_benchmark.py lock --stamp ea413b3550c6697aa0c54a78dc1b8b23796ed928481040887ad6952f669976d8
@@ -142,6 +463,8 @@ python3 -B -Werror benchmarks/train_accel_opt/train_accel_opt_benchmark.py audit
 python3 -B -Werror benchmarks/train_accel_compute/train_accel_compute_benchmark.py lock --workers 8
 g++ -O3 -std=c++17 -fno-fast-math -Wall -Wextra -Werror benchmarks/v6_semantic/chord_v6_semantic.cpp -o /tmp/chord_v6_semantic && /tmp/chord_v6_semantic audit && rm -f /tmp/chord_v6_semantic
 ```
+
+---
 
 ## License
 
