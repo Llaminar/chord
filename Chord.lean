@@ -18,3 +18,4 @@ import Chord.ModularLatticeRails
 import Chord.ArchitectureV63
 import Chord.V63ResourceBounds
 import Chord.ArchitectureV64
+import Chord.SuffixPointerV65
