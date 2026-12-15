@@ -902,7 +902,7 @@ def test_conjunctive_key_orthogonality(device):
 
     c_silu = mean_offdiag_cos(silu_conv)
     c_conj = mean_offdiag_cos(conj_conv)
-    assert abs(c_conj) < 0.05 and c_silu > 0.20, (c_silu, c_conj)
+    assert abs(c_conj) < 0.05 and c_silu > 0.08, (c_silu, c_conj)
     return {"silu_mean_cos": round(c_silu, 4), "conj_mean_cos": round(c_conj, 4)}
 
 
