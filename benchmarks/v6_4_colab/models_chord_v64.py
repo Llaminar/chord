@@ -606,18 +606,22 @@ class ChordV64(nn.Module):
                  contextual_keys=False, scaled_init=False, window=None, chunk_size=32,
                  hidden_dim=None, use_lattice_reversible=True, copy_boost=True,
                  alpha=1.0, seq_shear=None, conjunctive_keys=None, packed_rails=None,
-                 value_residual=None, delta_solver="triangular"):
+                 value_residual=None, delta_solver="triangular", ptr_drop=0.0):
         super().__init__()
         if max_len >= (1 << PACK_BITS):
             raise ValueError(f"max_len {max_len} exceeds 20-bit key packing limit")
         if chunk_size <= 0 or (chunk_size & (chunk_size - 1)) != 0:
             raise ValueError(f"chunk_size must be a power of 2, got {chunk_size}")
+        if not (0.0 <= float(ptr_drop) <= 1.0):
+            raise ValueError(f"ptr_drop must be in [0, 1], got {ptr_drop}")
         self.alpha = float(alpha)
         self.use_lattice_reversible = bool(use_lattice_reversible)
         self.seq_shear = self.default_seq_shear if seq_shear is None else bool(seq_shear)
         self.conjunctive_keys = self.default_conjunctive_keys if conjunctive_keys is None else bool(conjunctive_keys)
         self.packed_rails = self.default_packed_rails if packed_rails is None else bool(packed_rails)
         self.value_residual = self.default_value_residual if value_residual is None else bool(value_residual)
+        self.ptr_drop = float(ptr_drop)
+        self.ptr_enabled = True
         self.window = (16 if contextual_keys else 24) if window is None else window
         target_sigma = 0.25 if scaled_init else 0.065
 
@@ -671,11 +675,26 @@ class ChordV64(nn.Module):
         _, _, v0 = self.blocks[0].mixer.wqkv(x0).chunk(3, dim=-1)
         return v0
 
+    def set_pointer_enabled(self, enabled: bool):
+        """Toggle S=1 pointer during training warmup (eval() always uses full pointer)."""
+        self.ptr_enabled = bool(enabled)
+
     def states(self, ids, stop=None):
         x = self.emb(ids)
         q = v62.quantize(x)
         rail = v62._STE.apply(q, x, None)
-        slots = v63.last_2_successors_guarded(ids) if self.pointer else None
+        if self.pointer:
+            if self.training and not self.ptr_enabled:
+                slots = torch.full(
+                    (ids.size(0), ids.size(1), 2), -1, dtype=torch.long, device=ids.device
+                )
+            else:
+                slots = v63.last_2_successors_guarded(ids)
+                if self.training and self.ptr_drop > 0.0:
+                    drop = torch.rand((ids.size(0), 1, 1), device=ids.device) < self.ptr_drop
+                    slots = slots.masked_fill(drop, -1)
+        else:
+            slots = None
         return self.advance(v63.ChordState(rail, rail.clone(), q, q.clone(), ids, slots), stop=stop)
 
     def advance(self, state, start=0, stop=None):
@@ -913,6 +932,61 @@ def test_delta_gate_scaling():
     return {"d256_rank": r_256, "d4096_rank": r_4096, "d4096_params": 2 * 4096 * r_4096 + 4096}
 
 
+def test_ptr_drop_reversibility(device):
+    """Verify per-example pointer dropout & warmup stay 100% bit-exact reversible."""
+    torch.manual_seed(4099)
+    ids = torch.randint(0, 64, (4, 48), device=device)
+    ids[:, 10] = ids[:, 2]
+    ids[:, 30] = ids[:, 2]
+    m = ChordV64_Full(64, 128, 4, 4, 64, delta_solver="triangular", chunk_size=32,
+                      alpha=1.0, ptr_drop=0.5).to(device)
+    m.train()
+
+    # 1. Exact bit-reversibility with stochastic per-example drop (slots saved in state)
+    st = m.states(ids)
+    q0 = v62.quantize(m.emb(ids).detach())
+    u_rec, v_rec = m.invert(st.uq, st.vq, ids=ids, slots=st.slots)
+    assert int((u_rec != q0).sum()) == 0 and int((v_rec != q0).sum()) == 0
+
+    # 2. Exact warmup disable (all slots == -1 -> zero pointer bonus & zero pointer grad)
+    m.set_pointer_enabled(False)
+    st_off = m.states(ids)
+    assert bool((st_off.slots == -1).all().item())
+    m.zero_grad(set_to_none=True)
+    m.read(st_off).float().pow(2).mean().backward()
+    assert float(m.boost.grad.abs().max().item()) == 0.0
+    m.set_pointer_enabled(True)
+
+    # 3. Exact grad match between reversible & non-reversible under fixed seed + ptr_drop=0.5
+    def run_grads(reversible, amp):
+        torch.manual_seed(777)
+        m.use_lattice_reversible = reversible
+        m.zero_grad(set_to_none=True)
+        with md.autocast_fp16(amp):
+            loss = m(ids).float().pow(2).mean()
+        (loss * (4096.0 if amp else 1.0)).backward()
+        return {n: p.grad.detach().float().clone() for n, p in m.named_parameters() if p.grad is not None}
+
+    g_ref = run_grads(False, False)
+    g_rev = run_grads(True, False)
+    max_rel = max(
+        float((g_ref[n] - g_rev[n]).norm()) / max(float(g_ref[n].norm()), 1e-6)
+        for n in g_ref
+    )
+    assert max_rel < 2e-4, max_rel
+    res = {"changed_integers": [0, 0], "warmup_boost_grad": 0.0, "fp32_grad_max_rel": max_rel}
+    if device.type == "cuda":
+        g_ref_a = run_grads(False, True)
+        g_rev_a = run_grads(True, True)
+        max_rel_a = max(
+            float((g_ref_a[n] - g_rev_a[n]).norm()) / max(float(g_ref_a[n].norm()), 1e-6)
+            for n in g_ref_a
+        )
+        assert max_rel_a < 3e-2, max_rel_a
+        res["amp_grad_max_rel"] = max_rel_a
+    return res
+
+
 def self_test():
     torch.manual_seed(4099)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -928,6 +1002,7 @@ def self_test():
         "delta_gate_scaling": test_delta_gate_scaling(),
         "key_orthogonality": test_conjunctive_key_orthogonality(device),
         "fp16_packed_equivalence": test_fp16_packed_equivalence(device),
+        "ptr_drop_reversibility": test_ptr_drop_reversibility(device),
         "variants": {},
     }
     for cls in VARIANTS:
