@@ -1,0 +1,684 @@
+{
+  "meta": {
+    "device": "cuda",
+    "gpu_name": "Tesla T4",
+    "torch_version": "2.14.1+cu130",
+    "chord_sha": "3e495911ce3d2ef7a4033361bab4e7038aa123c1",
+    "zoology_sha": "1ad20d193b6113cae1e8f3c655c300d7b4b3f4bb",
+    "mad_sha": "0f49a452b84ca0d13f8eb9c1ffa649032376fb1b",
+    "config": {
+      "zoology_dir": "/content/zoology",
+      "mad_dir": "/content/mad-lab",
+      "suite": "all",
+      "models": [
+        "StdDense",
+        "ChordV63",
+        "ChordV63_NoPtr"
+      ],
+      "dim": 128,
+      "depth": 2,
+      "heads": 4,
+      "window": 24,
+      "chunk_size": 32,
+      "delta_solver": "triangular",
+      "alpha": 1.0,
+      "seed": 12345,
+      "zoology_scale": 0.2,
+      "zoology_epochs": 12,
+      "zoology_patience": 4,
+      "zoology_batch_size": 256,
+      "zoology_lrs": [
+        0.003,
+        0.01
+      ],
+      "zoology_wd": 0.1,
+      "mad_epochs": 40,
+      "mad_mem_epochs": 200,
+      "mad_patience": 10,
+      "mad_batch_size": 128,
+      "mad_lrs": [
+        0.001,
+        0.003
+      ],
+      "mad_wd": 0.0,
+      "mad_include_hard": false,
+      "mad_tasks": null,
+      "out": "/content/results_hazy_v63.json"
+    }
+  },
+  "zoology": {
+    "meta": {
+      "vocab_size": 8192,
+      "train_examples": 36000,
+      "test_examples": 7000,
+      "gen_sec": 13.4
+    },
+    "best_by_model": {
+      "StdDense": {
+        "best_lr": 0.003,
+        "params": {
+          "total": 1450880,
+          "body": 402176,
+          "emb": 1048576,
+          "qkvo": 131072
+        },
+        "overall_acc": 0.8607712053571429,
+        "in_dist_acc": 0.9949312500000002,
+        "extrap_acc": 0.52537109375,
+        "slices": {
+          "N64_KV4": 0.9815,
+          "N64_KV8": 0.99725,
+          "N64_KV16": 0.9983125,
+          "N128_KV32": 0.99909375,
+          "N256_KV64": 0.9985,
+          "N512_KV128": 0.8703828125,
+          "N1024_KV256": 0.180359375
+        },
+        "wall_sec": 284.89,
+        "peak_vram_mb": 9021.8
+      },
+      "ChordV63": {
+        "best_lr": 0.003,
+        "params": {
+          "total": 1171094,
+          "body": 122388,
+          "emb": 1048576,
+          "qkvo": 32768
+        },
+        "overall_acc": 0.9988900669642857,
+        "in_dist_acc": 0.99943125,
+        "extrap_acc": 0.9975371093750001,
+        "slices": {
+          "N64_KV4": 0.99875,
+          "N64_KV8": 0.99925,
+          "N64_KV16": 0.999875,
+          "N128_KV32": 0.99978125,
+          "N256_KV64": 0.9995,
+          "N512_KV128": 0.998578125,
+          "N1024_KV256": 0.99649609375
+        },
+        "wall_sec": 92.47,
+        "peak_vram_mb": 7610.2
+      },
+      "ChordV63_NoPtr": {
+        "best_lr": 0.01,
+        "params": {
+          "total": 1170576,
+          "body": 121872,
+          "emb": 1048576,
+          "qkvo": 32768
+        },
+        "overall_acc": 0.8295530133928571,
+        "in_dist_acc": 0.991203125,
+        "extrap_acc": 0.425427734375,
+        "slices": {
+          "N64_KV4": 1.0,
+          "N64_KV8": 0.999625,
+          "N64_KV16": 0.999875,
+          "N128_KV32": 0.9980625,
+          "N256_KV64": 0.958453125,
+          "N512_KV128": 0.644921875,
+          "N1024_KV256": 0.20593359375
+        },
+        "wall_sec": 1020.76,
+        "peak_vram_mb": 7409.4
+      }
+    },
+    "run_summary": {
+      "StdDense__lr3.0e-03": {
+        "model": "StdDense",
+        "lr": 0.003,
+        "best_epoch": 12,
+        "epochs_run": 12,
+        "overall_acc": 0.8607712053571429,
+        "in_dist_acc": 0.9949312500000002,
+        "extrap_acc": 0.52537109375,
+        "slices": {
+          "N64_KV4": 0.9815,
+          "N64_KV8": 0.99725,
+          "N64_KV16": 0.9983125,
+          "N128_KV32": 0.99909375,
+          "N256_KV64": 0.9985,
+          "N512_KV128": 0.8703828125,
+          "N1024_KV256": 0.180359375
+        },
+        "wall_sec": 284.89,
+        "peak_vram_mb": 9021.8
+      },
+      "StdDense__lr1.0e-02": {
+        "model": "StdDense",
+        "lr": 0.01,
+        "best_epoch": 11,
+        "epochs_run": 12,
+        "overall_acc": 0.8430318080357143,
+        "in_dist_acc": 0.998828125,
+        "extrap_acc": 0.453541015625,
+        "slices": {
+          "N64_KV4": 1.0,
+          "N64_KV8": 0.999875,
+          "N64_KV16": 0.9985625,
+          "N128_KV32": 0.99853125,
+          "N256_KV64": 0.997171875,
+          "N512_KV128": 0.833625,
+          "N1024_KV256": 0.07345703125
+        },
+        "wall_sec": 283.42,
+        "peak_vram_mb": 9022.7
+      },
+      "ChordV63__lr3.0e-03": {
+        "model": "ChordV63",
+        "lr": 0.003,
+        "best_epoch": 1,
+        "epochs_run": 1,
+        "overall_acc": 0.9988900669642857,
+        "in_dist_acc": 0.99943125,
+        "extrap_acc": 0.9975371093750001,
+        "slices": {
+          "N64_KV4": 0.99875,
+          "N64_KV8": 0.99925,
+          "N64_KV16": 0.999875,
+          "N128_KV32": 0.99978125,
+          "N256_KV64": 0.9995,
+          "N512_KV128": 0.998578125,
+          "N1024_KV256": 0.99649609375
+        },
+        "wall_sec": 92.47,
+        "peak_vram_mb": 7610.2
+      },
+      "ChordV63__lr1.0e-02": {
+        "model": "ChordV63",
+        "lr": 0.01,
+        "best_epoch": 1,
+        "epochs_run": 6,
+        "overall_acc": 0.9975022321428572,
+        "in_dist_acc": 0.9989374999999999,
+        "extrap_acc": 0.9939140625,
+        "slices": {
+          "N64_KV4": 0.999,
+          "N64_KV8": 0.999125,
+          "N64_KV16": 0.9996875,
+          "N128_KV32": 0.99890625,
+          "N256_KV64": 0.99796875,
+          "N512_KV128": 0.996125,
+          "N1024_KV256": 0.991703125
+        },
+        "wall_sec": 546.91,
+        "peak_vram_mb": 7610.2
+      },
+      "ChordV63_NoPtr__lr3.0e-03": {
+        "model": "ChordV63_NoPtr",
+        "lr": 0.003,
+        "best_epoch": 11,
+        "epochs_run": 12,
+        "overall_acc": 0.82092578125,
+        "in_dist_acc": 0.992828125,
+        "extrap_acc": 0.391169921875,
+        "slices": {
+          "N64_KV4": 0.99975,
+          "N64_KV8": 1.0,
+          "N64_KV16": 1.0,
+          "N128_KV32": 0.99915625,
+          "N256_KV64": 0.965234375,
+          "N512_KV128": 0.6052890625,
+          "N1024_KV256": 0.17705078125
+        },
+        "wall_sec": 1026.45,
+        "peak_vram_mb": 7409.4
+      },
+      "ChordV63_NoPtr__lr1.0e-02": {
+        "model": "ChordV63_NoPtr",
+        "lr": 0.01,
+        "best_epoch": 11,
+        "epochs_run": 12,
+        "overall_acc": 0.8295530133928571,
+        "in_dist_acc": 0.991203125,
+        "extrap_acc": 0.425427734375,
+        "slices": {
+          "N64_KV4": 1.0,
+          "N64_KV8": 0.999625,
+          "N64_KV16": 0.999875,
+          "N128_KV32": 0.9980625,
+          "N256_KV64": 0.958453125,
+          "N512_KV128": 0.644921875,
+          "N1024_KV256": 0.20593359375
+        },
+        "wall_sec": 1020.76,
+        "peak_vram_mb": 7409.4
+      }
+    }
+  },
+  "mad": {
+    "summary": {
+      "StdDense": {
+        "baseline_avg": 0.9652769068876902,
+        "hard_avg": null,
+        "combined_avg": 0.9652769068876902,
+        "per_task_baseline": {
+          "in-context-recall": 0.9999860525131226,
+          "noisy-in-context-recall": 0.9996247887611389,
+          "fuzzy-in-context-recall": 0.9883884787559509,
+          "selective-copying": 0.999560534954071,
+          "compression": 0.8041015863418579,
+          "memorization": 1.0
+        },
+        "per_task_hard": {}
+      },
+      "ChordV63": {
+        "baseline_avg": 0.8916581273078918,
+        "hard_avg": null,
+        "combined_avg": 0.8916581273078918,
+        "per_task_baseline": {
+          "in-context-recall": 1.0,
+          "noisy-in-context-recall": 1.0,
+          "fuzzy-in-context-recall": 0.5425756573677063,
+          "selective-copying": 0.9994140863418579,
+          "compression": 0.808300793170929,
+          "memorization": 0.9996582269668579
+        },
+        "per_task_hard": {}
+      },
+      "ChordV63_NoPtr": {
+        "baseline_avg": 0.851720780134201,
+        "hard_avg": null,
+        "combined_avg": 0.851720780134201,
+        "per_task_baseline": {
+          "in-context-recall": 1.0,
+          "noisy-in-context-recall": 0.9999642968177795,
+          "fuzzy-in-context-recall": 0.3057705760002136,
+          "selective-copying": 0.999804675579071,
+          "compression": 0.804931640625,
+          "memorization": 0.9998534917831421
+        },
+        "per_task_hard": {}
+      }
+    },
+    "tasks": {
+      "in-context-recall__baseline": {
+        "task": "in-context-recall",
+        "tier": "baseline",
+        "cfg": {
+          "vocab_size": 16,
+          "seq_len": 128,
+          "num_train_examples": 12800,
+          "multi_query": true,
+          "num_test_examples": 1280
+        },
+        "seq_len": 127,
+        "vocab_size": 16,
+        "leak_frac": 0.0,
+        "best_by_model": {
+          "StdDense": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 406400,
+              "body": 402176,
+              "emb": 2048,
+              "qkvo": 131072
+            },
+            "micro_acc": 0.9999860525131226,
+            "macro_acc": 0.9999859929084778,
+            "loss": 0.0024681576514117023,
+            "best_epoch": 3,
+            "epochs_run": 3,
+            "wall_sec": 9.05,
+            "peak_vram_mb": 413.2
+          },
+          "ChordV63": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 126614,
+              "body": 122388,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 1.0,
+            "macro_acc": 1.0,
+            "loss": 0.0037274196881580852,
+            "best_epoch": 1,
+            "epochs_run": 1,
+            "wall_sec": 23.64,
+            "peak_vram_mb": 621.1
+          },
+          "ChordV63_NoPtr": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 126096,
+              "body": 121872,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 1.0,
+            "macro_acc": 1.0,
+            "loss": 0.009378510551764488,
+            "best_epoch": 1,
+            "epochs_run": 1,
+            "wall_sec": 22.18,
+            "peak_vram_mb": 571.0
+          }
+        }
+      },
+      "noisy-in-context-recall__baseline": {
+        "task": "noisy-in-context-recall",
+        "tier": "baseline",
+        "cfg": {
+          "vocab_size": 32,
+          "noise_vocab_size": 16,
+          "seq_len": 128,
+          "num_train_examples": 12800,
+          "multi_query": true,
+          "frac_noise": 0.2,
+          "num_test_examples": 1280
+        },
+        "seq_len": 127,
+        "vocab_size": 32,
+        "leak_frac": 0.0,
+        "best_by_model": {
+          "StdDense": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 410496,
+              "body": 402176,
+              "emb": 4096,
+              "qkvo": 131072
+            },
+            "micro_acc": 0.9996247887611389,
+            "macro_acc": 0.9996200799942017,
+            "loss": 0.002327009351569876,
+            "best_epoch": 10,
+            "epochs_run": 10,
+            "wall_sec": 29.96,
+            "peak_vram_mb": 413.8
+          },
+          "ChordV63": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 130710,
+              "body": 122388,
+              "emb": 4096,
+              "qkvo": 32768
+            },
+            "micro_acc": 1.0,
+            "macro_acc": 1.0,
+            "loss": 0.005571400388058014,
+            "best_epoch": 1,
+            "epochs_run": 1,
+            "wall_sec": 23.76,
+            "peak_vram_mb": 621.6
+          },
+          "ChordV63_NoPtr": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 130192,
+              "body": 121872,
+              "emb": 4096,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.9999642968177795,
+            "macro_acc": 0.9999653100967407,
+            "loss": 0.001867857304980097,
+            "best_epoch": 2,
+            "epochs_run": 2,
+            "wall_sec": 44.34,
+            "peak_vram_mb": 571.5
+          }
+        }
+      },
+      "fuzzy-in-context-recall__baseline": {
+        "task": "fuzzy-in-context-recall",
+        "tier": "baseline",
+        "cfg": {
+          "vocab_size": 16,
+          "seq_len": 128,
+          "num_train_examples": 12800,
+          "multi_query": true,
+          "k_motif_size": 3,
+          "v_motif_size": 3,
+          "num_test_examples": 1280
+        },
+        "seq_len": 128,
+        "vocab_size": 16,
+        "leak_frac": 0.0,
+        "best_by_model": {
+          "StdDense": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 406400,
+              "body": 402176,
+              "emb": 2048,
+              "qkvo": 131072
+            },
+            "micro_acc": 0.9883884787559509,
+            "macro_acc": 0.9883673191070557,
+            "loss": 0.05194458317202971,
+            "best_epoch": 21,
+            "epochs_run": 31,
+            "wall_sec": 95.47,
+            "peak_vram_mb": 420.0
+          },
+          "ChordV63": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 126614,
+              "body": 122388,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.5425756573677063,
+            "macro_acc": 0.5426002740859985,
+            "loss": 1.379340057050905,
+            "best_epoch": 26,
+            "epochs_run": 36,
+            "wall_sec": 875.66,
+            "peak_vram_mb": 647.1
+          },
+          "ChordV63_NoPtr": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 126096,
+              "body": 121872,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.3057705760002136,
+            "macro_acc": 0.3040943145751953,
+            "loss": 1.9546488601502023,
+            "best_epoch": 35,
+            "epochs_run": 40,
+            "wall_sec": 901.89,
+            "peak_vram_mb": 596.4
+          }
+        }
+      },
+      "selective-copying__baseline": {
+        "task": "selective-copying",
+        "tier": "baseline",
+        "cfg": {
+          "vocab_size": 16,
+          "seq_len": 256,
+          "num_tokens_to_copy": 16,
+          "num_train_examples": 12800,
+          "num_test_examples": 1280
+        },
+        "seq_len": 256,
+        "vocab_size": 16,
+        "leak_frac": 0.0,
+        "best_by_model": {
+          "StdDense": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 406400,
+              "body": 402176,
+              "emb": 2048,
+              "qkvo": 131072
+            },
+            "micro_acc": 0.999560534954071,
+            "macro_acc": 0.9995628595352173,
+            "loss": 0.001824441345524974,
+            "best_epoch": 20,
+            "epochs_run": 20,
+            "wall_sec": 154.14,
+            "peak_vram_mb": 1084.1
+          },
+          "ChordV63": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 126614,
+              "body": 122388,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.9994140863418579,
+            "macro_acc": 0.9994173049926758,
+            "loss": 0.00193525705835782,
+            "best_epoch": 21,
+            "epochs_run": 21,
+            "wall_sec": 1064.37,
+            "peak_vram_mb": 1262.4
+          },
+          "ChordV63_NoPtr": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 126096,
+              "body": 121872,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.999804675579071,
+            "macro_acc": 0.9998019933700562,
+            "loss": 0.0005847295025887434,
+            "best_epoch": 22,
+            "epochs_run": 22,
+            "wall_sec": 1042.34,
+            "peak_vram_mb": 1161.3
+          }
+        }
+      },
+      "compression__baseline": {
+        "task": "compression",
+        "tier": "baseline",
+        "cfg": {
+          "vocab_size": 16,
+          "seq_len": 32,
+          "num_train_examples": 12800,
+          "num_test_examples": 1280
+        },
+        "seq_len": 32,
+        "vocab_size": 16,
+        "leak_frac": 0.0,
+        "best_by_model": {
+          "StdDense": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 439696,
+              "body": 402176,
+              "emb": 2048,
+              "qkvo": 131072
+            },
+            "micro_acc": 0.8041015863418579,
+            "macro_acc": 0.8106061220169067,
+            "loss": 0.5205519080162049,
+            "best_epoch": 38,
+            "epochs_run": 40,
+            "wall_sec": 71.22,
+            "peak_vram_mb": 116.6
+          },
+          "ChordV63": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 159908,
+              "body": 122388,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.808300793170929,
+            "macro_acc": 0.8149711489677429,
+            "loss": 0.5389966845512391,
+            "best_epoch": 39,
+            "epochs_run": 40,
+            "wall_sec": 308.45,
+            "peak_vram_mb": 173.3
+          },
+          "ChordV63_NoPtr": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 159392,
+              "body": 121872,
+              "emb": 2048,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.804931640625,
+            "macro_acc": 0.8110998272895813,
+            "loss": 0.5267838895320892,
+            "best_epoch": 40,
+            "epochs_run": 40,
+            "wall_sec": 262.69,
+            "peak_vram_mb": 164.9
+          }
+        }
+      },
+      "memorization__baseline": {
+        "task": "memorization",
+        "tier": "baseline",
+        "cfg": {
+          "vocab_size": 256,
+          "seq_len": 32,
+          "num_train_examples": 256,
+          "num_test_examples": 1280
+        },
+        "seq_len": 32,
+        "vocab_size": 256,
+        "leak_frac": 0.0,
+        "best_by_model": {
+          "StdDense": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 467840,
+              "body": 402176,
+              "emb": 32768,
+              "qkvo": 131072
+            },
+            "micro_acc": 1.0,
+            "macro_acc": 1.0,
+            "loss": 1.3319430589675902,
+            "best_epoch": 9,
+            "epochs_run": 9,
+            "wall_sec": 0.7,
+            "peak_vram_mb": 110.8
+          },
+          "ChordV63": {
+            "best_lr": 0.001,
+            "params": {
+              "total": 188054,
+              "body": 122388,
+              "emb": 32768,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.9996582269668579,
+            "macro_acc": 0.9996646642684937,
+            "loss": 0.677300226688385,
+            "best_epoch": 22,
+            "epochs_run": 22,
+            "wall_sec": 7.91,
+            "peak_vram_mb": 176.7
+          },
+          "ChordV63_NoPtr": {
+            "best_lr": 0.003,
+            "params": {
+              "total": 187536,
+              "body": 121872,
+              "emb": 32768,
+              "qkvo": 32768
+            },
+            "micro_acc": 0.9998534917831421,
+            "macro_acc": 0.9998502731323242,
+            "loss": 2.1376000881195067,
+            "best_epoch": 6,
+            "epochs_run": 6,
+            "wall_sec": 1.59,
+            "peak_vram_mb": 169.9
+          }
+        }
+      }
+    }
+  }
+}
