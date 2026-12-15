@@ -1,0 +1,180 @@
+{
+  "meta": {
+    "device": "cuda",
+    "gpu_name": "Tesla T4",
+    "torch_version": "2.14.1+cu130",
+    "chord_sha": "4837624d9a23bf22ca7f60d684cc6b4484f92465",
+    "zoology_sha": "1ad20d193b6113cae1e8f3c655c300d7b4b3f4bb",
+    "mad_sha": "0f49a452b84ca0d13f8eb9c1ffa649032376fb1b"
+  },
+  "ptr_drop_selftest": {
+    "changed_integers": [
+      0,
+      0
+    ],
+    "warmup_boost_grad": 0.0,
+    "fp32_grad_max_rel": 8.444729910151286e-07,
+    "amp_grad_max_rel": 0.0005431331469318049
+  },
+  "winner_schedule": "drop50",
+  "mad_fuzzy_schedules": {
+    "drop50": {
+      "schedule": "drop50",
+      "ptr_warmup_frac": 0.0,
+      "ptr_warmup_epochs": 0,
+      "ptr_drop": 0.5,
+      "best_acc": 0.6090781140042224,
+      "final_acc": 0.60908,
+      "best_loss": 1.626552423400664,
+      "best_epoch": 24,
+      "final_boost": [
+        -0.0057,
+        0.0052
+      ],
+      "wall_sec": 645.17
+    },
+    "warm40_drop50": {
+      "schedule": "warm40_drop50",
+      "ptr_warmup_frac": 0.4,
+      "ptr_warmup_epochs": 10,
+      "ptr_drop": 0.5,
+      "best_acc": 0.45302603800140745,
+      "final_acc": 0.44493,
+      "best_loss": 1.6538268162447496,
+      "best_epoch": 19,
+      "final_boost": [
+        -0.0017,
+        0.0241
+      ],
+      "wall_sec": 644.61
+    },
+    "warm40_drop75": {
+      "schedule": "warm40_drop75",
+      "ptr_warmup_frac": 0.4,
+      "ptr_warmup_epochs": 10,
+      "ptr_drop": 0.75,
+      "best_acc": 0.43596059113300495,
+      "final_acc": 0.41977,
+      "best_loss": 2.156409159585844,
+      "best_epoch": 14,
+      "final_boost": [
+        0.0049,
+        0.0382
+      ],
+      "wall_sec": 645.43
+    }
+  },
+  "zoology_mqar_drop50": {
+    "drop50": {
+      "schedule": "drop50",
+      "ptr_warmup_epochs": 0,
+      "ptr_drop": 0.5,
+      "best_epoch": 1,
+      "best": {
+        "overall_acc": 0.9995295758928572,
+        "in_dist_acc": 0.999496875,
+        "extrap_acc": 0.999611328125,
+        "loss": 0.04807029976250811,
+        "slices": {
+          "N64_KV4": 0.99875,
+          "N64_KV8": 0.999,
+          "N64_KV16": 0.9999375,
+          "N128_KV32": 0.9999375,
+          "N256_KV64": 0.999859375,
+          "N512_KV128": 0.9998046875,
+          "N1024_KV256": 0.99941796875
+        }
+      },
+      "final": {
+        "overall_acc": 0.9995295758928572,
+        "in_dist_acc": 0.999496875,
+        "extrap_acc": 0.999611328125,
+        "loss": 0.04807029976250811,
+        "slices": {
+          "N64_KV4": 0.99875,
+          "N64_KV8": 0.999,
+          "N64_KV16": 0.9999375,
+          "N128_KV32": 0.9999375,
+          "N256_KV64": 0.999859375,
+          "N512_KV128": 0.9998046875,
+          "N1024_KV256": 0.99941796875
+        }
+      },
+      "wall_sec": 97.07
+    }
+  },
+  "tinystories_drop50": {
+    "drop50": {
+      "schedule": "drop50",
+      "ptr_warmup_steps": 0,
+      "ptr_drop": 0.5,
+      "steps": 1500,
+      "elapsed_s": 2106.22,
+      "ms_per_step": 1404.14,
+      "peak_vram_mb": 1827.8,
+      "skipped_updates": 0,
+      "final_boost": [
+        0.2652,
+        0.2758
+      ],
+      "checkpoints": [
+        {
+          "step": 500,
+          "ptr_on": true,
+          "last100_ce": 2.68646,
+          "elapsed_s": 702.1
+        },
+        {
+          "step": 1000,
+          "ptr_on": true,
+          "last100_ce": 2.32725,
+          "elapsed_s": 1404.2
+        },
+        {
+          "step": 1500,
+          "ptr_on": true,
+          "last100_ce": 2.20899,
+          "elapsed_s": 2106.2
+        }
+      ],
+      "val_512": {
+        "ce": 2.251247205734253,
+        "ppl": 9.499576377159048,
+        "tokens": 102400,
+        "blocks": 200
+      },
+      "val_1024": {
+        "ce": 2.232320647239685,
+        "ppl": 9.321472849178841,
+        "tokens": 102400,
+        "blocks": 100
+      },
+      "counterfactual_summary": {
+        "near_far": {
+          "tokens": 96,
+          "both_correct": 0.1,
+          "single_correct": 0.5,
+          "pos_pairs": 49,
+          "delta_D": 0.13805,
+          "t_sigma": 1.16
+        },
+        "mid_far": {
+          "tokens": 160,
+          "both_correct": 0.13,
+          "single_correct": 0.535,
+          "pos_pairs": 55,
+          "delta_D": 0.20403,
+          "t_sigma": 1.87
+        },
+        "deep_far": {
+          "tokens": 400,
+          "both_correct": 0.07,
+          "single_correct": 0.525,
+          "pos_pairs": 53,
+          "delta_D": 0.14474,
+          "t_sigma": 2.16
+        }
+      }
+    }
+  }
+}

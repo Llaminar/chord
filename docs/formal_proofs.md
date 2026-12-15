@@ -1,6 +1,6 @@
 # Chord formal proofs
 
-[Chord.lean](../Chord.lean) imports all 12 files (`6` v5 core modules + `6` v6.3 architecture & resource modules). This index covers all **262 named theorems** (`971` verified declarations at `trustLevel = 0`). The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py), [optimizer report](../benchmarks/v5_opt/report.md), and [v6.1/v6.2/v6.3 Colab benchmarks](../benchmarks/v6_1_colab/README.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and floating-point implementation conformance remain empirical questions.
+[Chord.lean](../Chord.lean) imports all 13 files (`6` v5 core modules + `6` v6.3 architecture & resource modules + `1` v6.4 upgrade module). This index covers all **293 named theorems** (`1,106` verified declarations at `trustLevel = 0`). The [v5-Arch revision 3 report](../benchmarks/v5_arch/report.md), [reference implementation](../benchmarks/v5_arch/chord_v5_arch_benchmark.py), [optimizer report](../benchmarks/v5_opt/report.md), [v6.1/v6.2/v6.3 Colab benchmarks](../benchmarks/v6_1_colab/README.md), and [v6.4 Colab ablations](../benchmarks/v6_4_colab/README.md) supply the conventions. Lean proves the mathematical models below. Benchmark execution, fitted accuracy, convergence, hardware throughput and floating-point implementation conformance remain empirical questions.
 
 **Three limits matter when applying the results.** The $2t$ floor assumes simultaneous exact access to independent residual and adjoint payloads. The checkpoint bound charges independent prefix replays from fixed anchors. Uniform scan gain allows a nonzero transient shift, whose size depends on both persistence and settling.
 
@@ -308,6 +308,19 @@ Formalizes the exact per-step FLOP ledger, hardware roofline arithmetic intensit
 | `Chord.v63_t4_prose_flop_witness`, `Chord.v63_frontier_32k_flop_witness` | Certified `> 2.6×` (`mult=6`) / `> 2.1×` (`mult=8`) FLOP reduction on T4 (`d=256, N=512`) and `> 15×` reduction at frontier (`d=4096, N=32768`, even counting `8P` replay). |
 | `Chord.clos3_unfused_ai`, `Chord.clos3_fused_ai`, `Chord.roofline_fused_le_unfused`, `Chord.clos3_ai_hardware_witnesses` | Exact unfused (`√d/2`) vs SRAM-fused (`3√d/2`) Clos-Monarch arithmetic intensity (`3×` HBM traffic reduction; `8 -> 24` at `d=256`, `96` at `d=4096`). |
 | `Chord.chunked_ce_vram_ratio`, `Chord.rail_int32_saves_one_third`, `Chord.reversible_vram_beats_stored_iff`, `Chord.v63_t4_vram_floor_witness` | Exact `B·N / T_chunk` logit-VRAM reduction via chunked cross-entropy, `1/3` rail savings from `int64` to `int32`, depth-`L` reversible crossover, and certified `< 265 MB` T4 reversible floor (`6×` below eager `1,590 MB`). |
+
+## [Chord/ArchitectureV64.lean](../Chord/ArchitectureV64.lean) (31 theorems)
+
+Formalizes all four `Chord v6.4` architectural upgrades from the Astra 6.3 residual-traffic audit and HazyResearch MAD `fuzzy-in-context-recall` diagnosis:
+
+| Lean theorem | Statement and scope |
+|---|---|
+| `Chord.seqShearForward_bijective`, `Chord.seqShear_bitvec_exact_bijections`, `Chord.seqShear_noninvertible_provisional_still_bijective` | Arbitrary-depth alternating Sequential Single Shear (`f = F(x), t = x + f, g = G(t), y' = y + f + g`) is a two-sided exact bijection on `Fin d → BitVec 64` and `Fin d → BitVec 32` even when `x ↦ x + F(x)` collapses to `0`. |
+| `Chord.seqShear_L2_direct_composition`, `Chord.seqShear_halves_rail_traffic` | Direct Layer-0 -> Layer-1 composition at `L = 2` (eliminating leapfrog parity isolation) and exact `50%` logical training rail-traffic cut (`120d -> 60d`). |
+| `Chord.pathRec_mono_m`, `Chord.meanReadoutPaths_mono_m`, `Chord.path_separation_L6_exact`, `Chord.periodic_rail_sync_annihilation_counterexample` | Exact `L = 6` compositional path separation: parallel (`337`) < `v6.3` leapfrog (`609`) < `v6.4` sequential single shear (`2,017`, `> 3.3×` leapfrog), plus explicit `(e, e) ↦ (-e, e) ↦ 0` annihilation counterexample defeating periodic rail averaging. |
+| `Chord.unpack64_pack64_exact`, `Chord.bitvec64_or_unpack_exact`, `Chord.fp16_q30_divisible_by_64`, `Chord.shared_residue_invariant_exact`, `Chord.fp16_packed_and_seqShear_traffic_bounds` | Bit-exact FP16 shared-residue lattice packing (`u = 64·U + r`, `v = 64·V + r` with `(U.signExtend 64 <<< 6) \|\|\| r.zeroExtend 64`), universal Q30 divisibility `2^30 · (m/2^24) = 64m ≡ 0 (mod 64)`, inductive shared-residue invariance, and exact byte savings (`9/16` primal, `17/24` live storage, `19/30` leapfrog, `19/60` combined with `SeqShear`). |
+| `Chord.conj3_odd_in_a`, `Chord.conj3_trigram_sign_cancellation`, `Chord.silu_positive_orthant_bias` | Odd sign-equivariance and exact cross-sign cancellation of overlapping degree-3 conjunctive keys contrasted with strict `SiLU(x) + SiLU(-x) > 0` positive-orthant crowding for all `x ≠ 0`. |
+| `Chord.cappedGateRank_le_sqrt`, `Chord.cappedGateRank_scale_witnesses`, `Chord.chordV64_master_certified` | `O(√d)` `CalibratedDeltaGate` cap (`2 * d * cappedGateRank d H ≤ 2 d √d` for all `d ≥ 256`; `4×` cut at `d = 4096`: `524,288` vs `2,097,152`) and master `Chord v6.4` certification theorem. |
 
 ## Verification
 

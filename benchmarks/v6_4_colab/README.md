@@ -47,3 +47,19 @@ Identical dataset, BPE-4096 tokenizer, sample offsets (`seed = 4099`), optimizer
 ### Honest Systems Caveat (Eager PyTorch vs Fused Megakernel)
 - **Quality & Role Binding:** `SeqShear` alone cuts TinyStories PPL by **`-0.357` / `-0.345`** at **zero extra parameters**, and `SeqShear + ConjKey` reaches **`N=512 = 9.283` / `N=1024 = 9.095`** (`-1.63` PPL ahead of `StdDense` at `2x` length with `4.5x` fewer body params) while unlocking consistent **`+8.85σ` to `+9.42σ`** positive semantic role binding across **all three gaps (`96 / 160 / 400` tokens)**.
 - **Eager PyTorch Speed/VRAM:** Exactly as Astra predicted, eager PyTorch `SeqShear` + Python `.item()` packing checks does **not** realize the `-50%` / `-36.7%` theoretical rail-traffic speedup yet (`1,282–1,358 ms/step` vs `1,235 ms/step`, `+394 MB` constant `O(1)` single-block autograd scratch from holding `f` and `g` live together). Realizing the physical HBM bandwidth win requires fusing `t = x + f -> RMSNorm(t)` and bit-packed rail updates inside a Triton/CUDA/HIP megakernel.
+
+---
+
+## 4. Pointer Warmup & Stochastic Dropout A/B ([run_v64_ptr_ablation.py](run_v64_ptr_ablation.py), [t4_v64_ptr_evidence.json](t4_v64_ptr_evidence.json))
+
+Tested bit-exact reversible per-example pointer dropout (`slots.masked_fill(drop, -1)` once before `advance()`, verified `[0, 0]` changed integers, `0.0` warmup boost grad, `8.44e-7` FP32 / `5.43e-4` AMP grad rel diff) and pointer-off warmup on `ChordV64_Full` across MAD `fuzzy-in-context-recall`, HazyResearch Zoology MQAR (7 slices), and matched TinyStories (`d = 256, L = 6`, reversible):
+
+| Benchmark / Metric | `ChordV64_Full` (`ptr_drop=0.0`) | **`drop50` (`ptr_drop=0.50`)** | `warm40_drop50` | `warm40_drop75` | Verdict |
+|---|---:|---:|---:|---:|---|
+| **`MAD fuzzy-in-context-recall`** (`25` ep, full ptr eval) | `56.10%` | **`60.91%`** (`+4.81 pts`, `boost≈0`) | `45.30%` | `43.60%` | `drop50` wins; hard warmup fails (eval shock + ep-11 boost hijack) |
+| **`Zoology MQAR` (7 slices `N=64..1024`)** | *`v6.3`: `99.89%`* | **`99.95%`** *(ep 1, `99.94%` @ `1024/256KV`)* | — | — | Exact recall & `4x` extrapolation fully preserved (even slightly higher!) |
+| **`TinyStories` `N=512 / N=1024` PPL** (`1,500` steps) | **`9.283 / 9.095`** | `9.500 / 9.321` (`+0.22` worse) | — | — | **Honest negative on prose:** `ptr_drop=0.50` is too strong for BPE prose |
+| **`TinyStories` `96 / 160 / 400` role binding (`ΔD`, `t`)** | **`+1.415 (+8.85σ)` / `+1.228 (+9.42σ)` / `+0.412 (+9.15σ)`** | `+0.138 (+1.16σ)` / `+0.204 (+1.87σ)` / `+0.145 (+2.16σ)` | — | — | Keeping `ptr_drop=0.0` on prose preserves entity routing & `+9σ` role binding |
+
+**Takeaway:** Keep **`ptr_drop = 0.0` as the default for language modeling / prose** (`ChordV64_Full`: `9.283 / 9.095` PPL, `+8.85σ / +9.42σ / +9.15σ` role binding), and treat `ptr_drop = 0.50` (never hard warmup) strictly as an optional regularizer for small-vocab synthetic fuzzy-recall tasks where 1-token collisions cause shortcut starvation.
+
