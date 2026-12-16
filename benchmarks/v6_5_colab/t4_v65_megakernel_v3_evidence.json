@@ -1,0 +1,160 @@
+{
+  "meta": {
+    "device": "Tesla T4",
+    "capability": [7, 5],
+    "chord_base_sha": "5fdf677b88a50a8f942ac0726eb9144f075129e6",
+    "tested_script": "benchmarks/v6_5_colab/cuda_chord_v65_megakernel_v3.py",
+    "tested_script_sha256": "93443819a0062941784ba54af65f6f1ee072c14a8ddb7649d26d83a2775d516f",
+    "post_run_note": "Committed script (95084e48...) adds only .detach() on self-test line 8627 to silence a PyTorch scalar-conversion UserWarning; zero CUDA kernel or runtime code changes.",
+    "offline_audit": "Astra 6.3 (xhigh) R1-R3: 152/152 specializations on sm_75 & sm_86, 0 errors, 0 warnings, 0 B stack, 0 B spills, LDG.128/STG.128 verified, APPROVE FOR T4 GPU SELF-TEST & BENCHMARK"
+  },
+  "self_test": {
+    "device": "Tesla T4",
+    "capability": [7, 5],
+    "suffix_plan": "BIT_EXACT_PASS (N=1,31,33,77,512,1024)",
+    "rmsnorm": {
+      "max_err": 1.53e-05
+    },
+    "ffn_swiglu_wmma": {
+      "fwd_max": 0.0,
+      "grad_rel": 0.000715,
+      "nograd_bit_exact": true
+    },
+    "window_cuda": {
+      "D32_D64_fwd_max": 7e-07,
+      "bwd_max": 1e-06,
+      "nograd_bit_exact": true
+    },
+    "delta_v3_split": {
+      "N1_to_1024_fwd_max": 5e-07,
+      "bwd_max": 5.2e-06,
+      "nograd_bit_exact": true
+    },
+    "e2e_D64_vres0_lag0": {
+      "max_logit_diff": 0.001953,
+      "max_param_grad_rel": 0.003856,
+      "grad_tensors": 79,
+      "invert_changed_ints": [0, 0],
+      "fallbacks": 0
+    },
+    "e2e_D64_vres1_lag0": {
+      "max_logit_diff": 0.001953,
+      "max_param_grad_rel": 0.00407,
+      "grad_tensors": 81,
+      "invert_changed_ints": [0, 0],
+      "fallbacks": 0
+    },
+    "e2e_D64_vres1_lag1": {
+      "max_logit_diff": 0.001953,
+      "max_param_grad_rel": 0.102433,
+      "grad_tensors": 81,
+      "invert_changed_ints": [0, 0],
+      "fallbacks": 0
+    },
+    "e2e_D32_vres0_lag1": {
+      "max_logit_diff": 0.001953,
+      "max_param_grad_rel": 0.100672,
+      "grad_tensors": 79,
+      "invert_changed_ints": [0, 0],
+      "fallbacks": 0
+    },
+    "edge_and_guards": "ALL_PASS (nonrev, forced_widen, nan_reject, 7x_replay_guards_incl_alias, misaligned_win, delta_a0_reset, f16_cache_refresh, cache_cleanup)"
+  },
+  "benchmark": {
+    "config": {
+      "tokens_per_step": 16384,
+      "dim": 256,
+      "depth": 6,
+      "heads": 4,
+      "d_head": 64,
+      "window": 24,
+      "chunk_size": 32,
+      "vocab": 4096,
+      "precision": "AMP_FP16"
+    },
+    "N512_B32": {
+      "StdDense": {
+        "ms_per_step": 233.0,
+        "est_1500_steps_min": 5.82,
+        "peak_alloc_mb": 3639.5,
+        "final_loss": 8.33688,
+        "fallbacks": 0,
+        "patched": {}
+      },
+      "ChordV65_megakernel_v2": {
+        "ms_per_step": 264.1,
+        "est_1500_steps_min": 6.6,
+        "peak_alloc_mb": 1025.0,
+        "final_loss": 8.36826,
+        "fallbacks": 0,
+        "patched": {
+          "rmsnorm": 13,
+          "clos3_expand": 18,
+          "ffn_swiglu": 6,
+          "block_g": 6,
+          "mixer_fused": 6,
+          "terminal_readout": 1,
+          "chord_stack": 1
+        }
+      },
+      "ChordV65_megakernel_v3": {
+        "ms_per_step": 228.8,
+        "est_1500_steps_min": 5.72,
+        "peak_alloc_mb": 1025.0,
+        "final_loss": 8.36827,
+        "fallbacks": 0,
+        "patched": {
+          "rmsnorm": 13,
+          "clos3_expand": 18,
+          "ffn_swiglu": 6,
+          "block_g": 6,
+          "mixer_fused": 6,
+          "terminal_readout": 1,
+          "chord_stack": 1
+        }
+      }
+    },
+    "N1024_B16": {
+      "StdDense": {
+        "ms_per_step": 352.9,
+        "est_1500_steps_min": 8.82,
+        "peak_alloc_mb": 4815.7,
+        "final_loss": 8.33835,
+        "fallbacks": 0,
+        "patched": {}
+      },
+      "ChordV65_megakernel_v2": {
+        "ms_per_step": 272.3,
+        "est_1500_steps_min": 6.81,
+        "peak_alloc_mb": 1047.6,
+        "final_loss": 8.36852,
+        "fallbacks": 0,
+        "patched": {
+          "rmsnorm": 13,
+          "clos3_expand": 18,
+          "ffn_swiglu": 6,
+          "block_g": 6,
+          "mixer_fused": 6,
+          "terminal_readout": 1,
+          "chord_stack": 1
+        }
+      },
+      "ChordV65_megakernel_v3": {
+        "ms_per_step": 234.5,
+        "est_1500_steps_min": 5.86,
+        "peak_alloc_mb": 1070.2,
+        "final_loss": 8.36854,
+        "fallbacks": 0,
+        "patched": {
+          "rmsnorm": 13,
+          "clos3_expand": 18,
+          "ffn_swiglu": 6,
+          "block_g": 6,
+          "mixer_fused": 6,
+          "terminal_readout": 1,
+          "chord_stack": 1
+        }
+      }
+    }
+  }
+}
