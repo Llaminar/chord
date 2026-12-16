@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Fused Turing/Ampere Tensor Core CUDA WMMA Extension for Chord v6.5 Clos-3 Monarch.
 
 Solves Triton 3.8/3.9's disabled MMA lowering on Tesla T4 (`sm_75`, compute capability < 8.0)

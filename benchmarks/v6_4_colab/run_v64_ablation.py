@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Chord v6.4 1-variable T4 ablation runner: MAD fuzzy-recall + TinyStories reversible A/B.
 
 Stages:

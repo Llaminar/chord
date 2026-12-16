@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Unified Chord v6.5 Training & Evaluation Runner (Stages 1-4 + CPU smoke suite).
 
 Runs ALL four benchmark families under ONE unified training recipe (Astra §5.2) with

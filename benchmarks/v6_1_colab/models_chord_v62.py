@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Chord v6.2: First-principles fixes to v6.1. Run with --self-test on CPU or CUDA.
 
 Key mathematical upgrades over v6.1 (keeping strict O(d^(3/2)) projections,

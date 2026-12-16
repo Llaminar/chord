@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Chord v6.6 ATG-Native Structured Clos-3 Polar Optimizer (`ChordClosPolarOptim`).
 
 Implements the Lean-verified `16x16` (general `k x k`) Clos-3 leg polar orthogonalization
@@ -174,6 +178,7 @@ class ChordClosPolarOptim(Optimizer):
         nesterov: bool = True,
         polar_lr_scale: float = 1.0,
         use_polar: bool = True,
+        polar_rms_floor: float = 0.0,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -195,6 +200,7 @@ class ChordClosPolarOptim(Optimizer):
             ns_steps=int(ns_steps),
             nesterov=bool(nesterov),
             polar_lr_scale=float(polar_lr_scale),
+            polar_rms_floor=float(polar_rms_floor),
             use_polar=bool(use_polar),
             kind="adamw",
             lr_mult=1.0,
@@ -217,6 +223,7 @@ class ChordClosPolarOptim(Optimizer):
         else:
             params_isolated = params_list
         super().__init__(params_isolated, defaults)
+        self._fast_train: bool = False
         if not self.use_polar_global:
             # Constructor `use_polar=False` overrides pre-built `clos_polar` groups cleanly
             for group in self.param_groups:
@@ -314,6 +321,14 @@ class ChordClosPolarOptim(Optimizer):
             cls._validate_real_scalar(group["polar_beta"], "polar_beta", context, min_val=0.0, max_val=1.0, strict_max=True)
             cls._validate_real_scalar(group["rms_beta"], "rms_beta", context, min_val=0.0, max_val=1.0, strict_max=True)
             cls._validate_real_scalar(group["polar_lr_scale"], "polar_lr_scale", context, min_val=0.0)
+            if "polar_rms_floor" in group:
+                rf_val = cls._validate_real_scalar(group["polar_rms_floor"], "polar_rms_floor", context, min_val=0.0)
+                if rf_val > 0.0:
+                    rf_f32 = float(torch.tensor(rf_val, dtype=torch.float32).item())
+                    if (not math.isfinite(rf_f32)) or rf_f32 <= 0.0:
+                        raise ValueError(
+                            f"{context}: positive polar_rms_floor={rf_val} underflows or overflows in FP32 ({rf_f32})"
+                        )
             ns_steps = group["ns_steps"]
             if isinstance(ns_steps, bool) or not isinstance(ns_steps, int) or ns_steps < 1:
                 raise ValueError(f"{context}: ns_steps must be an int >= 1, got {ns_steps!r}")
@@ -460,28 +475,30 @@ class ChordClosPolarOptim(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        fast_mode = bool(getattr(self, "_fast_train", False))
         # Atomic pre-step validation across ALL groups, configs, grads, writability, FP32 derived scalars & states BEFORE mutating ANY parameter (closes R11-P3, R13 #2 & R14!)
-        for group in self.param_groups:
-            use_polar = self._group_uses_polar(group)
-            self._validate_group_config(group, use_polar, "step")
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                g = p.grad
-                if g.is_sparse or g.layout != torch.strided or g.is_nested:
-                    raise RuntimeError("ChordClosPolarOptim does not support sparse gradients")
-                if not g.is_floating_point():
-                    raise ValueError(f"step: gradient must have a floating-point dtype, got {g.dtype}")
-                if g.device != p.device:
-                    raise RuntimeError(f"step: gradient device {g.device} does not match parameter device {p.device}")
-                if tuple(g.shape) != tuple(p.shape):
-                    raise ValueError(f"step: gradient shape {tuple(g.shape)} does not match parameter shape {tuple(p.shape)}")
-                next_step = 1
-                if p in self.state:
-                    self._validate_state_entry(p, self.state[p], use_polar, "step")
-                    if len(self.state[p]) > 0:
-                        next_step = self._validate_step_scalar(self.state[p]["step"], "step") + 1
-                self._validate_param_and_derived_scalars(p, group, use_polar, next_step, "step")
+        if not fast_mode:
+            for group in self.param_groups:
+                use_polar = self._group_uses_polar(group)
+                self._validate_group_config(group, use_polar, "step")
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    if g.is_sparse or g.layout != torch.strided or g.is_nested:
+                        raise RuntimeError("ChordClosPolarOptim does not support sparse gradients")
+                    if not g.is_floating_point():
+                        raise ValueError(f"step: gradient must have a floating-point dtype, got {g.dtype}")
+                    if g.device != p.device:
+                        raise RuntimeError(f"step: gradient device {g.device} does not match parameter device {p.device}")
+                    if tuple(g.shape) != tuple(p.shape):
+                        raise ValueError(f"step: gradient shape {tuple(g.shape)} does not match parameter shape {tuple(p.shape)}")
+                    next_step = 1
+                    if p in self.state:
+                        self._validate_state_entry(p, self.state[p], use_polar, "step")
+                        if len(self.state[p]) > 0:
+                            next_step = self._validate_step_scalar(self.state[p]["step"], "step") + 1
+                    self._validate_param_and_derived_scalars(p, group, use_polar, next_step, "step")
 
         for group in self.param_groups:
             use_polar = self._group_uses_polar(group)
@@ -495,6 +512,14 @@ class ChordClosPolarOptim(Optimizer):
                 ns_steps = int(group["ns_steps"])
                 nesterov = bool(group["nesterov"])
                 p_scale = float(group["polar_lr_scale"])
+                p_rms_floor = float(group.get("polar_rms_floor", 0.0))
+                if p_rms_floor < 0.0 or not math.isfinite(p_rms_floor):
+                    raise ValueError(f"step: polar_rms_floor must be finite and >= 0, got {p_rms_floor}")
+                if p_rms_floor > 0.0:
+                    p_rms_floor_f32 = float(torch.tensor(p_rms_floor, dtype=torch.float32).item())
+                    if (not math.isfinite(p_rms_floor_f32)) or p_rms_floor_f32 <= 0.0:
+                        raise ValueError(f"step: positive polar_rms_floor={p_rms_floor} underflows or overflows in FP32")
+                    p_rms_floor = p_rms_floor_f32
 
                 for p in group["params"]:
                     if p.grad is None:
@@ -518,12 +543,12 @@ class ChordClosPolarOptim(Optimizer):
                             st["momentum"] = torch.zeros((n_blk, k, k), device=p.device, dtype=torch.float32)
                             st["block_rms"] = torch.zeros((n_blk,), device=p.device, dtype=torch.float32)
 
-                    st["step"] = self._validate_step_scalar(st["step"], "step") + 1
+                    st["step"] = (int(st["step"]) + 1) if fast_mode else (self._validate_step_scalar(st["step"], "step") + 1)
                     # Persist contiguous FP32 state tensors (prevents stale updates on restored/strided state!)
-                    if (not st["momentum"].is_contiguous()) or st["momentum"].dtype != torch.float32 or st["momentum"].device != p.device:
+                    if (not fast_mode) and ((not st["momentum"].is_contiguous()) or st["momentum"].dtype != torch.float32 or st["momentum"].device != p.device):
                         with torch.inference_mode(False):
                             st["momentum"] = st["momentum"].detach().to(device=p.device, dtype=torch.float32).contiguous()
-                    if (not st["block_rms"].is_contiguous()) or st["block_rms"].dtype != torch.float32 or st["block_rms"].device != p.device:
+                    if (not fast_mode) and ((not st["block_rms"].is_contiguous()) or st["block_rms"].dtype != torch.float32 or st["block_rms"].device != p.device):
                         with torch.inference_mode(False):
                             st["block_rms"] = st["block_rms"].detach().to(device=p.device, dtype=torch.float32).contiguous()
                     mom = st["momentum"]
@@ -539,10 +564,16 @@ class ChordClosPolarOptim(Optimizer):
                         and p.dtype in (torch.float16, torch.float32)
                         and g.dtype in (torch.float16, torch.float32)
                     ):
-                        self._polar_backend_fn(
-                            p, g.contiguous(), mom, brms,
-                            lr, wd, pbeta, rbeta, step_scale, ns_steps, nesterov,
-                        )
+                        if p_rms_floor > 0.0:
+                            self._polar_backend_fn(
+                                p, g.contiguous(), mom, brms,
+                                lr, wd, pbeta, rbeta, step_scale, ns_steps, nesterov, p_rms_floor,
+                            )
+                        else:
+                            self._polar_backend_fn(
+                                p, g.contiguous(), mom, brms,
+                                lr, wd, pbeta, rbeta, step_scale, ns_steps, nesterov,
+                            )
                         continue
 
                     with _autocast_disabled(p.device):
@@ -566,7 +597,12 @@ class ChordClosPolarOptim(Optimizer):
                         p_f32 = p.detach().float()
                         if wd != 0.0:
                             p_f32.mul_(wd_mul_f32)
-                        p_f32.add_(u_orth.reshape_as(p_f32).mul(-step_scale_f32))
+                        if p_rms_floor > 0.0:
+                            rms_fl_f32 = float(torch.tensor(p_rms_floor, dtype=torch.float32).item())
+                            eff_step = (frob_rms / rms_fl_f32).clamp_max(1.0).mul(step_scale_f32).view(n_blk, 1, 1)
+                            p_f32.add_(u_orth.mul(-eff_step).reshape_as(p_f32))
+                        else:
+                            p_f32.add_(u_orth.reshape_as(p_f32).mul(-step_scale_f32))
                         p.copy_(p_f32.to(p.dtype))
             else:
                 beta1 = float(group["betas"][0])
@@ -587,12 +623,12 @@ class ChordClosPolarOptim(Optimizer):
                             st["exp_avg"] = torch.zeros(tuple(p.shape), device=p.device, dtype=torch.float32)
                             st["exp_avg_sq"] = torch.zeros(tuple(p.shape), device=p.device, dtype=torch.float32)
 
-                    st["step"] = self._validate_step_scalar(st["step"], "step") + 1
+                    st["step"] = (int(st["step"]) + 1) if fast_mode else (self._validate_step_scalar(st["step"], "step") + 1)
                     step_t = st["step"]
-                    if (not st["exp_avg"].is_contiguous()) or st["exp_avg"].dtype != torch.float32 or st["exp_avg"].device != p.device:
+                    if (not fast_mode) and ((not st["exp_avg"].is_contiguous()) or st["exp_avg"].dtype != torch.float32 or st["exp_avg"].device != p.device):
                         with torch.inference_mode(False):
                             st["exp_avg"] = st["exp_avg"].detach().to(device=p.device, dtype=torch.float32).contiguous()
-                    if (not st["exp_avg_sq"].is_contiguous()) or st["exp_avg_sq"].dtype != torch.float32 or st["exp_avg_sq"].device != p.device:
+                    if (not fast_mode) and ((not st["exp_avg_sq"].is_contiguous()) or st["exp_avg_sq"].dtype != torch.float32 or st["exp_avg_sq"].device != p.device):
                         with torch.inference_mode(False):
                             st["exp_avg_sq"] = st["exp_avg_sq"].detach().to(device=p.device, dtype=torch.float32).contiguous()
                     exp_avg = st["exp_avg"]

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Chord v6.6 Megakernel V4: Arbitrary-N Multimodal + Semantic + Clos-3 Polar CUDA Engine.
 
 Sequence-length contract:
@@ -55,6 +59,7 @@ for _d in (V61_DIR, V64_DIR, V65_DIR, V66_DIR):
         sys.path.insert(0, str(_d))
 
 import cuda_chord_v65_megakernel_v3 as mk3  # noqa: E402
+import cuda_chord_v66_semantic_v41 as sem41  # noqa: E402
 import models_chord_v62 as v62  # noqa: E402
 import models_chord_v63 as v63  # noqa: E402
 import models_chord_v65 as v65  # noqa: E402
@@ -2680,7 +2685,7 @@ clos3_polar_step_v4_kernel(
     float wd_mul, bool apply_wd,
     float pbeta, float one_m_pb,
     float rbeta, float one_m_rb,
-    float step_scale, int ns_steps, bool nesterov
+    float step_scale, int ns_steps, bool nesterov, float rms_floor
 ) {
     static_assert(K == 8 || K == 16, "K must be 8 or 16");
     constexpr int LANES_PER_ROW = 32 / K;      // 2 for K=16, 4 for K=8
@@ -2830,6 +2835,9 @@ clos3_polar_step_v4_kernel(
         }
     }
 
+    const float eff_step = (rms_floor > 0.0f)
+        ? __fmul_rn(step_scale, fminf(1.0f, __fdiv_rn(frob_rms, rms_floor)))
+        : step_scale;
     #pragma unroll
     for (int j = 0; j < COLS_PER_LANE; ++j) {
         int col = c0 + j;
@@ -2837,7 +2845,7 @@ clos3_polar_step_v4_kernel(
         float pv = to_f32<P_T>(PARAM[idx]);
         if (apply_wd) pv = __fmul_rn(pv, wd_mul);
         float upd = active ? X_s[warp_id][r][col] : 0.0f;
-        pv = __fadd_rn(pv, __fmul_rn(-step_scale, upd));
+        pv = __fadd_rn(pv, __fmul_rn(-eff_step, upd));
         PARAM[idx] = from_f32<P_T>(pv);
     }
 }
@@ -4210,7 +4218,7 @@ std::vector<torch::Tensor> mk_pointer_weights_v4_bwd(
 
 void mk_clos3_polar_step_v4(
     torch::Tensor param, torch::Tensor grad, torch::Tensor mom, torch::Tensor brms,
-    double lr, double wd, double pbeta, double rbeta, double step_scale, int ns_steps, bool nesterov
+    double lr, double wd, double pbeta, double rbeta, double step_scale, int ns_steps, bool nesterov, double rms_floor
 ) {
     TORCH_CHECK(param.is_cuda(), "param must be on CUDA");
     c10::cuda::CUDAGuard guard(param.device());
@@ -4257,13 +4265,13 @@ void mk_clos3_polar_step_v4(
             clos3_polar_step_v4_kernel<PT, GT, 16><<<grid, 256, 0, stream>>>(
                 pp, gp, mom.data_ptr<float>(), brms.data_ptr<float>(), n_blk,
                 wd_mul, apply_wd, pb, one_m_pb, rb, one_m_rb,
-                static_cast<float>(step_scale), ns_steps, nesterov
+                static_cast<float>(step_scale), ns_steps, nesterov, static_cast<float>(rms_floor)
             );
         } else {
             clos3_polar_step_v4_kernel<PT, GT, 8><<<grid, 256, 0, stream>>>(
                 pp, gp, mom.data_ptr<float>(), brms.data_ptr<float>(), n_blk,
                 wd_mul, apply_wd, pb, one_m_pb, rb, one_m_rb,
-                static_cast<float>(step_scale), ns_steps, nesterov
+                static_cast<float>(step_scale), ns_steps, nesterov, static_cast<float>(rms_floor)
             );
         }
     };
@@ -4401,7 +4409,7 @@ std::vector<torch::Tensor> mk_mixer_post_pointer_v4_fused_dg_fwd(torch::Tensor x
 std::vector<torch::Tensor> mk_mixer_post_pointer_v4_fused_dg_bwd(torch::Tensor x_norm, torch::Tensor delta, torch::Tensor dnorm_w, torch::Tensor dg_raw, torch::Tensor dg_up_w, torch::Tensor dg_up_b, torch::Tensor dinv_rms, torch::Tensor route, torch::Tensor is_lex, torch::Tensor doc_id, torch::Tensor keep, torch::Tensor log_pref, torch::Tensor pw, torch::Tensor ppi, torch::Tensor per, torch::Tensor dmixed, bool has_pointer);
 std::vector<torch::Tensor> mk_pointer_weights_v4_fwd(torch::Tensor x_norm, torch::Tensor route, torch::Tensor is_lex, torch::Tensor doc_id, torch::Tensor keep_logit, torch::Tensor read_term, torch::Tensor bias_table);
 std::vector<torch::Tensor> mk_pointer_weights_v4_bwd(torch::Tensor x_norm, torch::Tensor route, torch::Tensor is_lex, torch::Tensor doc_id, torch::Tensor keep, torch::Tensor log_pref, torch::Tensor ppi, torch::Tensor per, torch::Tensor dw_in);
-void mk_clos3_polar_step_v4(torch::Tensor param, torch::Tensor grad, torch::Tensor mom, torch::Tensor brms, double lr, double wd, double pbeta, double rbeta, double step_scale, int ns_steps, bool nesterov);
+void mk_clos3_polar_step_v4(torch::Tensor param, torch::Tensor grad, torch::Tensor mom, torch::Tensor brms, double lr, double wd, double pbeta, double rbeta, double step_scale, int ns_steps, bool nesterov, double rms_floor);
 std::vector<torch::Tensor> mk_q30_df_shear_v4(torch::Tensor src, torch::Tensor r, torch::Tensor df, torch::Tensor flags, bool packed);
 torch::Tensor mk_q30_dg_update_v4(torch::Tensor qf, torch::Tensor dg, torch::Tensor dst_in, torch::Tensor flags, int sign, bool packed);
 
@@ -4883,7 +4891,7 @@ class _MegakernelLatticeReversibleV66(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, u, v, uq, vq, meta, v0, blocks, start_idx, alpha, use_packed, stats_out, fallback_accum, *params
+        ctx, u, v, uq, vq, meta, v0, blocks, start_idx, alpha, use_packed, stats_out, fallback_accum, fast_train, *params
     ):
         ctx.blocks = blocks
         ctx.start_idx = int(start_idx)
@@ -4898,12 +4906,18 @@ class _MegakernelLatticeReversibleV66(torch.autograd.Function):
         ctx.use_packed = bool(use_packed)
         ctx.stats_out = stats_out
         ctx.fallback_accum = fallback_accum
+        ctx.fast_train = bool(fast_train)
         ctx.num_grad_params = len(params)
         # Store stable parameter IDs & full dispatch + metadata snapshot (closes H6, H2-R2, R5-P2!)
         ctx.param_ids = tuple(id(p) for p in params)
-        ctx.dispatch_snapshot = _v66_snapshot_block_dispatch(blocks)
-        ctx.live_meta_ref = meta
-        ctx.meta_snap = v66._capture_meta_snapshot(meta)
+        if not ctx.fast_train:
+            ctx.dispatch_snapshot = _v66_snapshot_block_dispatch(blocks)
+            ctx.live_meta_ref = meta
+            ctx.meta_snap = v66._capture_meta_snapshot(meta)
+        else:
+            ctx.dispatch_snapshot = None
+            ctx.live_meta_ref = None
+            ctx.meta_snap = None
 
         ext3 = mk3._get_mk_ext(dev)
         ext4 = _get_v4_ext(dev)
@@ -4967,39 +4981,52 @@ class _MegakernelLatticeReversibleV66(torch.autograd.Function):
         if fallback_accum is not None:
             fallback_accum[0] += int(pair.fallbacks)
 
-        saved = [
-            pair.u, pair.v,
-            pair_init.u, pair_init.v,
-            meta.lexical_id.detach().clone(),
-            meta.is_lex.detach().clone(),
-            meta.modality.detach().clone(),
-            meta.doc_id.detach().clone(),
-            meta.event_id.detach().clone(),
-            meta.span_id.detach().clone(),
-        ]
+        if ctx.fast_train:
+            saved = [
+                pair.u, pair.v,
+                pair_init.u, pair_init.v,
+                meta.lexical_id, meta.is_lex, meta.modality,
+                meta.doc_id, meta.event_id, meta.span_id,
+            ]
+        else:
+            saved = [
+                pair.u, pair.v,
+                pair_init.u, pair_init.v,
+                meta.lexical_id.detach().clone(),
+                meta.is_lex.detach().clone(),
+                meta.modality.detach().clone(),
+                meta.doc_id.detach().clone(),
+                meta.event_id.detach().clone(),
+                meta.span_id.detach().clone(),
+            ]
         if pair.packed:
             saved.append(pair.r)
         if pair_init.packed:
             saved.append(pair_init.r)
         if meta.route is not None:
-            saved.append(meta.route.detach().clone())
+            saved.append(meta.route if ctx.fast_train else meta.route.detach().clone())
         if v0 is not None:
             saved.append(v0)
-        replay_tensors = [p for b in blocks for p in b.parameters()] + [
-            buf for b in blocks for buf in b.buffers()
-        ]
-        ctx.num_prefix_saved = len(saved)
-        ctx.save_for_backward(*saved, *params, *replay_tensors)
+        if ctx.fast_train:
+            ctx.num_prefix_saved = len(saved)
+            ctx.save_for_backward(*saved, *params)
+        else:
+            replay_tensors = [p for b in blocks for p in b.parameters()] + [
+                buf for b in blocks for buf in b.buffers()
+            ]
+            ctx.num_prefix_saved = len(saved)
+            ctx.save_for_backward(*saved, *params, *replay_tensors)
         ctx.mark_non_differentiable(uq_end, vq_end)
         ctx.set_materialize_grads(False)
         return u_end, v_end, uq_end, vq_end
 
     @staticmethod
     def backward(ctx, du, dv, _duq, _dvq):
-        if _v66_snapshot_block_dispatch(ctx.blocks) != ctx.dispatch_snapshot:
-            raise RuntimeError("Reversible replay aborted: V6.6 dispatch, parameters, or configuration mutated between forward and backward")
-        if not v66._snapshot_matches_meta(ctx.meta_snap, ctx.live_meta_ref):
-            raise RuntimeError("Reversible replay aborted: schedule metadata mutated between forward and backward")
+        if not ctx.fast_train:
+            if _v66_snapshot_block_dispatch(ctx.blocks) != ctx.dispatch_snapshot:
+                raise RuntimeError("Reversible replay aborted: V6.6 dispatch, parameters, or configuration mutated between forward and backward")
+            if not v66._snapshot_matches_meta(ctx.meta_snap, ctx.live_meta_ref):
+                raise RuntimeError("Reversible replay aborted: schedule metadata mutated between forward and backward")
         all_saved = ctx.saved_tensors
         prefix = list(all_saved[:ctx.num_prefix_saved])
 
@@ -5127,14 +5154,15 @@ class _MegakernelLatticeReversibleV66(torch.autograd.Function):
                 raise OverflowError("Signed int64 Q30 rail overflow during reversible backward")
 
             # Exact zero-collision initial Q30 rail verification (closes R9-P2 & H2-R7!)
-            uq_rec = v65.unpack_rail(pair, "u")
-            vq_rec = v65.unpack_rail(pair, "v")
-            uq_init = v65.unpack_rail(pair_init_ref, "u")
-            vq_init = v65.unpack_rail(pair_init_ref, "v")
-            if not (bool(torch.equal(uq_rec, uq_init)) and bool(torch.equal(vq_rec, vq_init))):
-                raise RuntimeError(
-                    "Reversible replay aborted: reconstructed initial Q30 rails disagree with forward input"
-                )
+            if not ctx.fast_train:
+                uq_rec = v65.unpack_rail(pair, "u")
+                vq_rec = v65.unpack_rail(pair, "v")
+                uq_init = v65.unpack_rail(pair_init_ref, "u")
+                vq_init = v65.unpack_rail(pair_init_ref, "v")
+                if not (bool(torch.equal(uq_rec, uq_init)) and bool(torch.equal(vq_rec, vq_init))):
+                    raise RuntimeError(
+                        "Reversible replay aborted: reconstructed initial Q30 rails disagree with forward input"
+                    )
 
         bwd_fb = int(pair.fallbacks - ctx.fallbacks)
         if ctx.stats_out is not None:
@@ -5146,7 +5174,7 @@ class _MegakernelLatticeReversibleV66(torch.autograd.Function):
         dv0_out = None if (not ctx.has_v0 or dv0 is None) else dv0.to(v0_saved.dtype)
         return (
             (du if du_active else None), (dv if dv_active else None),
-            None, None, None, dv0_out, None, None, None, None, None, None,
+            None, None, None, dv0_out, None, None, None, None, None, None, None,
             *(grads.get(pid) for pid in ctx.param_ids),
         )
 
@@ -5641,6 +5669,156 @@ def _mk_v66_semantic_retrieve_dense(
         return reads, empty_w
 
 
+def _mk_v66_semantic_head_forward(
+    self,
+    h_full: torch.Tensor,
+    meta: v66.MultimodalBatchMeta,
+    positions=None,
+    mode: str = "dense",
+    return_aux: bool = False,
+    page_size: int | None = None,
+    open_pages: int | None = None,
+    *,
+    rail_nonfin: torch.Tensor | None = None,
+):
+    """Fused WMMA SRAM Flash Semantic Head forward (ZERO `[B, Q, M]` mask allocation!)."""
+    amp_enabled = torch.is_autocast_enabled("cuda") if h_full.is_cuda else False
+    amp_dtype = torch.get_autocast_dtype("cuda") if amp_enabled else None
+    fast_train = bool(getattr(self, "_v66_fast_train", False))
+    use_flash_v41 = (
+        h_full.is_cuda
+        and mode == "dense"
+        and (not return_aux)
+        and self.d_mem in (32, 64)
+        and h_full.dtype in (torch.float16, torch.float32)
+        and _no_global_module_hooks()
+        and type(self) is v66.SemanticEvidenceHeadV66
+        and ((not amp_enabled) or amp_dtype == torch.float16)
+        and (fast_train or (amp_enabled and torch.is_grad_enabled()))
+    )
+    if not use_flash_v41:
+        return v66.SemanticEvidenceHeadV66.forward(
+            self, h_full, meta, positions=positions, mode=mode, return_aux=return_aux,
+            page_size=page_size, open_pages=open_pages, rail_nonfin=rail_nonfin,
+        )
+
+    b, n, _ = h_full.shape
+    h_sel = v66._select_v66(h_full, positions)
+    squeezed = h_sel.ndim == 2
+    h_sel_q = h_sel.unsqueeze(1) if squeezed else h_sel
+    q_len = int(h_sel_q.size(1))
+    if b == 0 or n == 0 or q_len == 0:
+        return h_sel, None
+
+    q_doc = v66._select_v66(meta.doc_id.to(torch.int64), positions)
+    q_ev = v66._select_v66(meta.event_id.to(torch.int64), positions)
+    if q_doc.ndim == 1:
+        q_doc = q_doc.unsqueeze(1)
+        q_ev = q_ev.unsqueeze(1)
+
+    if fast_train:
+        # Zero-sync fast_train path: NO HMAC seal sync, NO [B, Q, M] mask, NO isfinite scans!
+        k_parts, v_parts, d_parts, e_parts, val_parts = [], [], [], [], []
+        if meta.fine_mem is not None and meta.fine_mem.feats.size(1) > 0:
+            fm = meta.fine_mem
+            m_f = fm.feats.size(1)
+            kf_raw = self.wk_fine(fm.feats)
+            if fm.pos_yx is not None:
+                kf_raw = kf_raw + self.fine_pos_proj(fm.pos_yx)
+            vf_raw = self.wv_fine(fm.feats)
+            with v66._autocast_disabled(h_full.device):
+                kf = v66._safe_l2_normalize(kf_raw.float().view(b, m_f, self.k_reads, self.d_mem), eps=1e-6)
+                vf = v66._safe_soft_ball(vf_raw.float().view(b, m_f, self.k_reads, self.d_mem))
+            k_parts.append(kf)
+            v_parts.append(vf)
+            d_parts.append(fm.doc_id.to(torch.int64))
+            e_parts.append(fm.event_id.to(torch.int64))
+            val_parts.append(fm.valid.bool())
+        if self.include_rail_memory and n > 0:
+            kr_raw = self.wk_rail(h_full)
+            vr_raw = self.wv_rail(h_full)
+            with v66._autocast_disabled(h_full.device):
+                kr = v66._safe_l2_normalize(kr_raw.float().view(b, n, self.k_reads, self.d_mem), eps=1e-6)
+                vr = v66._safe_soft_ball(vr_raw.float().view(b, n, self.k_reads, self.d_mem))
+            k_parts.append(kr)
+            v_parts.append(vr)
+            d_parts.append(meta.doc_id.to(torch.int64))
+            e_parts.append(meta.event_id.to(torch.int64))
+            val_parts.append(torch.ones((b, n), dtype=torch.bool, device=h_full.device))
+
+        q_raw = self.wq(h_sel_q)
+        with v66._autocast_disabled(h_full.device):
+            q_norm = v66._safe_l2_normalize(q_raw.float().view(b, q_len, self.k_reads, self.d_mem), eps=1e-6)
+            if k_parts:
+                k_cat = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=1)
+                v_cat = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=1)
+                m_doc = d_parts[0] if len(d_parts) == 1 else torch.cat(d_parts, dim=1)
+                m_ev = e_parts[0] if len(e_parts) == 1 else torch.cat(e_parts, dim=1)
+                m_val = val_parts[0] if len(val_parts) == 1 else torch.cat(val_parts, dim=1)
+                tau_k = self.log_tau.float().clamp(-4.0, 4.0).exp()
+                null_k = self.null_logit.float().clamp(-10.0, 10.0)
+                reads_bkqd = sem41.mk_semantic_flash_v41(
+                    q_norm.permute(0, 2, 1, 3).contiguous(),
+                    k_cat.permute(0, 2, 1, 3).contiguous(),
+                    v_cat.permute(0, 2, 1, 3).contiguous(),
+                    tau_k, null_k, q_doc, q_ev, m_doc, m_ev, m_val,
+                )
+                reads = reads_bkqd.permute(0, 2, 1, 3).reshape(b, q_len, -1)
+            else:
+                reads = h_full.new_zeros((b, q_len, self.k_reads * self.d_mem), dtype=torch.float32)
+        fus_in = torch.cat((h_sel_q.to(h_full.dtype), reads.to(h_full.dtype)), dim=-1)
+        delta_h = self.fusion_out(F.silu(self.fusion_in(fus_in)))
+        out = (h_sel_q.float() + delta_h.float()).to(h_full.dtype)
+        if squeezed:
+            out = out.squeeze(1)
+        return out, None
+
+    # Strict audit-preserving path (`fast_train=False`): keeps HMAC seal + exact nonfinite fallback, STILL zero [B, Q, M] mask!
+    if meta.fine_mem is not None:
+        v66._verify_fine_mem_seal(meta.fine_mem)
+    with v66._autocast_disabled(h_full.device):
+        k_mem, v_mem, m_doc, m_ev, m_valid, _n_fine, mem_nonfin = self._build_memory(
+            h_full, meta, rail_nonfin=rail_nonfin, return_nonfin=True
+        )
+        if bool(mem_nonfin.any().item()) or (rail_nonfin is not None and bool(rail_nonfin.any().item())):
+            return v66.SemanticEvidenceHeadV66.forward(
+                self, h_full, meta, positions=positions, mode=mode, return_aux=return_aux,
+                page_size=page_size, open_pages=open_pages, rail_nonfin=rail_nonfin,
+            )
+        h_sel_cast = h_sel_q.to(self.wq.weight.dtype)
+        q_proj_raw = self.wq(h_sel_cast)
+        q_proj_f32 = q_proj_raw.float()
+        if (
+            (not bool(torch.isfinite(h_sel_q).all().item()))
+            or (not bool(torch.isfinite(q_proj_f32).all().item()))
+            or (not bool(torch.isfinite(k_mem).all().item()))
+            or (not bool(torch.isfinite(v_mem).all().item()))
+        ):
+            return v66.SemanticEvidenceHeadV66.forward(
+                self, h_full, meta, positions=positions, mode=mode, return_aux=return_aux,
+                page_size=page_size, open_pages=open_pages, rail_nonfin=rail_nonfin,
+            )
+        q_norm = v66._safe_l2_normalize(q_proj_f32.view(b, q_len, self.k_reads, self.d_mem), eps=1e-6)
+        if k_mem.size(1) > 0:
+            tau_k = self.log_tau.float().clamp(-4.0, 4.0).exp()
+            null_k = self.null_logit.float().clamp(-10.0, 10.0)
+            reads_bkqd = sem41.mk_semantic_flash_v41(
+                q_norm.permute(0, 2, 1, 3).contiguous(),
+                k_mem.float().permute(0, 2, 1, 3).contiguous(),
+                v_mem.float().permute(0, 2, 1, 3).contiguous(),
+                tau_k, null_k, q_doc, q_ev, m_doc, m_ev, m_valid,
+            )
+            reads_clean = reads_bkqd.permute(0, 2, 1, 3).reshape(b, q_len, -1)
+        else:
+            reads_clean = h_full.new_zeros((b, q_len, self.k_reads * self.d_mem), dtype=torch.float32)
+        fus_in = torch.cat((h_sel_q.float(), reads_clean), dim=-1).to(self.fusion_in.weight.dtype)
+        delta_h = self.fusion_out(F.silu(self.fusion_in(fus_in))).float()
+        out = (h_sel_q.float() + delta_h).to(h_full.dtype)
+    if squeezed:
+        out = out.squeeze(1)
+    return out, None
+
+
 def _mk_v66_terminal_readout_forward(self, logits, h_full, meta, positions=None):
     if h_full.size(0) == 0 or h_full.size(1) == 0 or meta.route is None:
         return logits
@@ -5696,6 +5874,145 @@ def _mk_v66_terminal_readout_forward(self, logits, h_full, meta, positions=None)
     return logits.scatter_add(-1, target_ids, bonus)
 
 
+def _mk_v66_prepare_text_and_image_fast(
+    self,
+    prefix_ids: torch.Tensor | None,
+    images: torch.Tensor,
+    suffix_ids: torch.Tensor,
+) -> tuple[torch.Tensor, v66.MultimodalBatchMeta]:
+    """Zero-sync `fast_train=True` multimodal batch preparation (NO HMAC/fingerprint GPU->CPU syncs!)."""
+    if self.vision_stem is None:
+        raise RuntimeError("enable_vision=False; cannot encode images")
+    b = images.size(0)
+    device = images.device
+    summaries, fine_feats, pos_yx = self.vision_stem(images)
+    s_len = summaries.size(1)
+    p_len = fine_feats.size(1)
+
+    parts_x, parts_id, parts_lex, parts_mod, parts_ev, parts_sp = [], [], [], [], [], []
+    cur_ev = 0
+    if prefix_ids is not None and prefix_ids.size(1) > 0:
+        n_pre = prefix_ids.size(1)
+        parts_x.append(self.emb(prefix_ids))
+        parts_id.append(prefix_ids.to(torch.int64))
+        parts_lex.append(torch.ones((b, n_pre), dtype=torch.bool, device=device))
+        parts_mod.append(torch.full((b, n_pre), v66.MODALITY_TEXT, dtype=torch.int64, device=device))
+        ev_pre = torch.arange(n_pre, dtype=torch.int64, device=device).unsqueeze(0).expand(b, n_pre)
+        parts_ev.append(ev_pre)
+        parts_sp.append(ev_pre)
+        cur_ev = n_pre
+
+    img_ev = cur_ev
+    parts_x.append(summaries)
+    parts_id.append(torch.zeros((b, s_len), dtype=torch.int64, device=device))
+    parts_lex.append(torch.zeros((b, s_len), dtype=torch.bool, device=device))
+    parts_mod.append(torch.full((b, s_len), v66.MODALITY_IMAGE, dtype=torch.int64, device=device))
+    parts_ev.append(torch.full((b, s_len), img_ev, dtype=torch.int64, device=device))
+    parts_sp.append(torch.full((b, s_len), img_ev, dtype=torch.int64, device=device))
+    cur_ev += 1
+
+    if suffix_ids.size(1) > 0:
+        n_suf = suffix_ids.size(1)
+        parts_x.append(self.emb(suffix_ids))
+        parts_id.append(suffix_ids.to(torch.int64))
+        parts_lex.append(torch.ones((b, n_suf), dtype=torch.bool, device=device))
+        parts_mod.append(torch.full((b, n_suf), v66.MODALITY_TEXT, dtype=torch.int64, device=device))
+        ev_suf = (
+            torch.arange(cur_ev, cur_ev + n_suf, dtype=torch.int64, device=device)
+            .unsqueeze(0)
+            .expand(b, n_suf)
+        )
+        parts_ev.append(ev_suf)
+        parts_sp.append(ev_suf)
+
+    x0 = torch.cat(parts_x, dim=1)
+    lex_id = torch.cat(parts_id, dim=1)
+    is_lex = torch.cat(parts_lex, dim=1)
+    modality = torch.cat(parts_mod, dim=1)
+    doc_id = torch.zeros_like(lex_id)
+    event_id = torch.cat(parts_ev, dim=1)
+    span_id = torch.cat(parts_sp, dim=1)
+    route = (
+        v66.typed_suffix_backoff_plan(lex_id, is_lex, doc_id, max_order=self.suffix_orders, validate_ids=False)
+        if self.pointer
+        else None
+    )
+    fine_mem = v66.FineEvidenceMemory(
+        feats=fine_feats,
+        doc_id=torch.zeros((b, p_len), dtype=torch.int64, device=device),
+        event_id=torch.full((b, p_len), img_ev, dtype=torch.int64, device=device),
+        modality=torch.full((b, p_len), v66.MODALITY_IMAGE, dtype=torch.int64, device=device),
+        valid=torch.ones((b, p_len), dtype=torch.bool, device=device),
+        pos_yx=pos_yx,
+    )
+    meta = v66.MultimodalBatchMeta(
+        lexical_id=lex_id, is_lex=is_lex, modality=modality,
+        doc_id=doc_id, event_id=event_id, span_id=span_id,
+        route=route, fine_mem=fine_mem,
+    )
+    return x0, meta
+
+
+def _mk_v66_states_fast(self, ids: torch.Tensor, doc_id: torch.Tensor | None = None, stop: int | None = None):
+    """Zero-sync `fast_train=True` pure-text state initialization."""
+    b, n = ids.shape
+    device = ids.device
+    lex_id = ids.to(torch.int64)
+    is_lex = torch.ones((b, n), dtype=torch.bool, device=device)
+    modality = torch.zeros((b, n), dtype=torch.int64, device=device)
+    doc_i = torch.zeros((b, n), dtype=torch.int64, device=device) if doc_id is None else doc_id.to(torch.int64)
+    ev = torch.arange(n, dtype=torch.int64, device=device).unsqueeze(0).expand(b, n)
+    route = (
+        v66.typed_suffix_backoff_plan(lex_id, is_lex, doc_i, max_order=self.suffix_orders, validate_ids=False)
+        if self.pointer
+        else None
+    )
+    meta = v66.MultimodalBatchMeta(
+        lexical_id=lex_id, is_lex=is_lex, modality=modality,
+        doc_id=doc_i, event_id=ev, span_id=ev, route=route, fine_mem=None,
+    )
+    return self.states_from_prepared(self.emb(ids), meta, stop=stop)
+
+
+def _mk_v66_states_from_prepared_fast(self, x0: torch.Tensor, meta: v66.MultimodalBatchMeta, stop: int | None = None):
+    """Zero-sync `fast_train=True` Q30 rail initialization (NO CPU SHA-256 fingerprint or binding syncs!)."""
+    q = torch.round(x0.detach().float() * v62.LATTICE_SCALE).to(torch.int64)
+    rail = v62._STE.apply(q, x0, None)
+    return self.advance(v66.ChordV66State(rail, rail.clone(), q, q.clone(), x0, meta), stop=stop)
+
+
+def _mk_v66_chord_read_fast(
+    self,
+    state: v66.ChordV66State,
+    positions=None,
+    semantic_mode: str | None = None,
+    return_aux: bool = False,
+    page_size: int | None = None,
+    open_pages: int | None = None,
+    *,
+    allow_unbound_rails: bool = False,
+):
+    """Zero-sync `fast_train=True` terminal readout (NO 49× torch.equal or isfinite syncs!)."""
+    smode = self.semantic_mode if semantic_mode is None else str(semantic_mode)
+    if return_aux or smode == "paged":
+        return v66.ChordV66.read(
+            self, state, positions=positions, semantic_mode=semantic_mode,
+            return_aux=return_aux, page_size=page_size, open_pages=open_pages,
+            allow_unbound_rails=True,
+        )
+    h_full = self.norm_f((state.u + state.v) * 0.5)
+    if self.semantic_head is not None:
+        h_fused, _ = self.semantic_head(
+            h_full, state.meta, positions=positions, mode="dense", return_aux=False,
+        )
+    else:
+        h_fused = v66._select_v66(h_full, positions)
+    logits = self.head(h_fused)
+    if self.terminal_readout is not None and state.meta.route is not None:
+        logits = self.terminal_readout(logits, h_full, state.meta, positions=positions)
+    return logits
+
+
 def _mk_v66_chord_advance(self, state, start: int = 0, stop: int | None = None, *, allow_unbound_rails: bool = False):
     u, v, uq, vq, x0, meta = state
     eff_start = int(start)
@@ -5705,33 +6022,39 @@ def _mk_v66_chord_advance(self, state, start: int = 0, stop: int | None = None, 
             f"Invalid block range [start={eff_start}, stop={eff_stop}] for depth={len(self.blocks)}"
         )
     blocks = list(self.blocks if eff_start == 0 and stop is None else self.blocks[eff_start:eff_stop])
-    # Enforce ALL rail & x0 shape/device/dtype contracts (including uq/vq == int64 — closes R6-P7 & M2-R3!)
-    self._validate_state_rails(u, v, uq, vq, x0, require_x0=bool(self.value_residual and blocks))
-    exec_snap, cur_layer_pos, anchor_fp = v66._resolve_rail_exec_snapshot(
-        (u, v, uq, vq),
-        ("u", "v", "uq", "vq"),
-        getattr(state, "_exec_snapshot", None),
-        meta,
-        model_id=id(self),
-        expected_layer_pos=(eff_start if blocks else None),
-        x0=x0,
-        allow_unbound=allow_unbound_rails,
-    )
-    # Always re-validate meta at advance() boundary (closes C1, H4, M2, R5-P1/P2, R6-P2, R7-P2!)
-    meta = self._ensure_valid_meta(
-        meta,
-        expected_bn=(u.size(0), u.size(1)),
-        expected_device=u.device,
-        require_route=bool(self.pointer),
-        exec_snapshot=exec_snap,
-    )
-    if self.pointer and meta.route is None:
-        raise ValueError("Pointer-enabled advance() requires non-None meta.route")
-    out_snap = exec_snap if exec_snap is not None else v66._capture_meta_snapshot(meta)
-    out_anchor_fp = anchor_fp if anchor_fp is not None else v66._tensor_fingerprint(x0)
-    if not blocks:
-        # Never rebind existing tensors on empty advance (closes R7-P2!)
-        return v66.ChordV66State(u, v, uq, vq, x0, meta, _exec_snapshot=out_snap)
+    fast_train = bool(getattr(self, "_v66_fast_train", False))
+    if not fast_train:
+        # Enforce ALL rail & x0 shape/device/dtype contracts (including uq/vq == int64 — closes R6-P7 & M2-R3!)
+        self._validate_state_rails(u, v, uq, vq, x0, require_x0=bool(self.value_residual and blocks))
+        exec_snap, cur_layer_pos, anchor_fp = v66._resolve_rail_exec_snapshot(
+            (u, v, uq, vq),
+            ("u", "v", "uq", "vq"),
+            getattr(state, "_exec_snapshot", None),
+            meta,
+            model_id=id(self),
+            expected_layer_pos=(eff_start if blocks else None),
+            x0=x0,
+            allow_unbound=allow_unbound_rails,
+        )
+        # Always re-validate meta at advance() boundary (closes C1, H4, M2, R5-P1/P2, R6-P2, R7-P2!)
+        meta = self._ensure_valid_meta(
+            meta,
+            expected_bn=(u.size(0), u.size(1)),
+            expected_device=u.device,
+            require_route=bool(self.pointer),
+            exec_snapshot=exec_snap,
+        )
+        if self.pointer and meta.route is None:
+            raise ValueError("Pointer-enabled advance() requires non-None meta.route")
+        out_snap = exec_snap if exec_snap is not None else v66._capture_meta_snapshot(meta)
+        out_anchor_fp = anchor_fp if anchor_fp is not None else v66._tensor_fingerprint(x0)
+        if not blocks:
+            # Never rebind existing tensors on empty advance (closes R7-P2!)
+            return v66.ChordV66State(u, v, uq, vq, x0, meta, _exec_snapshot=out_snap)
+    else:
+        exec_snap = out_snap = out_anchor_fp = None
+        if not blocks:
+            return v66.ChordV66State(u, v, uq, vq, x0, meta)
 
     dev = uq.device
     amp_enabled = torch.is_autocast_enabled("cuda") if dev.type == "cuda" else False
@@ -5788,21 +6111,23 @@ def _mk_v66_chord_advance(self, state, start: int = 0, stop: int | None = None, 
         u_in, v_in, uq_in, vq_in = u, v, uq, vq
         u, v, uq, vq = _MegakernelLatticeReversibleV66.apply(
             u, v, uq, vq, meta, v0, blocks, eff_start, float(self.alpha), bool(self.packed_rails),
-            stats_out, self._reversible_fallback_accum, *params,
+            stats_out, self._reversible_fallback_accum, fast_train, *params,
         )
-        if u is u_in:
-            u = u.clone()
-        if v is v_in:
-            v = v.clone()
-        if uq is uq_in:
-            uq = uq.clone()
-        if vq is vq_in:
-            vq = vq.clone()
-        for t_b, role in ((u, "u"), (v, "v"), (uq, "uq"), (vq, "vq")):
-            v66._bind_rail_exec_snapshot(
-                t_b, out_snap, role=role, layer_pos=out_layer_pos, model_id=id(self), anchor_fp=out_anchor_fp
-            )
-        return v66.ChordV66State(u, v, uq, vq, x0, meta, _exec_snapshot=out_snap)
+        if not fast_train:
+            if u is u_in:
+                u = u.clone()
+            if v is v_in:
+                v = v.clone()
+            if uq is uq_in:
+                uq = uq.clone()
+            if vq is vq_in:
+                vq = vq.clone()
+            for t_b, role in ((u, "u"), (v, "v"), (uq, "uq"), (vq, "vq")):
+                v66._bind_rail_exec_snapshot(
+                    t_b, out_snap, role=role, layer_pos=out_layer_pos, model_id=id(self), anchor_fp=out_anchor_fp
+                )
+            return v66.ChordV66State(u, v, uq, vq, x0, meta, _exec_snapshot=out_snap)
+        return v66.ChordV66State(u, v, uq, vq, x0, meta)
 
     ext3 = mk3._get_mk_ext(dev)
     ext4 = _get_v4_ext(dev)
@@ -5828,22 +6153,26 @@ def _mk_v66_chord_advance(self, state, start: int = 0, stop: int | None = None, 
         raise OverflowError("Signed int64 Q30 rail addition overflow (would wrap around 2^64)")
     u_end = ext3.mk_q30_unpack(uq_c, dummy_r, False)
     v_end = ext3.mk_q30_unpack(vq_c, dummy_r, False)
-    for t_b, role in ((u_end, "u"), (v_end, "v"), (uq_c, "uq"), (vq_c, "vq")):
-        v66._bind_rail_exec_snapshot(
-            t_b, out_snap, role=role, layer_pos=out_layer_pos, model_id=id(self), anchor_fp=out_anchor_fp
-        )
-    return v66.ChordV66State(u_end, v_end, uq_c, vq_c, x0, meta, _exec_snapshot=out_snap)
+    if not fast_train:
+        for t_b, role in ((u_end, "u"), (v_end, "v"), (uq_c, "uq"), (vq_c, "vq")):
+            v66._bind_rail_exec_snapshot(
+                t_b, out_snap, role=role, layer_pos=out_layer_pos, model_id=id(self), anchor_fp=out_anchor_fp
+            )
+        return v66.ChordV66State(u_end, v_end, uq_c, vq_c, x0, meta, _exec_snapshot=out_snap)
+    return v66.ChordV66State(u_end, v_end, uq_c, vq_c, x0, meta)
 
 
 def _mk_v66_polar_backend_fn(
     param: torch.Tensor, grad: torch.Tensor, mom: torch.Tensor, brms: torch.Tensor,
     lr: float, wd: float, pbeta: float, rbeta: float, step_scale: float, ns_steps: int, nesterov: bool,
+    rms_floor: float = 0.0,
 ) -> None:
     """Clean backend hook plugged into `ChordClosPolarOptim._polar_backend_fn` (closes M8!)."""
     ext4 = _get_v4_ext(param.device)
     ext4.mk_clos3_polar_step_v4(
         param, _clean_same(grad), mom, brms,
         float(lr), float(wd), float(pbeta), float(rbeta), float(step_scale), int(ns_steps), bool(nesterov),
+        float(rms_floor),
     )
 
 
@@ -5907,12 +6236,24 @@ def _install_v66_patch(mod: nn.Module, attr: str, bound_fn) -> None:
     installed[attr] = bound_fn
 
 
-def enable_chord_v66_megakernel(model: nn.Module, optimizer: opt66.ChordClosPolarOptim | None = None) -> dict:
-    """Attach the complete Chord v6.6 Megakernel V4 Engine per-instance to a `ChordV66` model."""
+def enable_chord_v66_megakernel(
+    model: nn.Module,
+    optimizer: opt66.ChordClosPolarOptim | None = None,
+    *,
+    fast_train: bool = False,
+) -> dict:
+    """Attach the complete Chord v6.6 Megakernel V4.1 Engine per-instance to a `ChordV66` model.
+
+    Default `fast_train=False` keeps 100% of Astra R1-R17 runtime audit/seal guards active while
+    enabling the zero-mask WMMA Flash Semantic CUDA kernel (`mk_semantic_flash_v41`) in AMP training.
+    Opt-in `fast_train=True` additionally eliminates ~120 redundant per-step GPU->CPU audit/HMAC
+    synchronizations for maximum training throughput while preserving packed Q30 reversibility & overflow checks.
+    """
     counts = {
         "rmsnorm": 0, "clos3_expand": 0, "ffn_swiglu": 0,
-        "block_g": 0, "mixer_v4": 0, "terminal_readout_v4": 0, "semantic_dense_v4": 0, "chord_stack_v4": 0,
-        "polar_optim_v4": 0,
+        "block_g": 0, "mixer_v4": 0, "terminal_readout_v4": 0,
+        "semantic_dense_v4": 0, "semantic_flash_v41": 0, "chord_stack_v4": 0,
+        "fast_train_hooks": 0, "polar_optim_v4": 0,
     }
     for mod in model.modules():
         if _can_patch_attr(mod, md.RMSNorm, "forward"):
@@ -5934,28 +6275,49 @@ def enable_chord_v66_megakernel(model: nn.Module, optimizer: opt66.ChordClosPola
         elif _can_patch_attr(mod, v66.DeepTerminalCopyReadoutV66, "forward"):
             _install_v66_patch(mod, "forward", types.MethodType(_mk_v66_terminal_readout_forward, mod))
             counts["terminal_readout_v4"] += 1
-        elif _can_patch_attr(mod, v66.SemanticEvidenceHeadV66, "retrieve_dense"):
-            _install_v66_patch(mod, "retrieve_dense", types.MethodType(_mk_v66_semantic_retrieve_dense, mod))
-            counts["semantic_dense_v4"] += 1
-        elif _can_patch_attr(mod, v66.ChordV66, "advance"):
-            _install_v66_patch(mod, "advance", types.MethodType(_mk_v66_chord_advance, mod))
-            counts["chord_stack_v4"] += 1
+        elif type(mod) is v66.SemanticEvidenceHeadV66:
+            mod.__dict__["_v66_fast_train"] = bool(fast_train)
+            if _can_patch_attr(mod, v66.SemanticEvidenceHeadV66, "retrieve_dense"):
+                _install_v66_patch(mod, "retrieve_dense", types.MethodType(_mk_v66_semantic_retrieve_dense, mod))
+                counts["semantic_dense_v4"] += 1
+            if _can_patch_attr(mod, v66.SemanticEvidenceHeadV66, "forward"):
+                _install_v66_patch(mod, "forward", types.MethodType(_mk_v66_semantic_head_forward, mod))
+                counts["semantic_flash_v41"] += 1
+        elif type(mod) is v66.ChordV66:
+            mod.__dict__["_v66_fast_train"] = bool(fast_train)
+            if _can_patch_attr(mod, v66.ChordV66, "advance"):
+                _install_v66_patch(mod, "advance", types.MethodType(_mk_v66_chord_advance, mod))
+                counts["chord_stack_v4"] += 1
+            if fast_train:
+                for attr_name, fn in (
+                    ("prepare_text_and_image", _mk_v66_prepare_text_and_image_fast),
+                    ("states", _mk_v66_states_fast),
+                    ("states_from_prepared", _mk_v66_states_from_prepared_fast),
+                    ("read", _mk_v66_chord_read_fast),
+                ):
+                    if _can_patch_attr(mod, v66.ChordV66, attr_name):
+                        _install_v66_patch(mod, attr_name, types.MethodType(fn, mod))
+                        counts["fast_train_hooks"] += 1
     if optimizer is not None and isinstance(optimizer, opt66.ChordClosPolarOptim):
         # Preserve any previously installed backend hook before attaching V4 (closes M7 & M8!)
         if "_v66_prev_polar_backend" not in optimizer.__dict__:
             optimizer.__dict__["_v66_prev_polar_backend"] = optimizer._polar_backend_fn
         optimizer._polar_backend_fn = _mk_v66_polar_backend_fn
+        if "_v66_prev_fast_train" not in optimizer.__dict__:
+            optimizer.__dict__["_v66_prev_fast_train"] = bool(getattr(optimizer, "_fast_train", False))
+        optimizer._fast_train = bool(fast_train)
         counts["polar_optim_v4"] = 1
     _bump_v66_replay_gen(model)
     return counts
 
 
 def disable_chord_v66_megakernel(model: nn.Module, optimizer: opt66.ChordClosPolarOptim | None = None) -> int:
-    """Restore ONLY still-owned V4 patches while preserving any late user overrides (closes M7/M8/M3-R3/L4!)."""
+    """Restore ONLY still-owned V4/V4.1 patches while preserving any late user overrides (closes M7/M8/M3-R3/L4!)."""
     restored = 0
     for mod in model.modules():
         owned = mod.__dict__.pop("_triton_v65_owned", None)
         installed = mod.__dict__.pop("_v66_installed_patches", None)
+        mod.__dict__.pop("_v66_fast_train", None)
         if owned:
             for attr, prev in owned.items():
                 if installed is not None and attr in installed and mod.__dict__.get(attr) != installed[attr]:
@@ -5979,6 +6341,10 @@ def disable_chord_v66_megakernel(model: nn.Module, optimizer: opt66.ChordClosPol
         elif optimizer._polar_backend_fn is _mk_v66_polar_backend_fn:
             optimizer._polar_backend_fn = None
             restored += 1
+        if "_v66_prev_fast_train" in optimizer.__dict__:
+            optimizer._fast_train = bool(optimizer.__dict__.pop("_v66_prev_fast_train"))
+        else:
+            optimizer._fast_train = False
     _bump_v66_replay_gen(model)
     return restored
 
@@ -6498,8 +6864,61 @@ def _self_test() -> dict:
         inv_err = [int((uq_rec - uq0_2).abs().max().item()), int((vq_rec - uq0_2).abs().max().item())]
         assert inv_err == [0, 0], inv_err
 
+    # 8. V4.1 fast_train=True parity + [0, 0] packed Q30 invertibility + clean disable restore!
+    m_ft = v66.ChordV66(
+        vocab=256, dim=256, depth=4, n_heads=4, max_len=2048,
+        window=24, chunk_size=32, n_protected_heads=1,
+        enable_vision=True, patch_size=4, vis_dim=128, vis_depth=1, vis_heads=4,
+        n_summary_tokens=16, enable_semantic_head=True, semantic_k_reads=4, semantic_d_mem=64,
+        use_lattice_reversible=True,
+    ).to(device)
+    m_ft.load_state_dict(m_amp_r.state_dict())
+    o_ft = opt66.ChordClosPolarOptim(m_ft.optimizer_param_groups(1e-3, 0.01, use_polar=True), lr=1e-3)
+    ft_counts = enable_chord_v66_megakernel(m_ft, optimizer=o_ft, fast_train=True)
+    m_ft.reset_reversible_counters()
+    with torch.autocast("cuda", dtype=torch.float16, enabled=True):
+        x0_ft, meta_ft = m_ft.prepare_text_and_image(pre2, imgs, suf2)
+        st_ft = m_ft.states_from_prepared(x0_ft, meta_ft)
+        lg_ft = m_ft.read(st_ft, semantic_mode="dense")
+        lg_ft.float().pow(2).mean().backward()
+    ft_fb = m_ft.get_reversible_fallbacks()
+    assert ft_fb == 0, ft_fb
+    ft_fwd_diff = float((lg_r.float() - lg_ft.float()).abs().max().item())
+    assert ft_fwd_diff < 5e-2, ft_fwd_diff
+    ft_gdiff = _assert_named_grad_parity(m_amp_r, m_ft, atol=5e-2, rtol=1e-1, label="multimodal_N2048_fast_train_fp16")
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=True):
+        assert torch.equal(meta_ft.lexical_id, meta_2.lexical_id) and torch.equal(meta_ft.event_id, meta_2.event_id)
+        uq0_ft = v65.quantize_checked(x0_ft)
+        uq_ft_rec, vq_ft_rec = m_ft.invert(st_ft.uq, st_ft.vq, meta_2, x0=x0_ft, allow_unbound_rails=True)
+        ft_inv_err = [int((uq_ft_rec - uq0_ft).abs().max().item()), int((vq_ft_rec - uq0_ft).abs().max().item())]
+        assert ft_inv_err == [0, 0], ft_inv_err
+    o_ft.step()
+    ft_restored = disable_chord_v66_megakernel(m_ft, optimizer=o_ft)
+    assert (not o_ft._fast_train) and (not hasattr(m_ft, "_v66_fast_train")) and ft_restored > 0
+
+    # 9. Lean-derived RMS-trust-capped Polar (`polar_rms_floor > 0`) CUDA vs eager parity (active + saturated blocks!)
+    p_tr_r = torch.randn((1, 4, 16, 16), device=device, dtype=torch.float32, requires_grad=True)
+    p_tr_v = p_tr_r.detach().clone().requires_grad_(True)
+    o_tr_r = opt66.ChordClosPolarOptim(
+        [{"params": [p_tr_r], "kind": "clos_polar", "use_polar": True}],
+        lr=1e-3, polar_lr_scale=1.0, polar_rms_floor=1e-2, weight_decay=0.01,
+    )
+    o_tr_v = opt66.ChordClosPolarOptim(
+        [{"params": [p_tr_v], "kind": "clos_polar", "use_polar": True}],
+        lr=1e-3, polar_lr_scale=1.0, polar_rms_floor=1e-2, weight_decay=0.01,
+    )
+    o_tr_v._polar_backend_fn = _mk_v66_polar_backend_fn
+    g_tr = torch.randn_like(p_tr_r)
+    g_tr[0, 0] *= 1.0     # active regime (frob_rms >> 1e-2 -> full Polar step)
+    g_tr[0, 1] *= 1e-4    # saturated regime (frob_rms << 1e-2 -> linearly damped!)
+    g_tr[0, 2].zero_()    # exact zero gradient -> zero drift!
+    p_tr_r.grad = g_tr.clone(); p_tr_v.grad = g_tr.clone()
+    o_tr_r.step(); o_tr_v.step()
+    torch.testing.assert_close(p_tr_v, p_tr_r, atol=1e-5, rtol=1e-5)
+
     report.update({
         "patched_counts": counts,
+        "fast_train_counts": ft_counts,
         "multidoc_N1280_fp32_max_fwd_diff": round(fwd_diff, 6),
         "multidoc_N1280_fp32_max_grad_diff": round(max_gdiff, 6),
         "config_D32_W32_C16_lag_v0_max_grad_diff": round(max_gdiff_d32, 6),
@@ -6510,6 +6929,10 @@ def _self_test() -> dict:
         "multimodal_N2048_amp_fp16_fwd_diff": round(amp_fwd_diff, 6),
         "multimodal_N2048_amp_fp16_grad_diff": round(amp_gdiff, 6),
         "multimodal_N2048_amp_fp16_invert_err": inv_err,
+        "multimodal_N2048_fast_train_fwd_diff": round(ft_fwd_diff, 6),
+        "multimodal_N2048_fast_train_grad_diff": round(ft_gdiff, 6),
+        "multimodal_N2048_fast_train_invert_err": ft_inv_err,
+        "multimodal_N2048_fast_train_fallbacks": ft_fb,
     })
     return report
 

@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Fused Triton Kernels for Chord v6.5 (CUDA sm_75+/sm_86+ & ROCm gfx906+).
 
 Standalone, per-instance opt-in acceleration layer for `ChordV65` (zero edits to

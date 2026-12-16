@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 David Sanftenberg. All rights reserved.
-# Released under Apache 2.0 license as described in the file LICENSE.
-# SPDX-License-Identifier: Apache-2.0
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 #
-# Pre-commit hook validating staged README.md for GFM table integrity,
-# zero raw LaTeX ($...$ / \macros outside code blocks), and valid local links.
+# Pre-commit hook validating:
+#   1. Staged README.md for GFM table integrity, zero raw LaTeX, and valid local links.
+#   2. Staged source files (.lean, .py, .cpp, .cu, .h, .sh, .yml) for AGPL-3.0-or-later headers.
 # Activate locally with: git config core.hooksPath .githooks
 set -euo pipefail
 
@@ -15,4 +16,13 @@ if git diff --cached --name-only --diff-filter=ACMR | grep -qx "README.md"; then
   git show :README.md | python3 -B -Werror \
     "$REPO_ROOT/scripts/check_readme_markdown.py" \
     --stdin --label "README.md (staged)" --repo-root "$REPO_ROOT"
+fi
+
+STAGED_SRCS=()
+while IFS= read -r f; do
+  [ -n "$f" ] && STAGED_SRCS+=("$REPO_ROOT/$f")
+done < <(git diff --cached --name-only --diff-filter=ACMR)
+
+if [ "${#STAGED_SRCS[@]}" -gt 0 ]; then
+  python3 -B -Werror "$REPO_ROOT/scripts/check_license_headers.py" "${STAGED_SRCS[@]}"
 fi

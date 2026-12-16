@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Track C2. Standalone CPython binary64 experiment and rational rig14 scenarios.
 
 Derived from Chord v5-Arch v3 and v5-MoE reference code in this repository.

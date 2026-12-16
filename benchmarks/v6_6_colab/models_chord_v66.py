@@ -1,3 +1,7 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
 """Chord v6.6: Multimodal + Unified Semantic Evidence + Reversible Q30 Architecture.
 
 Strict 1-to-1 PyTorch implementation of the Lean 4 v6.6 specification
@@ -651,8 +655,11 @@ def _resolve_rail_exec_snapshot(
 
     Returns `(meta_snap, resolved_layer_pos, resolved_anchor_fp)`.
     """
-    if state_snap is not None and not _snapshot_matches_meta(state_snap, meta):
-        raise ValueError("State execution-time schedule snapshot disagrees with provided meta")
+    checked_snaps: set[int] = set()
+    if state_snap is not None:
+        if not _snapshot_matches_meta(state_snap, meta):
+            raise ValueError("State execution-time schedule snapshot disagrees with provided meta")
+        checked_snaps.add(id(state_snap))
     bindings: list[_RailBinding | None] = []
     for idx, (r, exp_role) in enumerate(zip(rails, roles)):
         b, is_alias = _lookup_rail_binding_checked(r)
@@ -661,8 +668,11 @@ def _resolve_rail_exec_snapshot(
                 f"Detached or aliased rail tensor for role '{exp_role}' requires explicit `allow_unbound_rails=True`"
             )
         if b is not None:
-            if not _snapshot_matches_meta(b.meta_snap, meta):
-                raise ValueError(f"Rail '{exp_role}' (idx {idx}) schedule binding disagrees with provided meta")
+            sid = id(b.meta_snap)
+            if sid not in checked_snaps:
+                if not _snapshot_matches_meta(b.meta_snap, meta):
+                    raise ValueError(f"Rail '{exp_role}' (idx {idx}) schedule binding disagrees with provided meta")
+                checked_snaps.add(sid)
             if b.role != exp_role:
                 raise ValueError(f"Rail role mismatch: expected '{exp_role}', got rail bound as '{b.role}'")
             if b.model_id != int(model_id):

@@ -1,3 +1,8 @@
+// Copyright (c) 2026 David Sanftenberg. All rights reserved.
+// Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Source: https://github.com/Llaminar/chord
+
 // Track D. No third-party libraries. All random streams are indexed by job.
 // Usage and the arithmetic ledger are described in report.md.
 #include <algorithm>

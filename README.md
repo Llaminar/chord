@@ -2,9 +2,9 @@
 
 **A Machine-Verified, Multimodal, Certified Semantic-Paging, Bit-Reversible Sequence Architecture Co-Designed via Arithmetic Tensor Geometry (ATG)**
 
-> **Formal Verification Status:** `17` Lean 4.34.1 modules · **`573` public named theorems** (`2,937` verified declarations at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0`) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [Apache-2.0 License](LICENSE)
+> **Formal Verification Status:** `18` Lean 4.34.1 modules · **`610` public named theorems** (`3,008` verified declarations at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0`) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [AGPL-3.0-or-later License](LICENSE)
 >
-> **Empirical Status:** **`Chord v6.6` Stages A–D** (Multimodal Cross-Image Retention `64/256/1024` patches, Swapped-Chart & real CIFAR-10 `2×2` Spatial VQA, public HuggingFace `ScienceQA` image VQA, pure-text `MQAR` + `TinyStories` Polar-vs-AdamW head-to-head, Certified Dense-vs-Paged Semantic Retrieval, and Multi-CTA **Megakernel V4** `N = 512..4096`) are complete and verified on Tesla T4 (see [`Chord v6.6` Empirical Results](#chord-v66-empirical-results-tesla-t4)), building on our unified **`Chord v6.5`** text campaign (`Zoology MQAR`, `MAD-Lab`, `TinyStories`, and Megakernel V3 `< StdDense` latency at `N = 512..1024`).
+> **Empirical Status:** **`Chord v6.6` Stages A–D** and **`V4.1` Targets 1–3** (WMMA Flash Semantic CUDA + `fast_train` Megakernel V4.1 `N = 512..8192`, GPU-parallel Certified Paged Retrieval `2.02×–3.11×` faster than FlashDense at `Q = 1` + zero-bleed spherical k-means `5.52×` tighter error certificates, converged Swapped-Chart & real HF `uoft-cs/cifar10` `2×2` Mosaic, and real-horizon `TinyStories` `1,500`-step Polar calibration where **`ChordV66_Polar` `1.0462 bpb` beats both `ChordV66_AdamW` `1.0883` and `StdDenseMM_Text` `1.1070`**) are complete and verified on Tesla T4 (see [`Chord v6.6` Empirical Results](#chord-v66-empirical-results-tesla-t4)), building on our unified **`Chord v6.5`** text campaign.
 
 ---
 
@@ -395,6 +395,8 @@ flowchart LR
 | [`docMaskedWindow_local`](Chord/MultimodalAndSemanticV66.lean#L253), [`deltaRun_protected_span_exact`](Chord/MultimodalAndSemanticV66.lean#L462), [`unprotected_delta_decay_trajectory_witness`](Chord/MultimodalAndSemanticV66.lean#L1122), [`typedGpuSuffixPlan_eq_spec`](Chord/MultimodalAndSemanticV66.lean#L1477), [`frozen_lex_clock_over_media_span`](Chord/MultimodalAndSemanticV66.lean#L2307) | Exact completed-event & document locality, protected Delta identity holds over arbitrary media spans vs unprotected decay witness, pre-truncation typed GPU suffix planner exactness, and frozen lexical erasure clock over media spans. |
 | [`v66_full_prepared_multimodal_causal_and_reversible`](Chord/MultimodalAndSemanticV66.lean#L5368), [`v66_checked_prepared_multimodal_refinement`](Chord/MultimodalAndSemanticV66.lean#L6310) | End-to-end causality and `[0, 0]` bit-exact `BitVec 64` reversibility of the full multi-head multimodal `Chord v6.6` stack + checked int64 no-wraparound refinement. |
 | [`nsCubicScalar_iter_invariant`](Chord/MultimodalAndSemanticV66.lean#L6589), [`nsCubicMat_frobNorm_iter_contractive`](Chord/MultimodalAndSemanticV66.lean#L6853), [`clos3_polar_block_update_and_composition`](Chord/MultimodalAndSemanticV66.lean#L7046), [`clos3_polar_persistent_leg_savings`](Chord/MultimodalAndSemanticV66.lean#L7135) | Cubic Newton-Schulz `[0, 1]` singular-value monotonicity, Frobenius-normalized matrix contraction, 3-stage Clos-3 block update Lipschitz composition, and exact `257/512` (`49.8046875%`) persistent leg-moment byte savings. |
+| [`visibleDenseRetrieval_permits_invariant`](Chord/OptimizationAndPagingBoundsV66.lean#L132), [`page_centroid_unique_minimizer`](Chord/OptimizationAndPagingBoundsV66.lean#L218), [`page_weighted_jensen_exp_approx`](Chord/OptimizationAndPagingBoundsV66.lean#L284), [`sharpTailFactor_lt_one_iff_lt_log_one_add_sqrt_two`](Chord/OptimizationAndPagingBoundsV66.lean#L350), [`paged_cert_strictly_informative_sharp`](Chord/OptimizationAndPagingBoundsV66.lean#L485), [`paged_zero_radius_exact`](Chord/OptimizationAndPagingBoundsV66.lean#L544) | Exact dense invariance under key-space page clustering, unique centroid variance minimizer, FP32 centroid-rounding-safe Jensen bound, sharp `arcsinh(1) = log(1 + √2) ≈ 0.8814` informative-certificate threshold (`+83%` wider radius), and exact zero-radius dense/paged equality. |
+| [`nsCubicMat_frobSq_le_dim`](Chord/OptimizationAndPagingBoundsV66.lean#L622), [`polarQuadBound_unique_minimizer`](Chord/OptimizationAndPagingBoundsV66.lean#L680), [`polar_constant_step_quadratic_overshoot_witness`](Chord/OptimizationAndPagingBoundsV66.lean#L724), [`polarStepScale_saturated_descent`](Chord/OptimizationAndPagingBoundsV66.lean#L773), [`rmsTrustPolar_saturated_trajectory`](Chord/OptimizationAndPagingBoundsV66.lean#L840), [`clos3_rmsTrust_three_stage_bound`](Chord/OptimizationAndPagingBoundsV66.lean#L887) | Cubic NS Frobenius energy bound `≤ k`, quadratic smoothness optimal step & saturation overshoot witness, implementation-faithful RMS-trust `polarStepScale` conditional descent, exact-real exponential upper envelope, and 3-stage Clos-3 matrix operator contraction. |
 
 ---
 
@@ -426,9 +428,9 @@ Because the `G`-branch in every reversible block requires only deterministic for
 ### Honest Scope & Proven Limitations
 Our Lean suite and live T4 benchmarks explicitly certify where the mathematical model can fail and where engineering gaps remain:
 
-- **Megakernel V3 (`v6.5` Text) vs Megakernel V4 (`v6.6` Multimodal + Semantic) Wall-Clock Speed:** On pure text (`N ≤ 1024`), `Chord v6.5` **Megakernel V3** ([cuda_chord_v65_megakernel_v3.py](benchmarks/v6_5_colab/cuda_chord_v65_megakernel_v3.py)) beats `StdDense` in wall-clock time on Tesla T4 (`228.8 ms` vs `233.0 ms` at `N = 512`, `234.5 ms` vs `352.9 ms` = **`1.50×` faster** at `N = 1024`, `3.55×–4.50×` less VRAM). In `Chord v6.6`, **Megakernel V4** ([cuda_chord_v66_megakernel_v4.py](benchmarks/v6_6_colab/cuda_chord_v66_megakernel_v4.py)) lifts the `N ≤ 1024` limit to arbitrary `N < 2^20`, speeds up eager PyTorch `ChordV66` by **`7.0×–7.94×`**, and cuts peak VRAM **`2.66×–2.87×`** below `StdDenseMM` (`441–494 MB` vs `1,268–1,311 MB` at `N = 4096`), **but** runs `2.44×–3.55×` slower in step time than PyTorch 2.14's built-in FlashAttention SDPA `StdDenseMM` (`125–393 ms` vs `35–161 ms`) due to strict runtime replay-guard checks and an unfused Python-chunked dense semantic head during full-sequence `Q = N` training (`+237 ms` at `N = 4096`). Fusing `SemanticEvidenceHeadV66` (dense + paged) into SRAM CUDA kernels and adding an opt-in fast-train guard mode are the clear next systems milestones.
-- **Certified Paged Retrieval Crossover & Certificate Tightness:** On `N = 512..4096` (`Q = 16`), certified `retrieve_paged` achieves `100%` mathematical certificate validity (`actual_l2_max = 0.117–0.298` opening `1.56%–12.5%` of pages), **but** the Python/PyTorch branch-and-bound loop (`11.7–15.5 ms`) has not yet crossed below batched GPU `retrieve_dense` (`2.1–8.8 ms`) at `N ≤ 4096`, and worst-case certificates saturate at `2M = 16.0` on unclustered high-variance pages (`mean_cert_l2` tightened to `11.48` at `k = 8` on trained `C1a`).
-- **Scratch Vision Budget & Polar Prose Tuning:** On short-budget from-scratch vision tasks (`C1a` 400 steps, `C1b` real CIFAR-10 700 steps), a scratch 2-layer ViT stem without data augmentation remains undertrained across *all* arms (`13%–23%`), though `ChordV66_Polar` beat both dense baselines on CIFAR-10 mosaic (`16.41%` vs `14.69%`) and public ScienceQA (`42.50%` vs `35.50%`). On 500-step byte-level TinyStories (`N = 512`), `ChordV66_Polar` (`polar_lr_scale = 0.35`) trailed `ChordV66_AdamW` slightly (`1.7180` vs `1.6832 bpb`, both `1.62M` params vs `StdDenseMM_Text`'s `5.18M` params at `1.6244 bpb`), while beating `ChordV66_AdamW` on `MQAR` (`99.96%` vs `99.67%`) and `CIFAR-10` (`16.41%` vs `16.09%`) at `30.8%` smaller total optimizer state.
+- **Megakernel V3 (`v6.5` Text) vs Megakernel V4.1 (`v6.6` Multimodal + Semantic) Wall-Clock Speed:** On pure text (`N ≤ 1024`), `Chord v6.5` **Megakernel V3** ([cuda_chord_v65_megakernel_v3.py](benchmarks/v6_5_colab/cuda_chord_v65_megakernel_v3.py)) beats `StdDense` in wall-clock time on Tesla T4 (`228.8 ms` vs `233.0 ms` at `N = 512`, `234.5 ms` vs `352.9 ms` = **`1.50×` faster** at `N = 1024`, `3.55×–4.50×` less VRAM). In `Chord v6.6`, **Megakernel V4.1** ([cuda_chord_v66_megakernel_v4.py](benchmarks/v6_6_colab/cuda_chord_v66_megakernel_v4.py) + [cuda_chord_v66_semantic_v41.py](benchmarks/v6_6_colab/cuda_chord_v66_semantic_v41.py)) fuses `SemanticEvidenceHeadV66` into 0-spill WMMA Tensor Core Flash CUDA kernels and adds an opt-in `fast_train=True` mode that cuts multimodal step time by **`1.25×–1.64×`** over strict mode (`96.0 ms` vs `157.7 ms` at `N = 512`; `330.5 ms` / `449.5 MB` vs `StdDenseMM` `252.6 ms` / `1,698.9 MB` at `N = 8192` — reaching `0.764×` of FlashAttention SDPA throughput at **`3.78×` less VRAM**, `0` skips, `0` reversible fallbacks). Closing the remaining `~1.3×` wall-clock gap on `N = 8192` and `~2.5×` on shorter contexts requires fusing the remaining Python-side backbone glue and migrating the quadratic `O(P²)` vision stem to linear-in-`P` `ChordVision` (v6.7).
+- **Certified Paged Retrieval Crossover, Key Clustering, & Vision Grounding:** Fusing `retrieve_paged` into an 8-warp 0-spill CUDA kernel ([cuda_chord_v66_semantic_v41.py](benchmarks/v6_6_colab/cuda_chord_v66_semantic_v41.py)) **crosses over WMMA FlashDense at `N = 1024` for single-query decode (`Q = 1`) and achieves `2.02×–3.11×` speedup at `N = 4096..16384`** (`100%` certificate validity across all `12` `(Q, N)` slices), while batched `Q = 16` paged retrieval still trails FlashDense (`0.23×–0.56×`). Zero-bleed cluster-aligned spherical k-means (`0.0` causal/document leakage verified on live T4) shrinks page radius `1.054 → 0.135` and **tightens the certified error bound `5.52×` (`16.000 → 2.899`)** inside the Lean `< arcsinh(1)` regime, while high-variance isotropic keys (`R_ball = 0.683`) still saturate at `2M = 16.0` — motivating Geometry-Aware Training (`L_compact`) in v6.7. On converged scratch vision grounding (`C1a` Swapped-Chart 1,600 steps), `ChordV66` (`21.58%`, `swap_both 0.0%`, `93.0 MFLOPs`) still trails `StdDenseMM_Fine` (`39.55%`, `swap_both 17.09%`, `2,057.9 MFLOPs` = `22.1×` FLOPs) while tying `StdDenseMM_Fine` on real HF `uoft-cs/cifar10` `2×2` Mosaic (`18.67%` in `308.4 s` vs `18.98%` in `328.4 s` at `15.0×` fewer FLOPs & `3.08×` less VRAM).
+- **Clos-3 Polar Calibration & Static Trust Floor Trade-Off:** On real-horizon `TinyStories` (`1,500` steps = `12.3M` tok, `N = 512`), raising `polar_lr_scale` to `1.0` (`floor = 0.0`) delivers **`1.0462 bpb` (`2.07 PPL`)**, beating *both* `ChordV66_AdamW` (`1.0883 bpb`) and `3.2×`-larger `StdDenseMM_Text` (`1.1070 bpb`), and crushes `ChordV66_AdamW` on `MQAR` (`97.25%` / `96.94%` vs `65.32%`). Conversely, a static absolute RMS floor (`5e-5`) helped small-dataset `ScienceQA` at `s = 1.0` (`37.10%` vs `33.60%`, confirming the Lean saturation-overshoot theorem) but damped sparse-supervision `MQAR` (`65.54%`) — showing that trust floors should be scale-relative or per-atom guarded rather than a single global constant.
 - **Proven `v6.5` Pointer Defeat Modes ([`v65_defeated_counterexamples`](Chord/SuffixPointerV65.lean#L2417)):** `v6.5`/`v6.6` lexical routing is not infallible — a newer conflicting 3-gram `(A, B, C) ↦ 12` wins Rank-1 and defeats `(A, B, C) ↦ 10`; aggressive retention resets (`k_4 = 1/1000`) can defeat a positive raw score margin; and on `controlledScoringEpisode` at `t = 10` (`0 ≤ γ_65`), any strict adverse base-logit margin `> γ_65` overrides the copy bonus.
 - **Gradient, Alignment, & Model Boundaries:** Finite-vocab CE residual shrinkage applies symmetrically to `v6.4` and `v6.5`/`v6.6` ([`ce_target_bonus_residual`](Chord/PipelineDynamicsV65.lean#L137)); saturated retention zeroes the current-query `w_k` derivative; lag-1 Delta keys can hurt same-position recall ([`delta_lagged_can_hurt_same_position`](Chord/PipelineDynamicsV65.lean#L1311)); the 14-bit suffix planner requires `V ≤ 16,383` and `N < 2^20`; and Lean certifies mathematical models over effective states (Q30 STE backward dynamics, CUDA determinism, actual PCIe overlap, and training convergence remain empirical).
 
@@ -436,7 +438,7 @@ Our Lean suite and live T4 benchmarks explicitly certify where the mathematical 
 
 ## Complete Machine-Verified Lean 4 Proof Atlas
 
-All **17 modules**, **573 public named theorems**, and **2,937 declarations** are verified by [scripts/Audit.lean](scripts/Audit.lean) at `trustLevel = 0` with axioms restricted strictly to `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides. See [docs/formal_proofs.md](docs/formal_proofs.md) for the grouped overview of principal theorems, scope limits, and counterexamples.
+All **18 modules**, **610 public named theorems**, and **3,008 declarations** are verified by [scripts/Audit.lean](scripts/Audit.lean) at `trustLevel = 0` with axioms restricted strictly to `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides. See [docs/formal_proofs.md](docs/formal_proofs.md) for the grouped overview of principal theorems, scope limits, and counterexamples.
 
 | Module | Theorems | Phase & Principal Proven Results |
 |---|---:|---|
@@ -457,6 +459,7 @@ All **17 modules**, **573 public named theorems**, and **2,937 declarations** ar
 | [Chord/PipelineDynamicsV65.lean](Chord/PipelineDynamicsV65.lean) | `42` | Phase 0/3/5 (`P1`): Symmetric finite-vocab CE residual shrinkage; zero terminal `HasFDerivAt` for `v6.4` `copy_boost` vs actual clipped `v65DeepBonusAtQuery` `HasFDerivAt` (routed matching singleton interior & saturated branches, `k_t = 10^-8` divergence counterexample, all-plan 0/1/2-slot zero-grad cases, concrete `1/8` preceding-context witness, `V = 2` nonzero CE copy-pullback witness); abstract shared-mask `drop50` expectation; Python-faithful integrated `conjConv4` + `max(norm, 10^-6)` + `softBall(√2)` + `deltaRun` witness (`0 < 181/150`) + error bound + same-position counterexample; binary16 Q30 `mod 64` divisibility; checked initial packing (`checkedPackInitial_exact`) & packed updates; two-sided unpacked `BitVec 64` reversal; integrated observable `v65RunAndRead`. |
 | [Chord/SemanticPagingV66.lean](Chord/SemanticPagingV66.lean) | `57` | Phase 5B (`v6.6`): Null-augmented visible dense retrieval; `1/√64` concentration collapse vs learned `τ` `≥ 9/10` concentration; joint box+ball page score interval `[l_c, h_c]`; weighted Jensen `Z_lb` & capped midpoint proxy; universal Euclidean error certificate `‖y_paged − y_dense‖₂ ≤ min(2M, 2M · E_tail / Z_lb)`; deterministic top-page selection (`selectTopPages`); moving-radius conservativeness; refreshed summary gradients; Step-0 zero-init terminal fusion identity (`terminalFusedLogits_zero_fusion`); multi-read nonlinear separation & missed-grounding witnesses. |
 | [Chord/MultimodalAndSemanticV66.lean](Chord/MultimodalAndSemanticV66.lean) | `127` | Phase 5B (`v6.6`): `ValidSchedule` completed-event & document causality (`docMaskedWindow_local`, non-causal global MoE counterexample); protected Delta instruction heads over arbitrary media spans (`deltaRun_protected_span_exact`) vs unprotected decay witness; pre-truncation typed 3-order GPU suffix planner (`typedGpuSuffixPlan_eq_spec`); frozen lexical erasure clock over media spans (`frozen_lex_clock_over_media_span`); causal segmented tree scan; end-to-end multi-head multimodal causality, `[0, 0]` `BitVec 64` reversibility & checked int64 refinement (`v66_checked_prepared_multimodal_refinement`); cubic Newton-Schulz matrix contraction (`nsCubicMat_frobNorm_iter_contractive`), 3-stage Clos-3 Polar update composition, and exact `257/512` (`49.8046875%`) persistent leg-moment savings. |
+| [Chord/OptimizationAndPagingBoundsV66.lean](Chord/OptimizationAndPagingBoundsV66.lean) | `37` | Phase 5B (`v6.6 V4.1`): Valid-masked key-clustering dense invariance (`visibleDenseRetrieval_permits_invariant`), unique centroid dispersion minimizer (`page_centroid_unique_minimizer`), `buildPageOf` diameter bound, FP32 centroid-rounding-safe Jensen (`page_weighted_jensen_exp_approx`), exact sharp `arcsinh(1) = log(1 + √2)` informative-certificate threshold (`sharpTailFactor_lt_one_iff_lt_log_one_add_sqrt_two`), zero-radius exactness, cubic NS Frobenius energy bound `≤ k`, quadratic smoothness optimum & saturation overshoot witness, implementation-faithful RMS-trust `polarStepScale` conditional descent, exact-real exponential upper envelope, and 3-stage Clos-3 matrix operator contraction (`clos3_rmsTrust_three_stage_bound`). |
 
 ---
 
@@ -507,6 +510,50 @@ All **Stages A–D** ran live on Tesla T4 (`sm_75`, PyTorch `2.14.1+cu130`, AMP 
 | **`N = 4096, B = 2`** | `3,120.4 ms` (`1,095.8 MB`) | **`393.2 ms` (`493.7 MB`)** | `161.1 ms` (`1,310.9 MB`) | **`7.94×` faster, `2.22×` less VRAM** | **`2.66×` less VRAM** (`0` fallbacks) |
 
 *(In the separate multimodal `MK4` benchmark [t4_mk4_v66_results.json](benchmarks/v6_6_colab/t4_mk4_v66_results.json) with `32×32` images at `N = 512..4096`, `ChordV66_V4_Polar` (`2.15M` params) stayed flat at `269.0 / 419.8 / 420.7 / 441.2 MB` peak VRAM vs `StdDenseMM`'s `508.2 / 963.0 / 1,059.5 / 1,267.7 MB` — **`2.87×` less VRAM at `N = 4096`** with `0` skipped GradScaler steps. In Stage D1b certified paging across `N = 512..4096` with `k = 4` open pages, `cert_valid_frac = 1.000` at every length with `actual_l2_max = 0.2777 / 0.1999 / 0.1427 / 0.1167` opening `12.5% / 6.25% / 3.12% / 1.56%` of pages.)*
+
+### `Chord v6.6 V4.1` Targets 1–3 Campaign (Live Tesla T4 — [t4_v66_v41_targets_evidence.json](benchmarks/v6_6_colab/t4_v66_v41_targets_evidence.json))
+
+All three follow-up engineering targets were formally anchored in [OptimizationAndPagingBoundsV66.lean](Chord/OptimizationAndPagingBoundsV66.lean) (4-round Astra 6.3 `xhigh` audit + `0` register spills across `sm_75..sm_120`) and executed live on Tesla T4 (`4/4` self-tests PASS including live GPU `C1-R3` conflicting-watermark, `H2` subnormal/cancellation, `M5` cache-metadata, `H4` negative-doc, and `H5` `k_open = 12` regressions; `flash_v41_max_fwd_err_vs_fp64 = 0.000612`, `flash_v41_max_grad_rel_err_vs_fp64 = 0.001106`, `paged_v41_max_diff_vs_eager = 0.0`).
+
+#### Target 1: Megakernel V4.1 Multimodal Scaling (`N = 512..8192`, WMMA Flash Semantic + `fast_train=True`)
+
+| Multimodal Context (`d = 256, L = 6, H = 4`, AMP FP16) | `MKv4.1` Strict (`2.15M`) | **`MKv4.1` `fast_train=True` (`2.15M`)** | `StdDenseMM` Flash SDPA (`5.72M`) | `fast_train` vs `StdDenseMM` Speed / VRAM |
+|---|---:|---:|---:|---|
+| **`N = 512, B = 8`** | `157.67 ms` (`231.6 MB`) | **`96.01 ms` (`230.8 MB`)** | `39.54 ms` (`502.3 MB`) | `0.412×` speed · **`2.18×` less VRAM** (`0` skips/fallbacks) |
+| **`N = 1024, B = 8`** | `238.53 ms` (`414.5 MB`) | **`168.76 ms` (`413.2 MB`)** | `81.71 ms` (`957.3 MB`) | `0.484×` speed · **`2.32×` less VRAM** (`0` skips/fallbacks) |
+| **`N = 2048, B = 4`** | `258.51 ms` (`418.1 MB`) | **`192.94 ms` (`416.7 MB`)** | `105.72 ms` (`1,056.6 MB`) | `0.548×` speed · **`2.54×` less VRAM** (`0` skips/fallbacks) |
+| **`N = 4096, B = 2`** | `338.40 ms` (`428.2 MB`) | **`239.05 ms` (`426.8 MB`)** | `157.95 ms` (`1,265.7 MB`) | `0.661×` speed · **`2.97×` less VRAM** (`0` skips/fallbacks) |
+| **`N = 8192, B = 1`** | `413.79 ms` (`449.9 MB`) | **`330.54 ms` (`449.5 MB`)** | `252.62 ms` (`1,698.9 MB`) | **`0.764×` speed · `3.78×` less VRAM** (`0` skips/fallbacks) |
+
+#### Target 2: Fused GPU Certified Paged Retrieval (`Q = 1` Decode) & Zero-Bleed Spherical K-Means Tightness
+
+| Memory Length `N` (`D = 64, K = 4, P = 32, k_open = 4`, `Q = 1`) | WMMA FlashDense (`ms`) | **Fused CUDA PagedQuery (`ms`)** | Paged Build (`ms`) | **Query Speedup** | `cert_valid` | `actual_l2` ≤ **`cert_l2`** |
+|---|---:|---:|---:|---:|---:|---|
+| **`N = 512`** | `0.279` | `0.419` | `0.134` | `0.67×` | `1.000` | `0.0208 ≤ 1.551` |
+| **`N = 1024`** | `0.613` | **`0.561`** | `0.200` | **`1.09×`** | `1.000` | `0.0182 ≤ 1.832` |
+| **`N = 2048`** | `1.220` | **`0.867`** | `0.326` | **`1.41×`** | `1.000` | `0.0326 ≤ 6.641` |
+| **`N = 4096`** | `2.393` | **`0.770`** | `0.325` | **`3.11×`** | `1.000` | `0.0184 ≤ 9.172` |
+| **`N = 8192`** | `2.810` | **`1.367`** | `0.607` | **`2.06×`** | `1.000` | `0.0099 ≤ 10.450` |
+| **`N = 16384`** | `5.472` | **`2.711`** | `1.141` | **`2.02×`** | `1.000` | `0.0054 ≤ 11.165` |
+
+- **Zero-Bleed Spherical K-Means Key Clustering (`N = 4096`, `16` clusters, `τ = 4`):**
+  - Inside Lean `< arcsinh(1)` regime (`tight_l2_r012`): `R_ball` **`1.054 → 0.135`** (`7.8×` tighter), certified bound **`16.000 → 2.899` (`5.52×` tighter)**, `cert_valid = 1.000`.
+  - At Lean `arcsinh(1)/(τ‖q‖₂) ≈ 0.2203` boundary (`boundary_l2_r020`): `R_ball` **`1.058 → 0.224`**, certified bound **`16.000 → 5.236` (`3.06×` tighter)**, `cert_valid = 1.000`.
+  - High-noise isotropic (`noisy_coord_s010`): `R_ball` `1.045 → 0.683`, certified bound remains `16.000` (`> arcsinh(1)`, confirming exact regime separation).
+- **Converged Scratch Vision Grounding (`T2b` & `T2c`):**
+  - `T2b` Swapped-Chart (`4×4`, `256` patches, `1,600` steps, `n_summary = 8`): `ChordV66_Polar_MKv41` `21.58%` (`swap_both 0.0%`, `93.0 MFLOPs`, `430.8 MB`) vs `StdDenseMM_Fine` `39.55%` (`swap_both 17.09%`, `2,057.9 MFLOPs` = `22.1×`, `1,367.2 MB`) & `StdDenseMM_Summary` `19.82%` (`89.3 MFLOPs`).
+  - `T2c` Real HF `uoft-cs/cifar10` `2×2` Spatial Mosaic (`2,400` steps + flip/shift aug): `ChordV66_Polar_MKv41` **`18.67%`** (`308.4 s`, **`136.2 MFLOPs`**, **`440.4 MB`**) essentially ties `StdDenseMM_Fine` `18.98%` (`328.4 s`, `2,040.0 MFLOPs` = `15.0×`, `1,358.6 MB`) while running faster in wall-clock time.
+
+#### Target 3: Clos-3 Polar Calibration (`TinyStories` `1,500` Steps = `12.3M` Tok + `MQAR` + `ScienceQA`)
+
+| Real-Horizon `TinyStories` Arm (`N = 512, B = 16, 1,500` steps) | Active Params | Opt State | Peak VRAM | **`val_bpb`** | **`val_PPL`** | `MQAR` (`500` steps) | `ScienceQA` (`6` ep) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`ChordV66_Polar_s100` (`s = 1.0, floor = 0.0`)** | **1.62M** | **8.19 MB** | 440.8 MB | **`1.0462`** | **`2.07`** | **`96.94%`** | `33.60%` (`2` skips) |
+| **`ChordV66_Polar_s065` (`s = 0.65, floor = 0.0`)** | **1.62M** | **8.19 MB** | **400.8 MB** | **`1.0478`** | **`2.07`** | — | — |
+| **`ChordV66_Polar_Trust_s100` (`s = 1.0, floor = 5e-5`)** | **1.62M** | **8.19 MB** | **400.8 MB** | **`1.0599`** | **`2.08`** | `65.54%` | **`37.10%`** (`1` skip) |
+| **`ChordV66_Polar_s035` (`s = 0.35, floor = 0.0`)** | **1.62M** | **8.19 MB** | **400.8 MB** | `1.0788` | `2.11` | **`97.25%`** | `42.50%` *(Stage C2a)* |
+| `ChordV66_AdamW` | 1.62M | 11.83 MB | 404.4 MB | `1.0883` | `2.13` | `65.32%` | `39.30%` (`1` skip) |
+| `StdDenseMM_Text` (Flash SDPA) | 5.18M (`3.2×`) | 39.53 MB (`4.8×`) | 845.1 MB (`2.1×`) | `1.1070` | `2.15` | `3.92%` *(Stage C2b)* | `35.50%` *(Stage C2a)* |
 
 ---
 
@@ -592,19 +639,22 @@ lake test
 lake env lean --trust=0 -DwarningAsError=true Chord.lean
 ```
 
-### 2. README Markdown & Link Integrity Guard
+### 2. README Markdown, Link, & AGPL-3.0 Header Integrity Guards
 ```bash
 git config core.hooksPath .githooks
 python3 -B -Werror scripts/check_readme_markdown.py README.md
+python3 -B -Werror scripts/check_license_headers.py
 ```
 
-### 3. `Chord v6.6` Self-Tests, Megakernel V4, & Text+Image Benchmarks
+### 3. `Chord v6.6` Self-Tests, Megakernel V4.1, & Targets 1–3 Benchmarks
 ```bash
 python3 -B benchmarks/v6_6_colab/models_chord_v66.py --self-test
 python3 -B benchmarks/v6_6_colab/optim_chord_v66.py --self-test
 python3 -B benchmarks/v6_6_colab/models_dense_mm.py --self-test
+python3 -B benchmarks/v6_6_colab/cuda_chord_v66_semantic_v41.py --self-test
 python3 -B benchmarks/v6_6_colab/cuda_chord_v66_megakernel_v4.py --self-test --benchmark
 python3 -B benchmarks/v6_6_colab/run_v66_benchmark.py --stages A,B,C1,C2,D --out benchmarks/v6_6_colab/t4_v66_evidence.json
+python3 -B benchmarks/v6_6_colab/run_v66_targets_benchmark.py --stages T0,T1,T2a,T2b,T2c,T3 --out benchmarks/v6_6_colab/t4_v66_v41_targets_evidence.json
 ```
 
 ### 4. Prior Certified Python & C++17 Audits
@@ -621,4 +671,6 @@ g++ -O3 -std=c++17 -fno-fast-math -Wall -Wextra -Werror benchmarks/v6_semantic/c
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Copyright (c) 2026 David Sanftenberg. All rights reserved.
+
+Released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE).
