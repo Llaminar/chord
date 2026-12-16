@@ -1,0 +1,122 @@
+{
+  "self_test": {
+    "device": "Tesla T4",
+    "logprefix_v4_f64_N1_to_8193_max_fwd_err": 0.0,
+    "logprefix_v4_f64_N1_to_8193_max_bwd_err": 0.0,
+    "logprefix_v4_multicta_cross_doc_ulp_diff": 0.0,
+    "media_span_f64_zero_drift": true,
+    "clamp_endpoints_and_h1_f64_ptr_bwd_ok": true,
+    "clos3_polar_v4_max_param_err": 2.384185791015625e-07,
+    "clos3_polar_v4_max_mom_err": 0.0,
+    "clos3_polar_v4_h5_m5_gradscaler_ok": true,
+    "patched_counts": {
+      "rmsnorm": 13,
+      "clos3_expand": 12,
+      "ffn_swiglu": 4,
+      "block_g": 4,
+      "mixer_v4": 4,
+      "terminal_readout_v4": 1,
+      "semantic_dense_v4": 1,
+      "chord_stack_v4": 1,
+      "polar_optim_v4": 0
+    },
+    "multidoc_N1280_fp32_max_fwd_diff": 8e-06,
+    "multidoc_N1280_fp32_max_grad_diff": 0.0,
+    "config_D32_W32_C16_lag_v0_max_grad_diff": 0.0,
+    "config_unfused_D384_H6_max_grad_diff": 1e-06,
+    "replay_mutation_hooks_m7_m8_m9_shared_block_guards": true,
+    "disable_restored_count": 19,
+    "multimodal_N2048_amp_fp16_fallbacks": 0,
+    "multimodal_N2048_amp_fp16_fwd_diff": 0.049072,
+    "multimodal_N2048_amp_fp16_grad_diff": 0.000872,
+    "multimodal_N2048_amp_fp16_invert_err": [
+      0,
+      0
+    ]
+  },
+  "benchmark": {
+    "device": "Tesla T4",
+    "seq_lens": {
+      "512": {
+        "ChordV66_V4_Polar": {
+          "batch": 8,
+          "ms_per_step": 174.06,
+          "toks_per_sec": 23532.6,
+          "peak_vram_mb": 269.0,
+          "params": 2154090,
+          "all_finite": true,
+          "skipped_steps": 0
+        },
+        "StdDenseMM": {
+          "batch": 8,
+          "ms_per_step": 38.84,
+          "toks_per_sec": 105461.8,
+          "peak_vram_mb": 508.2,
+          "params": 5718272,
+          "all_finite": true,
+          "skipped_steps": 0
+        }
+      },
+      "1024": {
+        "ChordV66_V4_Polar": {
+          "batch": 8,
+          "ms_per_step": 289.57,
+          "toks_per_sec": 28290.4,
+          "peak_vram_mb": 419.8,
+          "params": 2154090,
+          "all_finite": true,
+          "skipped_steps": 0
+        },
+        "StdDenseMM": {
+          "batch": 8,
+          "ms_per_step": 83.08,
+          "toks_per_sec": 98606.7,
+          "peak_vram_mb": 963.0,
+          "params": 5718272,
+          "all_finite": true,
+          "skipped_steps": 0
+        }
+      },
+      "2048": {
+        "ChordV66_V4_Polar": {
+          "batch": 4,
+          "ms_per_step": 376.16,
+          "toks_per_sec": 21777.7,
+          "peak_vram_mb": 420.7,
+          "params": 2154090,
+          "all_finite": true,
+          "skipped_steps": 0
+        },
+        "StdDenseMM": {
+          "batch": 4,
+          "ms_per_step": 110.52,
+          "toks_per_sec": 74122.1,
+          "peak_vram_mb": 1059.5,
+          "params": 5718272,
+          "all_finite": true,
+          "skipped_steps": 0
+        }
+      },
+      "4096": {
+        "ChordV66_V4_Polar": {
+          "batch": 2,
+          "ms_per_step": 451.14,
+          "toks_per_sec": 18158.6,
+          "peak_vram_mb": 441.2,
+          "params": 2154090,
+          "all_finite": true,
+          "skipped_steps": 0
+        },
+        "StdDenseMM": {
+          "batch": 2,
+          "ms_per_step": 164.29,
+          "toks_per_sec": 49863.8,
+          "peak_vram_mb": 1267.7,
+          "params": 5718272,
+          "all_finite": true,
+          "skipped_steps": 0
+        }
+      }
+    }
+  }
+}

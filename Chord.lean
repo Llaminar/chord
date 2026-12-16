@@ -20,3 +20,5 @@ import Chord.V63ResourceBounds
 import Chord.ArchitectureV64
 import Chord.SuffixPointerV65
 import Chord.PipelineDynamicsV65
+import Chord.SemanticPagingV66
+import Chord.MultimodalAndSemanticV66

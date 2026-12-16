@@ -1,85 +1,90 @@
-# Chord v6.5
+# Chord v6.6
 
-**A Machine-Verified, Linear-Backbone Bit-Reversible Sequence Architecture Co-Designed via Arithmetic Tensor Geometry (ATG)**
+**A Machine-Verified, Multimodal, Certified Semantic-Paging, Bit-Reversible Sequence Architecture Co-Designed via Arithmetic Tensor Geometry (ATG)**
 
-> **Formal Verification Status:** `15` Lean 4.34.1 modules · **`389` public named theorems** (`1,738` verified declarations at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0`) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [Apache-2.0 License](LICENSE)
+> **Formal Verification Status:** `17` Lean 4.34.1 modules · **`573` public named theorems** (`2,937` verified declarations at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0`) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [Apache-2.0 License](LICENSE)
 >
-> **Empirical Status:** Unified **`Chord v6.5` Stages 0–4** (Synthetic `T1–T5`, `Zoology MQAR`, `MAD-Lab` 6-task suite, TinyStories reversible prose + counterfactual role binding, and isolated Delta Lag-1 A/B) and **Stage 5 CUDA Megakernel V3** (`< StdDense` step time at both `N = 512` and `N = 1024`, `3.55×–4.50×` lower VRAM, `[0, 0]` bit-exact packed Q30 inversion, `0` fallbacks) are complete and verified on Tesla T4 (see [`Chord v6.5` Empirical Results](#chord-v65-empirical-results-tesla-t4)).
+> **Empirical Status:** **`Chord v6.6` Stages A–D** (Multimodal Cross-Image Retention `64/256/1024` patches, Swapped-Chart & real CIFAR-10 `2×2` Spatial VQA, public HuggingFace `ScienceQA` image VQA, pure-text `MQAR` + `TinyStories` Polar-vs-AdamW head-to-head, Certified Dense-vs-Paged Semantic Retrieval, and Multi-CTA **Megakernel V4** `N = 512..4096`) are complete and verified on Tesla T4 (see [`Chord v6.6` Empirical Results](#chord-v66-empirical-results-tesla-t4)), building on our unified **`Chord v6.5`** text campaign (`Zoology MQAR`, `MAD-Lab`, `TinyStories`, and Megakernel V3 `< StdDense` latency at `N = 512..1024`).
 
 ---
 
 ## Why Chord Exists
 
-A standard Transformer relies on a single dense `O(N²)` softmax attention mechanism to handle three very different sequence-modeling jobs at once:
+A standard Transformer relies on a single dense `O(N²)` softmax attention mechanism to handle three very different sequence-modeling jobs at once — and when extended to images or audio, dumps hundreds or thousands of fine media patches straight into the same quadratic attention stack:
 
 1. **Read local grammar and syntax** over the last few dozen tokens.
-2. **Track evolving semantic state** across paragraphs and stories.
-3. **Remember and copy exact names, facts, and multi-token phrases** from thousands of tokens earlier.
+2. **Track evolving semantic state** across paragraphs, documents, and interleaved media spans.
+3. **Remember and retrieve exact names, facts, paraphrases, and fine visual patches** from thousands of tokens earlier.
 
-Meanwhile, conventional stored-activation backpropagation saves every layer's intermediate activations in GPU memory (`O(L·B·N·d)` VRAM, though Transformers can trade extra recomputation for memory via gradient checkpointing). Combined with dense `O(d²)` projection weights and `O(L·N·d)` inference KV caches, dense attention hits steep compute, parameter, and memory walls as sequence length `N` and depth `L` scale.
+Meanwhile, conventional stored-activation backpropagation saves every layer's intermediate activations in GPU memory (`O(L·B·N·d)` VRAM, though Transformers can trade extra recomputation for memory via gradient checkpointing). Combined with dense `O(d²)` projection weights, `2×` FP32 AdamW moment buffers, and `O(L·N·d)` inference KV caches, dense multimodal Transformers hit steep compute, parameter, and memory walls as sequence length `N`, resolution, and depth `L` scale.
 
-**Chord v6.5** separates these responsibilities from first principles in **Arithmetic Tensor Geometry (ATG)** and formalizes the resulting mathematical models in Lean 4:
+**Chord v6.6** separates these responsibilities from first principles in **Arithmetic Tensor Geometry (ATG)** and formalizes the resulting mathematical models in Lean 4:
 
-- **Split sequence memory into three specialized linear-in-`N` backbone channels** — a *local sliding window* for syntax, a *compressed associative matrix scratchpad* for evolving state, and an *exact suffix-backoff bookmark* for verbatim and fuzzy recall (fed by a parameter-free integer sort planner).
+- **Split sequence memory into three specialized linear-in-`N` backbone channels** — a *document- & completed-event-masked local sliding window* for syntax, a *compressed associative matrix scratchpad with protected instruction heads* for evolving state across media spans, and a *typed pre-truncation suffix-backoff bookmark with frozen media erasure clock* for exact and fuzzy lexical recall.
+- **Keep fine visual patches strictly outside the reversible rails (`FineEvidenceMemory`)** — only a fixed budget of `16` visual summary tokens traverses the `L`-layer backbone (`31` backbone tokens even at `1,024` image patches vs `1,039` in a fine-patch Transformer), while all high-resolution 2D image patches (`64–1,024+`) sit in an external memory bank queried at the terminal readout.
+- **Add a Unified Certified Semantic Evidence Head (`SemanticEvidenceHeadV66`)** — strictly outside `invert()`, jointly indexing text rail states and external fine visual patches with `K_read` independent read heads, learned inverse temperature `τ` (preventing `1/√64` collapse), null/abstain gate, `SoftBall` value bounds, zero-init nonlinear terminal fusion, and **identical-weights Dense vs Certified Paged branch-and-bound retrieval** with a machine-verified Euclidean error certificate `‖y_paged − y_dense‖₂ ≤ min(2M, 2M · E_tail / Z_lb)`.
 - **Run every layer on two bit-exact integer rails** so per-layer activations do not need to be saved across depth `L`: during backpropagation, Chord runs the backbone in reverse and recovers every layer's exact input with **0 bit flips** (`O(1)` boundary activation storage in depth `L`), even when `G` contains discontinuous Top-K Sparse MoE routing.
-- **Replace dense `O(d²)` projections with `O(d^(3/2))` 3-factor Clos-Monarch layers** that break the 2-factor Monarch rank-1 slice obstruction (`0`-residual recovery of arbitrary individual square `T7` slices) while shrinking `Q/K/V/O` weights by **`4×` to `21.33×`**.
-- **Unify prose and exact recall in a single regime** — moving the vocabulary copy head off Layer-0 embeddings onto the final normalized hidden state (strictly outside reversible inversion) and upgrading the pointer from a collision-prone 1-token index to a **3-order suffix-backoff planner with a learned null/abstain gate**. Zero prose-vs-synthetic toggles, zero blanket pointer dropout.
+- **Replace dense `O(d²)` projections with `O(d^(3/2))` 3-factor Clos-Monarch layers trained with an ATG-native Clos-3 Polar Optimizer** — breaking the 2-factor Monarch rank-1 slice obstruction (`0`-residual individual square `T7` slice recovery), shrinking `Q/K/V/O` weights by **`4×` to `21.33×`**, and cutting persistent Clos-3 leg optimizer state by **`49.80%`** (`257/512` FP32 scalars per `16×16` block via fused CUDA cubic Newton-Schulz orthogonalization, AMP FP16 + `GradScaler` safe).
 
-The long-term engineering goal of Chord is to make **frontier-scale language model training affordable on consumer heterogeneous hardware** (for example the Llaminar dev box, `2× RTX 3090` + `4×` to `12× AMD MI50` on PEX PCIe switches + dual-socket Xeon NUMA RAM), using persistent [Llaminar](https://github.com/Llaminar)-style megakernels.
+The long-term engineering goal of Chord is to make **frontier-scale multimodal and language model training affordable on consumer heterogeneous hardware** (for example the Llaminar dev box, `2× RTX 3090` + `4×` to `12× AMD MI50` on PEX PCIe switches + dual-socket Xeon NUMA RAM), using persistent [Llaminar](https://github.com/Llaminar)-style megakernels.
 
 ---
 
 ## Architecture at a Glance
 
-### End-to-End `Chord` Pipeline
+### End-to-End `Chord v6.6` Multimodal & Semantic Pipeline
 
-In plain English, a sequence flows through Chord along **two coordinated paths**:
+In plain English, an interleaved text-and-image sequence flows through Chord v6.6 along **three coordinated paths**:
 
-1. **The Reversible Backbone (center):** Token embeddings are quantized onto a Q30 integer lattice (`2^30` scale) and packed after validation into two shared-residue rails `(u, v)`. Each block dequantizes the active rail (`x = dequant(src) = src / 2^30`), computes a **Sequential Single Shear** (`f = Q30(F(x, plan))`, `g = Q30(G(dequant(src + f)))`), and updates **one rail per layer** (`dst' = dst + f + g mod 2^64`). During backpropagation, subtracting `f + g` in reverse order reconstructs the exact initial 64-bit rails bit-for-bit without storing per-layer activations.
-2. **The Deterministic Suffix Planner (left) & Deep Terminal Readout (right):** A parameter-free 3-order integer sort computes the top-2 causal `(slot, matchLen)` suffix matches once per sequence and passes that identical plan to both forward and reverse replay. At the very end — **strictly outside `invert()`** — Chord dequantizes the final rail midpoint into `H_L = norm_f((u_L + v_L) / (2 · 2^30))`, then adds a deep contextual copy bonus on top of the standard vocabulary head `W_head · H_L`.
+1. **Dual-Resolution Multimodal Stem & Typed Suffix Planner (top/left):** Text tokens embed directly onto the backbone, while each image passes through a lightweight 2D vision stem that splits it into two outputs: `16` compact summary tokens spliced into the backbone stream, and `64–1,024+` high-resolution 2D patch features stored externally in `FineEvidenceMemory` (stamped with document, completed-event, modality, and normalized `(y, x)` coordinates). A parameter-free **pre-truncation typed 3-order suffix planner** computes the top-2 causal lexical `(slot, matchLen)` matches per document, skipping arbitrary interleaved media spans without ever evicting valid lexical matches.
+2. **The Bit-Exact Reversible Backbone (center):** The stream (`text + 16 visual summaries`) is quantized onto a Q30 integer lattice (`2^30` scale) and packed into shared-residue rails `(u, v)`. Each block computes a **Sequential Single Shear** (`f = Q30(F(dequant(src), meta))`, `g = Q30(G(dequant(src + f)))`) with document- & completed-event-masked Window attention, protected Delta instruction heads (exact `(a = 1, β = 0)` identity hold over media spans), and frozen-clock lexical erasure (`log k = 0` on non-text tokens). During backpropagation, subtracting `f + g` in reverse recovers the exact initial 64-bit rails with **0 bit flips** (`O(1)` boundary storage in depth `L`).
+3. **External Terminal Semantic + Lexical Readout (right — strictly outside `invert()`):** Chord dequantizes the terminal rail midpoint `H_L = norm_f((u_L + v_L) / (2 · 2^30))`, queries **`SemanticEvidenceHeadV66`** over BOTH `H_L` rail memory and external `FineEvidenceMemory` patches (in exact **Dense** mode during training or **Certified Paged** branch-and-bound mode at inference on 100% identical weights), fuses the retrieved evidence via a zero-initialized nonlinear MLP, and adds the deep lexical copy bonus on top of `W_head · H_fused`.
 
 ```mermaid
 flowchart TB
-    IDS["Input tokens at positions 0 .. N-1"]
+    TXT["Text tokens (is_lex = true)"]
+    IMG["Raw image(s) (64 - 1,024+ fine patches)"]
 
-    subgraph PLAN["Phase 4A - Parameter-Free 3-Order Suffix-Backoff Planner"]
-        P1["Pack m = 1, 2, 3 suffixes into nonnegative 62-bit signed int64 keys"]
-        P2["Signed argsort + offset-3 lookup + prefix mask"]
-        P3["Global top-2 merge: rank by (longest m, most recent slot)"]
-        P1 --> P2 --> P3
+    subgraph STEM["Phase 5B-1 - Dual-Resolution Stem & Typed Planner"]
+        VSTEM["2D Vision Stem: 16 summary tokens + FineEvidenceMemory (pos_yx, doc, event)"]
+        P1["Pre-truncation typed 3-order suffix planner (per-doc, skips media spans)"]
+        IMG --> VSTEM
+        TXT --> P1
     end
 
     subgraph BACKBONE["Phase 0 - Bit-Exact Reversible Backbone (O(1) boundary storage in depth L)"]
-        EMB["Embed → Q30 quantize → checkedPackInitial (9/16 bytes or int64 fallback)"]
-        BLK["L SeqSingleShear blocks: f = Q30(F(dequant(src), plan)), g = Q30(G(dequant(src + f))), dst' = dst + f + g"]
+        EMB["Interleave text + 16 visual summaries → Q30 quantize → checkedPackInitial (9/16 B)"]
+        BLK["L SeqSingleShear blocks: Event-Masked Window + Protected Delta + Frozen-Clock Pointer"]
         REV["packedInvert: subtract f + g in reverse → 0 bit flips, zero layer cache"]
         EMB --> BLK
-        BLK -. Identical saved plan - zero routing tape .-> REV
+        BLK -. Identical saved metadata - zero routing tape .-> REV
     end
 
-    subgraph READOUT["Phase 5 - Deep Terminal Readout (Strictly Outside invert)"]
+    subgraph READOUT["Phase 5 & 5B-2 - External Semantic + Lexical Terminal Readout (Outside invert)"]
         UNP["Unpack & dequantize → H_L = norm_f((u_L + v_L) / (2 * 2^30))"]
-        HEAD["Base vocab head: W_head · H_L(t)"]
-        COPY["v6.5 deep copy bonus: masked null softmax + clipped erasure on H_L"]
-        OUT["Final logits = W_head · H_L(t) + B_65(H_L, plan)"]
-        UNP --> HEAD --> OUT
+        SEM["SemanticEvidenceHeadV66 (Dense train / Certified Paged infer) + zero-init MLP fusion"]
+        HEAD["Vocab head: W_head · H_fused"]
+        COPY["Frozen-clock deep lexical copy bonus: B_66(H_L, plan)"]
+        OUT["Final logits = W_head · H_fused + B_66(H_L, plan)"]
+        UNP --> SEM --> HEAD --> OUT
         UNP --> COPY --> OUT
     end
 
-    IDS --> P1
-    IDS --> EMB
-    P3 --> BLK
-    P3 --> COPY
+    TXT --> EMB
+    VSTEM -- "16 summary tokens" --> EMB
+    VSTEM -- "FineEvidenceMemory (outside rails)" --> SEM
+    P1 --> BLK
+    P1 --> COPY
     BLK --> UNP
 
     classDef io fill:#1e293b,stroke:#64748b,color:#f8fafc,stroke-width:1.5px
     classDef plan fill:#1e3a5f,stroke:#60a5fa,color:#eff6ff,stroke-width:1.5px
     classDef rail fill:#14532d,stroke:#4ade80,color:#f0fdf4,stroke-width:1.5px
     classDef read fill:#4c1d95,stroke:#c084fc,color:#faf5ff,stroke-width:1.5px
-    class IDS,OUT io
-    class P1,P2,P3 plan
+    class TXT,IMG,OUT io
+    class VSTEM,P1 plan
     class EMB,BLK,REV rail
-    class UNP,HEAD,COPY read
+    class UNP,SEM,HEAD,COPY read
 ```
 
 ---
@@ -343,6 +348,56 @@ In **`Chord`**, we place the contextual vocabulary readout on **`H_L = norm_f((u
 
 ---
 
+### Phase 5B — `Chord v6.6`: Decoupled Multimodal Streams, Certified Semantic Paging, & Clos-3 Polar Training
+
+#### 1. Decoupled Dual-Resolution Multimodal Streams (No Patch Flood Inside Rails)
+Dumping `256–1,024+` raw image patches directly into a recurrent or quadratic backbone causes two distinct failures: quadratic sequence blowup (`1,039` tokens for one `128×128` image) and catastrophic associative memory overwriting (ordinary text facts written before an image get decayed away across hundreds of visual tokens). `Chord v6.6` solves both cleanly in Lean and CUDA:
+
+- **Completed-Event & Document Masking (`ValidSchedule`):** Every token carries `(doc_id, event_id, span_id, modality, is_lex)`. Text occupies singleton strictly increasing events; visual summary spans share a completed `(doc_id, event_id)` so causal window attention, short convolutions, Delta resets, and suffix routing have **provably `0.0` cross-document and future leakage**.
+- **Protected Instruction Heads (`n_protected_heads ≥ 1`):** Designated Delta heads enforce exact `(a = 1, β = 0)` identity holds across non-text media spans (`deltaRun_protected_span_exact`), preventing intervening images from erasing prior text bindings while still resetting strictly at document boundaries.
+- **Pre-Truncation Typed Suffix Planner + Frozen Media Erasure Clock:** The GPU suffix planner filters to eligible lexical sources *before* lookback truncation so arbitrarily many intervening media tokens (`5 7 5 [M] ... [M] 5`) never evict valid lexical slots (`typedGpuSuffixPlan_eq_spec`), and lexical erasure sets `log k_i = 0` on non-text positions (`frozen_lex_clock_over_media_span`) using a **multi-CTA FP64 segmented log-prefix scan** valid up to `N < 2^20 = 1,048,576`.
+
+#### 2. Unified Semantic Evidence Head (`SemanticEvidenceHeadV66`): Identical-Weights Dense & Certified Paged Retrieval
+Lexical suffix pointers only route on exact surface token IDs. To handle paraphrased semantic recall *and* fine-grained 2D visual grounding without adding quadratic attention layers inside the reversible stack, `Chord v6.6` mounts a single external terminal head **`SemanticEvidenceHeadV66`** strictly outside `invert()`:
+
+- **Unified Multimodal Memory:** Indexes both normalized terminal rail states `H_L` (text/summaries) and external `FineEvidenceMemory` fine visual patches (with 2D `(y, x)` positional projections) through `K_read` independent read heads (`d_mem = 64`), unit-normalized keys, learned inverse temperature `τ = exp(log_tau)` (avoiding the Lean-proven `1/√64` concentration collapse on unit keys), positive null/abstain weight `u`, and `SoftBall`-bounded payloads (`‖v_j‖₂ ≤ √d_mem = M`).
+- **Zero-Init Nonlinear Multi-Read Fusion:** Concatenates `[H_L, r_1 .. r_K]` through a 2-layer SiLU MLP whose output projection is zero-initialized (`terminalFusedLogits_zero_fusion`), guaranteeing exact `v6.5` logits at Step 0 while strictly separating multi-read nonlinear logic from linear readout (`multi_read_nonlinear_separation_witness`).
+- **Certified Geometric Paging on 100% Identical Weights:** At inference, keys are grouped into pages of size `P` summarized by `(k_bar, k_lo, k_hi, r_ball, v_sum)`. For each unopened page, the joint box+ball envelope `[l_c, h_c]` bounds every key score `τ⟨q, k_j⟩ ∈ [l_c, h_c]`, the capped midpoint proxy `min((e^l_c + e^h_c)/2, 2·e^m_c)` approximates page weight, weighted Jensen provides a certified lower bound `Z_lb ≤ Z_dense`, and the Euclidean deviation from exact dense retrieval is certified per query by `‖y_paged − y_dense‖₂ ≤ min(2M, 2M · E_tail / Z_lb)` (`paged_euclidean_error_cert`).
+
+#### 3. ATG-Native Clos-3 Polar Optimizer (`ChordClosPolarOptim`) & Multi-CTA Megakernel V4
+Because every `ClosMonarchLinear` projection consists of tiny square `16×16` (general `k × k`) butterfly leg blocks, cubic Newton-Schulz polar orthogonalization (`X_{t+1} = 0.5 · X_t (3I − X_tᵀ X_t)`, 7 steps) fits entirely in a single CUDA warp's registers (`mk_clos3_polar_step_v4`). Persistent FP32 optimizer state per `16×16` leg block drops from `512` FP32 scalars (`2,048 B` in AdamW) to **`257` FP32 scalars (`1,028 B` = `49.8046875%` reduction)** while keeping standard batched AdamW on non-leg parameters (`embeddings`, `norms`, `vision stem`, `gates`, `semantic head`).
+
+```mermaid
+flowchart LR
+    Q["Query H_L(t) → q_1..K"] --> DENSE["Dense Mode (Training): exact O(Q·M) memory-bounded retrieval"]
+    Q --> PAGE["Paged Mode (Inference): score pages by box+ball upper bound h_c"]
+    PAGE --> OPEN["Open top K_open pages: exact token softmax"]
+    PAGE --> PROXY["Unopened pages: capped proxy + Jensen Z_lb → Euclidean cert ≤ 2M·E_tail/Z_lb"]
+    OPEN --> FUSE["Zero-init nonlinear MLP fusion → W_head + B_66"]
+    PROXY --> FUSE
+    DENSE --> FUSE
+
+    classDef q fill:#1e293b,stroke:#94a3b8,color:#f8fafc,stroke-width:1.5px
+    classDef dense fill:#1e3a5f,stroke:#60a5fa,color:#eff6ff,stroke-width:1.5px
+    classDef paged fill:#14532d,stroke:#4ade80,color:#f0fdf4,stroke-width:1.5px
+    classDef fuse fill:#4c1d95,stroke:#c084fc,color:#faf5ff,stroke-width:1.5px
+    class Q q
+    class DENSE dense
+    class PAGE,OPEN,PROXY paged
+    class FUSE fuse
+```
+
+| Machine-Verified Lean 4 Theorem (`Chord v6.6`) | What It Proves |
+|---|---|
+| [`visibleDenseZ_ge_null`](Chord/SemanticPagingV66.lean#L225), [`unit_norm_sqrt64_collapse_v66`](Chord/SemanticPagingV66.lean#L295), [`learned_inv_temp_concentration_with_null`](Chord/SemanticPagingV66.lean#L367) | Strictly positive null-augmented semantic denominator, `1/√64` collapse obstruction on unit keys, and sharp `≥ 9/10` concentration via learned `τ` with null gate. |
+| [`page_score_in_interval`](Chord/SemanticPagingV66.lean#L512), [`page_weighted_jensen_exp`](Chord/SemanticPagingV66.lean#L586), [`paged_euclidean_error_cert`](Chord/SemanticPagingV66.lean#L864), [`informative_certificate_lt`](Chord/SemanticPagingV66.lean#L1005), [`concretePagedRetrieval_cert`](Chord/SemanticPagingV66.lean#L1462) | Soundness of joint box+ball page score bounds, weighted Jensen `Z_lb`, universal Euclidean error certificate `‖y_paged − y_dense‖₂ ≤ min(2M, 2M · E_tail / Z_lb)`, and deterministic top-page concrete specialization. |
+| [`terminalFusedLogits_zero_fusion`](Chord/SemanticPagingV66.lean#L2048), [`multi_read_nonlinear_separation_witness`](Chord/SemanticPagingV66.lean#L2131), [`strong_missed_grounding_separation_witness`](Chord/SemanticPagingV66.lean#L1652) | Exact `v6.5` equivalence at Step 0 zero-init fusion, multi-read nonlinear expressivity separation, and concrete missed-grounding separation witness. |
+| [`docMaskedWindow_local`](Chord/MultimodalAndSemanticV66.lean#L253), [`deltaRun_protected_span_exact`](Chord/MultimodalAndSemanticV66.lean#L462), [`unprotected_delta_decay_trajectory_witness`](Chord/MultimodalAndSemanticV66.lean#L1122), [`typedGpuSuffixPlan_eq_spec`](Chord/MultimodalAndSemanticV66.lean#L1477), [`frozen_lex_clock_over_media_span`](Chord/MultimodalAndSemanticV66.lean#L2307) | Exact completed-event & document locality, protected Delta identity holds over arbitrary media spans vs unprotected decay witness, pre-truncation typed GPU suffix planner exactness, and frozen lexical erasure clock over media spans. |
+| [`v66_full_prepared_multimodal_causal_and_reversible`](Chord/MultimodalAndSemanticV66.lean#L5368), [`v66_checked_prepared_multimodal_refinement`](Chord/MultimodalAndSemanticV66.lean#L6310) | End-to-end causality and `[0, 0]` bit-exact `BitVec 64` reversibility of the full multi-head multimodal `Chord v6.6` stack + checked int64 no-wraparound refinement. |
+| [`nsCubicScalar_iter_invariant`](Chord/MultimodalAndSemanticV66.lean#L6589), [`nsCubicMat_frobNorm_iter_contractive`](Chord/MultimodalAndSemanticV66.lean#L6853), [`clos3_polar_block_update_and_composition`](Chord/MultimodalAndSemanticV66.lean#L7046), [`clos3_polar_persistent_leg_savings`](Chord/MultimodalAndSemanticV66.lean#L7135) | Cubic Newton-Schulz `[0, 1]` singular-value monotonicity, Frobenius-normalized matrix contraction, 3-stage Clos-3 block update Lipschitz composition, and exact `257/512` (`49.8046875%`) persistent leg-moment byte savings. |
+
+---
+
 ### Phase 6 — Scale-Up & Systems Co-Design: Reversible Sparse MoE, `v5-Opt`, & Consumer Rigs
 
 Because the `G`-branch in every reversible block requires only deterministic forward evaluation (never invertibility), Chord houses **Sparse Top-K MoE experts** directly inside `G(t)` while keeping live boundary activation storage **`O(1)` in depth `L`** (`2.0t` barrier, zero per-layer expert routing tape). Paired with the **geometry-aware `v5-Opt` optimizer** (shared per-path second moments saving `63/128 = 49.22%` of Monarch leg state at `d = 8192` + lazy event-clock updates on idle experts) and **Chunked Hybrid Vocabulary Banks** (respecting the ATG low-rank barrier `rank(U·P) ≤ r < d`), Chord's compute, PCIe uplink, and host-RAM residency limits are formalized for heterogeneous consumer rigs (e.g. the Llaminar `2× RTX 3090 + 4×–12× MI50 + dual Xeon NUMA` dev box).
@@ -364,20 +419,24 @@ Because the `G`-branch in every reversible block requires only deterministic for
 | **Decode Bandwidth & Inference State** | Streams full `O(L·N·d)` K+V cache from HBM on **every** generated token (`O(N)` bandwidth/token) | **Fixed `O(L·(d·d_h + W·d))` Window+Delta decode traffic** + `O(1)` random gather of at most 2 pointer slots (`O(1)` total state in `NoPtr`; single `X` tape + online suffix index when pointer is active — indexing cost is an engineering assumption) | [`householder_delta_energy_step`](Chord/HouseholderDelta.lean#L166), [`stacked_window_horizon`](Chord/WindowAndPointer.lean#L235), [`gpuSuffixPlan_eq_spec`](Chord/SuffixPointerV65.lean#L1362) |
 | **Projection Parameters** | `O(d²)` dense `Q/K/V/O` and FFN matrices | **`O(d^(3/2))` 3-factor Clos-Monarch** (`0`-residual individual square `T7` slice recovery; `3×` higher modeled SRAM-fused AI) | [`clos3_compression_witnesses`](Chord/ClosMonarch.lean#L120), [`clos3_T7_exact_recovery`](Chord/ClosMonarch.lean#L184), [`clos3_fused_ai`](Chord/V63ResourceBounds.lean#L146): **`4×` / `5.33×` / `21.33×`** smaller at `d = 128 / 256 / 4096` |
 | **Exact & Fuzzy Long-Range Recall** | Full KV attention excels inside training length, degrades beyond RoPE horizon (`+35.7%` PPL on `512 -> 1024`) | **3-order suffix-backoff (`m ∈ {1,2,3}`, `N < 2^20`, `V ≤ 16,383`)** + masked-null contextual scoring + clipped erasure | [`suffixBackoffMerge_eq_spec`](Chord/SuffixPointerV65.lean#L658), [`v64_v65_eviction_forward_separation`](Chord/SuffixPointerV65.lean#L2074), [`v64_v65_same_candidates_separation`](Chord/SuffixPointerV65.lean#L2229); `v6.4` improved `-0.19` PPL on `512 -> 1024` (`9.283 -> 9.095`) |
+| **Multimodal Resolution & Recall** | Injects all `P` fine visual patches directly into `O((N+P)²)` layers (`1,039` tokens for one `128×128` image) | **Decoupled dual-resolution (`16` summary tokens in rails + external `FineEvidenceMemory`)** + protected Delta heads + frozen media clock + unified semantic head | [`v66_full_prepared_multimodal_causal_and_reversible`](Chord/MultimodalAndSemanticV66.lean#L5368), [`paged_euclidean_error_cert`](Chord/SemanticPagingV66.lean#L864): **`100%` cross-image retention up to `1,024` patches** (`51.5×` fewer FLOPs than `StdDenseMM_Fine`) & **`+7.0 pts` on HuggingFace ScienceQA** (`2.81×` fewer FLOPs) |
+| **Optimizer Leg State** | `2×` FP32 moments per weight (`512` scalars per `16×16` block in AdamW) | **Clos-3 Polar (`257` FP32 scalars per `16×16` leg block = `49.80%` reduction)** via fused warp Newton-Schulz | [`clos3_polar_persistent_leg_savings`](Chord/MultimodalAndSemanticV66.lean#L7135): `49.8046875%` exact Clos-3 leg savings (`30.8%` total opt-state cut on `ChordV66` text model; `4.83×` smaller than `StdDenseMM_Text`) |
 | **Sparse MoE Reversibility** | Conventional backprop stores per-layer activations / routing tapes | **Zero routing tape** — deterministic `G(t)` replay reconstructs exact integer rails even with Top-K MoE | [`reverseNetwork_comp_forwardNetwork`](Chord/ReversibleBarrier.lean#L69), [`v65_invert_advance`](Chord/PipelineDynamicsV65.lean#L1722) |
 
 ### Honest Scope & Proven Limitations
-Our Lean suite explicitly certifies where the mathematical model can fail and where engineering assumptions remain:
+Our Lean suite and live T4 benchmarks explicitly certify where the mathematical model can fail and where engineering gaps remain:
 
-- **Eager PyTorch vs Fused Kernels:** The `3×` Clos-Monarch arithmetic-intensity boost and `19/60` remaining combined logical rail traffic (`68.33%` reduction) are modeled hardware bounds. In eager PyTorch on T4, `ChordV65` runs at `1,415.9 ms/step` (`N = 512, B = 32`, `1,828.9 MB`) vs `253.4 ms/step` (`3,636.0 MB`) for `StdDense` due to unfused Python/PyTorch dispatch over small blocks. Our single-compilation-unit CUDA **Megakernel V3** ([cuda_chord_v65_megakernel_v3.py](benchmarks/v6_5_colab/cuda_chord_v65_megakernel_v3.py)) closes and flips that gap on Tesla T4 (`sm_75`): **`228.8 ms/step` vs `233.0 ms/step` (`1.02×` faster, `3.55×` less VRAM)** at `N = 512, B = 32`, and **`234.5 ms/step` vs `352.9 ms/step` (`1.50×` faster, `4.50×` less VRAM)** at `N = 1024, B = 16` (`~5.8×` faster than eager, `[0, 0]` bit-exact inversion, `0` fallbacks). Note that Megakernel V3's fused pointer path currently targets `N ≤ 1024` (lifting the 1-CTA scan limit to arbitrary `N` and multi-GPU heterogeneous rig scale-up are queued for `v6.6`).
-- **Proven `v6.5` Pointer Defeat Modes ([`v65_defeated_counterexamples`](Chord/SuffixPointerV65.lean#L2417)):** `v6.5` is not infallible — a newer conflicting 3-gram `(A, B, C) ↦ 12` wins Rank-1 and defeats `(A, B, C) ↦ 10`; aggressive retention resets (`k_4 = 1/1000`) can defeat a positive raw score margin; and on `controlledScoringEpisode` at `t = 10` (`0 ≤ γ_65`), any strict adverse base-logit margin `> γ_65` overrides the copy bonus.
-- **Gradient, Alignment, & Model Boundaries:** Finite-vocab CE residual shrinkage (positive target-only bonus, `V > 1`) applies symmetrically to both `v6.4` and `v6.5` ([`ce_target_bonus_residual`](Chord/PipelineDynamicsV65.lean#L137)); for a routed matching singleton under saturated retention (`k_t < 10^-6` or log-sum `< -30`), the current-query retention-channel (`w_k`) derivative contribution vanishes; lag-1 Delta keys can hurt same-position recall ([`delta_lagged_can_hurt_same_position`](Chord/PipelineDynamicsV65.lean#L1311)); the current 14-bit suffix planner requires `V ≤ 16,383` (larger vocabularies need wider key packing or hashing); and Lean certifies mathematical models over effective states (Q30 STE backward dynamics, CUDA determinism, actual PCIe overlap, and training convergence remain empirical).
+- **Megakernel V3 (`v6.5` Text) vs Megakernel V4 (`v6.6` Multimodal + Semantic) Wall-Clock Speed:** On pure text (`N ≤ 1024`), `Chord v6.5` **Megakernel V3** ([cuda_chord_v65_megakernel_v3.py](benchmarks/v6_5_colab/cuda_chord_v65_megakernel_v3.py)) beats `StdDense` in wall-clock time on Tesla T4 (`228.8 ms` vs `233.0 ms` at `N = 512`, `234.5 ms` vs `352.9 ms` = **`1.50×` faster** at `N = 1024`, `3.55×–4.50×` less VRAM). In `Chord v6.6`, **Megakernel V4** ([cuda_chord_v66_megakernel_v4.py](benchmarks/v6_6_colab/cuda_chord_v66_megakernel_v4.py)) lifts the `N ≤ 1024` limit to arbitrary `N < 2^20`, speeds up eager PyTorch `ChordV66` by **`7.0×–7.94×`**, and cuts peak VRAM **`2.66×–2.87×`** below `StdDenseMM` (`441–494 MB` vs `1,268–1,311 MB` at `N = 4096`), **but** runs `2.44×–3.55×` slower in step time than PyTorch 2.14's built-in FlashAttention SDPA `StdDenseMM` (`125–393 ms` vs `35–161 ms`) due to strict runtime replay-guard checks and an unfused Python-chunked dense semantic head during full-sequence `Q = N` training (`+237 ms` at `N = 4096`). Fusing `SemanticEvidenceHeadV66` (dense + paged) into SRAM CUDA kernels and adding an opt-in fast-train guard mode are the clear next systems milestones.
+- **Certified Paged Retrieval Crossover & Certificate Tightness:** On `N = 512..4096` (`Q = 16`), certified `retrieve_paged` achieves `100%` mathematical certificate validity (`actual_l2_max = 0.117–0.298` opening `1.56%–12.5%` of pages), **but** the Python/PyTorch branch-and-bound loop (`11.7–15.5 ms`) has not yet crossed below batched GPU `retrieve_dense` (`2.1–8.8 ms`) at `N ≤ 4096`, and worst-case certificates saturate at `2M = 16.0` on unclustered high-variance pages (`mean_cert_l2` tightened to `11.48` at `k = 8` on trained `C1a`).
+- **Scratch Vision Budget & Polar Prose Tuning:** On short-budget from-scratch vision tasks (`C1a` 400 steps, `C1b` real CIFAR-10 700 steps), a scratch 2-layer ViT stem without data augmentation remains undertrained across *all* arms (`13%–23%`), though `ChordV66_Polar` beat both dense baselines on CIFAR-10 mosaic (`16.41%` vs `14.69%`) and public ScienceQA (`42.50%` vs `35.50%`). On 500-step byte-level TinyStories (`N = 512`), `ChordV66_Polar` (`polar_lr_scale = 0.35`) trailed `ChordV66_AdamW` slightly (`1.7180` vs `1.6832 bpb`, both `1.62M` params vs `StdDenseMM_Text`'s `5.18M` params at `1.6244 bpb`), while beating `ChordV66_AdamW` on `MQAR` (`99.96%` vs `99.67%`) and `CIFAR-10` (`16.41%` vs `16.09%`) at `30.8%` smaller total optimizer state.
+- **Proven `v6.5` Pointer Defeat Modes ([`v65_defeated_counterexamples`](Chord/SuffixPointerV65.lean#L2417)):** `v6.5`/`v6.6` lexical routing is not infallible — a newer conflicting 3-gram `(A, B, C) ↦ 12` wins Rank-1 and defeats `(A, B, C) ↦ 10`; aggressive retention resets (`k_4 = 1/1000`) can defeat a positive raw score margin; and on `controlledScoringEpisode` at `t = 10` (`0 ≤ γ_65`), any strict adverse base-logit margin `> γ_65` overrides the copy bonus.
+- **Gradient, Alignment, & Model Boundaries:** Finite-vocab CE residual shrinkage applies symmetrically to `v6.4` and `v6.5`/`v6.6` ([`ce_target_bonus_residual`](Chord/PipelineDynamicsV65.lean#L137)); saturated retention zeroes the current-query `w_k` derivative; lag-1 Delta keys can hurt same-position recall ([`delta_lagged_can_hurt_same_position`](Chord/PipelineDynamicsV65.lean#L1311)); the 14-bit suffix planner requires `V ≤ 16,383` and `N < 2^20`; and Lean certifies mathematical models over effective states (Q30 STE backward dynamics, CUDA determinism, actual PCIe overlap, and training convergence remain empirical).
 
 ---
 
 ## Complete Machine-Verified Lean 4 Proof Atlas
 
-All **15 modules**, **389 public named theorems**, and **1,738 declarations** are verified by [scripts/Audit.lean](scripts/Audit.lean) at `trustLevel = 0` with axioms restricted strictly to `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides. See [docs/formal_proofs.md](docs/formal_proofs.md) for the grouped overview of principal theorems, scope limits, and counterexamples.
+All **17 modules**, **573 public named theorems**, and **2,937 declarations** are verified by [scripts/Audit.lean](scripts/Audit.lean) at `trustLevel = 0` with axioms restricted strictly to `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides. See [docs/formal_proofs.md](docs/formal_proofs.md) for the grouped overview of principal theorems, scope limits, and counterexamples.
 
 | Module | Theorems | Phase & Principal Proven Results |
 |---|---:|---|
@@ -396,6 +455,58 @@ All **15 modules**, **389 public named theorems**, and **1,738 declarations** ar
 | [Chord/ArchitectureV64.lean](Chord/ArchitectureV64.lean) | `31` | Phase 0/3: `BitVec 64`/`32` `SeqSingleShear` bijection, `L = 2` direct composition, `-50%` logical rail traffic (`120d -> 60d`), `L = 6` path count `2,017` vs `609`, periodic-sync annihilation counterexample, FP16 `mod 64` shared-residue packing (`9/16` primal, `19/60` combined remaining), trigram sign cancellation vs `SiLU` crowding, `O(√d)` gate cap. |
 | [Chord/SuffixPointerV65.lean](Chord/SuffixPointerV65.lean) | `54` | Phase 4 (`P0`): Universal Rank-1/2 `suffixBackoffMerge = suffixBackoffSpec`; bounded `BitVec 64` GPU planner given signed-key `argsort` (`N < 2^20`, `V ≤ 16,383`, nonnegative keys, `exists_sortedKeyOrder`); clipped erasure (`10^-6`/`e^-30` + routed finite-sigmoid counterexample); `v6.4` mixer pointer & outer-gate invariance; `0/1/2`-slot masked null softmax (`B : Fin 3 → Fin 2 → ℝ`, exact iff singleton thresholds); effective-state `ImplementationDerived` (`keep64` from `E0`, `keep65` from `H`, finite `k = 0.9`) eviction & controlled same-candidate separation witnesses; defeat counterexamples; `+272` / `+548` param delta. |
 | [Chord/PipelineDynamicsV65.lean](Chord/PipelineDynamicsV65.lean) | `42` | Phase 0/3/5 (`P1`): Symmetric finite-vocab CE residual shrinkage; zero terminal `HasFDerivAt` for `v6.4` `copy_boost` vs actual clipped `v65DeepBonusAtQuery` `HasFDerivAt` (routed matching singleton interior & saturated branches, `k_t = 10^-8` divergence counterexample, all-plan 0/1/2-slot zero-grad cases, concrete `1/8` preceding-context witness, `V = 2` nonzero CE copy-pullback witness); abstract shared-mask `drop50` expectation; Python-faithful integrated `conjConv4` + `max(norm, 10^-6)` + `softBall(√2)` + `deltaRun` witness (`0 < 181/150`) + error bound + same-position counterexample; binary16 Q30 `mod 64` divisibility; checked initial packing (`checkedPackInitial_exact`) & packed updates; two-sided unpacked `BitVec 64` reversal; integrated observable `v65RunAndRead`. |
+| [Chord/SemanticPagingV66.lean](Chord/SemanticPagingV66.lean) | `57` | Phase 5B (`v6.6`): Null-augmented visible dense retrieval; `1/√64` concentration collapse vs learned `τ` `≥ 9/10` concentration; joint box+ball page score interval `[l_c, h_c]`; weighted Jensen `Z_lb` & capped midpoint proxy; universal Euclidean error certificate `‖y_paged − y_dense‖₂ ≤ min(2M, 2M · E_tail / Z_lb)`; deterministic top-page selection (`selectTopPages`); moving-radius conservativeness; refreshed summary gradients; Step-0 zero-init terminal fusion identity (`terminalFusedLogits_zero_fusion`); multi-read nonlinear separation & missed-grounding witnesses. |
+| [Chord/MultimodalAndSemanticV66.lean](Chord/MultimodalAndSemanticV66.lean) | `127` | Phase 5B (`v6.6`): `ValidSchedule` completed-event & document causality (`docMaskedWindow_local`, non-causal global MoE counterexample); protected Delta instruction heads over arbitrary media spans (`deltaRun_protected_span_exact`) vs unprotected decay witness; pre-truncation typed 3-order GPU suffix planner (`typedGpuSuffixPlan_eq_spec`); frozen lexical erasure clock over media spans (`frozen_lex_clock_over_media_span`); causal segmented tree scan; end-to-end multi-head multimodal causality, `[0, 0]` `BitVec 64` reversibility & checked int64 refinement (`v66_checked_prepared_multimodal_refinement`); cubic Newton-Schulz matrix contraction (`nsCubicMat_frobNorm_iter_contractive`), 3-stage Clos-3 Polar update composition, and exact `257/512` (`49.8046875%`) persistent leg-moment savings. |
+
+---
+
+## `Chord v6.6` Empirical Results (Tesla T4)
+
+All **Stages A–D** ran live on Tesla T4 (`sm_75`, PyTorch `2.14.1+cu130`, AMP FP16 + `GradScaler`, matched `base_lr` across Polar and AdamW with `polar_lr_scale = 0.35`) using [run_v66_benchmark.py](benchmarks/v6_6_colab/run_v66_benchmark.py) ([t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json)) and [cuda_chord_v66_megakernel_v4.py](benchmarks/v6_6_colab/cuda_chord_v66_megakernel_v4.py) ([t4_mk4_v66_results.json](benchmarks/v6_6_colab/t4_mk4_v66_results.json)). Every `ChordV66` training arm completed with **`0` reversible fallbacks**, **`0` skipped GradScaler steps**, and **`[0, 0]` bit-exact packed Q30 inversion**.
+
+### Stage A–D Overview
+
+| Eval Stage | Suite & Configuration | Measured Tesla T4 Outcome (AMP FP16) | Status | Artifacts |
+|---|---|---|---|---|
+| **Stage A — Lean-to-PyTorch + Polar + Megakernel V4 Gate** | `models_chord_v66`, `optim_chord_v66`, `models_dense_mm`, & `megakernel_v4` GPU `--self-test` | `4/4` PASS: `0.0` multi-CTA FP64 log-prefix err (`N = 1..8193`), `0.0` cross-doc/future leak, `0.0` paging cert violation, `49.8046875%` exact Clos-3 leg state cut (`49,344 B` vs `98,304 B`), `2.38e-7` CUDA Polar param err, `[0, 0]` AMP FP16 invert (`0` fallbacks at `N = 2048`) | **PASS (`4/4`)** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json) |
+| **Stage B — Cross-Image Long-Span Memory Retention** | `d = 256, L = 4`, `350` steps (`64` train patches), eval at `64 / 256 / 1024` fine patches | **`ChordV66_Polar` (`1.74M`, `31` backbone tok, `117.2 MB` VRAM): `100.0% / 100.0% / 100.0%`** vs `StdDenseMM_Fine` (`4.00M`, `1,039` tok, `51.5×` FLOPs, `271.8 MB`): **`17.6% / 17.2% / 7.8%`** & `StdDenseMM_Summary`: **`21.1% / 14.8% / 10.9%`** | **Complete (PASS)** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json) |
+| **Stage C1a — Swapped-Chart Fine Spatial Grounding** | `64×64` (`256` fine patches), `4×4` grid (`8` classes, `12.5%` chance), `400` scratch steps | `ChordV66_Polar` `19.38%` (`25.6%` top-1 cell recall = `4×` random, `150.7 MFLOPs`, `259.2 MB`) vs `StdDenseMM_Fine` `23.44%` (`2,057.9 MFLOPs` = `13.7×`, `735.3 MB`) & `StdDenseMM_Summary` `13.13%` *(all scratch ViTs undertrained at 400 steps)* | **Complete** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json) |
+| **Stage C1b — Real CIFAR-10 `2×2` Spatial Mosaic VQA** | Real `torchvision` CIFAR-10 tiled to `64×64` (`256` fine patches), `700` scratch steps | **`ChordV66_Polar` leads all arms (`16.41%`, `57.7%` top-1 quadrant recall, `136.2 MFLOPs`, `270.6 MB`, `11.0 MB` opt state)** vs `ChordV66_AdamW` (`16.09%`, `13.5 MB` opt), `StdDenseMM_Fine` (`14.69%`, `15.0×` FLOPs, `736.4 MB`, `30.5 MB` opt), & `StdDenseMM_Summary` (`14.69%`) | **Complete** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json) |
+| **Stage C2a — Public HuggingFace `ScienceQA` (Image VQA)** | `derek-thomas/ScienceQA` (`4,000` train / `1,000` val, `64×64` = `256` patches, `160` byte text, `6` epochs) | **`ChordV66_Polar` (`1.79M`, `176` tok, `1,263.5 MFLOPs`, `425.6 MB` VRAM): `42.50%` val acc (`+7.0 pts` over `StdDenseMM_Fine` `35.50%` at `2.81×` fewer FLOPs & `2.56×` less VRAM; `+7.8 pts` over `StdDenseMM_Summary` `34.70%`)** | **Complete (PASS)** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json) |
+| **Stage C2b — Pure-Text `MQAR` + `TinyStories` (Polar vs AdamW)** | `d = 256, L = 6`: `MQAR` (`N = 256, 24 KV, 450 steps`) & `TinyStories` bytes (`N = 512, 500 steps`) | **MQAR:** **`ChordV66_Polar 99.96%`** (`8.38 MB` opt, `416 MB` VRAM) beats `ChordV66_AdamW 99.67%` (`12.11 MB` opt) & `StdDenseMM_Text 3.92%` (`40.47 MB` opt, `870 MB` VRAM). **TinyStories (`500` steps):** `ChordV66_AdamW 1.6832 bpb` (`3.21 PPL`), `ChordV66_Polar 1.7180 bpb` (`3.29 PPL`) (`1.62M` params, `417 MB` VRAM) vs `StdDenseMM_Text 1.6244 bpb` (`3.08 PPL`, `5.18M` params, `873 MB` VRAM) | **Complete** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json) |
+| **Stage D — Certified Paging Crossover & Megakernel V4 (`N = 512..4096`)** | Identical-weights `SemanticEvidenceHeadV66` (`N = 512..4096`) + full training scaling (`d = 256, L = 6`) | **D1b Paging:** `100%` certificate validity across all `N` and `k ∈ {2, 4, 8}`; `1.56%` pages opened at `N = 4096` gives `actual_l2_max = 0.1167`. **D2 MKv4:** **`7.0×–7.94×` faster than eager `ChordV66`**, **`2.66×–2.87×` less VRAM than `StdDenseMM`** (`441–494 MB` vs `1,268–1,311 MB` at `N = 4096`, `0` fallbacks), while trailing FlashAttention SDPA wall-clock (`393 ms` vs `161 ms`) | **Complete** | [t4_v66_evidence.json](benchmarks/v6_6_colab/t4_v66_evidence.json), [t4_mk4_v66_results.json](benchmarks/v6_6_colab/t4_mk4_v66_results.json) |
+
+### Multimodal & Polar-vs-AdamW Detailed Table (Live Tesla T4)
+
+| Benchmark | Arm | Active Params | Backbone Seq Len | Fwd MFLOPs | Opt State (KB) | Peak VRAM (MB) | Primary Metric |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Stage B: Cross-Image Retention** (`64 / 256 / 1024` patches) | **`ChordV66_Polar`** | **1.74M** | **31** | **223.5** (`1024p`) | — | **117.2** | **`100.0% / 100.0% / 100.0%`** (`0` fallbacks) |
+| **Stage B: Cross-Image Retention** | `ChordV66_Unprotected` | 1.74M | 31 | 223.5 (`1024p`) | — | 127.7 | `100.0% / 100.0% / 100.0%` *(lexical pointer preserved recall)* |
+| **Stage B: Cross-Image Retention** | `StdDenseMM_Fine` | 4.00M | 1,039 | 11,503.3 (`1024p`) | — | 271.8 | `17.58% / 17.19% / 7.81%` |
+| **Stage B: Cross-Image Retention** | `StdDenseMM_Summary` | 3.96M | 31 | 215.2 (`1024p`) | — | 166.4 | `21.09% / 14.84% / 10.94%` |
+| **Stage C2a: ScienceQA Image VQA** (`4k` tr / `1k` val, `64×64`) | **`ChordV66_Polar`** | **1.79M** | **176** | **1,263.5** | — | **425.6** | **`42.50%` val acc** (`val_loss 1.2236`) |
+| **Stage C2a: ScienceQA Image VQA** | `StdDenseMM_Fine` | 4.05M | 416 | 3,544.2 | — | 1,089.2 | `35.50%` val acc (`val_loss 1.1421`) |
+| **Stage C2a: ScienceQA Image VQA** | `StdDenseMM_Summary` | 4.02M | 176 | 1,326.4 | — | 576.3 | `34.70%` val acc (`val_loss 1.1256`) |
+| **Stage C1b: Real CIFAR-10 `2×2` Mosaic** (`64×64`, `700` steps) | **`ChordV66_Polar`** | **1.73M** | **19** | **136.2** | **11,024** | **270.6** | **`16.41%` val acc** (`57.7%` top-1 quad recall) |
+| **Stage C1b: Real CIFAR-10 `2×2` Mosaic** | `ChordV66_AdamW` | 1.73M | 19 | 136.2 | 13,511 | 280.3 | `16.09%` val acc (`60.3%` top-1 quad recall) |
+| **Stage C1b: Real CIFAR-10 `2×2` Mosaic** | `StdDenseMM_Fine` | 3.98M | 259 | 2,040.0 | 30,474 | 736.4 | `14.69%` val acc (`15.0×` FLOPs) |
+| **Stage C2b: Pure-Text MQAR** (`N = 256, 24 KV, 450 steps`) | **`ChordV66_Polar`** | **1.62M** | **256** | — | **8,383** | **416.0** | **`99.96%` val acc** (`opt 10.48 ms`) |
+| **Stage C2b: Pure-Text MQAR** | `ChordV66_AdamW` | 1.62M | 256 | — | 12,113 | 431.1 | `99.67%` val acc (`opt 8.25 ms`) |
+| **Stage C2b: Pure-Text MQAR** | `StdDenseMM_Text` | 5.18M | 256 | — | 40,474 | 870.2 | `3.92%` val acc (`opt 26.97 ms`) |
+| **Stage C2b: TinyStories Bytes** (`N = 512, 500 steps`) | `ChordV66_Polar` | **1.62M** | 512 | — | **8,383** | **417.3** | `1.7180 bpb` (`3.29 PPL`) |
+| **Stage C2b: TinyStories Bytes** | `ChordV66_AdamW` | 1.62M | 512 | — | 12,113 | 433.4 | `1.6832 bpb` (`3.21 PPL`) |
+| **Stage C2b: TinyStories Bytes** | `StdDenseMM_Text` | 5.18M | 512 | — | 40,474 | 872.6 | **`1.6244 bpb`** (`3.08 PPL`, `3.20×` params) |
+
+### Stage D2 Detailed Table: Megakernel V4 Multi-CTA Scaling (`N = 512..4096`, `d = 256, L = 6, H = 4`, AMP FP16)
+
+| Context (`8,192` tok/step for `N ≥ 1024`) | `ChordV66` Eager PyTorch (`1.62M`) | **`ChordV66` Megakernel V4 + Polar (`1.62M`)** | `StdDenseMM` Flash SDPA (`5.18M`) | MKv4 vs Eager | MKv4 VRAM vs `StdDenseMM` |
+|---|---:|---:|---:|---|---|
+| **`N = 512, B = 8`** | `898.9 ms` (`590.9 MB`) | **`125.4 ms` (`315.2 MB`)** | `35.4 ms` (`550.7 MB`) | **`7.17×` faster, `1.87×` less VRAM** | **`1.75×` less VRAM** (`0` fallbacks) |
+| **`N = 1024, B = 8`** | `1,616.4 ms` (`1,084.8 MB`) | **`230.8 ms` (`464.8 MB`)** | `79.9 ms` (`1,003.6 MB`) | **`7.00×` faster, `2.33×` less VRAM** | **`2.16×` less VRAM** (`0` fallbacks) |
+| **`N = 2048, B = 4`** | `2,014.1 ms` (`1,087.9 MB`) | **`277.6 ms` (`469.3 MB`)** | `107.6 ms` (`1,104.1 MB`) | **`7.25×` faster, `2.32×` less VRAM** | **`2.35×` less VRAM** (`0` fallbacks) |
+| **`N = 4096, B = 2`** | `3,120.4 ms` (`1,095.8 MB`) | **`393.2 ms` (`493.7 MB`)** | `161.1 ms` (`1,310.9 MB`) | **`7.94×` faster, `2.22×` less VRAM** | **`2.66×` less VRAM** (`0` fallbacks) |
+
+*(In the separate multimodal `MK4` benchmark [t4_mk4_v66_results.json](benchmarks/v6_6_colab/t4_mk4_v66_results.json) with `32×32` images at `N = 512..4096`, `ChordV66_V4_Polar` (`2.15M` params) stayed flat at `269.0 / 419.8 / 420.7 / 441.2 MB` peak VRAM vs `StdDenseMM`'s `508.2 / 963.0 / 1,059.5 / 1,267.7 MB` — **`2.87×` less VRAM at `N = 4096`** with `0` skipped GradScaler steps. In Stage D1b certified paging across `N = 512..4096` with `k = 4` open pages, `cert_valid_frac = 1.000` at every length with `actual_l2_max = 0.2777 / 0.1999 / 0.1427 / 0.1167` opening `12.5% / 6.25% / 3.12% / 1.56%` of pages.)*
 
 ---
 
@@ -487,7 +598,16 @@ git config core.hooksPath .githooks
 python3 -B -Werror scripts/check_readme_markdown.py README.md
 ```
 
-### 3. Prior Certified Python & C++17 Audits
+### 3. `Chord v6.6` Self-Tests, Megakernel V4, & Text+Image Benchmarks
+```bash
+python3 -B benchmarks/v6_6_colab/models_chord_v66.py --self-test
+python3 -B benchmarks/v6_6_colab/optim_chord_v66.py --self-test
+python3 -B benchmarks/v6_6_colab/models_dense_mm.py --self-test
+python3 -B benchmarks/v6_6_colab/cuda_chord_v66_megakernel_v4.py --self-test --benchmark
+python3 -B benchmarks/v6_6_colab/run_v66_benchmark.py --stages A,B,C1,C2,D --out benchmarks/v6_6_colab/t4_v66_evidence.json
+```
+
+### 4. Prior Certified Python & C++17 Audits
 ```bash
 python3 -B -Werror benchmarks/v5_opt/chord_v5_opt_benchmark.py --workers 4 audit
 python3 -B -Werror benchmarks/v5_arch/chord_v5_arch_benchmark.py lock --stamp ea413b3550c6697aa0c54a78dc1b8b23796ed928481040887ad6952f669976d8
