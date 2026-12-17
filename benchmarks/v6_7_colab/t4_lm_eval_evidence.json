@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "harness": "EleutherAI/lm-evaluation-harness",
+  "lm_eval_version": "0.4.13",
+  "registered_model_name": "chord_v67",
+  "model_cfg": {
+    "vocab": 258,
+    "dim": 256,
+    "depth": 6,
+    "n_heads": 4,
+    "max_len": 1024,
+    "tie_embeddings": true,
+    "window": 24,
+    "chunk_size": 32,
+    "hidden_dim": 768,
+    "use_lattice_reversible": true,
+    "alpha": 1.0,
+    "conjunctive_keys": true,
+    "packed_rails": true,
+    "value_residual": false,
+    "delta_lag_keys": false,
+    "suffix_orders": 3,
+    "delta_solver": "triangular",
+    "n_protected_heads": 1,
+    "enable_vision": false,
+    "vis_dim": 128,
+    "rail_gain_cap": 0.04,
+    "tile_size": 4,
+    "enable_semantic_head": true,
+    "semantic_k_reads": 4,
+    "semantic_d_mem": 64,
+    "semantic_page_size": 16,
+    "semantic_open_pages": 4,
+    "semantic_mode": "dense",
+    "semantic_proj_mode": "clos3",
+    "include_rail_memory": true
+  },
+  "results": {
+    "wikitext": {
+      "name": "wikitext",
+      "alias": "wikitext",
+      "sample_len": 62,
+      "word_perplexity,none": 12448.211801600866,
+      "word_perplexity_stderr,none": "N/A",
+      "byte_perplexity,none": 5.83183829750308,
+      "byte_perplexity_stderr,none": "N/A",
+      "bits_per_byte,none": 2.543950717843071,
+      "bits_per_byte_stderr,none": "N/A"
+    },
+    "lambada_openai": {
+      "name": "lambada_openai",
+      "alias": "lambada_openai",
+      "sample_len": 200,
+      "perplexity,none": 69137.35408993326,
+      "perplexity_stderr,none": "N/A",
+      "acc,none": 0.015,
+      "acc_stderr,none": "N/A"
+    },
+    "piqa": {
+      "name": "piqa",
+      "alias": "piqa",
+      "sample_len": 200,
+      "acc,none": 0.515,
+      "acc_stderr,none": "N/A",
+      "acc_norm,none": 0.48,
+      "acc_norm_stderr,none": "N/A"
+    },
+    "hellaswag": {
+      "name": "hellaswag",
+      "alias": "hellaswag",
+      "sample_len": 200,
+      "acc,none": 0.295,
+      "acc_stderr,none": "N/A",
+      "acc_norm,none": 0.355,
+      "acc_norm_stderr,none": "N/A"
+    }
+  },
+  "versions": {
+    "hellaswag": 1.0,
+    "lambada_openai": 1.0,
+    "piqa": 1.0,
+    "wikitext": 2.0
+  },
+  "n-shot": {
+    "hellaswag": 0,
+    "lambada_openai": 0,
+    "piqa": 0,
+    "wikitext": 0
+  },
+  "higher_is_better": {
+    "hellaswag": {
+      "acc": true,
+      "acc_norm": true
+    },
+    "lambada_openai": {
+      "perplexity": false,
+      "acc": true
+    },
+    "piqa": {
+      "acc": true,
+      "acc_norm": true
+    },
+    "wikitext": {
+      "word_perplexity": false,
+      "byte_perplexity": false,
+      "bits_per_byte": false
+    }
+  },
+  "chord_pareto_diagnostics": {
+    "lm_eval_version": "0.4.13",
+    "torch_version": "2.14.1+cu130",
+    "device": "cuda",
+    "requested_dtype": "float16",
+    "effective_dtype": "float16",
+    "dtype": "float16",
+    "model_params": 1248362,
+    "semantic_proj_mode": "clos3",
+    "semantic_mode": "dense",
+    "max_length": 1024,
+    "theoretical_recurrent_state_bytes_at_max_len": 2785280,
+    "decode_execution_mode": "full_prefix_recomputation",
+    "checkpoint_path": "/tmp/nano_chord_v67_ckpt.pt",
+    "checkpoint_sha256": "cabf593ee0b785d1c7c58170e7833f0344c509fca5f419b0fbd41346c31a2a0f",
+    "tokenizer": {
+      "kind": "chord_byte_utf8",
+      "vocab_size": 258,
+      "eot_token_id": 256,
+      "prefix_token_id": 256
+    },
+    "loglikelihood_calls": 2645,
+    "loglikelihood_requests": 2645,
+    "loglikelihood_tokens_scored": 1332443,
+    "loglikelihood_wall_sec": 702.228867152,
+    "decode_requests": 0,
+    "decode_tokens_generated": 0,
+    "decode_wall_sec": 0.0,
+    "semantic_aux_samples": 2645,
+    "semantic_open_fraction_sum": 0.0,
+    "semantic_open_fraction_count": 0,
+    "semantic_cert_l2_sum": 0.0,
+    "semantic_cert_l2_count": 0,
+    "semantic_top1_mass_sum": 266573.04445105675,
+    "semantic_top1_mass_count": 6228612,
+    "semantic_cont_top1_mass_sum": 179206.89845214528,
+    "semantic_cont_top1_mass_count": 5329772,
+    "semantic_cont_cert_l2_sum": 0.0,
+    "semantic_cont_cert_l2_count": 0,
+    "semantic_cont_open_fraction_sum": 0.0,
+    "semantic_cont_open_fraction_count": 0,
+    "peak_vram_mb": 144.06,
+    "decode_tok_per_s": 0.0,
+    "loglikelihood_tok_per_s": 1897.448,
+    "avg_semantic_open_fraction": null,
+    "avg_semantic_cert_l2": null,
+    "avg_semantic_top1_mass": 0.042798,
+    "avg_semantic_cont_top1_mass": 0.033624,
+    "avg_semantic_cont_cert_l2": null,
+    "avg_semantic_cont_open_fraction": null
+  }
+}

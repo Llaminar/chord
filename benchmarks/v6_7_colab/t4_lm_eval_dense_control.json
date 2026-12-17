@@ -1,0 +1,50 @@
+{
+  "arch": "StdDense",
+  "params": 4887808,
+  "opt_persistent_bytes": 39102712,
+  "train_steps": 500,
+  "train_sec": 42.69,
+  "ms_per_step": 85.38,
+  "final_train_ce_avg20": 1.6464,
+  "peak_vram_mb": 1304.15,
+  "lm_eval_results": {
+    "wikitext": {
+      "name": "wikitext",
+      "alias": "wikitext",
+      "sample_len": 62,
+      "word_perplexity,none": 91604.40103135722,
+      "word_perplexity_stderr,none": "N/A",
+      "byte_perplexity,none": 8.470385160242193,
+      "byte_perplexity_stderr,none": "N/A",
+      "bits_per_byte,none": 3.082427572407256,
+      "bits_per_byte_stderr,none": "N/A"
+    },
+    "lambada_openai": {
+      "name": "lambada_openai",
+      "alias": "lambada_openai",
+      "sample_len": 200,
+      "perplexity,none": 17194336.606814753,
+      "perplexity_stderr,none": 7267614.554116839,
+      "acc,none": 0.0,
+      "acc_stderr,none": 0.0
+    },
+    "piqa": {
+      "name": "piqa",
+      "alias": "piqa",
+      "sample_len": 200,
+      "acc,none": 0.51,
+      "acc_stderr,none": 0.035436970729343695,
+      "acc_norm,none": 0.505,
+      "acc_norm_stderr,none": 0.035442288003096976
+    },
+    "hellaswag": {
+      "name": "hellaswag",
+      "alias": "hellaswag",
+      "sample_len": 200,
+      "acc,none": 0.275,
+      "acc_stderr,none": 0.03165255790786193,
+      "acc_norm,none": 0.26,
+      "acc_norm_stderr,none": 0.031093957143700304
+    }
+  }
+}

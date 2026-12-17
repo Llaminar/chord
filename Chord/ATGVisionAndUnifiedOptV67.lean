@@ -68,6 +68,53 @@ integrating three mutually reinforcing Arithmetic Tensor Geometry (ATG) workstre
      invariant balls & scheduled trajectories, AMP unscale/skip abstractions, lossless storage lower
      bound (`lossless_slots`), and **explicitly separated** v6.6 implemented T2b baseline vs v6.7
      proposed replacement parameter, state-byte, and NS-FLOP witnesses.
+
+4. **Part IV — Certified Low-Rank Page Moments (Workstream A4):**
+   - Exact page storage economics (`lowRank_storage_crossover_iff`) and concrete `64×64, m=16`
+     witnesses (`2,048` raw K/V vs `4,096` dense `C_p` vs `512`/`643` rank-4 and `1,024`/`1,155`
+     rank-8, where `643`/`1,155` count all numerical summary metadata `(kBar, vSum, W_p, R_p, η_r)`
+     required for unopened-page low-rank retrieval and certificate evaluation).
+   - Zero-mean centroid algebraic rank cap `rank(C_p) ≤ min(dV, dK, m - 1)` with exact lossless
+     `r ≥ m - 1` covariance factorization, plus page Frobenius norm bound `‖C_p‖_F ≤ W_p M_v R_p`.
+   - Factored SVD truncation (`svdTruncateSet`, padded rectangular factors `B, Af`), universal
+     threshold-selected `‖A‖_F / √(r + 1)` spectral-tail decay (`topR_svd_tail_le_frob_div_sqrt`),
+     and Eckart–Young spectral optimality lower bound (`eckart_young_spectral_lower`).
+   - Certified low-rank first-order page error (`page_lowRankFirstOrder_cert`), exact full-open
+     recovery (`lowRankPagedRetrieval_full_exact`), flagship normalized multi-page retrieval
+     certificate `paged_lowRankFirstOrder_retrieval_cert` (`(2 M_v E_cosh + τ ‖q‖₂ E_η) / Z^{(1)}`),
+     and `2×2` matrix sharpness witness (`lowRank_truncation_term_sharp_witness`).
+
+5. **Part V — Width-Scaling Optimizer Economics (Structured Semantic Head, Blockwise Polar, & Cadence-`K` Orthogonalisation):**
+   - **§V.1 Structured Clos-3 Semantic-Head Projections:** Exact parameter count (`clos3SemanticHeadParams`),
+     forward linear-projection MACs (`clos3SemanticHeadProjMACs` vs `denseSemanticHeadProjMACs`),
+     reference cubic NS FLOPs (`clos3SemanticHeadNSFlops`, `v67ChartClos3SemTotalNSFlops`), exact
+     asymptotic balanced Clos-3 work ratio `d / 3` (`4 T d³` vs `12 T d²` for both `d = s²` and
+     `d = 2 s²`, strict speedup for `d > 3`), and concrete witnesses at `d = 256` (T2b actual
+     `(Lq=1, Lr=13, Lf=256)` workload: `3,053.5M → 38.6M` semantic NS FLOPs, `> 8.5×` total NS cut,
+     `459,528 → 90,888` semantic params, `18,874,368 → 4,694,016` proj MACs), `d = 1024` (`1024/3 > 341×`),
+     and `d = 2048` (`2048/3 > 682×`).
+   - **§V.2 Blockwise Polar Updates:** Exact `P × Q` block partition of `Rect (P * B) (Q * B)` via
+     `finProdFinEquiv`, uniform spectral coupling `opNormRect Δ ≤ √(P Q) · max_blk_opNorm` with
+     sharp equality witness (`blockwise_opNorm_coupling_sharp`), tighter block-`ℓ₂`-of-spectral
+     global bound `opNormRect Δ ≤ √(∑_{p,q} ‖Δ_{p,q}‖₂²)` (`blockwise_opNorm_le_l2_spectral`),
+     **ATG-optimal nuclear-weighted `ℓ₂`-of-spectral blockwise polar dual** (`α*_{p,q} = ‖E_{p,q}‖_* / √(∑ ‖E‖_*²)`,
+     `blockwise_nuclear_l2_polar_optimal`, `blockwise_nuclear_l2_dominates_uniform`, attaining
+     `√(∑ ‖E_{p,q}‖_*²) ≥ ‖E‖_F` over the unit block-`ℓ₂`-of-spectral ball and dominating uniform
+     `1/√(PQ)` scaling by up to exact `√(PQ)×` on anisotropic block gradients via
+     `blockwise_nuclear_l2_anisotropic_witness`), direct contrast with **Clos-3 block-diagonal legs**
+     (`blockDiag_opNorm_eq_max`: exact `1×` coupling with ZERO cross-block inflation;
+     `blockDiag_partialPolar_globally_optimal`: unrestricted optimality over ALL dense `opNormRect Δ ≤ 1`),
+     and exact `min P Q` cubic NS FLOP ratio (`blockwise_ns_flops_speedup`, cutting `O(d³)` to `O(d² B)`
+     for `min P Q > 1`).
+   - **§V.3 Reduced-Frequency / Cadence-`K` Orthogonalisation:** Zero-NS off-cadence Frobenius fallback
+     (`frobInner_rectFrobNormalize_self`, `frob_fallback_guard_feasible`), concrete cadence-`K`
+     guarded trajectory (`cadenceGuardedGroupStep`, `cadenceProductTrajectory`), flagship end-to-end
+     **genuine-gradient** every-step safeguarded descent and best-iterate `O(T^{-1/2})` stationarity
+     theorem under two-sided smoothness (`cadence_guarded_atg_stationarity`), analytical cadence
+     schedule bounds (`cadence_on_steps_card_exact`, `cadence_amortized_ns_work`), and **execution-linked**
+     per-step/total NS FLOP sandwich tied directly to `cadenceProductTrajectory` guard outcomes
+     (`cadenceExecStepNSFlops`, `cadence_exec_amortized_ns_work`: `⌈T/K⌉ · N_step ≤ ∑ W_t ≤ 2 ⌈T/K⌉ · N_step`
+     with exact `0` NS FLOPs on every off-cadence step).
 -/
 
 namespace Chord
@@ -9708,6 +9755,3786 @@ theorem v67_chart_ns_work_witness :
 theorem v67_chart_guarded_work_witness :
     guardedOrdinaryStepOps 1364556 (v67ChartTotalNSFlops 7) = 3433248220 := by
   decide
+
+/-! ============================================================================
+PART IV — CERTIFIED LOW-RANK PAGE MOMENTS (Workstream A4)
+============================================================================ -/
+
+/-! ### IV.1 Exact Page Storage Economics & Concrete `64×64, m=16` Witnesses -/
+
+/-- Raw key-value scalar storage of a page with `m` records, key dim `dK`, value dim `dV`. -/
+def rawPageKVScalars (m dK dV : ℕ) : ℕ := m * (dK + dV)
+
+/-- Dense full first-order covariance matrix `C_p ∈ ℝ^{dV × dK}` scalar storage. -/
+def fullCovPageScalars (dK dV : ℕ) : ℕ := dK * dV
+
+/-- Factored rank-`r` covariance `(B_p ∈ ℝ^{dV × r}, A_p ∈ ℝ^{dK × r})` scalar storage. -/
+def lowRankCovScalars (r dK dV : ℕ) : ℕ := r * (dK + dV)
+
+/-- Numerical summary storage required for unopened-page low-rank retrieval and certificate
+evaluation: `kBar (dK) + vSum (dV) + B_p (r·dV) + A_p (r·dK) + (W_p, R_p, η_r) (3 scalars)`
+(excluding member indices, optional box bounds `kLo`/`kHi`, and backing records). -/
+def lowRankPageTotalScalars (r dK dV : ℕ) : ℕ := (r + 1) * (dK + dV) + 3
+
+/-- **Low-Rank Storage Crossover Characterization (`lowRank_storage_crossover_iff`):**
+Factored rank-`r` covariance uses strictly fewer scalars than raw page K/V iff `r < m`, and
+strictly fewer scalars than the dense covariance matrix iff `r (dK + dV) < dK dV`. -/
+theorem lowRank_storage_crossover_iff {m r dK dV : ℕ} (hd : 0 < dK + dV) :
+    (lowRankCovScalars r dK dV < rawPageKVScalars m dK dV ↔ r < m) ∧
+    (lowRankCovScalars r dK dV < fullCovPageScalars dK dV ↔ r * (dK + dV) < dK * dV) := by
+  unfold lowRankCovScalars rawPageKVScalars fullCovPageScalars
+  exact ⟨Nat.mul_lt_mul_right hd, Iff.rfl⟩
+
+/-- **Concrete `dK = 64, dV = 64, m = 16` Storage Witness (`lowRank_page_storage_64x64_witness`):**
+- Original keys & values (`16 × (64 + 64)`): **`2,048`** scalars.
+- Dense full covariance matrix `C_p` alone (`64 × 64`): **`4,096`** scalars (`2×` raw payload!).
+- Rank-4 factorisation: **`512`** scalars (`4×` smaller than raw payload, `8×` smaller than full `C_p`),
+  and **`643 < 2,048`** including all numerical summary metadata `(kBar, vSum, W_p, R_p, η_4)`
+  needed for unopened-page low-rank retrieval and certificate evaluation (excluding member indices,
+  optional box bounds, and backing records).
+- Rank-8 factorisation: **`1,024`** scalars (`2×` smaller than raw payload, `4×` smaller than full `C_p`),
+  and **`1,155 < 2,048`** including all numerical summary metadata `(kBar, vSum, W_p, R_p, η_8)`. -/
+theorem lowRank_page_storage_64x64_witness :
+    rawPageKVScalars 16 64 64 = 2048 ∧
+    fullCovPageScalars 64 64 = 4096 ∧
+    fullCovPageScalars 64 64 = 2 * rawPageKVScalars 16 64 64 ∧
+    lowRankCovScalars 4 64 64 = 512 ∧
+    lowRankCovScalars 8 64 64 = 1024 ∧
+    lowRankPageTotalScalars 4 64 64 = 643 ∧
+    lowRankPageTotalScalars 8 64 64 = 1155 ∧
+    lowRankPageTotalScalars 4 64 64 < rawPageKVScalars 16 64 64 ∧
+    lowRankPageTotalScalars 8 64 64 < rawPageKVScalars 16 64 64 := by
+  decide
+
+/-! ### IV.2 Exact Algebraic Rank & Frobenius Norm Bounds on `pageFirstMomentCov` -/
+
+/-- Page first-order covariance viewed explicitly as a matrix `C_p ∈ Rect dV dK`. -/
+def pageCovRect {ι : Type*} {dK dV : ℕ}
+    (p : SemanticPage ι dK dV) (ω : ι → ℝ) (k : ι → Fin dK → ℝ) (v : ι → Fin dV → ℝ) :
+    Rect dV dK :=
+  Matrix.of (pageFirstMomentCov p ω k v)
+
+/-- **Zero-Mean Centroid Rank Cap (`pageFirstMomentCov_rank_le_card_sub_one`):**
+Because every valid page satisfies `∑_{i ∈ p} ω_i (k_i - k̄_p) = 0`, one record's prior-weighted
+centered key `ω_{i₀} (k_{i₀} - k̄_p)` is the negative sum of the other `m - 1` prior-weighted
+centered keys, factoring `C_p = L · R` through `ℝ^{m - 1}`!
+Hence `rank(C_p) ≤ min dV (min dK (m - 1))` (at `m = 16, dK = dV = 64`, `rank(C_p) ≤ 15`). -/
+theorem pageFirstMomentCov_rank_le_card_sub_one {ι : Type*} {dK dV : ℕ}
+    {p : SemanticPage ι dK dV} {ω : ι → ℝ} {k : ι → Fin dK → ℝ} {v : ι → Fin dV → ℝ}
+    (hp : PageValid p ω k v) :
+    (pageCovRect p ω k v).rank ≤
+      min dV (min dK (p.members.card - 1)) := by
+  classical
+  have hne : p.members.Nonempty := by
+    by_contra hempty
+    rw [Finset.not_nonempty_iff_eq_empty] at hempty
+    have hw := hp.W_eq
+    rw [hempty, Finset.sum_empty] at hw
+    linarith [hp.W_pos]
+  refine le_min (Matrix.rank_le_height _) (le_min (Matrix.rank_le_width _) ?_)
+  obtain ⟨i0, hi0⟩ := hne
+  let T : Finset ι := p.members.erase i0
+  have hT_card : T.card = p.members.card - 1 := Finset.card_erase_of_mem hi0
+  have hcent_zero : ∀ c : Fin dK, ∑ i ∈ p.members, ω i * (k i c - p.kBar c) = 0 := by
+    intro c
+    have hsplit : ∑ i ∈ p.members, ω i * (k i c - p.kBar c) =
+        (∑ i ∈ p.members, ω i * k i c) - p.W * p.kBar c := by
+      calc ∑ i ∈ p.members, ω i * (k i c - p.kBar c)
+          = ∑ i ∈ p.members, (ω i * k i c - ω i * p.kBar c) :=
+            Finset.sum_congr rfl (fun i _ => by ring)
+        _ = (∑ i ∈ p.members, ω i * k i c) - ∑ i ∈ p.members, ω i * p.kBar c := by
+            rw [Finset.sum_sub_distrib]
+        _ = (∑ i ∈ p.members, ω i * k i c) - (∑ i ∈ p.members, ω i) * p.kBar c := by
+            rw [← Finset.sum_mul]
+        _ = (∑ i ∈ p.members, ω i * k i c) - p.W * p.kBar c := by rw [← hp.W_eq]
+    rw [hsplit, hp.kBar_eq c, sub_self]
+  have hi0_eq : ∀ c : Fin dK, ω i0 * (k i0 c - p.kBar c) =
+      -(∑ i ∈ T, ω i * (k i c - p.kBar c)) := by
+    intro c
+    have hadd := Finset.add_sum_erase p.members (fun i => ω i * (k i c - p.kBar c)) hi0
+    have hz := hcent_zero c
+    dsimp only [T]
+    linarith
+  let L : Matrix (Fin dV) T ℝ := Matrix.of (fun j t => ω t.1 * (v t.1 j - v i0 j))
+  let R : Matrix T (Fin dK) ℝ := Matrix.of (fun t c => k t.1 c - p.kBar c)
+  have hfac : pageCovRect p ω k v = L * R := by
+    ext j c
+    unfold pageCovRect pageFirstMomentCov
+    simp only [Matrix.of_apply]
+    rw [Matrix.mul_apply, ← Finset.add_sum_erase p.members _ hi0]
+    have hterm0 : ω i0 * v i0 j * (k i0 c - p.kBar c) =
+        -(∑ i ∈ T, ω i * v i0 j * (k i c - p.kBar c)) := by
+      calc ω i0 * v i0 j * (k i0 c - p.kBar c)
+          = v i0 j * (ω i0 * (k i0 c - p.kBar c)) := by ring
+        _ = v i0 j * -(∑ i ∈ T, ω i * (k i c - p.kBar c)) := by rw [hi0_eq c]
+        _ = -(∑ i ∈ T, v i0 j * (ω i * (k i c - p.kBar c))) := by
+            rw [mul_neg, Finset.mul_sum]
+        _ = -(∑ i ∈ T, ω i * v i0 j * (k i c - p.kBar c)) := by
+            congr 1; exact Finset.sum_congr rfl (fun i _ => by ring)
+    have hcomb : -(∑ i ∈ T, ω i * v i0 j * (k i c - p.kBar c)) +
+        ∑ i ∈ T, ω i * v i j * (k i c - p.kBar c) =
+        ∑ i ∈ T, ω i * (v i j - v i0 j) * (k i c - p.kBar c) := by
+      rw [neg_add_eq_sub, ← Finset.sum_sub_distrib]
+      exact Finset.sum_congr rfl (fun i _ => by ring)
+    change ω i0 * v i0 j * (k i0 c - p.kBar c) +
+        ∑ i ∈ T, ω i * v i j * (k i c - p.kBar c) =
+      ∑ t : T, L j t * R t c
+    rw [hterm0, hcomb]
+    have hattach : ∑ t : T, L j t * R t c =
+        ∑ i ∈ T, ω i * (v i j - v i0 j) * (k i c - p.kBar c) := by
+      rw [← Finset.sum_coe_sort T (fun i => ω i * (v i j - v i0 j) * (k i c - p.kBar c))]
+      exact Finset.sum_congr rfl (fun t _ => by simp [L, R])
+    exact hattach.symm
+  rw [hfac]
+  calc (L * R).rank ≤ L.rank := Matrix.rank_mul_le_left L R
+    _ ≤ Fintype.card T := Matrix.rank_le_card_width L
+    _ = T.card := Fintype.card_coe T
+    _ = p.members.card - 1 := hT_card
+
+/-- **Exact Lossless Factorization When Rank Budget Reaches `m - 1` (`page_lowRank_exact_when_rank_ge_card_sub_one`):**
+Whenever `p.members.card - 1 ≤ r` (e.g., `r = 15` on a `16`-record `64×64` page), there exist explicit
+rectangular factors `B : Rect dV r`, `Af : Rect dK r` with `pageCovRect p ω k v = B * Afᵀ` and
+zero spectral truncation error (`η_r = 0`). -/
+theorem page_lowRank_exact_when_rank_ge_card_sub_one {ι : Type*} {dK dV r : ℕ}
+    {p : SemanticPage ι dK dV} {ω : ι → ℝ} {k : ι → Fin dK → ℝ} {v : ι → Fin dV → ℝ}
+    (hp : PageValid p ω k v) (hr : p.members.card - 1 ≤ r) :
+    ∃ (B : Rect dV r) (Af : Rect dK r),
+      pageCovRect p ω k v = B * Af.transpose ∧
+      opNormRect (pageCovRect p ω k v - B * Af.transpose) = 0 := by
+  classical
+  have hne : p.members.Nonempty := by
+    by_contra hempty
+    rw [Finset.not_nonempty_iff_eq_empty] at hempty
+    have hw := hp.W_eq
+    rw [hempty, Finset.sum_empty] at hw
+    linarith [hp.W_pos]
+  obtain ⟨i0, hi0⟩ := hne
+  let T : Finset ι := p.members.erase i0
+  have hT_card : T.card = p.members.card - 1 := Finset.card_erase_of_mem hi0
+  have hT_le : T.card ≤ r := hT_card ▸ hr
+  let e : T ≃ Fin T.card := T.equivFin
+  let B : Rect dV r := fun j t =>
+    if h : t.val < T.card then ω (e.symm ⟨t.val, h⟩).1 * (v (e.symm ⟨t.val, h⟩).1 j - v i0 j)
+    else 0
+  let Af : Rect dK r := fun c t =>
+    if h : t.val < T.card then k (e.symm ⟨t.val, h⟩).1 c - p.kBar c
+    else 0
+  have hcent_zero : ∀ c : Fin dK, ∑ i ∈ p.members, ω i * (k i c - p.kBar c) = 0 := by
+    intro c
+    have hsplit : ∑ i ∈ p.members, ω i * (k i c - p.kBar c) =
+        (∑ i ∈ p.members, ω i * k i c) - p.W * p.kBar c := by
+      calc ∑ i ∈ p.members, ω i * (k i c - p.kBar c)
+          = ∑ i ∈ p.members, (ω i * k i c - ω i * p.kBar c) :=
+            Finset.sum_congr rfl (fun i _ => by ring)
+        _ = (∑ i ∈ p.members, ω i * k i c) - ∑ i ∈ p.members, ω i * p.kBar c := by
+            rw [Finset.sum_sub_distrib]
+        _ = (∑ i ∈ p.members, ω i * k i c) - (∑ i ∈ p.members, ω i) * p.kBar c := by
+            rw [← Finset.sum_mul]
+        _ = (∑ i ∈ p.members, ω i * k i c) - p.W * p.kBar c := by rw [← hp.W_eq]
+    rw [hsplit, hp.kBar_eq c, sub_self]
+  have hi0_eq : ∀ c : Fin dK, ω i0 * (k i0 c - p.kBar c) =
+      -(∑ i ∈ T, ω i * (k i c - p.kBar c)) := by
+    intro c
+    have hadd := Finset.add_sum_erase p.members (fun i => ω i * (k i c - p.kBar c)) hi0
+    have hz := hcent_zero c
+    dsimp only [T]
+    linarith
+  have hfac : pageCovRect p ω k v = B * Af.transpose := by
+    ext j c
+    unfold pageCovRect pageFirstMomentCov
+    simp only [Matrix.of_apply]
+    rw [Matrix.mul_apply, ← Finset.add_sum_erase p.members _ hi0]
+    have hterm0 : ω i0 * v i0 j * (k i0 c - p.kBar c) =
+        -(∑ i ∈ T, ω i * v i0 j * (k i c - p.kBar c)) := by
+      calc ω i0 * v i0 j * (k i0 c - p.kBar c)
+          = v i0 j * (ω i0 * (k i0 c - p.kBar c)) := by ring
+        _ = v i0 j * -(∑ i ∈ T, ω i * (k i c - p.kBar c)) := by rw [hi0_eq c]
+        _ = -(∑ i ∈ T, v i0 j * (ω i * (k i c - p.kBar c))) := by
+            rw [mul_neg, Finset.mul_sum]
+        _ = -(∑ i ∈ T, ω i * v i0 j * (k i c - p.kBar c)) := by
+            congr 1; exact Finset.sum_congr rfl (fun i _ => by ring)
+    have hcomb : -(∑ i ∈ T, ω i * v i0 j * (k i c - p.kBar c)) +
+        ∑ i ∈ T, ω i * v i j * (k i c - p.kBar c) =
+        ∑ i ∈ T, ω i * (v i j - v i0 j) * (k i c - p.kBar c) := by
+      rw [neg_add_eq_sub, ← Finset.sum_sub_distrib]
+      exact Finset.sum_congr rfl (fun i _ => by ring)
+    change ω i0 * v i0 j * (k i0 c - p.kBar c) +
+        ∑ i ∈ T, ω i * v i j * (k i c - p.kBar c) =
+      ∑ t : Fin r, B j t * Af.transpose t c
+    rw [hterm0, hcomb]
+    have hsplit_r : ∑ t : Fin r, B j t * Af.transpose t c =
+        ∑ t ∈ Finset.univ.filter (fun t : Fin r => t.val < T.card),
+          B j t * Af.transpose t c := by
+      symm
+      refine Finset.sum_subset (Finset.filter_subset _ _) (fun t _ ht => ?_)
+      simp only [Finset.mem_filter, Finset.mem_univ, true_and] at ht
+      simp [B, ht]
+    rw [hsplit_r, ← Finset.sum_coe_sort T (fun i => ω i * (v i j - v i0 j) * (k i c - p.kBar c))]
+    symm
+    refine Finset.sum_bij (fun t ht => e.symm ⟨t.val, (Finset.mem_filter.mp ht).2⟩) ?_ ?_ ?_ ?_
+    · intro _ _; exact Finset.mem_univ _
+    · intro t1 _ t2 _ heq
+      exact Fin.ext (Fin.mk.inj (e.symm.injective heq))
+    · intro s _
+      have hlt : (e s).val < r := lt_of_lt_of_le (e s).isLt hT_le
+      refine ⟨⟨(e s).val, hlt⟩, ?_, ?_⟩
+      · simp [(e s).isLt]
+      · exact e.symm_apply_apply s
+    · intro t ht
+      have hlt : t.val < T.card := (Finset.mem_filter.mp ht).2
+      rw [Matrix.transpose_apply]
+      simp [B, Af, hlt]
+  refine ⟨B, Af, hfac, ?_⟩
+  rw [hfac, sub_self]
+  apply le_antisymm _ (opNormRect_nonneg _)
+  rw [opNormRect_le_iff le_rfl]
+  intro x
+  simp
+
+/-- Frobenius triangle inequality `√‖A + B‖_F² ≤ √‖A‖_F² + √‖B‖_F²`. -/
+theorem sqrt_frobSqRect_add_le {m n : ℕ} (A B : Rect m n) :
+    Real.sqrt (frobSqRect (A + B)) ≤ Real.sqrt (frobSqRect A) + Real.sqrt (frobSqRect B) := by
+  have hcs : frobInner A B ^ 2 ≤ frobSqRect A * frobSqRect B := by
+    unfold frobSqRect frobInner
+    let fA : Fin m × Fin n → ℝ := fun p => A p.1 p.2
+    let fB : Fin m × Fin n → ℝ := fun p => B p.1 p.2
+    have h1 : (∑ i : Fin m, ∑ j : Fin n, A i j * B i j) =
+        ∑ p : Fin m × Fin n, fA p * fB p :=
+      (Fintype.sum_prod_type (fun p : Fin m × Fin n => fA p * fB p)).symm
+    have h2 : (∑ i : Fin m, ∑ j : Fin n, A i j * A i j) =
+        ∑ p : Fin m × Fin n, fA p ^ 2 := by
+      rw [Fintype.sum_prod_type]
+      exact Finset.sum_congr rfl (fun i _ => Finset.sum_congr rfl (fun j _ => by simp [fA, sq]))
+    have h3 : (∑ i : Fin m, ∑ j : Fin n, B i j * B i j) =
+        ∑ p : Fin m × Fin n, fB p ^ 2 := by
+      rw [Fintype.sum_prod_type]
+      exact Finset.sum_congr rfl (fun i _ => Finset.sum_congr rfl (fun j _ => by simp [fB, sq]))
+    rw [h1, h2, h3]
+    exact Finset.sum_mul_sq_le_sq_mul_sq Finset.univ fA fB
+  have hip : frobInner A B ≤ Real.sqrt (frobSqRect A) * Real.sqrt (frobSqRect B) := by
+    calc frobInner A B ≤ |frobInner A B| := le_abs_self _
+      _ = Real.sqrt (frobInner A B ^ 2) := (Real.sqrt_sq_eq_abs _).symm
+      _ ≤ Real.sqrt (frobSqRect A * frobSqRect B) := Real.sqrt_le_sqrt hcs
+      _ = Real.sqrt (frobSqRect A) * Real.sqrt (frobSqRect B) :=
+          Real.sqrt_mul (frobSqRect_nonneg A) _
+  have hexp : frobSqRect (A + B) = frobSqRect A + 2 * frobInner A B + frobSqRect B := by
+    unfold frobSqRect frobInner
+    simp only [Matrix.add_apply]
+    have hinner : ∀ i : Fin m, ∑ j : Fin n, (A i j + B i j) * (A i j + B i j) =
+        (∑ j : Fin n, A i j * A i j) + 2 * (∑ j : Fin n, A i j * B i j) +
+        (∑ j : Fin n, B i j * B i j) := by
+      intro i
+      rw [Finset.mul_sum, ← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
+      exact Finset.sum_congr rfl (fun j _ => by ring)
+    simp_rw [hinner]
+    rw [Finset.sum_add_distrib, Finset.sum_add_distrib, ← Finset.mul_sum]
+  have hsq : frobSqRect (A + B) ≤ (Real.sqrt (frobSqRect A) + Real.sqrt (frobSqRect B)) ^ 2 := by
+    rw [hexp, add_sq, Real.sq_sqrt (frobSqRect_nonneg A), Real.sq_sqrt (frobSqRect_nonneg B)]
+    linarith
+  calc Real.sqrt (frobSqRect (A + B))
+      ≤ Real.sqrt ((Real.sqrt (frobSqRect A) + Real.sqrt (frobSqRect B)) ^ 2) :=
+        Real.sqrt_le_sqrt hsq
+    _ = Real.sqrt (frobSqRect A) + Real.sqrt (frobSqRect B) :=
+        Real.sqrt_sq (by positivity)
+
+/-- **Frobenius Bound on Stored Page Covariance (`pageFirstMomentCov_frob_le`):**
+For any valid page `p` with payload bound `‖v_i‖₂ ≤ M_v` and ball radius `R_p`,
+`‖C_p‖_F ≤ W_p · M_v · R_p`. -/
+theorem pageFirstMomentCov_frob_le {ι : Type*} {dK dV : ℕ}
+    {p : SemanticPage ι dK dV} {ω : ι → ℝ} {k : ι → Fin dK → ℝ} {v : ι → Fin dV → ℝ}
+    (hp : PageValid p ω k v) {M_v : ℝ} (hMv : 0 ≤ M_v)
+    (hv : ∀ i ∈ p.members, Real.sqrt (normSq (v i)) ≤ M_v) :
+    Real.sqrt (frobSqRect (pageCovRect p ω k v)) ≤
+      p.W * M_v * p.ballRadius := by
+  classical
+  let term : ι → Rect dV dK := fun i => Matrix.of (fun j c => ω i * v i j * (k i c - p.kBar c))
+  have hsum_eq : pageCovRect p ω k v = ∑ i ∈ p.members, term i := by
+    ext j c
+    unfold pageCovRect pageFirstMomentCov
+    simp only [Matrix.of_apply, Matrix.sum_apply, term]
+  have htri : ∀ (S : Finset ι),
+      Real.sqrt (frobSqRect (∑ i ∈ S, term i)) ≤ ∑ i ∈ S, Real.sqrt (frobSqRect (term i)) := by
+    intro S
+    induction S using Finset.induction_on with
+    | empty =>
+      simp only [Finset.sum_empty]
+      have hz : frobSqRect (0 : Rect dV dK) = 0 := by unfold frobSqRect frobInner; simp
+      rw [hz, Real.sqrt_zero]
+    | @insert a S ha ih =>
+      rw [Finset.sum_insert ha, Finset.sum_insert ha]
+      exact (sqrt_frobSqRect_add_le (term a) (∑ i ∈ S, term i)).trans (by linarith)
+  have hterm_le : ∀ i ∈ p.members, Real.sqrt (frobSqRect (term i)) ≤ ω i * M_v * p.ballRadius := by
+    intro i hi
+    have hfrob_eq : frobSqRect (term i) =
+        (ω i) ^ 2 * normSq (v i) * normSq (vecSub (k i) p.kBar) := by
+      unfold frobSqRect frobInner normSq vecSub term
+      calc ∑ j : Fin dV, ∑ c : Fin dK,
+            (ω i * v i j * (k i c - p.kBar c)) * (ω i * v i j * (k i c - p.kBar c))
+          = ∑ j : Fin dV, ((ω i) ^ 2 * (v i j) ^ 2) * ∑ c : Fin dK, (k i c - p.kBar c) ^ 2 := by
+            refine Finset.sum_congr rfl (fun j _ => ?_)
+            rw [Finset.mul_sum]
+            exact Finset.sum_congr rfl (fun c _ => by ring)
+        _ = (∑ j : Fin dV, (ω i) ^ 2 * (v i j) ^ 2) * ∑ c : Fin dK, (k i c - p.kBar c) ^ 2 :=
+            (Finset.sum_mul _ _ _).symm
+        _ = (ω i) ^ 2 * (∑ j : Fin dV, (v i j) ^ 2) * ∑ c : Fin dK, (k i c - p.kBar c) ^ 2 := by
+            rw [← Finset.mul_sum]
+    have hω_nn : 0 ≤ ω i := le_of_lt (hp.prior_pos i hi)
+    have hrad : Real.sqrt (normSq (vecSub (k i) p.kBar)) ≤ p.ballRadius := by
+      calc Real.sqrt (normSq (vecSub (k i) p.kBar))
+          ≤ Real.sqrt (p.ballRadius ^ 2) := Real.sqrt_le_sqrt (hp.ball_cover i hi)
+        _ = p.ballRadius := Real.sqrt_sq hp.R_nonneg
+    rw [hfrob_eq, Real.sqrt_mul (mul_nonneg (sq_nonneg _) (normSq_nonneg _)),
+        Real.sqrt_mul (sq_nonneg _), Real.sqrt_sq hω_nn]
+    calc ω i * Real.sqrt (normSq (v i)) * Real.sqrt (normSq (vecSub (k i) p.kBar))
+        ≤ ω i * M_v * Real.sqrt (normSq (vecSub (k i) p.kBar)) := by
+          gcongr; exact hv i hi
+      _ ≤ ω i * M_v * p.ballRadius := by
+          gcongr
+  rw [hsum_eq]
+  calc Real.sqrt (frobSqRect (∑ i ∈ p.members, term i))
+      ≤ ∑ i ∈ p.members, Real.sqrt (frobSqRect (term i)) := htri p.members
+    _ ≤ ∑ i ∈ p.members, ω i * M_v * p.ballRadius := Finset.sum_le_sum hterm_le
+    _ = (∑ i ∈ p.members, ω i) * (M_v * p.ballRadius) := by
+        rw [Finset.sum_mul]
+        exact Finset.sum_congr rfl (fun i _ => by ring)
+    _ = p.W * M_v * p.ballRadius := by rw [← hp.W_eq]; ring
+
+/-! ### IV.3 Truncated SVD Factorization, Universal `1/√(r+1)` Tail Decay & Eckart–Young Optimality -/
+
+/-- Left low-rank factor `B_S ∈ ℝ^{m × |S|}` of the SVD truncation keeping modes `S`. -/
+noncomputable def svdTruncLeftFactor {m n : ℕ} (A : Rect m n) (S : Finset (Fin n)) :
+    Matrix (Fin m) S ℝ :=
+  fun r i => svdSingVal A i.1 * (svdLeftVec A i.1).ofLp r
+
+/-- Right low-rank factor `A_S ∈ ℝ^{n × |S|}` of the SVD truncation keeping modes `S`. -/
+noncomputable def svdTruncRightFactor {m n : ℕ} (A : Rect m n) (S : Finset (Fin n)) :
+    Matrix (Fin n) S ℝ :=
+  fun c i => (svdRightBasis A i.1).ofLp c
+
+/-- Explicit factored SVD truncation `svdTruncateSet A S = B_S · A_Sᵀ ∈ ℝ^{m × n}` keeping
+only singular components `i ∈ S`. -/
+noncomputable def svdTruncateSet {m n : ℕ} (A : Rect m n) (S : Finset (Fin n)) : Rect m n :=
+  svdTruncLeftFactor A S * (svdTruncRightFactor A S).transpose
+
+/-- **Rank Bound of Factored SVD Truncation (`svdTruncateSet_rank_le`):** -/
+theorem svdTruncateSet_rank_le {m n : ℕ} (A : Rect m n) (S : Finset (Fin n)) :
+    (svdTruncateSet A S).rank ≤ S.card := by
+  unfold svdTruncateSet
+  have h1 : (svdTruncLeftFactor A S * (svdTruncRightFactor A S).transpose).rank ≤
+      (svdTruncLeftFactor A S).rank := Matrix.rank_mul_le_left _ _
+  have h2 : (svdTruncLeftFactor A S).rank ≤ Fintype.card S :=
+    Matrix.rank_le_card_width (svdTruncLeftFactor A S)
+  rw [Fintype.card_coe] at h2
+  exact h1.trans h2
+
+/-- Exact Euclidean action of `svdTruncateSet A S` on any vector `x : Vec n`. -/
+theorem svdTruncateSet_toEuclideanLin {m n : ℕ} (A : Rect m n) (S : Finset (Fin n)) (x : Vec n) :
+    (svdTruncateSet A S).toEuclideanLin x =
+      ∑ i ∈ S, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i := by
+  ext r
+  rw [toEuclideanLin_ofLp, Matrix.mulVec]
+  unfold dotProduct
+  have hsum_vec : (∑ i ∈ S, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i).ofLp r =
+      ∑ i ∈ S, svdSingVal A i * inner ℝ (svdRightBasis A i) x * (svdLeftVec A i).ofLp r := by
+    have h1 : ∀ (T : Finset (Fin n)),
+        (∑ i ∈ T, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i).ofLp r =
+        ∑ i ∈ T, svdSingVal A i * inner ℝ (svdRightBasis A i) x * (svdLeftVec A i).ofLp r := by
+      intro T
+      induction T using Finset.induction_on with
+      | empty => simp
+      | @insert a T ha ih =>
+        rw [Finset.sum_insert ha, Finset.sum_insert ha]
+        simp only [PiLp.add_apply, PiLp.smul_apply, smul_eq_mul, ih]
+    exact h1 S
+  have hmul : ∀ c : Fin n,
+      (svdTruncateSet A S) r c =
+        ∑ i : S, svdSingVal A i.1 * (svdLeftVec A i.1).ofLp r * (svdRightBasis A i.1).ofLp c := by
+    intro c
+    unfold svdTruncateSet
+    rw [Matrix.mul_apply]
+    refine Finset.sum_congr rfl (fun i _ => ?_)
+    simp only [Matrix.transpose_apply, svdTruncLeftFactor, svdTruncRightFactor]
+  rw [hsum_vec]
+  calc ∑ c : Fin n, (svdTruncateSet A S) r c * x.ofLp c
+      = ∑ c : Fin n, (∑ i : S, svdSingVal A i.1 * (svdLeftVec A i.1).ofLp r *
+          (svdRightBasis A i.1).ofLp c) * x.ofLp c :=
+        Finset.sum_congr rfl (fun c _ => by rw [hmul c])
+    _ = ∑ c : Fin n, ∑ i : S, svdSingVal A i.1 * (svdLeftVec A i.1).ofLp r *
+          ((svdRightBasis A i.1).ofLp c * x.ofLp c) := by
+        refine Finset.sum_congr rfl (fun c _ => ?_)
+        rw [Finset.sum_mul]
+        exact Finset.sum_congr rfl (fun i _ => by ring)
+    _ = ∑ i : S, ∑ c : Fin n, svdSingVal A i.1 * (svdLeftVec A i.1).ofLp r *
+          ((svdRightBasis A i.1).ofLp c * x.ofLp c) := Finset.sum_comm
+    _ = ∑ i : S, svdSingVal A i.1 * (svdLeftVec A i.1).ofLp r *
+          inner ℝ (svdRightBasis A i.1) x := by
+        refine Finset.sum_congr rfl (fun i _ => ?_)
+        rw [← Finset.mul_sum, EuclideanSpace.inner_eq_star_dotProduct]
+        unfold dotProduct
+        congr 1
+        exact Finset.sum_congr rfl (fun c _ => by simp [mul_comm])
+    _ = ∑ i ∈ S, svdSingVal A i * inner ℝ (svdRightBasis A i) x * (svdLeftVec A i).ofLp r := by
+        rw [← Finset.sum_coe_sort S
+          (fun i => svdSingVal A i * inner ℝ (svdRightBasis A i) x * (svdLeftVec A i).ofLp r)]
+        exact Finset.sum_congr rfl (fun i _ => by ring)
+
+/-- Exact residual operator action of `A - svdTruncateSet A S` keeps precisely the dropped modes `Sᶜ`. -/
+theorem svdTruncateSet_residual_action {m n : ℕ} (A : Rect m n) (S : Finset (Fin n)) (x : Vec n) :
+    (A - svdTruncateSet A S).toEuclideanLin x =
+      ∑ i ∈ Sᶜ, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i := by
+  rw [map_sub, LinearMap.sub_apply, (rect_singular_system_exists A).2.2.2.1 x,
+      svdTruncateSet_toEuclideanLin]
+  have hsplit := (Finset.sum_add_sum_compl S
+    (fun i => (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i)).symm
+  rw [hsplit]
+  abel
+
+/-- **Exact Spectral Norm Bound on SVD Residual (`svdTruncateSet_residual_opNorm_le`):**
+If every dropped singular value `i ∉ S` satisfies `σ_i(A) ≤ η` (`0 ≤ η`), then
+`opNormRect (A - svdTruncateSet A S) ≤ η`. -/
+theorem svdTruncateSet_residual_opNorm_le {m n : ℕ} (A : Rect m n) (S : Finset (Fin n))
+    {η : ℝ} (hη : 0 ≤ η) (hdrop : ∀ i : Fin n, i ∉ S → svdSingVal A i ≤ η) :
+    opNormRect (A - svdTruncateSet A S) ≤ η := by
+  rw [opNormRect_le_iff hη]
+  intro x
+  rw [svdTruncateSet_residual_action]
+  let coeff : Fin n → ℝ := fun i =>
+    if i ∈ Sᶜ then svdSingVal A i * inner ℝ (svdRightBasis A i) x else 0
+  have hsum_eq : ∑ i ∈ Sᶜ, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i =
+      ∑ i : Fin n, coeff i • svdLeftVec A i := by
+    calc ∑ i ∈ Sᶜ, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i
+        = ∑ i ∈ Sᶜ, coeff i • svdLeftVec A i :=
+          Finset.sum_congr rfl (fun i hi => by simp only [coeff, hi, ↓reduceIte])
+      _ = ∑ i : Fin n, coeff i • svdLeftVec A i := by
+          refine Finset.sum_subset (Finset.subset_univ Sᶜ) (fun i _ hi => ?_)
+          simp only [coeff, hi, ↓reduceIte, zero_smul]
+  have hnorm_sq : ‖∑ i : Fin n, coeff i • svdLeftVec A i‖ ^ 2 ≤
+      ∑ i : Fin n, coeff i ^ 2 := by
+    rw [← real_inner_self_eq_norm_sq, sum_inner]
+    calc ∑ i : Fin n, inner ℝ (coeff i • svdLeftVec A i) (∑ j : Fin n, coeff j • svdLeftVec A j)
+        = ∑ i : Fin n, ∑ j : Fin n,
+            coeff i * coeff j * inner ℝ (svdLeftVec A i) (svdLeftVec A j) := by
+          refine Finset.sum_congr rfl (fun i _ => ?_)
+          rw [inner_sum]
+          exact Finset.sum_congr rfl (fun j _ => by
+            rw [inner_smul_left, inner_smul_right, conj_trivial]; ring)
+      _ = ∑ i : Fin n, coeff i ^ 2 * inner ℝ (svdLeftVec A i) (svdLeftVec A i) := by
+          refine Finset.sum_congr rfl (fun i _ => ?_)
+          rw [Finset.sum_eq_single i]
+          · ring
+          · intro j _ hji; rw [svdLeftVec_inner A i j]; simp [Ne.symm hji]
+          · intro h; exact absurd (Finset.mem_univ _) h
+      _ ≤ ∑ i : Fin n, coeff i ^ 2 := by
+          refine Finset.sum_le_sum (fun i _ => ?_)
+          rw [svdLeftVec_inner A i i]
+          split_ifs <;> nlinarith [sq_nonneg (coeff i)]
+  have hcoeff_sq : ∑ i : Fin n, coeff i ^ 2 ≤ η ^ 2 * ‖x‖ ^ 2 := by
+    have hparseval : ∑ i : Fin n, inner ℝ (svdRightBasis A i) x ^ 2 = ‖x‖ ^ 2 := by
+      have hp := (svdRightBasis A).sum_sq_norm_inner_right x
+      simpa [Real.norm_eq_abs, sq_abs] using hp
+    calc ∑ i : Fin n, coeff i ^ 2
+        ≤ ∑ i : Fin n, η ^ 2 * inner ℝ (svdRightBasis A i) x ^ 2 := by
+          refine Finset.sum_le_sum (fun i _ => ?_)
+          dsimp only [coeff]
+          by_cases hc : i ∈ Sᶜ
+          · simp only [hc, ↓reduceIte, mul_pow]
+            have hle := hdrop i (Finset.mem_compl.mp hc)
+            exact mul_le_mul_of_nonneg_right
+              (pow_le_pow_left₀ (svdSingVal_nonneg A i) hle 2) (sq_nonneg _)
+          · simp only [hc, ↓reduceIte, zero_pow (by norm_num : 2 ≠ 0)]
+            positivity
+      _ = η ^ 2 * ∑ i : Fin n, inner ℝ (svdRightBasis A i) x ^ 2 := (Finset.mul_sum _ _ _).symm
+      _ = η ^ 2 * ‖x‖ ^ 2 := by rw [hparseval]
+  rw [hsum_eq]
+  have hle_sq : ‖∑ i : Fin n, coeff i • svdLeftVec A i‖ ^ 2 ≤ (η * ‖x‖) ^ 2 := by
+    rw [mul_pow]; exact hnorm_sq.trans hcoeff_sq
+  nlinarith [norm_nonneg (∑ i : Fin n, coeff i • svdLeftVec A i), mul_nonneg hη (norm_nonneg x)]
+
+/-- Exact Parseval identity for SVD singular values: `∑_i σ_i(A)² = ‖A‖_F²`. -/
+theorem sum_svdSingVal_sq_eq_frobSqRect {m n : ℕ} (A : Rect m n) :
+    ∑ i : Fin n, svdSingVal A i ^ 2 = frobSqRect A := by
+  rw [← sum_norm_sq_orthonormalBasis_eq_frobSqRect A (svdRightBasis A)]
+  refine Finset.sum_congr rfl (fun i _ => ?_)
+  rw [svdSingVal_eq_norm A i]
+
+/-- **Universal Spectral-Tail Decay (`topR_svd_tail_le_frob_div_sqrt`):**
+For EVERY matrix `A ∈ ℝ^{m × n}` and EVERY rank budget `r : ℕ`, threshold selection
+`S = {i | σ_i(A) > ‖A‖_F / √(r + 1)}` yields a singular-mode subset of cardinality `|S| ≤ r`
+(hence `(svdTruncateSet A S).rank ≤ r`) whose residual spectral norm decays at least as
+`‖A‖_F / √(r + 1)` (while retaining the `r` leading singular modes attains the Eckart–Young lower bound). -/
+theorem topR_svd_tail_le_frob_div_sqrt {m n : ℕ} (A : Rect m n) (r : ℕ) :
+    ∃ S : Finset (Fin n), S.card ≤ r ∧
+      (svdTruncateSet A S).rank ≤ r ∧
+      opNormRect (A - svdTruncateSet A S) ≤
+        Real.sqrt (frobSqRect A) / Real.sqrt ((r + 1 : ℕ) : ℝ) := by
+  classical
+  set η : ℝ := Real.sqrt (frobSqRect A) / Real.sqrt ((r + 1 : ℕ) : ℝ)
+  have hη_nn : 0 ≤ η := by positivity
+  let S : Finset (Fin n) := Finset.univ.filter (fun i => η < svdSingVal A i)
+  have hS_card : S.card ≤ r := by
+    by_contra hgt
+    push Not at hgt
+    have hr1 : r + 1 ≤ S.card := hgt
+    have hη_sq : η ^ 2 = frobSqRect A / ((r + 1 : ℕ) : ℝ) := by
+      dsimp only [η]
+      rw [div_pow, Real.sq_sqrt (frobSqRect_nonneg A), Real.sq_sqrt (by positivity)]
+    have hsum_gt : (S.card : ℝ) * η ^ 2 < ∑ i ∈ S, svdSingVal A i ^ 2 := by
+      have hne : S.Nonempty := Finset.card_pos.mp (by omega)
+      have hlt : ∑ _i ∈ S, η ^ 2 < ∑ i ∈ S, svdSingVal A i ^ 2 := by
+        refine Finset.sum_lt_sum_of_nonempty hne (fun i hi => ?_)
+        have hgi : η < svdSingVal A i := (Finset.mem_filter.mp hi).2
+        nlinarith [svdSingVal_nonneg A i]
+      simpa using hlt
+    have hsum_le : ∑ i ∈ S, svdSingVal A i ^ 2 ≤ frobSqRect A := by
+      rw [← sum_svdSingVal_sq_eq_frobSqRect A]
+      exact Finset.sum_le_univ_sum_of_nonneg (fun i => sq_nonneg _)
+    have hr1_cast : ((r + 1 : ℕ) : ℝ) ≤ (S.card : ℝ) := Nat.cast_le.mpr hr1
+    have hr1_pos : (0 : ℝ) < ((r + 1 : ℕ) : ℝ) := by positivity
+    have hge_frob : frobSqRect A ≤ (S.card : ℝ) * η ^ 2 := by
+      rw [hη_sq]
+      calc frobSqRect A = ((r + 1 : ℕ) : ℝ) * (frobSqRect A / ((r + 1 : ℕ) : ℝ)) := by
+            field_simp [ne_of_gt hr1_pos]
+        _ ≤ (S.card : ℝ) * (frobSqRect A / ((r + 1 : ℕ) : ℝ)) :=
+            mul_le_mul_of_nonneg_right hr1_cast (div_nonneg (frobSqRect_nonneg A) (le_of_lt hr1_pos))
+    linarith
+  have hdrop : ∀ i : Fin n, i ∉ S → svdSingVal A i ≤ η := by
+    intro i hi
+    simp only [S, Finset.mem_filter, Finset.mem_univ, true_and, not_lt] at hi
+    exact hi
+  exact ⟨S, hS_card, (svdTruncateSet_rank_le A S).trans hS_card,
+    svdTruncateSet_residual_opNorm_le A S hη_nn hdrop⟩
+
+/-- Every SVD mode-subset truncation `svdTruncateSet A S` with `S.card ≤ r` admits explicit
+zero-padded rectangular factors `B : Rect m r` and `Af : Rect n r` satisfying
+`B * Afᵀ = svdTruncateSet A S`. -/
+theorem svdTruncateSet_exists_rect_factors {m n r : ℕ} (A : Rect m n) (S : Finset (Fin n))
+    (hcard : S.card ≤ r) :
+    ∃ (B : Rect m r) (Af : Rect n r), B * Af.transpose = svdTruncateSet A S := by
+  let e : S ≃ Fin S.card := S.equivFin
+  let B : Rect m r := fun row t =>
+    if h : t.val < S.card then
+      svdTruncLeftFactor A S row (e.symm ⟨t.val, h⟩)
+    else 0
+  let Af : Rect n r := fun col t =>
+    if h : t.val < S.card then
+      svdTruncRightFactor A S col (e.symm ⟨t.val, h⟩)
+    else 0
+  refine ⟨B, Af, ?_⟩
+  ext row col
+  unfold svdTruncateSet
+  rw [Matrix.mul_apply, Matrix.mul_apply]
+  have hsplit : ∑ t : Fin r, B row t * Af.transpose t col =
+      ∑ t ∈ Finset.univ.filter (fun t : Fin r => t.val < S.card),
+        B row t * Af.transpose t col := by
+    symm
+    refine Finset.sum_subset (Finset.filter_subset _ _) (fun t _ ht => ?_)
+    simp only [Finset.mem_filter, Finset.mem_univ, true_and] at ht
+    simp [B, ht]
+  rw [hsplit]
+  refine Finset.sum_bij (fun t ht => e.symm ⟨t.val, (Finset.mem_filter.mp ht).2⟩) ?_ ?_ ?_ ?_
+  · intro _ _; exact Finset.mem_univ _
+  · intro t1 _ t2 _ heq
+    exact Fin.ext (Fin.mk.inj (e.symm.injective heq))
+  · intro s _
+    have hlt : (e s).val < r := lt_of_lt_of_le (e s).isLt hcard
+    refine ⟨⟨(e s).val, hlt⟩, ?_, ?_⟩
+    · simp [(e s).isLt]
+    · exact e.symm_apply_apply s
+  · intro t ht
+    have hlt : t.val < S.card := (Finset.mem_filter.mp ht).2
+    simp only [Matrix.transpose_apply]
+    simp [B, Af, hlt]
+
+/-- **Existence of Certified Rank-`r` Page Covariance Factors (`page_lowRank_svd_factors_exist`):**
+Composing `pageFirstMomentCov_frob_le`, `topR_svd_tail_le_frob_div_sqrt`, and
+`svdTruncateSet_exists_rect_factors`: for EVERY valid page `p`, payload bound `M_v ≥ 0`, and rank
+budget `r : ℕ`, there exist explicit rectangular factors `B : Rect dV r` and `Af : Rect dK r`
+achieving spectral truncation residual `opNormRect (C_p - B A_fᵀ) ≤ W_p M_v R_p / √(r + 1)`. -/
+theorem page_lowRank_svd_factors_exist {ι : Type*} {dK dV : ℕ}
+    {p : SemanticPage ι dK dV} {ω : ι → ℝ} {k : ι → Fin dK → ℝ} {v : ι → Fin dV → ℝ}
+    (hp : PageValid p ω k v) {M_v : ℝ} (hMv : 0 ≤ M_v)
+    (hv : ∀ i ∈ p.members, Real.sqrt (normSq (v i)) ≤ M_v) (r : ℕ) :
+    ∃ (B : Rect dV r) (Af : Rect dK r),
+      opNormRect (pageCovRect p ω k v - B * Af.transpose) ≤
+        p.W * M_v * p.ballRadius / Real.sqrt ((r + 1 : ℕ) : ℝ) := by
+  obtain ⟨S, hScard, _, htail⟩ := topR_svd_tail_le_frob_div_sqrt (pageCovRect p ω k v) r
+  obtain ⟨B, Af, hfac⟩ := svdTruncateSet_exists_rect_factors (pageCovRect p ω k v) S hScard
+  refine ⟨B, Af, ?_⟩
+  rw [hfac]
+  exact htail.trans (div_le_div_of_nonneg_right (pageFirstMomentCov_frob_le hp hMv hv) (Real.sqrt_nonneg _))
+
+/-- **Eckart–Young Spectral Optimality Lower Bound (`eckart_young_spectral_lower`):**
+If `A ∈ ℝ^{m × n}` has `r + 1` singular values `≥ σ_min` (`0 ≤ σ_min`), then EVERY matrix
+`Ctilde ∈ ℝ^{m × n}` of rank `≤ r` satisfies `σ_min ≤ opNormRect (A - Ctilde)`.
+Thus retaining the `r` leading SVD modes is provably spectral-norm optimal among ALL rank-`≤ r`
+factorizations! -/
+theorem eckart_young_spectral_lower {m n r : ℕ} (A Ctilde : Rect m n)
+    (T : Finset (Fin n)) (hT_card : T.card = r + 1)
+    {σ_min : ℝ} (hσ_nn : 0 ≤ σ_min)
+    (hT_sv : ∀ i ∈ T, σ_min ≤ svdSingVal A i)
+    (hrank : Ctilde.rank ≤ r) :
+    σ_min ≤ opNormRect (A - Ctilde) := by
+  let W : Submodule ℝ (Vec n) := Submodule.span ℝ (Set.image (svdRightBasis A) (T : Set (Fin n)))
+  let K : Submodule ℝ (Vec n) := LinearMap.ker Ctilde.toEuclideanLin
+  have hK_dim : n - r ≤ Module.finrank ℝ K := by
+    have hrn := LinearMap.finrank_range_add_finrank_ker Ctilde.toEuclideanLin
+    rw [finrank_range_toEuclideanLin_eq_rank, finrank_euclideanSpace_fin] at hrn
+    change n - r ≤ Module.finrank ℝ (LinearMap.ker Ctilde.toEuclideanLin)
+    omega
+  have hW_dim : Module.finrank ℝ W = r + 1 := by
+    have hli : LinearIndependent ℝ (fun t : T => svdRightBasis A t.1) :=
+      ((svdRightBasis A).orthonormal.linearIndependent).comp Subtype.val Subtype.val_injective
+    have hrange : Set.range (fun t : T => svdRightBasis A t.1) =
+        Set.image (svdRightBasis A) (T : Set (Fin n)) := by
+      ext v; simp
+    change Module.finrank ℝ (Submodule.span ℝ (Set.image (svdRightBasis A) (T : Set (Fin n)))) = r + 1
+    rw [← hrange, finrank_span_eq_card hli, Fintype.card_coe, hT_card]
+  have hsup_le : Module.finrank ℝ (W ⊔ K : Submodule ℝ (Vec n)) ≤ n := by
+    calc Module.finrank ℝ (W ⊔ K : Submodule ℝ (Vec n))
+        ≤ Module.finrank ℝ (Vec n) := Submodule.finrank_le _
+      _ = n := finrank_euclideanSpace_fin
+  have hinf_pos : 0 < Module.finrank ℝ (W ⊓ K : Submodule ℝ (Vec n)) := by
+    have hmod := Submodule.finrank_sup_add_finrank_inf_eq W K
+    have hr_lt_n : r + 1 ≤ n := by
+      calc r + 1 = T.card := hT_card.symm
+        _ ≤ Fintype.card (Fin n) := Finset.card_le_univ T
+        _ = n := Fintype.card_fin n
+    omega
+  have hinf_nt : Nontrivial (W ⊓ K : Submodule ℝ (Vec n)) :=
+    Module.nontrivial_of_finrank_pos hinf_pos
+  obtain ⟨⟨x, hx⟩, hx0⟩ := exists_ne (0 : (W ⊓ K : Submodule ℝ (Vec n)))
+  have hx_ne : x ≠ 0 := fun h => hx0 (Subtype.ext h)
+  have hx_norm_pos : 0 < ‖x‖ := norm_pos_iff.mpr hx_ne
+  have hxW : x ∈ W := hx.1
+  have hxK : x ∈ K := hx.2
+  have hCx : Ctilde.toEuclideanLin x = 0 := LinearMap.mem_ker.mp hxK
+  -- Since x ∈ span{v_i | i ∈ T}, inner(v_j, x) = 0 for all j ∉ T
+  have horth_out : ∀ j : Fin n, j ∉ T → inner ℝ (svdRightBasis A j) x = 0 := by
+    intro j hj
+    have hspan : ∀ y : Vec n, y ∈ Submodule.span ℝ (Set.image (svdRightBasis A) (T : Set (Fin n))) →
+        inner ℝ (svdRightBasis A j) y = 0 := by
+      intro y hy
+      induction hy using Submodule.span_induction with
+      | mem z hz =>
+        obtain ⟨i, hiT, rfl⟩ := hz
+        have hne : j ≠ i := fun heq => hj (heq ▸ hiT)
+        exact (svdRightBasis A).orthonormal.2 hne
+      | zero => simp
+      | add z w _ _ ihz ihw => rw [inner_add_right, ihz, ihw, add_zero]
+      | smul c z _ ihz => rw [inner_smul_right, ihz, mul_zero]
+    exact hspan x hxW
+  -- Exact norm² of A x = ∑_i σ_i² ⟨v_i, x⟩² directly via SVD expansion!
+  have hAx_sq : ‖A.toEuclideanLin x‖ ^ 2 = ∑ i : Fin n, svdSingVal A i ^ 2 * inner ℝ (svdRightBasis A i) x ^ 2 := by
+    rw [← real_inner_self_eq_norm_sq, (rect_singular_system_exists A).2.2.2.1 x, sum_inner]
+    calc ∑ i : Fin n, inner ℝ ((svdSingVal A i * inner ℝ (svdRightBasis A i) x) • svdLeftVec A i)
+            (∑ j : Fin n, (svdSingVal A j * inner ℝ (svdRightBasis A j) x) • svdLeftVec A j)
+        = ∑ i : Fin n, ∑ j : Fin n,
+            (svdSingVal A i * inner ℝ (svdRightBasis A i) x) *
+            (svdSingVal A j * inner ℝ (svdRightBasis A j) x) *
+            inner ℝ (svdLeftVec A i) (svdLeftVec A j) := by
+          refine Finset.sum_congr rfl (fun i _ => ?_)
+          rw [inner_sum]
+          exact Finset.sum_congr rfl (fun j _ => by
+            rw [inner_smul_left, inner_smul_right, conj_trivial]; ring)
+      _ = ∑ i : Fin n, (svdSingVal A i * inner ℝ (svdRightBasis A i) x) ^ 2 *
+            inner ℝ (svdLeftVec A i) (svdLeftVec A i) := by
+          refine Finset.sum_congr rfl (fun i _ => ?_)
+          rw [Finset.sum_eq_single i]
+          · ring
+          · intro j _ hji; rw [svdLeftVec_inner A i j]; simp [Ne.symm hji]
+          · intro h; exact absurd (Finset.mem_univ _) h
+      _ = ∑ i : Fin n, svdSingVal A i ^ 2 * inner ℝ (svdRightBasis A i) x ^ 2 := by
+          refine Finset.sum_congr rfl (fun i _ => ?_)
+          rw [svdLeftVec_inner A i i]
+          by_cases hs : 0 < svdSingVal A i
+          · simp [hs]; ring
+          · have h0 : svdSingVal A i = 0 := le_antisymm (not_lt.mp hs) (svdSingVal_nonneg A i)
+            simp [h0]
+  have hnorm_x_sq : ‖x‖ ^ 2 = ∑ i : Fin n, inner ℝ (svdRightBasis A i) x ^ 2 := by
+    have hp := (svdRightBasis A).sum_sq_norm_inner_right x
+    simpa [Real.norm_eq_abs, sq_abs] using hp.symm
+  have hAx_ge_sq : (σ_min * ‖x‖) ^ 2 ≤ ‖A.toEuclideanLin x‖ ^ 2 := by
+    rw [mul_pow, hnorm_x_sq, Finset.mul_sum, hAx_sq]
+    refine Finset.sum_le_sum (fun i _ => ?_)
+    by_cases hi : i ∈ T
+    · exact mul_le_mul_of_nonneg_right
+        (pow_le_pow_left₀ hσ_nn (hT_sv i hi) 2) (sq_nonneg _)
+    · rw [horth_out i hi]; simp
+  have hAx_ge : σ_min * ‖x‖ ≤ ‖A.toEuclideanLin x‖ := by
+    nlinarith [norm_nonneg (A.toEuclideanLin x), mul_nonneg hσ_nn (norm_nonneg x)]
+  have hdiff : (A - Ctilde).toEuclideanLin x = A.toEuclideanLin x := by
+    rw [map_sub, LinearMap.sub_apply, hCx, sub_zero]
+  have hle := opNormRect_mulVec_le (A - Ctilde) x
+  rw [hdiff] at hle
+  nlinarith
+
+/-! ### IV.4 Certified Low-Rank Page Moments & Normalized Multi-Page Retrieval Certificate -/
+
+/-- Factored low-rank first-order page approximation
+`A_p^{(1, r)}(q) = exp(m_c) · (V_p + τ · B_p (A_pᵀ q))` (never materializing `dV × dK`;
+`O((r + 1)(dK + dV))` scalar ops overall under shared intermediate evaluation, including centroid
+score and `vSum`, and `O(r (dK + dV))` for the factored covariance-vector product `B_p (A_pᵀ q)`). -/
+noncomputable def pageLowRankFirstOrderApprox {ι : Type*} {dK dV r : ℕ}
+    (p : SemanticPage ι dK dV) (B : Rect dV r) (Af : Rect dK r) (τ : ℝ) (q : Fin dK → ℝ) :
+    Fin dV → ℝ :=
+  fun j => Real.exp (pageCentroidScore τ q p) *
+    (p.vSum j + τ * (B.mulVec (Af.transpose.mulVec q)) j)
+
+/-- Exact associativity verifying that factored application `B (A_fᵀ q)` equals
+dense matrix application `(B A_fᵀ) q`. -/
+theorem lowRank_factor_apply_assoc {dK dV r : ℕ}
+    (B : Rect dV r) (Af : Rect dK r) (q : Fin dK → ℝ) :
+    B.mulVec (Af.transpose.mulVec q) = (B * Af.transpose).mulVec q :=
+  Matrix.mulVec_mulVec q B Af.transpose
+
+/-- **Certified Low-Rank First-Order Page Error (`page_lowRankFirstOrder_cert`):**
+For ANY valid page `p` and ANY rank-`r` factorisation `(B, A_f)` with certified spectral residual
+`opNormRect (C_p - B A_fᵀ) ≤ η_r` (`0 ≤ η_r`):
+`‖A_p^{exact}(q) - A_p^{(1, r)}(q)‖₂ ≤ exp(m_c) · (W_p M_v (cosh Δ - 1) + τ ‖q‖₂ η_r)`! -/
+theorem page_lowRankFirstOrder_cert {ι : Type*} {dK dV r : ℕ}
+    {p : SemanticPage ι dK dV} {ω : ι → ℝ} {k : ι → Fin dK → ℝ} {v : ι → Fin dV → ℝ}
+    (hp : PageValid p ω k v) {τ M_v η_r : ℝ} (hτ : 0 ≤ τ) (hMv : 0 ≤ M_v)
+    (hv : ∀ i ∈ p.members, Real.sqrt (normSq (v i)) ≤ M_v)
+    (B : Rect dV r) (Af : Rect dK r)
+    (hspec : opNormRect (pageCovRect p ω k v - B * Af.transpose) ≤ η_r)
+    (q : Fin dK → ℝ) :
+    let m_c := pageCentroidScore τ q p
+    let Δ := τ * Real.sqrt (normSq q) * p.ballRadius
+    Real.sqrt (normSq (vecSub
+      (pageExactValueContrib p τ q ω k v)
+      (pageLowRankFirstOrderApprox p B Af τ q))) ≤
+      Real.exp m_c * (p.W * M_v * ((Real.exp Δ + Real.exp (-Δ)) / 2 - 1) +
+        τ * Real.sqrt (normSq q) * η_r) := by
+  dsimp only
+  have hη : 0 ≤ η_r := (opNormRect_nonneg _).trans hspec
+  set m_c := pageCentroidScore τ q p
+  set Δ := τ * Real.sqrt (normSq q) * p.ballRadius
+  have h1 := (page_firstOrderApprox_sharp_cosh_cert hp hτ hMv hv q).1
+  have hdecomp : vecSub (pageExactValueContrib p τ q ω k v) (pageLowRankFirstOrderApprox p B Af τ q) =
+      vecAdd
+        (vecSub (pageExactValueContrib p τ q ω k v) (pageFirstOrderApprox p τ q ω k v))
+        (vecSub (pageFirstOrderApprox p τ q ω k v) (pageLowRankFirstOrderApprox p B Af τ q)) := by
+    funext j; unfold vecSub vecAdd; ring
+  have htri : Real.sqrt (normSq (vecSub (pageExactValueContrib p τ q ω k v)
+        (pageLowRankFirstOrderApprox p B Af τ q))) ≤
+      Real.sqrt (normSq (vecSub (pageExactValueContrib p τ q ω k v) (pageFirstOrderApprox p τ q ω k v))) +
+      Real.sqrt (normSq (vecSub (pageFirstOrderApprox p τ q ω k v) (pageLowRankFirstOrderApprox p B Af τ q))) := by
+    rw [hdecomp]; exact sqrt_normSq_add_le _ _
+  let qVec : Vec dK := (EuclideanSpace.equiv (Fin dK) ℝ).symm q
+  let resVec : Vec dV := (pageCovRect p ω k v - B * Af.transpose).toEuclideanLin qVec
+  have hq_norm : ‖qVec‖ = Real.sqrt (normSq q) := by
+    have hsq : ‖qVec‖ ^ 2 = normSq q := by
+      rw [EuclideanSpace.norm_sq_eq]; unfold normSq
+      exact Finset.sum_congr rfl (fun c _ => by simp [qVec, Real.norm_eq_abs, sq])
+    rw [← hsq, Real.sqrt_sq (norm_nonneg _)]
+  have hdiff_coord : ∀ j : Fin dV,
+      vecSub (pageFirstOrderApprox p τ q ω k v) (pageLowRankFirstOrderApprox p B Af τ q) j =
+        (Real.exp m_c * τ) * resVec.ofLp j := by
+    intro j
+    unfold vecSub pageFirstOrderApprox pageLowRankFirstOrderApprox
+    rw [pageFirstMomentApply_eq_cov_mul, lowRank_factor_apply_assoc]
+    have hrv : resVec.ofLp j =
+        vecDot (pageFirstMomentCov p ω k v j) q - (B * Af.transpose).mulVec q j := by
+      dsimp only [resVec]
+      rw [toEuclideanLin_ofLp, Matrix.sub_mulVec]
+      simp only [Pi.sub_apply, Matrix.mulVec, dotProduct, vecDot, pageCovRect, Matrix.of_apply, qVec]
+      rfl
+    rw [hrv]
+    dsimp only [m_c]
+    ring
+  have hres_norm : Real.sqrt (normSq (vecSub (pageFirstOrderApprox p τ q ω k v)
+      (pageLowRankFirstOrderApprox p B Af τ q))) ≤ Real.exp m_c * τ * (η_r * Real.sqrt (normSq q)) := by
+    have hnsq : normSq (vecSub (pageFirstOrderApprox p τ q ω k v)
+        (pageLowRankFirstOrderApprox p B Af τ q)) =
+        (Real.exp m_c * τ) ^ 2 * ‖resVec‖ ^ 2 := by
+      unfold normSq
+      simp_rw [hdiff_coord, mul_pow]
+      rw [← Finset.mul_sum, EuclideanSpace.norm_sq_eq]
+      congr 1
+      exact Finset.sum_congr rfl (fun j _ => by simp [Real.norm_eq_abs, sq])
+    rw [hnsq, Real.sqrt_mul (sq_nonneg _), Real.sqrt_sq (mul_nonneg (le_of_lt (Real.exp_pos m_c)) hτ),
+        Real.sqrt_sq (norm_nonneg _)]
+    have hmv : ‖resVec‖ ≤ η_r * Real.sqrt (normSq q) := by
+      rw [← hq_norm]
+      exact (opNormRect_le_iff hη).mp hspec qVec
+    exact mul_le_mul_of_nonneg_left hmv (mul_nonneg (le_of_lt (Real.exp_pos m_c)) hτ)
+  calc Real.sqrt (normSq (vecSub (pageExactValueContrib p τ q ω k v)
+          (pageLowRankFirstOrderApprox p B Af τ q)))
+      ≤ Real.sqrt (normSq (vecSub (pageExactValueContrib p τ q ω k v) (pageFirstOrderApprox p τ q ω k v))) +
+        Real.sqrt (normSq (vecSub (pageFirstOrderApprox p τ q ω k v) (pageLowRankFirstOrderApprox p B Af τ q))) := htri
+    _ ≤ p.W * M_v * Real.exp m_c * ((Real.exp Δ + Real.exp (-Δ)) / 2 - 1) +
+        Real.exp m_c * τ * (η_r * Real.sqrt (normSq q)) := add_le_add h1 hres_norm
+    _ = Real.exp m_c * (p.W * M_v * ((Real.exp Δ + Real.exp (-Δ)) / 2 - 1) +
+        τ * Real.sqrt (normSq q) * η_r) := by ring
+
+/-- Exact Jensen denominator for first-order / low-rank multi-page retrieval:
+`Z^{(1)}(opened) = u + ∑_{c ∈ opened} Z_c^{exact} + ∑_{c ∉ opened} W_c exp(m_c)`.
+Requires ZERO covariance storage! -/
+noncomputable def lowRankPagedZ {ι P : Type*} [DecidableEq P] {dK dV : ℕ}
+    (pages opened : Finset P) (pageOf : P → SemanticPage ι dK dV)
+    (ω : ι → ℝ) (k : ι → Fin dK → ℝ) (u τ : ℝ) (q : Fin dK → ℝ) : ℝ :=
+  u + (∑ c ∈ opened, ∑ j ∈ (pageOf c).members, ω j * Real.exp (τ * vecDot q (k j))) +
+    ∑ c ∈ pages \ opened, (pageOf c).W * Real.exp (pageCentroidScore τ q (pageOf c))
+
+/-- Normalized multi-page low-rank first-order retrieval output `y^{(1, r)}(opened)`:
+evaluates opened pages exactly and unopened pages via factored moments `(B c, Af c)`
+(`O((r + 1)(dK + dV))` per unopened page under shared intermediate evaluation). -/
+noncomputable def lowRankPagedRetrieval {ι P : Type*} [DecidableEq P] {dK dV r : ℕ}
+    (pages opened : Finset P) (pageOf : P → SemanticPage ι dK dV)
+    (B : P → Rect dV r) (Af : P → Rect dK r)
+    (ω : ι → ℝ) (k : ι → Fin dK → ℝ) (v : ι → Fin dV → ℝ)
+    (u τ : ℝ) (q : Fin dK → ℝ) : Fin dV → ℝ :=
+  let Z := lowRankPagedZ pages opened pageOf ω k u τ q
+  fun j =>
+    ((∑ c ∈ opened, pageExactValueContrib (pageOf c) τ q ω k v j) +
+      ∑ c ∈ pages \ opened, pageLowRankFirstOrderApprox (pageOf c) (B c) (Af c) τ q j) / Z
+
+/-- Computable certified second-order `cosh` remainder sum across unopened pages. -/
+noncomputable def lowRankPagedCoshTail {ι P : Type*} [DecidableEq P] {dK dV : ℕ}
+    (pages opened : Finset P) (pageOf : P → SemanticPage ι dK dV)
+    (τ : ℝ) (q : Fin dK → ℝ) : ℝ :=
+  ∑ c ∈ pages \ opened,
+    let Δ := τ * Real.sqrt (normSq q) * (pageOf c).ballRadius
+    (pageOf c).W * Real.exp (pageCentroidScore τ q (pageOf c)) *
+      ((Real.exp Δ + Real.exp (-Δ)) / 2 - 1)
+
+/-- Computable certified low-rank spectral-truncation remainder sum across unopened pages. -/
+noncomputable def lowRankPagedSpecTail {ι P : Type*} [DecidableEq P] {dK dV : ℕ}
+    (pages opened : Finset P) (pageOf : P → SemanticPage ι dK dV)
+    (η : P → ℝ) (τ : ℝ) (q : Fin dK → ℝ) : ℝ :=
+  ∑ c ∈ pages \ opened, Real.exp (pageCentroidScore τ q (pageOf c)) * η c
+
+/-- Exact recovery when all pages are opened (`lowRankPagedRetrieval_full_exact`). -/
+theorem lowRankPagedRetrieval_full_exact {ι P : Type*} [DecidableEq ι] [DecidableEq P]
+    {dK dV r : ℕ} {Rset : Finset ι} {pages : Finset P} {pageOf : P → SemanticPage ι dK dV}
+    (B : P → Rect dV r) (Af : P → Rect dK r)
+    (ω : ι → ℝ) (k : ι → Fin dK → ℝ) (v : ι → Fin dV → ℝ)
+    (u τ : ℝ) (q : Fin dK → ℝ)
+    (hcover : pages.biUnion (fun c => (pageOf c).members) = Rset)
+    (hdisj : Set.PairwiseDisjoint (pages : Set P) (fun c => (pageOf c).members)) :
+    lowRankPagedRetrieval pages pages pageOf B Af ω k v u τ q =
+      visibleDenseRetrieval Rset u ω (fun j => τ * vecDot q (k j)) v := by
+  funext j
+  unfold lowRankPagedRetrieval lowRankPagedZ visibleDenseRetrieval visibleDenseZ pageExactValueContrib
+  simp only [Finset.sdiff_self, Finset.sum_empty, add_zero]
+  have hZ : ∑ c ∈ pages, ∑ i ∈ (pageOf c).members, ω i * Real.exp (τ * vecDot q (k i)) =
+      ∑ i ∈ Rset, ω i * Real.exp (τ * vecDot q (k i)) := by
+    rw [← hcover, Finset.sum_biUnion hdisj]
+  have hA : ∑ c ∈ pages, ∑ i ∈ (pageOf c).members, ω i * Real.exp (τ * vecDot q (k i)) * v i j =
+      ∑ i ∈ Rset, ω i * Real.exp (τ * vecDot q (k i)) * v i j := by
+    rw [← hcover, Finset.sum_biUnion hdisj]
+  rw [hZ, hA]
+
+/-- **FLAGSHIP END-TO-END NORMALIZED LOW-RANK PAGED RETRIEVAL CERTIFICATE
+(`paged_lowRankFirstOrder_retrieval_cert`):**
+For ANY disjoint page partition covering `Rset`, ANY opened page subset `opened ⊆ pages`, and ANY
+rank-`r` factored page covariances `(B c, Af c)` with certified spectral residuals `η c`:
+1. `0 < Z^{(1)}(opened) ≤ Z^{exact}` (exact Jensen denominator bound with zero covariance cost),
+2. `‖y^{(1, r)}(opened) - y^{exact}‖₂ ≤ (2 M_v E_{cosh}(opened) + τ ‖q‖₂ E_η(opened)) / Z^{(1)}(opened)`!
+Notice that the low-rank spectral residual `τ ‖q‖₂ E_η` enters with coefficient **`1×`** (not `2×`),
+because the denominator `Z^{(1)}` is completely invariant to covariance truncation! -/
+theorem paged_lowRankFirstOrder_retrieval_cert {ι P : Type*} [DecidableEq ι] [DecidableEq P]
+    {dK dV r : ℕ} {Rset : Finset ι} {pages opened : Finset P}
+    {pageOf : P → SemanticPage ι dK dV}
+    {B : P → Rect dV r} {Af : P → Rect dK r} {η : P → ℝ}
+    {ω : ι → ℝ} {k : ι → Fin dK → ℝ} {v : ι → Fin dV → ℝ}
+    {u τ M_v : ℝ} (q : Fin dK → ℝ)
+    (hcover : pages.biUnion (fun c => (pageOf c).members) = Rset)
+    (hdisj : Set.PairwiseDisjoint (pages : Set P) (fun c => (pageOf c).members))
+    (hsub : opened ⊆ pages)
+    (hvalid : ∀ c ∈ pages, PageValid (pageOf c) ω k v)
+    (hu : 0 < u) (hτ : 0 ≤ τ) (hMv : 0 ≤ M_v)
+    (hv : ∀ i ∈ Rset, Real.sqrt (normSq (v i)) ≤ M_v)
+    (hspec : ∀ c ∈ pages \ opened,
+      opNormRect (pageCovRect (pageOf c) ω k v - B c * (Af c).transpose) ≤ η c) :
+    0 < lowRankPagedZ pages opened pageOf ω k u τ q ∧
+    lowRankPagedZ pages opened pageOf ω k u τ q ≤
+      visibleDenseZ Rset u ω (fun i => τ * vecDot q (k i)) ∧
+    Real.sqrt (normSq (vecSub
+      (lowRankPagedRetrieval pages opened pageOf B Af ω k v u τ q)
+      (visibleDenseRetrieval Rset u ω (fun i => τ * vecDot q (k i)) v))) ≤
+      (2 * M_v * lowRankPagedCoshTail pages opened pageOf τ q +
+        τ * Real.sqrt (normSq q) * lowRankPagedSpecTail pages opened pageOf η τ q) /
+        lowRankPagedZ pages opened pageOf ω k u τ q := by
+  have hmemR : ∀ c ∈ pages, ∀ i ∈ (pageOf c).members, i ∈ Rset := by
+    intro c hc i hi
+    rw [← hcover]; exact Finset.mem_biUnion.mpr ⟨c, hc, hi⟩
+  have hpart_split : ∀ (f : ι → ℝ),
+      ∑ i ∈ Rset, f i =
+        (∑ c ∈ opened, ∑ i ∈ (pageOf c).members, f i) +
+        (∑ c ∈ pages \ opened, ∑ i ∈ (pageOf c).members, f i) := by
+    intro f
+    rw [← hcover, Finset.sum_biUnion hdisj, ← Finset.sum_sdiff hsub, add_comm]
+  -- Per-page denominator Jensen + sharp cosh bound:
+  -- 0 ≤ Z_c^{exact} - W_c exp(m_c) ≤ W_c exp(m_c) (cosh Δ_c - 1)
+  have hpage_Z : ∀ c ∈ pages \ opened,
+      let p := pageOf c
+      let m_c := pageCentroidScore τ q p
+      let Δ := τ * Real.sqrt (normSq q) * p.ballRadius
+      0 ≤ (∑ i ∈ p.members, ω i * Real.exp (τ * vecDot q (k i))) - p.W * Real.exp m_c ∧
+      (∑ i ∈ p.members, ω i * Real.exp (τ * vecDot q (k i))) - p.W * Real.exp m_c ≤
+        p.W * Real.exp m_c * ((Real.exp Δ + Real.exp (-Δ)) / 2 - 1) := by
+    intro c hc
+    have hcp : c ∈ pages := (Finset.mem_sdiff.mp hc).1
+    have hp := hvalid c hcp
+    dsimp only
+    set p := pageOf c
+    set m_c := pageCentroidScore τ q p
+    set Δ := τ * Real.sqrt (normSq q) * p.ballRadius
+    -- Apply sharp cosh page bound on 1D constant payload `v1 = 1` via 1D auxiliary page `p1`!
+    let v1 : ι → Fin 1 → ℝ := fun _ _ => 1
+    let p1 : SemanticPage ι dK 1 :=
+      { members := p.members, W := p.W, kBar := p.kBar, vSum := fun _ => p.W,
+        kLo := p.kLo, kHi := p.kHi, ballRadius := p.ballRadius }
+    have hp1 : PageValid p1 ω k v1 :=
+      { prior_pos := hp.prior_pos
+        W_eq := hp.W_eq
+        W_pos := hp.W_pos
+        kBar_eq := hp.kBar_eq
+        vSum_eq := fun _ => by simp [p1, v1, hp.W_eq]
+        box_cover := hp.box_cover
+        R_nonneg := hp.R_nonneg
+        ball_cover := hp.ball_cover }
+    have hv1 : ∀ i ∈ p1.members, Real.sqrt (normSq (v1 i)) ≤ 1 := by
+      intro i _; unfold normSq v1; simp
+    have hcosh1 := (page_firstOrderApprox_sharp_cosh_cert hp1 hτ (by norm_num : (0 : ℝ) ≤ 1) hv1 q).1
+    have hzero_mean : pageFirstMomentApply p1 q ω k v1 0 = 0 := by
+      unfold pageFirstMomentApply vecDot vecSub v1
+      have hsub_s : ∑ i ∈ p1.members, ω i * (∑ d : Fin dK, q d * (k i d - p1.kBar d)) * 1 =
+          ∑ d : Fin dK, q d * ((∑ i ∈ p1.members, ω i * k i d) - p1.W * p1.kBar d) := by
+        calc ∑ i ∈ p1.members, ω i * (∑ d : Fin dK, q d * (k i d - p1.kBar d)) * 1
+            = ∑ i ∈ p1.members, ∑ d : Fin dK, q d * (ω i * k i d - ω i * p1.kBar d) := by
+              refine Finset.sum_congr rfl (fun i _ => ?_)
+              rw [mul_one, Finset.mul_sum]
+              exact Finset.sum_congr rfl (fun d _ => by ring)
+          _ = ∑ d : Fin dK, ∑ i ∈ p1.members, q d * (ω i * k i d - ω i * p1.kBar d) := Finset.sum_comm
+          _ = ∑ d : Fin dK, q d * ((∑ i ∈ p1.members, ω i * k i d) - p1.W * p1.kBar d) := by
+              refine Finset.sum_congr rfl (fun d _ => ?_)
+              rw [← Finset.mul_sum, Finset.sum_sub_distrib, ← Finset.sum_mul, ← hp1.W_eq]
+      rw [hsub_s]
+      refine Finset.sum_eq_zero (fun d _ => ?_)
+      rw [hp1.kBar_eq d, sub_self, mul_zero]
+    have hex1 : pageExactValueContrib p1 τ q ω k v1 0 =
+        ∑ i ∈ p.members, ω i * Real.exp (τ * vecDot q (k i)) := by
+      unfold pageExactValueContrib v1; simp [p1]
+    have hap1 : pageFirstOrderApprox p1 τ q ω k v1 0 = p.W * Real.exp m_c := by
+      unfold pageFirstOrderApprox
+      rw [hzero_mean]
+      have hmc1 : pageCentroidScore τ q p1 = m_c := rfl
+      rw [hmc1]
+      simp only [p1, mul_zero, add_zero]; ring
+    have hdiff_nn : 0 ≤ (∑ i ∈ p.members, ω i * Real.exp (τ * vecDot q (k i))) - p.W * Real.exp m_c := by
+      have hterm_ge : ∀ i ∈ p.members,
+          ω i * Real.exp m_c * (1 + τ * vecDot q (vecSub (k i) p.kBar)) ≤
+            ω i * Real.exp (τ * vecDot q (k i)) := by
+        intro i hi
+        have hscore : τ * vecDot q (k i) = m_c + τ * vecDot q (vecSub (k i) p.kBar) := by
+          unfold m_c pageCentroidScore vecDot vecSub
+          have hs : ∑ d : Fin dK, q d * (k i d - p.kBar d) =
+              (∑ d : Fin dK, q d * k i d) - ∑ d : Fin dK, q d * p.kBar d := by
+            rw [← Finset.sum_sub_distrib]
+            exact Finset.sum_congr rfl (fun d _ => by ring)
+          rw [hs]; ring
+        rw [hscore, Real.exp_add]
+        have h1t := Real.add_one_le_exp (τ * vecDot q (vecSub (k i) p.kBar))
+        have hw_pos : 0 ≤ ω i * Real.exp m_c :=
+          mul_nonneg (le_of_lt (hp.prior_pos i hi)) (le_of_lt (Real.exp_pos m_c))
+        nlinarith
+      have hsum_ge := Finset.sum_le_sum hterm_ge
+      have hlhs : ∑ i ∈ p.members, ω i * Real.exp m_c * (1 + τ * vecDot q (vecSub (k i) p.kBar)) =
+          p.W * Real.exp m_c := by
+        calc ∑ i ∈ p.members, ω i * Real.exp m_c * (1 + τ * vecDot q (vecSub (k i) p.kBar))
+            = (∑ i ∈ p.members, ω i) * Real.exp m_c +
+              Real.exp m_c * τ * (∑ i ∈ p1.members, ω i * vecDot q (vecSub (k i) p1.kBar) * 1) := by
+              rw [Finset.sum_mul, Finset.mul_sum, ← Finset.sum_add_distrib]
+              exact Finset.sum_congr rfl (fun i _ => by simp only [p1]; ring)
+          _ = p.W * Real.exp m_c + Real.exp m_c * τ * pageFirstMomentApply p1 q ω k v1 0 := by
+              rw [← hp.W_eq]; rfl
+          _ = p.W * Real.exp m_c := by rw [hzero_mean]; ring
+      linarith
+    have hnorm1 : Real.sqrt (normSq (vecSub (pageExactValueContrib p1 τ q ω k v1)
+        (pageFirstOrderApprox p1 τ q ω k v1))) =
+        (∑ i ∈ p.members, ω i * Real.exp (τ * vecDot q (k i))) - p.W * Real.exp m_c := by
+      unfold normSq vecSub
+      simp only [Fin.sum_univ_one, hex1, hap1]
+      exact Real.sqrt_sq hdiff_nn
+    rw [hnorm1] at hcosh1
+    change (∑ i ∈ p.members, ω i * Real.exp (τ * vecDot q (k i))) - p.W * Real.exp m_c ≤
+      p.W * 1 * Real.exp m_c * ((Real.exp Δ + Real.exp (-Δ)) / 2 - 1) at hcosh1
+    exact ⟨hdiff_nn, by linarith⟩
+  -- 1. Positivity & Jensen bound on Z_lr
+  set Zlr := lowRankPagedZ pages opened pageOf ω k u τ q
+  set Zex := visibleDenseZ Rset u ω (fun i => τ * vecDot q (k i))
+  have hZlr_pos : 0 < Zlr := by
+    dsimp only [Zlr]
+    unfold lowRankPagedZ
+    have h1 : 0 ≤ ∑ c ∈ opened, ∑ i ∈ (pageOf c).members, ω i * Real.exp (τ * vecDot q (k i)) :=
+      Finset.sum_nonneg (fun c hc => Finset.sum_nonneg (fun i hi =>
+        mul_nonneg (le_of_lt ((hvalid c (hsub hc)).prior_pos i hi)) (le_of_lt (Real.exp_pos _))))
+    have h2 : 0 ≤ ∑ c ∈ pages \ opened, (pageOf c).W * Real.exp (pageCentroidScore τ q (pageOf c)) :=
+      Finset.sum_nonneg (fun c hc =>
+        mul_nonneg (le_of_lt (hvalid c (Finset.mem_sdiff.mp hc).1).W_pos) (le_of_lt (Real.exp_pos _)))
+    linarith
+  have hZ_diff : Zex - Zlr =
+      ∑ c ∈ pages \ opened,
+        ((∑ i ∈ (pageOf c).members, ω i * Real.exp (τ * vecDot q (k i))) -
+          (pageOf c).W * Real.exp (pageCentroidScore τ q (pageOf c))) := by
+    dsimp only [Zex, Zlr]
+    unfold visibleDenseZ lowRankPagedZ
+    rw [hpart_split (fun i => ω i * Real.exp (τ * vecDot q (k i))), Finset.sum_sub_distrib]
+    ring
+  have hZ_nn : 0 ≤ Zex - Zlr := by
+    rw [hZ_diff]
+    exact Finset.sum_nonneg (fun c hc => (hpage_Z c hc).1)
+  have hZ_le_cosh : Zex - Zlr ≤ lowRankPagedCoshTail pages opened pageOf τ q := by
+    rw [hZ_diff]
+    unfold lowRankPagedCoshTail
+    exact Finset.sum_le_sum (fun c hc => (hpage_Z c hc).2)
+  have hZex_pos : 0 < Zex := by linarith
+  -- 2. Exact numerator & vector error decomposition
+  set ylr := lowRankPagedRetrieval pages opened pageOf B Af ω k v u τ q
+  set yex := visibleDenseRetrieval Rset u ω (fun i => τ * vecDot q (k i)) v
+  let Alr : Fin dV → ℝ := fun j =>
+    (∑ c ∈ opened, pageExactValueContrib (pageOf c) τ q ω k v j) +
+      ∑ c ∈ pages \ opened, pageLowRankFirstOrderApprox (pageOf c) (B c) (Af c) τ q j
+  let Aex : Fin dV → ℝ := fun j =>
+    ∑ i ∈ Rset, ω i * Real.exp (τ * vecDot q (k i)) * v i j
+  -- Bound ‖yex‖₂ ≤ M_v
+  have hyex_norm : Real.sqrt (normSq yex) ≤ M_v := by
+    have hAex_norm : Real.sqrt (normSq Aex) ≤ M_v * Zex := by
+      have htri_R : ∀ (T : Finset ι), (∀ i ∈ T, 0 ≤ ω i * Real.exp (τ * vecDot q (k i))) →
+          Real.sqrt (normSq (fun j => ∑ i ∈ T, ω i * Real.exp (τ * vecDot q (k i)) * v i j)) ≤
+            ∑ i ∈ T, (ω i * Real.exp (τ * vecDot q (k i))) * Real.sqrt (normSq (v i)) := by
+        intro T
+        induction T using Finset.induction_on with
+        | empty => intro _; simp [normSq]
+        | @insert a T ha ih =>
+          intro hnn
+          have hsp : (fun j => ∑ i ∈ insert a T, ω i * Real.exp (τ * vecDot q (k i)) * v i j) =
+              vecAdd (fun j => ω a * Real.exp (τ * vecDot q (k a)) * v a j)
+                (fun j => ∑ i ∈ T, ω i * Real.exp (τ * vecDot q (k i)) * v i j) := by
+            funext j; simp [vecAdd, Finset.sum_insert ha]
+          rw [hsp, Finset.sum_insert ha]
+          have h1 := sqrt_normSq_add_le
+            (fun j => ω a * Real.exp (τ * vecDot q (k a)) * v a j)
+            (fun j => ∑ i ∈ T, ω i * Real.exp (τ * vecDot q (k i)) * v i j)
+          have ha_nn : 0 ≤ ω a * Real.exp (τ * vecDot q (k a)) := hnn a (Finset.mem_insert_self a T)
+          have hsc : Real.sqrt (normSq (fun j => ω a * Real.exp (τ * vecDot q (k a)) * v a j)) =
+              (ω a * Real.exp (τ * vecDot q (k a))) * Real.sqrt (normSq (v a)) := by
+            have hsq : normSq (fun j => ω a * Real.exp (τ * vecDot q (k a)) * v a j) =
+                (ω a * Real.exp (τ * vecDot q (k a))) ^ 2 * normSq (v a) := by
+              unfold normSq; rw [Finset.mul_sum]
+              exact Finset.sum_congr rfl (fun j _ => by ring)
+            rw [hsq, Real.sqrt_mul (sq_nonneg _), Real.sqrt_sq ha_nn]
+          rw [hsc] at h1
+          linarith [ih (fun i hi => hnn i (Finset.mem_insert_of_mem hi))]
+      have hω_pos_R : ∀ i ∈ Rset, 0 ≤ ω i * Real.exp (τ * vecDot q (k i)) := by
+        intro i hi
+        rw [← hcover] at hi
+        obtain ⟨c, hc, him⟩ := Finset.mem_biUnion.mp hi
+        exact mul_nonneg (le_of_lt ((hvalid c hc).prior_pos i him)) (le_of_lt (Real.exp_pos _))
+      calc Real.sqrt (normSq Aex)
+          ≤ ∑ i ∈ Rset, (ω i * Real.exp (τ * vecDot q (k i))) * Real.sqrt (normSq (v i)) :=
+            htri_R Rset hω_pos_R
+        _ ≤ ∑ i ∈ Rset, (ω i * Real.exp (τ * vecDot q (k i))) * M_v :=
+            Finset.sum_le_sum (fun i hi => mul_le_mul_of_nonneg_left (hv i hi) (hω_pos_R i hi))
+        _ = M_v * (∑ i ∈ Rset, ω i * Real.exp (τ * vecDot q (k i))) := by
+            rw [← Finset.sum_mul, mul_comm]
+        _ ≤ M_v * Zex := by
+            dsimp only [Zex]; unfold visibleDenseZ
+            exact mul_le_mul_of_nonneg_left (by linarith) hMv
+    have hy_sq : normSq yex = normSq Aex / Zex ^ 2 := by
+      unfold normSq yex visibleDenseRetrieval
+      dsimp only [Aex, Zex]
+      simp_rw [div_pow]
+      rw [← Finset.sum_div]
+    rw [hy_sq, Real.sqrt_div (normSq_nonneg _), Real.sqrt_sq (le_of_lt hZex_pos),
+        div_le_iff₀ hZex_pos]
+    exact hAex_norm
+  -- Bound ‖Alr - Aex‖₂ ≤ M_v * E_cosh + τ * ‖q‖₂ * E_eta
+  have hA_diff_norm : Real.sqrt (normSq (vecSub Alr Aex)) ≤
+      M_v * lowRankPagedCoshTail pages opened pageOf τ q +
+      τ * Real.sqrt (normSq q) * lowRankPagedSpecTail pages opened pageOf η τ q := by
+    let termP : P → Fin dV → ℝ := fun c =>
+      vecSub (pageLowRankFirstOrderApprox (pageOf c) (B c) (Af c) τ q)
+        (pageExactValueContrib (pageOf c) τ q ω k v)
+    have hdiff_eq : vecSub Alr Aex = fun j => ∑ c ∈ pages \ opened, termP c j := by
+      funext j
+      unfold vecSub Alr Aex termP
+      rw [hpart_split (fun i => ω i * Real.exp (τ * vecDot q (k i)) * v i j)]
+      change (∑ c ∈ opened, pageExactValueContrib (pageOf c) τ q ω k v j) +
+          (∑ c ∈ pages \ opened, pageLowRankFirstOrderApprox (pageOf c) (B c) (Af c) τ q j) -
+          ((∑ c ∈ opened, pageExactValueContrib (pageOf c) τ q ω k v j) +
+          (∑ c ∈ pages \ opened, pageExactValueContrib (pageOf c) τ q ω k v j)) =
+        ∑ c ∈ pages \ opened,
+          (pageLowRankFirstOrderApprox (pageOf c) (B c) (Af c) τ q j -
+            pageExactValueContrib (pageOf c) τ q ω k v j)
+      rw [Finset.sum_sub_distrib]; ring
+    have htri_P : ∀ (S : Finset P),
+        Real.sqrt (normSq (fun j => ∑ c ∈ S, termP c j)) ≤
+          ∑ c ∈ S, Real.sqrt (normSq (termP c)) := by
+      intro S
+      induction S using Finset.induction_on with
+      | empty => simp [normSq]
+      | @insert a S ha ih =>
+        have hsp : (fun j => ∑ c ∈ insert a S, termP c j) =
+            vecAdd (termP a) (fun j => ∑ c ∈ S, termP c j) := by
+          funext j; simp [vecAdd, Finset.sum_insert ha]
+        rw [hsp, Finset.sum_insert ha]
+        exact (sqrt_normSq_add_le _ _).trans (by linarith)
+    rw [hdiff_eq]
+    calc Real.sqrt (normSq (fun j => ∑ c ∈ pages \ opened, termP c j))
+        ≤ ∑ c ∈ pages \ opened, Real.sqrt (normSq (termP c)) := htri_P (pages \ opened)
+      _ ≤ ∑ c ∈ pages \ opened,
+            Real.exp (pageCentroidScore τ q (pageOf c)) *
+              ((pageOf c).W * M_v *
+                ((Real.exp (τ * Real.sqrt (normSq q) * (pageOf c).ballRadius) +
+                  Real.exp (-(τ * Real.sqrt (normSq q) * (pageOf c).ballRadius))) / 2 - 1) +
+                τ * Real.sqrt (normSq q) * η c) := by
+          refine Finset.sum_le_sum (fun c hc => ?_)
+          have hcp : c ∈ pages := (Finset.mem_sdiff.mp hc).1
+          have hsym : normSq (termP c) = normSq (vecSub
+              (pageExactValueContrib (pageOf c) τ q ω k v)
+              (pageLowRankFirstOrderApprox (pageOf c) (B c) (Af c) τ q)) := by
+            unfold normSq termP vecSub
+            exact Finset.sum_congr rfl (fun j _ => by ring)
+          rw [hsym]
+          exact page_lowRankFirstOrder_cert (hvalid c hcp) hτ hMv
+            (fun i hi => hv i (hmemR c hcp i hi)) (B c) (Af c) (hspec c hc) q
+      _ = M_v * lowRankPagedCoshTail pages opened pageOf τ q +
+          τ * Real.sqrt (normSq q) * lowRankPagedSpecTail pages opened pageOf η τ q := by
+          unfold lowRankPagedCoshTail lowRankPagedSpecTail
+          rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib]
+          exact Finset.sum_congr rfl (fun c _ => by ring)
+  -- 3. Combine via exact fraction identity:
+  --    ylr - yex = ((Alr - Aex) + (Zex - Zlr) • yex) / Zlr
+  have hfrac : vecSub ylr yex = fun j => (vecSub Alr Aex j + (Zex - Zlr) * yex j) / Zlr := by
+    funext j
+    unfold vecSub ylr yex lowRankPagedRetrieval visibleDenseRetrieval
+    dsimp only [Alr, Aex, Zlr, Zex]
+    have hZlr_ne : lowRankPagedZ pages opened pageOf ω k u τ q ≠ 0 := ne_of_gt hZlr_pos
+    have hZex_ne : visibleDenseZ Rset u ω (fun i => τ * vecDot q (k i)) ≠ 0 := ne_of_gt hZex_pos
+    field_simp [hZlr_ne, hZex_ne]
+    ring
+  have hfrac_norm : Real.sqrt (normSq (vecSub ylr yex)) ≤
+      (Real.sqrt (normSq (vecSub Alr Aex)) + (Zex - Zlr) * Real.sqrt (normSq yex)) / Zlr := by
+    have hnum_eq : normSq (vecSub ylr yex) =
+        normSq (vecAdd (vecSub Alr Aex) (fun j => (Zex - Zlr) * yex j)) / Zlr ^ 2 := by
+      rw [hfrac]; unfold normSq vecAdd
+      simp_rw [div_pow]
+      rw [← Finset.sum_div]
+    rw [hnum_eq, Real.sqrt_div (normSq_nonneg _), Real.sqrt_sq (le_of_lt hZlr_pos)]
+    refine div_le_div_of_nonneg_right ?_ (le_of_lt hZlr_pos)
+    have htri_f := sqrt_normSq_add_le (vecSub Alr Aex) (fun j => (Zex - Zlr) * yex j)
+    have hsc : Real.sqrt (normSq (fun j => (Zex - Zlr) * yex j)) =
+        (Zex - Zlr) * Real.sqrt (normSq yex) := by
+      have hsq : normSq (fun j => (Zex - Zlr) * yex j) = (Zex - Zlr) ^ 2 * normSq yex := by
+        unfold normSq; rw [Finset.mul_sum]
+        exact Finset.sum_congr rfl (fun j _ => by ring)
+      rw [hsq, Real.sqrt_mul (sq_nonneg _), Real.sqrt_sq hZ_nn]
+    linarith
+  refine ⟨hZlr_pos, by linarith, ?_⟩
+  calc Real.sqrt (normSq (vecSub ylr yex))
+      ≤ (Real.sqrt (normSq (vecSub Alr Aex)) + (Zex - Zlr) * Real.sqrt (normSq yex)) / Zlr := hfrac_norm
+    _ ≤ (M_v * lowRankPagedCoshTail pages opened pageOf τ q +
+          τ * Real.sqrt (normSq q) * lowRankPagedSpecTail pages opened pageOf η τ q +
+          lowRankPagedCoshTail pages opened pageOf τ q * M_v) / Zlr := by
+        refine div_le_div_of_nonneg_right ?_ (le_of_lt hZlr_pos)
+        have hmul_z : (Zex - Zlr) * Real.sqrt (normSq yex) ≤
+            lowRankPagedCoshTail pages opened pageOf τ q * M_v := by
+          calc (Zex - Zlr) * Real.sqrt (normSq yex)
+              ≤ (Zex - Zlr) * M_v := mul_le_mul_of_nonneg_left hyex_norm hZ_nn
+            _ ≤ lowRankPagedCoshTail pages opened pageOf τ q * M_v :=
+                mul_le_mul_of_nonneg_right hZ_le_cosh hMv
+        linarith
+    _ = (2 * M_v * lowRankPagedCoshTail pages opened pageOf τ q +
+          τ * Real.sqrt (normSq q) * lowRankPagedSpecTail pages opened pageOf η τ q) / Zlr := by
+        ring
+
+/-- **Sharpness Witness: Low-Rank Spectral Truncation Residual Cannot Be Dropped
+(`lowRank_truncation_term_sharp_witness`):**
+On a 4-record `2×2` symmetric page (`k = (±1, 0), (0, ±1)`, `v = k`, `ω = 1`), the exact covariance
+is `C_p = 2 I_2` (rank `2`, both singular values `= 2`). By `eckart_young_spectral_lower`, EVERY
+rank-`≤ 1` factorization `Ctilde ∈ ℝ^{2 × 2}` satisfies `2 ≤ opNormRect (C_p - Ctilde)`! -/
+theorem lowRank_truncation_term_sharp_witness :
+    let ω : Fin 4 → ℝ := fun _ => 1
+    let k : Fin 4 → Fin 2 → ℝ := fun i =>
+      match i.val with
+      | 0 => ![1, 0]
+      | 1 => ![-1, 0]
+      | 2 => ![0, 1]
+      | _ => ![0, -1]
+    let p := buildPageOf (Finset.univ : Finset (Fin 4)) ω k k
+    PageValid p ω k k ∧
+    pageCovRect p ω k k = (2 : ℝ) • (1 : Rect 2 2) ∧
+    ∀ Ctilde : Rect 2 2, Ctilde.rank ≤ 1 →
+      2 ≤ opNormRect (pageCovRect p ω k k - Ctilde) := by
+  dsimp only
+  let ω : Fin 4 → ℝ := fun _ => 1
+  let k : Fin 4 → Fin 2 → ℝ := fun i =>
+    match i.val with
+    | 0 => ![1, 0]
+    | 1 => ![-1, 0]
+    | 2 => ![0, 1]
+    | _ => ![0, -1]
+  let p := buildPageOf (Finset.univ : Finset (Fin 4)) ω k k
+  have hp : PageValid p ω k k :=
+    buildPageOf_valid Finset.univ_nonempty (fun _ _ => by norm_num)
+  have hkBar : p.kBar = fun _ => 0 := by
+    funext c
+    unfold p buildPageOf
+    fin_cases c <;> simp [Fin.sum_univ_four, ω, k]
+  have hC : pageCovRect p ω k k = (2 : ℝ) • (1 : Rect 2 2) := by
+    ext j c
+    unfold pageCovRect pageFirstMomentCov
+    simp only [Matrix.of_apply]
+    rw [hkBar]
+    fin_cases j <;> fin_cases c <;> simp [p, buildPageOf, Fin.sum_univ_four, ω, k] <;> norm_num
+  refine ⟨hp, hC, fun Ctilde hrank => ?_⟩
+  rw [hC]
+  have hsv : ∀ i : Fin 2, 2 ≤ svdSingVal ((2 : ℝ) • (1 : Rect 2 2)) i := by
+    intro i
+    rw [svdSingVal_eq_norm]
+    have hnorm : ‖((2 : ℝ) • (1 : Rect 2 2)).toEuclideanLin (svdRightBasis ((2 : ℝ) • (1 : Rect 2 2)) i)‖ = 2 := by
+      rw [map_smul, LinearMap.smul_apply, toEuclideanLin_one, norm_smul,
+          Real.norm_of_nonneg (by norm_num : (0 : ℝ) ≤ 2),
+          (svdRightBasis _).orthonormal.1 i, mul_one]
+    linarith
+  exact eckart_young_spectral_lower ((2 : ℝ) • (1 : Rect 2 2)) Ctilde Finset.univ
+    (by simp) (by norm_num) (fun i _ => hsv i) hrank
+
+/-! ============================================================================
+PART V — WIDTH-SCALING OPTIMIZER ECONOMICS: STRUCTURED SEMANTIC HEAD,
+BLOCKWISE POLAR, & REDUCED-FREQUENCY ORTHOGONALISATION
+============================================================================ -/
+
+/-! ### V.1 Structured Clos-3 Semantic-Head Projections -/
+
+/-- Natural-number parameter and per-token linear-projection MAC count for `m` stacked Clos-3
+copies of base width `d = a * b`: `m * (b * a² + a * b² + b * a²) = m * (a * b) * (2 * a + b)`. -/
+def clos3ParamsNat (m a b : ℕ) : ℕ :=
+  m * (a * b) * (2 * a + b)
+
+/-- Exact cast bridge between `clos3ParamsNat 1 a b` and `ClosMonarch.clos3Params`. -/
+theorem clos3ParamsNat_eq_real (a b : ℕ) :
+    (clos3ParamsNat 1 a b : ℝ) = clos3Params (a : ℝ) (b : ℝ) := by
+  unfold clos3ParamsNat
+  rw [clos3Params_eq]
+  push_cast
+  ring
+
+/-- Parameter count for a Clos-3 structured `SemanticEvidenceHead` (under the standard
+`K_read * d_mem = d` architecture specialization and width-matching invariant
+`d = a * b = m_f * (a_f * b_f)`): replaces the `4` `d×d` dense projections (`wq`, `wk_rail`,
+`wv_rail`, `fusion_out`) with `4` Clos-3 `(1, a, b)` maps, `fusion_in` (`d×2d`) with a stacked
+Clos-3 `(2, a, b)` map, and `wk_fine`, `wv_fine` (`d×d_fine`) with `2` stacked Clos-3
+`(m_f, a_f, b_f)` maps, keeping `fine_pos_proj` (`d×2`), `fusion_in` bias (`d`), and
+`2 * K_read` scalar gates (`K_read` log-temperatures + `K_read` null logits) identical. -/
+def clos3SemanticHeadParams (a b m_f a_f b_f K_read : ℕ) : ℕ :=
+  let d := a * b
+  4 * clos3ParamsNat 1 a b +
+  2 * clos3ParamsNat m_f a_f b_f +
+  d * 2 +
+  clos3ParamsNat 2 a b +
+  d + 2 * K_read
+
+/-- Exact forward linear-projection MACs of dense `SemanticEvidenceHead` (under `K_read * d_mem = d`):
+`wq`, `fusion_in`, `fusion_out` on `Lq` query tokens; `wk_rail`, `wv_rail` on `Lr` rail tokens;
+`wk_fine`, `wv_fine`, `fine_pos_proj` on `Lf` fine patches (excludes attention dot products and
+pointwise ops, which are identical between dense and Clos-3 semantic heads). -/
+def denseSemanticHeadProjMACs (Lq Lr Lf d d_fine : ℕ) : ℕ :=
+  Lq * (d * d + d * (2 * d) + d * d) +
+  Lr * (2 * (d * d)) +
+  Lf * (2 * (d * d_fine) + d * 2)
+
+/-- Exact forward linear-projection MACs of Clos-3 structured `SemanticEvidenceHead`
+(under `K_read * d_mem = d` and `a * b = m_f * (a_f * b_f)`, matching the exact 7 structured
+projections + dense `fine_pos_proj` of `clos3SemanticHeadParams`). -/
+def clos3SemanticHeadProjMACs (Lq Lr Lf a b m_f a_f b_f : ℕ) : ℕ :=
+  let d := a * b
+  Lq * (clos3ParamsNat 1 a b + clos3ParamsNat 2 a b + clos3ParamsNat 1 a b) +
+  Lr * (2 * clos3ParamsNat 1 a b) +
+  Lf * (2 * clos3ParamsNat m_f a_f b_f + d * 2)
+
+/-- **Strict Forward Projection MAC Reduction of Clos-3 Semantic Head
+(`clos3SemanticHeadProjMACs_lt_dense`):**
+Whenever `d = a * b = m_f * (a_f * b_f)` satisfies the Clos-3 compression thresholds
+`2 * a + b < a * b` and `2 * a_f + b_f < a_f * b_f` with `0 < m_f` and nonzero token workload
+`0 < Lq + Lr + Lf`, the Clos-3 semantic head uses strictly fewer forward linear-projection MACs
+than the dense semantic head. -/
+theorem clos3SemanticHeadProjMACs_lt_dense {Lq Lr Lf a b m_f a_f b_f : ℕ}
+    (hmatch : a * b = m_f * (a_f * b_f))
+    (hab : 2 * a + b < a * b) (haf : 2 * a_f + b_f < a_f * b_f)
+    (hmf : 0 < m_f) (hL : 0 < Lq + Lr + Lf) :
+    clos3SemanticHeadProjMACs Lq Lr Lf a b m_f a_f b_f <
+      denseSemanticHeadProjMACs Lq Lr Lf (a * b) (a_f * b_f) := by
+  unfold clos3SemanticHeadProjMACs denseSemanticHeadProjMACs clos3ParamsNat
+  dsimp only
+  have hd_pos : 0 < a * b := Nat.lt_of_le_of_lt (Nat.zero_le _) hab
+  have hdf_pos : 0 < a_f * b_f := Nat.lt_of_le_of_lt (Nat.zero_le _) haf
+  have hq_lt : 1 * (a * b) * (2 * a + b) + 2 * (a * b) * (2 * a + b) + 1 * (a * b) * (2 * a + b) <
+      a * b * (a * b) + a * b * (2 * (a * b)) + a * b * (a * b) := by
+    have h1 : (a * b) * (2 * a + b) < (a * b) * (a * b) := Nat.mul_lt_mul_of_pos_left hab hd_pos
+    have hL : 1 * (a * b) * (2 * a + b) + 2 * (a * b) * (2 * a + b) + 1 * (a * b) * (2 * a + b) =
+        4 * ((a * b) * (2 * a + b)) := by ring
+    have hR : a * b * (a * b) + a * b * (2 * (a * b)) + a * b * (a * b) =
+        4 * ((a * b) * (a * b)) := by ring
+    omega
+  have hr_lt : 2 * (1 * (a * b) * (2 * a + b)) < 2 * (a * b * (a * b)) := by
+    have h1 : (a * b) * (2 * a + b) < (a * b) * (a * b) := Nat.mul_lt_mul_of_pos_left hab hd_pos
+    have hL : 2 * (1 * (a * b) * (2 * a + b)) = 2 * ((a * b) * (2 * a + b)) := by ring
+    omega
+  have hf_lt : 2 * (m_f * (a_f * b_f) * (2 * a_f + b_f)) + a * b * 2 <
+      2 * (a * b * (a_f * b_f)) + a * b * 2 := by
+    have h1 : m_f * (a_f * b_f) * (2 * a_f + b_f) < m_f * (a_f * b_f) * (a_f * b_f) :=
+      Nat.mul_lt_mul_of_pos_left haf (Nat.mul_pos hmf hdf_pos)
+    rw [← hmatch] at h1 ⊢
+    omega
+  have hq_le : Lq * (1 * (a * b) * (2 * a + b) + 2 * (a * b) * (2 * a + b) +
+      1 * (a * b) * (2 * a + b)) ≤
+      Lq * (a * b * (a * b) + a * b * (2 * (a * b)) + a * b * (a * b)) :=
+    Nat.mul_le_mul_left Lq (Nat.le_of_lt hq_lt)
+  have hr_le : Lr * (2 * (1 * (a * b) * (2 * a + b))) ≤ Lr * (2 * (a * b * (a * b))) :=
+    Nat.mul_le_mul_left Lr (Nat.le_of_lt hr_lt)
+  have hf_le : Lf * (2 * (m_f * (a_f * b_f) * (2 * a_f + b_f)) + a * b * 2) ≤
+      Lf * (2 * (a * b * (a_f * b_f)) + a * b * 2) :=
+    Nat.mul_le_mul_left Lf (Nat.le_of_lt hf_lt)
+  by_cases hLq : 0 < Lq
+  · have hstrict := Nat.mul_lt_mul_of_pos_left hq_lt hLq
+    omega
+  · by_cases hLr : 0 < Lr
+    · have hstrict := Nat.mul_lt_mul_of_pos_left hr_lt hLr
+      omega
+    · have hLf : 0 < Lf := by omega
+      have hstrict := Nat.mul_lt_mul_of_pos_left hf_lt hLf
+      omega
+
+/-- Dense `SemanticEvidenceHead` reference cubic NS FLOPs (`T` steps), matching the middle term of
+`v67ChartTotalNSFlops`. -/
+def denseSemanticHeadNSFlops (d d_fine T : ℕ) : ℕ :=
+  4 * rectNSCubicFlops d d T + 2 * rectNSCubicFlops d d_fine T +
+  rectNSCubicFlops d 2 T + rectNSCubicFlops d (2 * d) T
+
+/-- Clos-3 structured `SemanticEvidenceHead` reference cubic NS FLOPs (`T` steps; under the
+width-matching invariant `a * b = m_f * (a_f * b_f)` and `K_read * d_mem = d`): replaces the 7
+large dense projections with Clos-3 maps while keeping `fine_pos_proj` (`d×2`) dense. -/
+def clos3SemanticHeadNSFlops (a b m_f a_f b_f T : ℕ) : ℕ :=
+  4 * clos3NSFlops 1 a b T + 2 * clos3NSFlops m_f a_f b_f T +
+  rectNSCubicFlops (a * b) 2 T + clos3NSFlops 2 a b T
+
+/-- Full Swapped-Chart T2b `Chord v6.7` reference cubic NS FLOPs with Clos-3 structured semantic
+head (`a = b = 16` for width `256`, `m_f = 2, a_f = 8, b_f = 16` for `256×128` fine projections). -/
+def v67ChartClos3SemTotalNSFlops (T : ℕ) : ℕ :=
+  (52 * clos3NSFlops 1 16 16 T + 37 * clos3NSFlops 1 8 16 T) +
+  clos3SemanticHeadNSFlops 16 16 2 8 16 T +
+  (rectNSCubicFlops 128 48 T +
+   4 * rectNSCubicFlops 16 256 T + 4 * rectNSCubicFlops 256 16 T +
+   4 * rectNSCubicFlops 8 256 T + 10 * rectNSCubicFlops 1 256 T)
+
+/-- **Asymptotic Balanced Clos-3 vs Dense Square `d × d` NS FLOP Ratio
+(`balanced_clos3_ns_speedup_exact`):**
+For EVERY positive integer `s` (`0 < s`) and BOTH balanced Clos-3 factorisations — square
+`a = b = s` (`d = s²`, e.g., `d = 256, 1024`) AND `2:1` rectangular `a = s, b = 2 s`
+(`d = 2 s²`, e.g., `d = 512, 2048`) — the dense square `d × d` cubic NS work is `4 T d³`,
+the Clos-3 cubic NS work is **exact `12 T d²`** (quadratic in width `d`, eliminating the cubic
+`d³` bottleneck!), and the exact dense-to-Clos-3 NS FLOP work ratio is **`d / 3`** (yielding
+strict savings whenever `d > 3`)! -/
+theorem balanced_clos3_ns_speedup_exact {s T : ℕ} (hs : 0 < s) (hT : 0 < T) :
+    -- Branch 1: square balanced `a = b = s`, `d = s²`
+    (let d := s ^ 2
+     rectNSCubicFlops d d T = 4 * T * d ^ 3 ∧
+     clos3NSFlops 1 s s T = 12 * T * d ^ 2 ∧
+     3 * rectNSCubicFlops d d T = d * clos3NSFlops 1 s s T ∧
+     (rectNSCubicFlops d d T : ℝ) / (clos3NSFlops 1 s s T : ℝ) = (d : ℝ) / 3) ∧
+    -- Branch 2: `2:1` balanced `a = s, b = 2 s`, `d = 2 s²` (covers `d = 512, 2048, ...`)
+    (let d := 2 * s ^ 2
+     rectNSCubicFlops d d T = 4 * T * d ^ 3 ∧
+     clos3NSFlops 1 s (2 * s) T = 12 * T * d ^ 2 ∧
+     3 * rectNSCubicFlops d d T = d * clos3NSFlops 1 s (2 * s) T ∧
+     (rectNSCubicFlops d d T : ℝ) / (clos3NSFlops 1 s (2 * s) T : ℝ) = (d : ℝ) / 3) := by
+  constructor
+  · dsimp only
+    have hdense : rectNSCubicFlops (s ^ 2) (s ^ 2) T = 4 * T * (s ^ 2) ^ 3 := by
+      unfold rectNSCubicFlops; simp only [min_self]; ring
+    have hclos : clos3NSFlops 1 s s T = 12 * T * (s ^ 2) ^ 2 := by
+      rw [clos3_ns_flops_exact]; ring
+    have hnat : 3 * rectNSCubicFlops (s ^ 2) (s ^ 2) T = (s ^ 2) * clos3NSFlops 1 s s T := by
+      rw [hdense, hclos]; ring
+    refine ⟨hdense, hclos, hnat, ?_⟩
+    have hpos : (0 : ℝ) < (clos3NSFlops 1 s s T : ℝ) := by
+      rw [hclos]; positivity
+    have hnatR : (3 : ℝ) * (rectNSCubicFlops (s ^ 2) (s ^ 2) T : ℝ) =
+        ((s ^ 2 : ℕ) : ℝ) * (clos3NSFlops 1 s s T : ℝ) := by exact_mod_cast hnat
+    rw [div_eq_div_iff (ne_of_gt hpos) (by norm_num : (3 : ℝ) ≠ 0)]
+    linarith
+  · dsimp only
+    have hdense : rectNSCubicFlops (2 * s ^ 2) (2 * s ^ 2) T = 4 * T * (2 * s ^ 2) ^ 3 := by
+      unfold rectNSCubicFlops; simp only [min_self]; ring
+    have hclos : clos3NSFlops 1 s (2 * s) T = 12 * T * (2 * s ^ 2) ^ 2 := by
+      rw [clos3_ns_flops_exact]; ring
+    have hnat : 3 * rectNSCubicFlops (2 * s ^ 2) (2 * s ^ 2) T =
+        (2 * s ^ 2) * clos3NSFlops 1 s (2 * s) T := by
+      rw [hdense, hclos]; ring
+    refine ⟨hdense, hclos, hnat, ?_⟩
+    have hpos : (0 : ℝ) < (clos3NSFlops 1 s (2 * s) T : ℝ) := by
+      rw [hclos]; positivity
+    have hnatR : (3 : ℝ) * (rectNSCubicFlops (2 * s ^ 2) (2 * s ^ 2) T : ℝ) =
+        ((2 * s ^ 2 : ℕ) : ℝ) * (clos3NSFlops 1 s (2 * s) T : ℝ) := by exact_mod_cast hnat
+    rw [div_eq_div_iff (ne_of_gt hpos) (by norm_num : (3 : ℝ) ≠ 0)]
+    linarith
+
+/-- **Concrete Clos-3 Semantic Head & Width-Scaling Witnesses (`v67_clos3_semantic_head_scale_witness`):**
+- **Actual Swapped-Chart T2b (`d = 256, d_fine = 128, K_read = 4, T = 7`, workload
+  `Lq = 1` selected query, `Lr = 8 + 5 = 13` rail tokens [8 summaries + 5 suffix], `Lf = 256` fine patches):**
+  - Dense semantic head NS FLOPs = `3,053,481,984` (`89.4%` of `3,415,508,992` total).
+  - Clos-3 semantic head NS FLOPs = `38,563,840` (`> 79×` semantic-head NS cut!).
+  - Full-model NS FLOPs drop from `3,415,508,992` to `400,590,848` (`> 8.5×` total NS cut;
+    semantic share drops from `89.4%` to `9.6%`!).
+  - Semantic head parameters drop from `459,528` to `90,888` (`368,640` fewer params, `> 5×` cut),
+    and actual T2b forward projection MACs at `(Lq=1, Lr=13, Lf=256)` drop from `18,874,368` to
+    `4,694,016` (`> 4×` cut!).
+- **Width `d = 1024` (`a = b = 32`):** exact `1024 / 3` (`341× < speedup < 342×`).
+- **Width `d = 2048` (`a = 32, b = 64`):** exact `2048 / 3` (`682× < speedup < 683×`). -/
+theorem v67_clos3_semantic_head_scale_witness :
+    -- Actual Swapped-Chart T2b (d = 256, d_fine = 128, Lq = 1, Lr = 13, Lf = 256, T = 7)
+    denseSemanticHeadNSFlops 256 128 7 = 3053481984 ∧
+    clos3SemanticHeadNSFlops 16 16 2 8 16 7 = 38563840 ∧
+    79 * clos3SemanticHeadNSFlops 16 16 2 8 16 7 < denseSemanticHeadNSFlops 256 128 7 ∧
+    v67ChartTotalNSFlops 7 = 3415508992 ∧
+    v67ChartClos3SemTotalNSFlops 7 = 400590848 ∧
+    8 * v67ChartClos3SemTotalNSFlops 7 < v67ChartTotalNSFlops 7 ∧
+    894 * v67ChartTotalNSFlops 7 < 1000 * denseSemanticHeadNSFlops 256 128 7 ∧
+    1000 * clos3SemanticHeadNSFlops 16 16 2 8 16 7 < 97 * v67ChartClos3SemTotalNSFlops 7 ∧
+    v66SemanticHeadParams 256 128 4 = 459528 ∧
+    clos3SemanticHeadParams 16 16 2 8 16 4 = 90888 ∧
+    v66SemanticHeadParams 256 128 4 - clos3SemanticHeadParams 16 16 2 8 16 4 = 368640 ∧
+    denseSemanticHeadProjMACs 1 13 256 256 128 = 18874368 ∧
+    clos3SemanticHeadProjMACs 1 13 256 16 16 2 8 16 = 4694016 ∧
+    4 * clos3SemanticHeadProjMACs 1 13 256 16 16 2 8 16 < denseSemanticHeadProjMACs 1 13 256 256 128 ∧
+    -- Square projection speedups at d = 256, 1024, 2048 (T = 7)
+    85 * clos3NSFlops 1 16 16 7 < rectNSCubicFlops 256 256 7 ∧
+    rectNSCubicFlops 256 256 7 < 86 * clos3NSFlops 1 16 16 7 ∧
+    341 * clos3NSFlops 1 32 32 7 < rectNSCubicFlops 1024 1024 7 ∧
+    rectNSCubicFlops 1024 1024 7 < 342 * clos3NSFlops 1 32 32 7 ∧
+    682 * clos3NSFlops 1 32 64 7 < rectNSCubicFlops 2048 2048 7 ∧
+    rectNSCubicFlops 2048 2048 7 < 683 * clos3NSFlops 1 32 64 7 := by
+  decide
+
+/-! ### V.2 Blockwise Polar Updates (`P × Q` Independent `B × B` Tiles) -/
+
+/-- Extract tile `(p, q)` of size `B × B` from a block-partitioned matrix `M : Rect (P * B) (Q * B)`
+via row-major block indexing `finProdFinEquiv : Fin P × Fin B ≃ Fin (P * B)`. -/
+def blockExtract {P Q B : ℕ} (M : Rect (P * B) (Q * B)) (p : Fin P) (q : Fin Q) : Rect B B :=
+  fun i j => M (finProdFinEquiv (p, i)) (finProdFinEquiv (q, j))
+
+/-- Reassemble `P × Q` tiles `T : Fin P → Fin Q → Rect B B` into a matrix `Rect (P * B) (Q * B)`. -/
+def blockAssemble {P Q B : ℕ} (T : Fin P → Fin Q → Rect B B) : Rect (P * B) (Q * B) :=
+  fun r c =>
+    let pr := finProdFinEquiv.symm r
+    let qc := finProdFinEquiv.symm c
+    T pr.1 qc.1 pr.2 qc.2
+
+/-- Independent per-block canonical partial polar factor of `E : Rect (P * B) (Q * B)`. -/
+noncomputable def blockwisePartialPolar {P Q B : ℕ} (E : Rect (P * B) (Q * B)) :
+    Rect (P * B) (Q * B) :=
+  blockAssemble (fun p q => partialPolar (blockExtract E p q))
+
+/-- Blockwise nuclear norm `∑_{p, q} ‖E_{p, q}‖_*` (exact dual norm of the per-block spectral
+max-norm `max_{p, q} ‖Δ_{p, q}‖₂`). -/
+noncomputable def blockwiseNuclearNorm {P Q B : ℕ} (E : Rect (P * B) (Q * B)) : ℝ :=
+  ∑ p : Fin P, ∑ q : Fin Q, nuclearNormRect (blockExtract E p q)
+
+/-- Extract the `q`-th `B`-dimensional contiguous slice of `x : Vec (Q * B)`. -/
+noncomputable def vecSlice {Q B : ℕ} (x : Vec (Q * B)) (q : Fin Q) : Vec B :=
+  (EuclideanSpace.equiv (Fin B) ℝ).symm (fun j => x.ofLp (finProdFinEquiv (q, j)))
+
+/-- Reference cubic NS FLOPs for an `m × n` matrix partitioned into `(m / B) × (n / B)` square
+`B × B` tiles (`T` cubic iterations per tile; exact when `B ∣ m` and `B ∣ n`). -/
+def blockwiseNSFlops (m n B T : ℕ) : ℕ :=
+  (m / B) * (n / B) * rectNSCubicFlops B B T
+
+theorem blockExtract_blockAssemble {P Q B : ℕ} (T : Fin P → Fin Q → Rect B B)
+    (p : Fin P) (q : Fin Q) :
+    blockExtract (blockAssemble T) p q = T p q := by
+  ext i j
+  unfold blockExtract blockAssemble
+  simp
+
+theorem blockAssemble_blockExtract {P Q B : ℕ} (M : Rect (P * B) (Q * B)) :
+    blockAssemble (blockExtract M) = M := by
+  ext r c
+  change M (finProdFinEquiv ((finProdFinEquiv.symm r).1, (finProdFinEquiv.symm r).2))
+    (finProdFinEquiv ((finProdFinEquiv.symm c).1, (finProdFinEquiv.symm c).2)) = M r c
+  simp only [Prod.mk.eta, Equiv.apply_symm_apply]
+
+/-- Exact blockwise decomposition of Frobenius inner product `⟨E, Δ⟩_F = ∑_{p, q} ⟨E_{p,q}, Δ_{p,q}⟩_F`. -/
+theorem frobInner_blockExtract {P Q B : ℕ} (E Δ : Rect (P * B) (Q * B)) :
+    frobInner E Δ =
+      ∑ p : Fin P, ∑ q : Fin Q, frobInner (blockExtract E p q) (blockExtract Δ p q) := by
+  unfold frobInner blockExtract
+  have hrow : ∀ f : Fin (P * B) → ℝ,
+      ∑ r : Fin (P * B), f r = ∑ p : Fin P, ∑ i : Fin B, f (finProdFinEquiv (p, i)) := by
+    intro f
+    calc ∑ r : Fin (P * B), f r
+        = ∑ x : Fin P × Fin B, f (finProdFinEquiv x) :=
+          (Fintype.sum_equiv finProdFinEquiv (fun x => f (finProdFinEquiv x)) f (fun _ => rfl)).symm
+      _ = ∑ p : Fin P, ∑ i : Fin B, f (finProdFinEquiv (p, i)) := Fintype.sum_prod_type _
+  have hcol : ∀ g : Fin (Q * B) → ℝ,
+      ∑ c : Fin (Q * B), g c = ∑ q : Fin Q, ∑ j : Fin B, g (finProdFinEquiv (q, j)) := by
+    intro g
+    calc ∑ c : Fin (Q * B), g c
+        = ∑ x : Fin Q × Fin B, g (finProdFinEquiv x) :=
+          (Fintype.sum_equiv finProdFinEquiv (fun x => g (finProdFinEquiv x)) g (fun _ => rfl)).symm
+      _ = ∑ q : Fin Q, ∑ j : Fin B, g (finProdFinEquiv (q, j)) := Fintype.sum_prod_type _
+  rw [hrow]
+  refine Finset.sum_congr rfl (fun p _ => ?_)
+  simp_rw [hcol]
+  exact Finset.sum_comm
+
+/-- Exact blockwise decomposition of squared Frobenius norm `‖E‖_F² = ∑_{p, q} ‖E_{p,q}‖_F²`. -/
+theorem frobSqRect_blockExtract {P Q B : ℕ} (E : Rect (P * B) (Q * B)) :
+    frobSqRect E = ∑ p : Fin P, ∑ q : Fin Q, frobSqRect (blockExtract E p q) :=
+  frobInner_blockExtract E E
+
+/-- Exact Parseval identity for sliced Euclidean vectors: `∑_q ‖vecSlice x q‖² = ‖x‖²`. -/
+theorem vecSlice_norm_sq_sum {Q B : ℕ} (x : Vec (Q * B)) :
+    ∑ q : Fin Q, ‖vecSlice x q‖ ^ 2 = ‖x‖ ^ 2 := by
+  simp_rw [EuclideanSpace.norm_sq_eq]
+  calc ∑ q : Fin Q, ∑ j : Fin B, ‖(vecSlice x q).ofLp j‖ ^ 2
+      = ∑ pq : Fin Q × Fin B, ‖(vecSlice x pq.1).ofLp pq.2‖ ^ 2 :=
+        (Fintype.sum_prod_type (fun pq : Fin Q × Fin B => ‖(vecSlice x pq.1).ofLp pq.2‖ ^ 2)).symm
+    _ = ∑ c : Fin (Q * B), ‖x.ofLp c‖ ^ 2 :=
+        Fintype.sum_equiv finProdFinEquiv
+          (fun pq : Fin Q × Fin B => ‖(vecSlice x pq.1).ofLp pq.2‖ ^ 2)
+          (fun c : Fin (Q * B) => ‖x.ofLp c‖ ^ 2)
+          (fun _ => rfl)
+
+/-- Exact block-matrix action on sliced vectors:
+`vecSlice (M x) p = ∑_q M_{p, q} (vecSlice x q)`. -/
+theorem vecSlice_toEuclideanLin {P Q B : ℕ} (M : Rect (P * B) (Q * B)) (x : Vec (Q * B))
+    (p : Fin P) :
+    vecSlice (M.toEuclideanLin x) p =
+      ∑ q : Fin Q, (blockExtract M p q).toEuclideanLin (vecSlice x q) := by
+  have hofLp_sum : ∀ (s : Finset (Fin Q)) (f : Fin Q → Vec B) (i : Fin B),
+      (∑ a ∈ s, f a).ofLp i = ∑ a ∈ s, (f a).ofLp i := by
+    intro s f i
+    induction s using Finset.induction_on with
+    | empty => simp
+    | @insert a s ha ih =>
+      rw [Finset.sum_insert ha, Finset.sum_insert ha]
+      simp [PiLp.add_apply, ih]
+  ext i
+  rw [hofLp_sum Finset.univ (fun q => (blockExtract M p q).toEuclideanLin (vecSlice x q)) i]
+  change (M.toEuclideanLin x).ofLp (finProdFinEquiv (p, i)) =
+    ∑ q : Fin Q, ((blockExtract M p q).toEuclideanLin (vecSlice x q)).ofLp i
+  rw [toEuclideanLin_ofLp, Matrix.mulVec]
+  unfold dotProduct
+  have hcol : ∑ c : Fin (Q * B), M (finProdFinEquiv (p, i)) c * x.ofLp c =
+      ∑ q : Fin Q, ∑ j : Fin B,
+        M (finProdFinEquiv (p, i)) (finProdFinEquiv (q, j)) * x.ofLp (finProdFinEquiv (q, j)) := by
+    calc ∑ c : Fin (Q * B), M (finProdFinEquiv (p, i)) c * x.ofLp c
+        = ∑ qj : Fin Q × Fin B,
+            M (finProdFinEquiv (p, i)) (finProdFinEquiv qj) * x.ofLp (finProdFinEquiv qj) :=
+          (Fintype.sum_equiv finProdFinEquiv
+            (fun qj : Fin Q × Fin B =>
+              M (finProdFinEquiv (p, i)) (finProdFinEquiv qj) * x.ofLp (finProdFinEquiv qj))
+            (fun c : Fin (Q * B) => M (finProdFinEquiv (p, i)) c * x.ofLp c)
+            (fun _ => rfl)).symm
+      _ = ∑ q : Fin Q, ∑ j : Fin B,
+            M (finProdFinEquiv (p, i)) (finProdFinEquiv (q, j)) * x.ofLp (finProdFinEquiv (q, j)) :=
+          Fintype.sum_prod_type _
+  rw [hcol]
+  refine Finset.sum_congr rfl (fun q _ => ?_)
+  rw [toEuclideanLin_ofLp, Matrix.mulVec]
+  unfold dotProduct blockExtract vecSlice
+  rfl
+
+/-- **Exact Blockwise Spectral-Norm Coupling Bound (`blockwise_opNorm_le`):**
+If every `B × B` block `Δ_{p, q}` of `Δ : Rect (P * B) (Q * B)` satisfies `opNormRect Δ_{p, q} ≤ M_blk`
+(`0 ≤ M_blk`), then the full-matrix spectral norm satisfies `opNormRect Δ ≤ √(P * Q) * M_blk`! -/
+theorem blockwise_opNorm_le {P Q B : ℕ} (Δ : Rect (P * B) (Q * B))
+    {M_blk : ℝ} (hM : 0 ≤ M_blk)
+    (hblk : ∀ (p : Fin P) (q : Fin Q), opNormRect (blockExtract Δ p q) ≤ M_blk) :
+    opNormRect Δ ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * M_blk := by
+  have hrhs_nn : 0 ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * M_blk := mul_nonneg (Real.sqrt_nonneg _) hM
+  rw [opNormRect_le_iff hrhs_nn]
+  intro x
+  have hslice_sq : ∀ p : Fin P,
+      ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2 ≤ M_blk ^ 2 * (Q : ℝ) * ‖x‖ ^ 2 := by
+    intro p
+    have htri : ‖vecSlice (Δ.toEuclideanLin x) p‖ ≤
+        M_blk * ∑ q : Fin Q, ‖vecSlice x q‖ := by
+      rw [vecSlice_toEuclideanLin]
+      calc ‖∑ q : Fin Q, (blockExtract Δ p q).toEuclideanLin (vecSlice x q)‖
+          ≤ ∑ q : Fin Q, ‖(blockExtract Δ p q).toEuclideanLin (vecSlice x q)‖ :=
+            norm_sum_le _ _
+        _ ≤ ∑ q : Fin Q, M_blk * ‖vecSlice x q‖ := by
+            refine Finset.sum_le_sum (fun q _ => ?_)
+            exact (opNormRect_mulVec_le (blockExtract Δ p q) (vecSlice x q)).trans
+              (mul_le_mul_of_nonneg_right (hblk p q) (norm_nonneg _))
+        _ = M_blk * ∑ q : Fin Q, ‖vecSlice x q‖ := (Finset.mul_sum _ _ _).symm
+    have hcs : (∑ q : Fin Q, ‖vecSlice x q‖) ^ 2 ≤ (Q : ℝ) * ‖x‖ ^ 2 := by
+      have h1 := Finset.sum_mul_sq_le_sq_mul_sq (Finset.univ : Finset (Fin Q))
+        (fun _ => (1 : ℝ)) (fun q => ‖vecSlice x q‖)
+      simpa [vecSlice_norm_sq_sum x] using h1
+    have hsum_nn : 0 ≤ ∑ q : Fin Q, ‖vecSlice x q‖ :=
+      Finset.sum_nonneg (fun q _ => norm_nonneg _)
+    calc ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2
+        ≤ (M_blk * ∑ q : Fin Q, ‖vecSlice x q‖) ^ 2 :=
+          pow_le_pow_left₀ (norm_nonneg _) htri 2
+      _ = M_blk ^ 2 * (∑ q : Fin Q, ‖vecSlice x q‖) ^ 2 := mul_pow _ _ 2
+      _ ≤ M_blk ^ 2 * ((Q : ℝ) * ‖x‖ ^ 2) := mul_le_mul_of_nonneg_left hcs (sq_nonneg _)
+      _ = M_blk ^ 2 * (Q : ℝ) * ‖x‖ ^ 2 := by ring
+  have hnorm_sq : ‖Δ.toEuclideanLin x‖ ^ 2 ≤ (Real.sqrt ((P * Q : ℕ) : ℝ) * M_blk * ‖x‖) ^ 2 := by
+    rw [← vecSlice_norm_sq_sum (Δ.toEuclideanLin x)]
+    calc ∑ p : Fin P, ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2
+        ≤ ∑ _p : Fin P, (M_blk ^ 2 * (Q : ℝ) * ‖x‖ ^ 2) :=
+          Finset.sum_le_sum (fun p _ => hslice_sq p)
+      _ = (P : ℝ) * (M_blk ^ 2 * (Q : ℝ) * ‖x‖ ^ 2) := by simp
+      _ = ((P * Q : ℕ) : ℝ) * M_blk ^ 2 * ‖x‖ ^ 2 := by push_cast; ring
+      _ = (Real.sqrt ((P * Q : ℕ) : ℝ) * M_blk * ‖x‖) ^ 2 := by
+          rw [mul_pow, mul_pow, Real.sq_sqrt (Nat.cast_nonneg _)]
+  nlinarith [norm_nonneg (Δ.toEuclideanLin x), mul_nonneg hrhs_nn (norm_nonneg x)]
+
+/-- Explicit `max_{p, q} opNormRect Δ_{p, q}` form of the blockwise spectral-norm coupling bound
+for nonempty block grids (`0 < P`, `0 < Q`). -/
+theorem blockwise_opNorm_le_max {P Q B : ℕ} (hP : 0 < P) (hQ : 0 < Q)
+    (Δ : Rect (P * B) (Q * B)) :
+    let maxBlk := Finset.univ.sup'
+      ⟨(⟨0, hP⟩, ⟨0, hQ⟩), Finset.mem_univ _⟩
+      (fun pq : Fin P × Fin Q => opNormRect (blockExtract Δ pq.1 pq.2))
+    opNormRect Δ ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * maxBlk := by
+  dsimp only
+  set maxBlk := Finset.univ.sup'
+    ⟨(⟨0, hP⟩, ⟨0, hQ⟩), Finset.mem_univ _⟩
+    (fun pq : Fin P × Fin Q => opNormRect (blockExtract Δ pq.1 pq.2))
+  have hnn : 0 ≤ maxBlk :=
+    (opNormRect_nonneg _).trans
+      (Finset.le_sup' (f := fun pq : Fin P × Fin Q => opNormRect (blockExtract Δ pq.1 pq.2))
+        (Finset.mem_univ (⟨0, hP⟩, ⟨0, hQ⟩)))
+  exact blockwise_opNorm_le Δ hnn (fun p q =>
+    Finset.le_sup' (f := fun pq : Fin P × Fin Q => opNormRect (blockExtract Δ pq.1 pq.2))
+      (Finset.mem_univ (p, q)))
+
+/-- **Sharp Equality Witness for Blockwise Spectral Coupling (`blockwise_opNorm_coupling_sharp`):**
+For EVERY `P : ℕ`, `0 < Q`, `0 < B`, and `c ≥ 0`, setting all `P × Q` tiles to `c • I_B` yields
+per-block spectral norm `c` and full-matrix spectral norm `opNormRect Δ = √(P * Q) * c`
+(giving non-degenerate strict sharpness of the `√(P * Q)` coupling factor whenever `0 < P, Q, B, c`). -/
+theorem blockwise_opNorm_coupling_sharp {P Q B : ℕ} (hQ : 0 < Q) (hB : 0 < B)
+    {c : ℝ} (hc : 0 ≤ c) :
+    let Δ : Rect (P * B) (Q * B) := blockAssemble (fun _ _ => c • (1 : Rect B B))
+    (∀ p q, opNormRect (blockExtract Δ p q) = c) ∧
+    opNormRect Δ = Real.sqrt ((P * Q : ℕ) : ℝ) * c := by
+  dsimp only
+  let Δ : Rect (P * B) (Q * B) := blockAssemble (fun _ _ => c • (1 : Rect B B))
+  have hblk_eq : ∀ p q, opNormRect (blockExtract Δ p q) = c := by
+    intro p q
+    rw [blockExtract_blockAssemble, opNormRect_smul_eq, abs_of_nonneg hc, opNormRect_one hB, mul_one]
+  refine ⟨hblk_eq, le_antisymm (blockwise_opNorm_le Δ hc (fun p q => le_of_eq (hblk_eq p q))) ?_⟩
+  let i0 : Fin B := ⟨0, hB⟩
+  let x : Vec (Q * B) :=
+    (EuclideanSpace.equiv (Fin (Q * B)) ℝ).symm (fun idx =>
+      if (finProdFinEquiv.symm idx).2 = i0 then 1 else 0)
+  have hx_slice_ofLp : ∀ (q : Fin Q) (j : Fin B),
+      (vecSlice x q).ofLp j = if j = i0 then 1 else 0 := by
+    intro q j
+    change (if (finProdFinEquiv.symm (finProdFinEquiv (q, j))).2 = i0 then (1 : ℝ) else 0) = _
+    simp
+  have hx_slice_sq : ∀ q : Fin Q, ‖vecSlice x q‖ ^ 2 = 1 := by
+    intro q
+    rw [EuclideanSpace.norm_sq_eq]
+    rw [Finset.sum_eq_single i0]
+    · simp [hx_slice_ofLp q i0]
+    · intro j _ hji; simp [hx_slice_ofLp q j, hji]
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hx_norm_sq : ‖x‖ ^ 2 = (Q : ℝ) := by
+    rw [← vecSlice_norm_sq_sum x]
+    simp [hx_slice_sq]
+  have hx_norm_pos : 0 < ‖x‖ := by
+    have hq_pos : (0 : ℝ) < (Q : ℝ) := Nat.cast_pos.mpr hQ
+    have hsq_pos : 0 < ‖x‖ ^ 2 := by rw [hx_norm_sq]; exact hq_pos
+    nlinarith [norm_nonneg x]
+  have hy_slice_ofLp : ∀ (p : Fin P) (i : Fin B),
+      (vecSlice (Δ.toEuclideanLin x) p).ofLp i = if i = i0 then (Q : ℝ) * c else 0 := by
+    intro p i
+    rw [vecSlice_toEuclideanLin]
+    have hsum_ofLp : ∀ (s : Finset (Fin Q)) (f : Fin Q → Vec B),
+        (∑ q ∈ s, f q).ofLp i = ∑ q ∈ s, (f q).ofLp i := by
+      intro s f
+      classical
+      induction s using Finset.induction_on with
+      | empty => simp
+      | @insert a s ha ih =>
+        rw [Finset.sum_insert ha, Finset.sum_insert ha]
+        simp [PiLp.add_apply, ih]
+    rw [hsum_ofLp]
+    have hterm : ∀ q : Fin Q,
+        ((blockExtract Δ p q).toEuclideanLin (vecSlice x q)).ofLp i =
+          if i = i0 then c else 0 := by
+      intro q
+      rw [blockExtract_blockAssemble, map_smul, LinearMap.smul_apply, toEuclideanLin_one,
+          PiLp.smul_apply, smul_eq_mul, hx_slice_ofLp q i]
+      split_ifs <;> ring
+    simp_rw [hterm]
+    split_ifs <;> simp
+  have hy_slice_sq : ∀ p : Fin P, ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2 = ((Q : ℝ) * c) ^ 2 := by
+    intro p
+    rw [EuclideanSpace.norm_sq_eq]
+    rw [Finset.sum_eq_single i0]
+    · simp [hy_slice_ofLp p i0, Real.norm_eq_abs, abs_of_nonneg hc]
+    · intro i _ hi0; simp [hy_slice_ofLp p i, hi0]
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hy_norm_sq : ‖Δ.toEuclideanLin x‖ ^ 2 = (Real.sqrt ((P * Q : ℕ) : ℝ) * c * ‖x‖) ^ 2 := by
+    rw [← vecSlice_norm_sq_sum (Δ.toEuclideanLin x)]
+    calc ∑ p : Fin P, ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2
+        = (P : ℝ) * ((Q : ℝ) * c) ^ 2 := by simp [hy_slice_sq]
+      _ = ((P * Q : ℕ) : ℝ) * c ^ 2 * (Q : ℝ) := by push_cast; ring
+      _ = (Real.sqrt ((P * Q : ℕ) : ℝ) * c * ‖x‖) ^ 2 := by
+          rw [mul_pow, mul_pow, Real.sq_sqrt (Nat.cast_nonneg _), hx_norm_sq]
+  have hy_eq : ‖Δ.toEuclideanLin x‖ = Real.sqrt ((P * Q : ℕ) : ℝ) * c * ‖x‖ := by
+    have hrhs_nn : 0 ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * c * ‖x‖ :=
+      mul_nonneg (mul_nonneg (Real.sqrt_nonneg _) hc) (norm_nonneg _)
+    nlinarith [norm_nonneg (Δ.toEuclideanLin x)]
+  have hle := opNormRect_mulVec_le Δ x
+  rw [hy_eq] at hle
+  nlinarith
+
+/-- **Exact Blockwise Dual-Norm Optimality (`blockwise_dual_norm_optimality`):**
+For ANY `P, Q, B : ℕ`, matrix `E : Rect (P * B) (Q * B)`, and per-block spectral radius `c ≥ 0`:
+1. (**Upper Bound**) Every blockwise-bounded update `Δ` (`∀ p q, opNormRect Δ_{p,q} ≤ c`) satisfies
+   `⟨E, Δ⟩_F ≤ c * blockwiseNuclearNorm E`.
+2. (**Per-Block Feasibility & Global Spectral Cap**) Independent per-block polar
+   `Δ* := c • blockwisePartialPolar E` satisfies `∀ p q, opNormRect Δ*_{p,q} ≤ c` and
+   `opNormRect Δ* ≤ √(P * Q) * c`.
+3. (**Exact Attainment**) `⟨E, Δ*⟩_F = c * blockwiseNuclearNorm E`.
+4. (**Frobenius Alignment Lower Bound**) `c * ‖E‖_F ≤ c * blockwiseNuclearNorm E` (so independent
+   blockwise partial polar strictly dominates or matches Frobenius-normalized steepest descent in
+   gradient alignment!). -/
+theorem blockwise_dual_norm_optimality {P Q B : ℕ} (E : Rect (P * B) (Q * B))
+    {c : ℝ} (hc : 0 ≤ c) :
+    let ΔStar : Rect (P * B) (Q * B) := c • blockwisePartialPolar E
+    (∀ Δ : Rect (P * B) (Q * B),
+      (∀ p q, opNormRect (blockExtract Δ p q) ≤ c) →
+      frobInner E Δ ≤ c * blockwiseNuclearNorm E) ∧
+    (∀ p q, opNormRect (blockExtract ΔStar p q) ≤ c) ∧
+    opNormRect ΔStar ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * c ∧
+    frobInner E ΔStar = c * blockwiseNuclearNorm E ∧
+    c * Real.sqrt (frobSqRect E) ≤ c * blockwiseNuclearNorm E := by
+  dsimp only
+  let ΔStar : Rect (P * B) (Q * B) := c • blockwisePartialPolar E
+  have hzero_of_opNorm : ∀ (M : Rect B B), opNormRect M ≤ 0 → M = 0 := by
+    intro M hM0
+    ext i j
+    have hej : ∀ x : Vec B, M.toEuclideanLin x = 0 := by
+      intro x
+      have h1 : ‖M.toEuclideanLin x‖ ≤ 0 := by
+        have := (opNormRect_le_iff le_rfl).mp hM0 x
+        linarith
+      exact norm_le_zero_iff.mp h1
+    let ej : Vec B := (EuclideanSpace.equiv (Fin B) ℝ).symm (fun k => if k = j then 1 else 0)
+    have h0 := congrArg (fun v : Vec B => v.ofLp i) (hej ej)
+    rw [toEuclideanLin_ofLp, Matrix.mulVec] at h0
+    unfold dotProduct at h0
+    have hsum : ∑ k : Fin B, M i k * ej.ofLp k = M i j := by
+      rw [Finset.sum_eq_single j]
+      · simp [ej]
+      · intro k _ hkj; simp [ej, hkj]
+      · intro h; exact absurd (Finset.mem_univ _) h
+    simpa [hsum] using h0
+  have hupper : ∀ Δ : Rect (P * B) (Q * B),
+      (∀ p q, opNormRect (blockExtract Δ p q) ≤ c) →
+      frobInner E Δ ≤ c * blockwiseNuclearNorm E := by
+    intro Δ hΔ
+    rw [frobInner_blockExtract]
+    unfold blockwiseNuclearNorm
+    rw [Finset.mul_sum]
+    refine Finset.sum_le_sum (fun p _ => ?_)
+    rw [Finset.mul_sum]
+    refine Finset.sum_le_sum (fun q _ => ?_)
+    by_cases hc0 : c = 0
+    · subst hc0
+      have hblk0 : blockExtract Δ p q = 0 := hzero_of_opNorm _ (hΔ p q)
+      rw [hblk0, zero_mul]
+      unfold frobInner; simp
+    · have hcpos : 0 < c := lt_of_le_of_ne hc (Ne.symm hc0)
+      have hscaled : opNormRect (c⁻¹ • blockExtract Δ p q) ≤ 1 := by
+        rw [opNormRect_smul_eq, abs_of_nonneg (inv_nonneg.mpr hc)]
+        calc c⁻¹ * opNormRect (blockExtract Δ p q)
+            ≤ c⁻¹ * c := mul_le_mul_of_nonneg_left (hΔ p q) (inv_nonneg.mpr hc)
+          _ = 1 := inv_mul_cancel₀ (ne_of_gt hcpos)
+      have hdual := rect_spectral_nuclear_duality (blockExtract E p q) (c⁻¹ • blockExtract Δ p q) hscaled
+      have hip_smul : frobInner (blockExtract E p q) (c⁻¹ • blockExtract Δ p q) =
+          c⁻¹ * frobInner (blockExtract E p q) (blockExtract Δ p q) := by
+        rw [frobInner_symm, frobInner_smul_left, frobInner_symm]
+      rw [hip_smul] at hdual
+      have hmul := mul_le_mul_of_nonneg_left hdual hc
+      have hlhs : c * (c⁻¹ * frobInner (blockExtract E p q) (blockExtract Δ p q)) =
+          frobInner (blockExtract E p q) (blockExtract Δ p q) := by
+        rw [← mul_assoc, mul_inv_cancel₀ (ne_of_gt hcpos), one_mul]
+      linarith
+  have hblk_star : ∀ p q, blockExtract ΔStar p q = c • partialPolar (blockExtract E p q) := by
+    intro p q
+    ext i j
+    change (c • blockwisePartialPolar E) (finProdFinEquiv (p, i)) (finProdFinEquiv (q, j)) = _
+    simp only [Matrix.smul_apply, smul_eq_mul]
+    unfold blockwisePartialPolar blockAssemble
+    simp
+  have hfeas : ∀ p q, opNormRect (blockExtract ΔStar p q) ≤ c := by
+    intro p q
+    rw [hblk_star p q, opNormRect_smul_eq, abs_of_nonneg hc]
+    calc c * opNormRect (partialPolar (blockExtract E p q))
+        ≤ c * 1 := mul_le_mul_of_nonneg_left (rect_partialPolar_isDualWitness _).1 hc
+      _ = c := mul_one c
+  have hglob : opNormRect ΔStar ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * c :=
+    blockwise_opNorm_le ΔStar hc hfeas
+  have hatt : frobInner E ΔStar = c * blockwiseNuclearNorm E := by
+    rw [frobInner_blockExtract]
+    unfold blockwiseNuclearNorm
+    rw [Finset.mul_sum]
+    refine Finset.sum_congr rfl (fun p _ => ?_)
+    rw [Finset.mul_sum]
+    refine Finset.sum_congr rfl (fun q _ => ?_)
+    rw [hblk_star p q, frobInner_symm, frobInner_smul_left, frobInner_symm,
+        rect_partialPolar_attains]
+  have hfrob_le_nuc : Real.sqrt (frobSqRect E) ≤ blockwiseNuclearNorm E := by
+    have hsqrt_sum_le : ∀ (s : Finset (Fin P × Fin Q)) (f : Fin P × Fin Q → ℝ), (∀ a ∈ s, 0 ≤ f a) →
+        Real.sqrt (∑ a ∈ s, f a ^ 2) ≤ ∑ a ∈ s, f a := by
+      intro s f hf
+      rw [Real.sqrt_le_iff]
+      refine ⟨Finset.sum_nonneg hf, ?_⟩
+      induction s using Finset.induction_on with
+      | empty => simp
+      | @insert a s ha ih =>
+        rw [Finset.sum_insert ha, Finset.sum_insert ha, add_sq]
+        have hih := ih (fun b hb => hf b (Finset.mem_insert_of_mem hb))
+        have hcross : 0 ≤ 2 * f a * ∑ b ∈ s, f b :=
+          mul_nonneg (mul_nonneg (by norm_num) (hf a (Finset.mem_insert_self a s)))
+            (Finset.sum_nonneg (fun b hb => hf b (Finset.mem_insert_of_mem hb)))
+        linarith
+    have hblk_frob_le : ∀ p q,
+        Real.sqrt (frobSqRect (blockExtract E p q)) ≤ nuclearNormRect (blockExtract E p q) :=
+      fun p q => (rectNS_alignment_lower (blockExtract E p q) 0).trans
+        (rectNS_alignment_upper (blockExtract E p q) 0)
+    have hflat : frobSqRect E = ∑ pq : Fin P × Fin Q, Real.sqrt (frobSqRect (blockExtract E pq.1 pq.2)) ^ 2 := by
+      rw [frobSqRect_blockExtract, Fintype.sum_prod_type]
+      refine Finset.sum_congr rfl (fun p _ => Finset.sum_congr rfl (fun q _ => ?_))
+      exact (Real.sq_sqrt (frobSqRect_nonneg _)).symm
+    calc Real.sqrt (frobSqRect E)
+        = Real.sqrt (∑ pq : Fin P × Fin Q, Real.sqrt (frobSqRect (blockExtract E pq.1 pq.2)) ^ 2) := by
+          rw [hflat]
+      _ ≤ ∑ pq : Fin P × Fin Q, Real.sqrt (frobSqRect (blockExtract E pq.1 pq.2)) :=
+          hsqrt_sum_le Finset.univ _ (fun _ _ => Real.sqrt_nonneg _)
+      _ = ∑ p : Fin P, ∑ q : Fin Q, Real.sqrt (frobSqRect (blockExtract E p q)) :=
+          Fintype.sum_prod_type _
+      _ ≤ ∑ p : Fin P, ∑ q : Fin Q, nuclearNormRect (blockExtract E p q) :=
+          Finset.sum_le_sum (fun p _ => Finset.sum_le_sum (fun q _ => hblk_frob_le p q))
+  exact ⟨hupper, hfeas, hglob, hatt, mul_le_mul_of_nonneg_left hfrob_le_nuc hc⟩
+
+/-- Squared block-`ℓ₂`-of-spectral norm `∑_{p, q} opNormRect(Δ_{p,q})²`. -/
+noncomputable def blockwiseSpectralL2Sq {P Q B : ℕ} (Δ : Rect (P * B) (Q * B)) : ℝ :=
+  ∑ p : Fin P, ∑ q : Fin Q, opNormRect (blockExtract Δ p q) ^ 2
+
+theorem blockwiseSpectralL2Sq_nonneg {P Q B : ℕ} (Δ : Rect (P * B) (Q * B)) :
+    0 ≤ blockwiseSpectralL2Sq Δ :=
+  Finset.sum_nonneg (fun _ _ => Finset.sum_nonneg (fun _ _ => sq_nonneg _))
+
+/-- **Block-`ℓ₂`-of-Spectral Global Coupling Bound (`blockwise_opNorm_le_l2_spectral`):**
+For ANY `P × Q` block partition `Δ : Rect (P * B) (Q * B)`:
+1. `opNormRect Δ ≤ √(∑_{p, q} opNormRect(Δ_{p,q})²)`.
+2. In particular, ANY update in the unit block-`ℓ₂`-of-spectral ball (`∑_{p, q} ‖Δ_{p,q}‖₂² ≤ 1`)
+   satisfies global `opNormRect Δ ≤ 1`! -/
+theorem blockwise_opNorm_le_l2_spectral {P Q B : ℕ} (Δ : Rect (P * B) (Q * B)) :
+    opNormRect Δ ≤ Real.sqrt (blockwiseSpectralL2Sq Δ) ∧
+    (blockwiseSpectralL2Sq Δ ≤ 1 → opNormRect Δ ≤ 1) := by
+  have hmain : opNormRect Δ ≤ Real.sqrt (blockwiseSpectralL2Sq Δ) := by
+    rw [opNormRect_le_iff (Real.sqrt_nonneg _)]
+    intro x
+    have hslice_sq : ∀ p : Fin P,
+        ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2 ≤
+          (∑ q : Fin Q, opNormRect (blockExtract Δ p q) ^ 2) * ‖x‖ ^ 2 := by
+      intro p
+      have htri : ‖vecSlice (Δ.toEuclideanLin x) p‖ ≤
+          ∑ q : Fin Q, opNormRect (blockExtract Δ p q) * ‖vecSlice x q‖ := by
+        rw [vecSlice_toEuclideanLin]
+        calc ‖∑ q : Fin Q, (blockExtract Δ p q).toEuclideanLin (vecSlice x q)‖
+            ≤ ∑ q : Fin Q, ‖(blockExtract Δ p q).toEuclideanLin (vecSlice x q)‖ :=
+              norm_sum_le _ _
+          _ ≤ ∑ q : Fin Q, opNormRect (blockExtract Δ p q) * ‖vecSlice x q‖ :=
+              Finset.sum_le_sum (fun q _ => opNormRect_mulVec_le (blockExtract Δ p q) (vecSlice x q))
+      have hcs : (∑ q : Fin Q, opNormRect (blockExtract Δ p q) * ‖vecSlice x q‖) ^ 2 ≤
+          (∑ q : Fin Q, opNormRect (blockExtract Δ p q) ^ 2) * ‖x‖ ^ 2 := by
+        have h1 := Finset.sum_mul_sq_le_sq_mul_sq (Finset.univ : Finset (Fin Q))
+          (fun q => opNormRect (blockExtract Δ p q)) (fun q => ‖vecSlice x q‖)
+        simpa [vecSlice_norm_sq_sum x] using h1
+      exact (pow_le_pow_left₀ (norm_nonneg _) htri 2).trans hcs
+    have hnorm_sq : ‖Δ.toEuclideanLin x‖ ^ 2 ≤
+        (Real.sqrt (blockwiseSpectralL2Sq Δ) * ‖x‖) ^ 2 := by
+      rw [← vecSlice_norm_sq_sum (Δ.toEuclideanLin x)]
+      calc ∑ p : Fin P, ‖vecSlice (Δ.toEuclideanLin x) p‖ ^ 2
+          ≤ ∑ p : Fin P, (∑ q : Fin Q, opNormRect (blockExtract Δ p q) ^ 2) * ‖x‖ ^ 2 :=
+            Finset.sum_le_sum (fun p _ => hslice_sq p)
+        _ = blockwiseSpectralL2Sq Δ * ‖x‖ ^ 2 := by
+            unfold blockwiseSpectralL2Sq; rw [← Finset.sum_mul]
+        _ = (Real.sqrt (blockwiseSpectralL2Sq Δ) * ‖x‖) ^ 2 := by
+            rw [mul_pow, Real.sq_sqrt (blockwiseSpectralL2Sq_nonneg Δ)]
+    nlinarith [norm_nonneg (Δ.toEuclideanLin x),
+      mul_nonneg (Real.sqrt_nonneg (blockwiseSpectralL2Sq Δ)) (norm_nonneg x)]
+  refine ⟨hmain, fun hle => ?_⟩
+  exact hmain.trans ((Real.sqrt_le_sqrt hle).trans (by norm_num))
+
+/-- Scaled spectral-nuclear duality: `⟨E, X⟩_F ≤ opNormRect X * nuclearNormRect E` for all `E, X`. -/
+theorem frobInner_le_opNorm_mul_nuclearNorm {m n : ℕ} (E X : Rect m n) :
+    frobInner E X ≤ opNormRect X * nuclearNormRect E := by
+  by_cases hpos : 0 < opNormRect X
+  · have hscaled : opNormRect ((opNormRect X)⁻¹ • X) ≤ 1 := by
+      rw [opNormRect_smul_eq, abs_of_nonneg (inv_nonneg.mpr (le_of_lt hpos)),
+          inv_mul_cancel₀ (ne_of_gt hpos)]
+    have hdual := rect_spectral_nuclear_duality E ((opNormRect X)⁻¹ • X) hscaled
+    have hip : frobInner E ((opNormRect X)⁻¹ • X) = (opNormRect X)⁻¹ * frobInner E X := by
+      rw [frobInner_symm, frobInner_smul_left, frobInner_symm]
+    rw [hip] at hdual
+    have hmul := mul_le_mul_of_nonneg_left hdual (le_of_lt hpos)
+    have hlhs : opNormRect X * ((opNormRect X)⁻¹ * frobInner E X) = frobInner E X := by
+      rw [← mul_assoc, mul_inv_cancel₀ (ne_of_gt hpos), one_mul]
+    linarith
+  · have hX0_norm : opNormRect X = 0 := le_antisymm (not_lt.mp hpos) (opNormRect_nonneg X)
+    have hX0 : X = 0 := by
+      ext i j
+      have hlin : ∀ x : Vec n, X.toEuclideanLin x = 0 := by
+        intro x
+        have h1 := (opNormRect_le_iff le_rfl).mp (le_of_eq hX0_norm) x
+        exact norm_le_zero_iff.mp (by linarith)
+      let ej : Vec n := (EuclideanSpace.equiv (Fin n) ℝ).symm (fun k => if k = j then 1 else 0)
+      have h0 := congrArg (fun v : Vec m => v.ofLp i) (hlin ej)
+      rw [toEuclideanLin_ofLp, Matrix.mulVec] at h0
+      unfold dotProduct at h0
+      have hsum : ∑ k : Fin n, X i k * ej.ofLp k = X i j := by
+        rw [Finset.sum_eq_single j]
+        · simp [ej]
+        · intro k _ hkj; simp [ej, hkj]
+        · intro h; exact absurd (Finset.mem_univ _) h
+      simpa [hsum] using h0
+    rw [hX0_norm, hX0, zero_mul]
+    unfold frobInner; simp
+
+/-- Squared block-`ℓ₂`-of-nuclear norm `∑_{p, q} nuclearNormRect(E_{p,q})²`. -/
+noncomputable def blockwiseNuclearL2Sq {P Q B : ℕ} (E : Rect (P * B) (Q * B)) : ℝ :=
+  ∑ p : Fin P, ∑ q : Fin Q, nuclearNormRect (blockExtract E p q) ^ 2
+
+theorem blockwiseNuclearL2Sq_nonneg {P Q B : ℕ} (E : Rect (P * B) (Q * B)) :
+    0 ≤ blockwiseNuclearL2Sq E :=
+  Finset.sum_nonneg (fun _ _ => Finset.sum_nonneg (fun _ _ => sq_nonneg _))
+
+/-- ATG-optimal per-block weight `α*_{p, q} = ‖E_{p, q}‖_* / √(∑_{p', q'} ‖E_{p', q'}‖_*²)`
+(with exact `0` branch when all blocks vanish). -/
+noncomputable def blockwiseNuclearWeight {P Q B : ℕ} (E : Rect (P * B) (Q * B))
+    (p : Fin P) (q : Fin Q) : ℝ :=
+  if 0 < blockwiseNuclearL2Sq E then
+    nuclearNormRect (blockExtract E p q) / Real.sqrt (blockwiseNuclearL2Sq E)
+  else 0
+
+/-- ATG-optimal nuclear-weighted `ℓ₂`-of-spectral blockwise polar update:
+`Δ*_{p, q} = α*_{p, q} • partialPolar(E_{p, q})`. -/
+noncomputable def blockwiseNuclearL2Polar {P Q B : ℕ} (E : Rect (P * B) (Q * B)) :
+    Rect (P * B) (Q * B) :=
+  blockAssemble (fun p q => blockwiseNuclearWeight E p q • partialPolar (blockExtract E p q))
+
+/-- **FLAGSHIP ATG-OPTIMAL NUCLEAR-WEIGHTED `ℓ₂`-OF-SPECTRAL BLOCKWISE POLAR DUAL
+(`blockwise_nuclear_l2_polar_optimal`):**
+Maximizing `⟨E, Δ⟩_F = ∑_{p, q} ⟨E_{p, q}, Δ_{p, q}⟩_F` over the unit block-`ℓ₂`-of-spectral ball
+`∑_{p, q} opNormRect(Δ_{p, q})² ≤ 1` (which guarantees global `opNormRect Δ ≤ 1`!):
+1. (**Exact Dual Upper Bound**) Every `Δ` with `blockwiseSpectralL2Sq Δ ≤ 1` satisfies
+   `⟨E, Δ⟩_F ≤ √(∑_{p, q} ‖E_{p, q}‖_*²)`.
+2. (**Unit Block-`ℓ₂` & Global Spectral Feasibility**) `Δ* := blockwiseNuclearL2Polar E` satisfies
+   `blockwiseSpectralL2Sq Δ* ≤ 1` AND global `opNormRect Δ* ≤ 1`.
+3. (**Exact Attainment**) `⟨E, Δ*⟩_F = √(∑_{p, q} ‖E_{p, q}‖_*²)`.
+4. (**Guaranteed Unattenuated Frobenius Alignment**) `‖E‖_F ≤ ⟨E, Δ*⟩_F` ALWAYS (eliminating the
+   `1 / √(P Q)` Frobenius-alignment collapse of uniform blockwise scaling!). -/
+theorem blockwise_nuclear_l2_polar_optimal {P Q B : ℕ} (E : Rect (P * B) (Q * B)) :
+    let ΔStar := blockwiseNuclearL2Polar E
+    (∀ Δ : Rect (P * B) (Q * B),
+      blockwiseSpectralL2Sq Δ ≤ 1 →
+      frobInner E Δ ≤ Real.sqrt (blockwiseNuclearL2Sq E)) ∧
+    blockwiseSpectralL2Sq ΔStar ≤ 1 ∧
+    opNormRect ΔStar ≤ 1 ∧
+    frobInner E ΔStar = Real.sqrt (blockwiseNuclearL2Sq E) ∧
+    Real.sqrt (frobSqRect E) ≤ frobInner E ΔStar := by
+  dsimp only
+  let ΔStar := blockwiseNuclearL2Polar E
+  have hα_nn : ∀ p q, 0 ≤ blockwiseNuclearWeight E p q := by
+    intro p q
+    unfold blockwiseNuclearWeight
+    split_ifs
+    · exact div_nonneg (nuclearNormRect_nonneg _) (Real.sqrt_nonneg _)
+    · exact le_rfl
+  have hupper : ∀ Δ : Rect (P * B) (Q * B),
+      blockwiseSpectralL2Sq Δ ≤ 1 →
+      frobInner E Δ ≤ Real.sqrt (blockwiseNuclearL2Sq E) := by
+    intro Δ hΔ
+    have hsum_le : frobInner E Δ ≤
+        ∑ pq : Fin P × Fin Q, opNormRect (blockExtract Δ pq.1 pq.2) *
+          nuclearNormRect (blockExtract E pq.1 pq.2) := by
+      rw [frobInner_blockExtract, Fintype.sum_prod_type]
+      exact Finset.sum_le_sum (fun p _ => Finset.sum_le_sum (fun q _ =>
+        frobInner_le_opNorm_mul_nuclearNorm (blockExtract E p q) (blockExtract Δ p q)))
+    have hcs : (∑ pq : Fin P × Fin Q, opNormRect (blockExtract Δ pq.1 pq.2) *
+          nuclearNormRect (blockExtract E pq.1 pq.2)) ^ 2 ≤
+        blockwiseSpectralL2Sq Δ * blockwiseNuclearL2Sq E := by
+      have h1 := Finset.sum_mul_sq_le_sq_mul_sq (Finset.univ : Finset (Fin P × Fin Q))
+        (fun pq => opNormRect (blockExtract Δ pq.1 pq.2))
+        (fun pq => nuclearNormRect (blockExtract E pq.1 pq.2))
+      simpa only [Fintype.sum_prod_type, blockwiseSpectralL2Sq, blockwiseNuclearL2Sq] using h1
+    have hcs1 : (∑ pq : Fin P × Fin Q, opNormRect (blockExtract Δ pq.1 pq.2) *
+          nuclearNormRect (blockExtract E pq.1 pq.2)) ^ 2 ≤
+        Real.sqrt (blockwiseNuclearL2Sq E) ^ 2 := by
+      rw [Real.sq_sqrt (blockwiseNuclearL2Sq_nonneg E)]
+      calc (∑ pq : Fin P × Fin Q, opNormRect (blockExtract Δ pq.1 pq.2) *
+              nuclearNormRect (blockExtract E pq.1 pq.2)) ^ 2
+          ≤ blockwiseSpectralL2Sq Δ * blockwiseNuclearL2Sq E := hcs
+        _ ≤ 1 * blockwiseNuclearL2Sq E :=
+            mul_le_mul_of_nonneg_right hΔ (blockwiseNuclearL2Sq_nonneg E)
+        _ = blockwiseNuclearL2Sq E := one_mul _
+    have hsum_nn : 0 ≤ ∑ pq : Fin P × Fin Q, opNormRect (blockExtract Δ pq.1 pq.2) *
+        nuclearNormRect (blockExtract E pq.1 pq.2) :=
+      Finset.sum_nonneg (fun pq _ => mul_nonneg (opNormRect_nonneg _) (nuclearNormRect_nonneg _))
+    have hsqrt : ∑ pq : Fin P × Fin Q, opNormRect (blockExtract Δ pq.1 pq.2) *
+        nuclearNormRect (blockExtract E pq.1 pq.2) ≤ Real.sqrt (blockwiseNuclearL2Sq E) := by
+      nlinarith [Real.sqrt_nonneg (blockwiseNuclearL2Sq E)]
+    exact hsum_le.trans hsqrt
+  have hfeas_l2 : blockwiseSpectralL2Sq ΔStar ≤ 1 := by
+    unfold blockwiseSpectralL2Sq
+    have hblk_sq : ∀ p q,
+        opNormRect (blockExtract ΔStar p q) ^ 2 ≤ blockwiseNuclearWeight E p q ^ 2 := by
+      intro p q
+      dsimp only [ΔStar, blockwiseNuclearL2Polar]
+      rw [blockExtract_blockAssemble, opNormRect_smul_eq, abs_of_nonneg (hα_nn p q)]
+      have h1 : blockwiseNuclearWeight E p q * opNormRect (partialPolar (blockExtract E p q)) ≤
+          blockwiseNuclearWeight E p q * 1 :=
+        mul_le_mul_of_nonneg_left (rect_partialPolar_isDualWitness _).1 (hα_nn p q)
+      rw [mul_one] at h1
+      exact pow_le_pow_left₀ (mul_nonneg (hα_nn p q) (opNormRect_nonneg _)) h1 2
+    calc ∑ p : Fin P, ∑ q : Fin Q, opNormRect (blockExtract ΔStar p q) ^ 2
+        ≤ ∑ p : Fin P, ∑ q : Fin Q, blockwiseNuclearWeight E p q ^ 2 :=
+          Finset.sum_le_sum (fun p _ => Finset.sum_le_sum (fun q _ => hblk_sq p q))
+      _ ≤ 1 := by
+          by_cases hpos : 0 < blockwiseNuclearL2Sq E
+          · have hsum_eq : ∑ p : Fin P, ∑ q : Fin Q, blockwiseNuclearWeight E p q ^ 2 = 1 := by
+              have hterm : ∀ p q, blockwiseNuclearWeight E p q ^ 2 =
+                  nuclearNormRect (blockExtract E p q) ^ 2 / blockwiseNuclearL2Sq E := by
+                intro p q
+                unfold blockwiseNuclearWeight
+                simp only [hpos, ↓reduceIte, div_pow, Real.sq_sqrt (le_of_lt hpos)]
+              simp_rw [hterm, ← Finset.sum_div]
+              exact div_self (ne_of_gt hpos)
+            linarith
+          · have hterm : ∀ p q, blockwiseNuclearWeight E p q ^ 2 = 0 := by
+              intro p q; unfold blockwiseNuclearWeight; simp [hpos]
+            simp_rw [hterm]
+            simp
+  have hglob : opNormRect ΔStar ≤ 1 := (blockwise_opNorm_le_l2_spectral ΔStar).2 hfeas_l2
+  have hatt : frobInner E ΔStar = Real.sqrt (blockwiseNuclearL2Sq E) := by
+    rw [frobInner_blockExtract]
+    have hterm : ∀ p q, frobInner (blockExtract E p q) (blockExtract ΔStar p q) =
+        blockwiseNuclearWeight E p q * nuclearNormRect (blockExtract E p q) := by
+      intro p q
+      dsimp only [ΔStar, blockwiseNuclearL2Polar]
+      rw [blockExtract_blockAssemble, frobInner_symm, frobInner_smul_left, frobInner_symm,
+          rect_partialPolar_attains]
+    simp_rw [hterm]
+    by_cases hpos : 0 < blockwiseNuclearL2Sq E
+    · have hterm2 : ∀ p q, blockwiseNuclearWeight E p q * nuclearNormRect (blockExtract E p q) =
+          nuclearNormRect (blockExtract E p q) ^ 2 / Real.sqrt (blockwiseNuclearL2Sq E) := by
+        intro p q
+        unfold blockwiseNuclearWeight
+        simp only [hpos, ↓reduceIte]
+        ring
+      simp_rw [hterm2, ← Finset.sum_div]
+      change blockwiseNuclearL2Sq E / Real.sqrt (blockwiseNuclearL2Sq E) =
+        Real.sqrt (blockwiseNuclearL2Sq E)
+      have hne : Real.sqrt (blockwiseNuclearL2Sq E) ≠ 0 := ne_of_gt (Real.sqrt_pos.mpr hpos)
+      field_simp [hne]
+      exact (Real.sq_sqrt (le_of_lt hpos)).symm
+    · have h0 : blockwiseNuclearL2Sq E = 0 := le_antisymm (not_lt.mp hpos) (blockwiseNuclearL2Sq_nonneg E)
+      have hterm2 : ∀ p q, blockwiseNuclearWeight E p q * nuclearNormRect (blockExtract E p q) = 0 := by
+        intro p q; unfold blockwiseNuclearWeight; simp [hpos]
+      simp_rw [hterm2]
+      simp [h0]
+  have hfrob : Real.sqrt (frobSqRect E) ≤ frobInner E ΔStar := by
+    rw [hatt]
+    refine Real.sqrt_le_sqrt ?_
+    rw [frobSqRect_blockExtract]
+    unfold blockwiseNuclearL2Sq
+    refine Finset.sum_le_sum (fun p _ => Finset.sum_le_sum (fun q _ => ?_))
+    have h1 : Real.sqrt (frobSqRect (blockExtract E p q)) ≤ nuclearNormRect (blockExtract E p q) :=
+      (rectNS_alignment_lower (blockExtract E p q) 0).trans
+        (rectNS_alignment_upper (blockExtract E p q) 0)
+    have hsq := pow_le_pow_left₀ (Real.sqrt_nonneg _) h1 2
+    rwa [Real.sq_sqrt (frobSqRect_nonneg _)] at hsq
+  exact ⟨hupper, hfeas_l2, hglob, hatt, hfrob⟩
+
+/-- **Nuclear-Weighted `ℓ₂`-of-Spectral Blockwise Polar Dominates Uniform `1 / √(P Q)` Scaling
+(`blockwise_nuclear_l2_dominates_uniform`):**
+For EVERY nonempty block grid (`0 < P`, `0 < Q`) and EVERY gradient matrix `E`:
+1. Both uniform scaled polar `Δ_unif := (√(P Q))⁻¹ • blockwisePartialPolar E` and ATG-optimal
+   nuclear-weighted polar `Δ* := blockwiseNuclearL2Polar E` satisfy global `opNormRect ≤ 1`.
+2. `⟨E, Δ_unif⟩_F ≤ ⟨E, Δ*⟩_F ≤ √(P Q) * ⟨E, Δ_unif⟩_F` (universal dominance, with `√(P Q)×` as
+   the exact maximum possible anisotropy gain!). -/
+theorem blockwise_nuclear_l2_dominates_uniform {P Q B : ℕ} (hP : 0 < P) (hQ : 0 < Q)
+    (E : Rect (P * B) (Q * B)) :
+    let ΔUnif := (Real.sqrt ((P * Q : ℕ) : ℝ))⁻¹ • blockwisePartialPolar E
+    let ΔStar := blockwiseNuclearL2Polar E
+    opNormRect ΔUnif ≤ 1 ∧
+    opNormRect ΔStar ≤ 1 ∧
+    frobInner E ΔUnif = blockwiseNuclearNorm E / Real.sqrt ((P * Q : ℕ) : ℝ) ∧
+    frobInner E ΔUnif ≤ frobInner E ΔStar ∧
+    frobInner E ΔStar ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * frobInner E ΔUnif := by
+  dsimp only
+  let ΔUnif := (Real.sqrt ((P * Q : ℕ) : ℝ))⁻¹ • blockwisePartialPolar E
+  let ΔStar := blockwiseNuclearL2Polar E
+  have hPQ_pos : (0 : ℝ) < ((P * Q : ℕ) : ℝ) := Nat.cast_pos.mpr (Nat.mul_pos hP hQ)
+  have hsqrtPQ_pos : 0 < Real.sqrt ((P * Q : ℕ) : ℝ) := Real.sqrt_pos.mpr hPQ_pos
+  have hc_nn : 0 ≤ (Real.sqrt ((P * Q : ℕ) : ℝ))⁻¹ := inv_nonneg.mpr (le_of_lt hsqrtPQ_pos)
+  have hopt_unif := blockwise_dual_norm_optimality E hc_nn
+  have hopt_star := blockwise_nuclear_l2_polar_optimal E
+  have hop_unif : opNormRect ΔUnif ≤ 1 := by
+    have h1 := hopt_unif.2.2.1
+    rw [mul_inv_cancel₀ (ne_of_gt hsqrtPQ_pos)] at h1
+    exact h1
+  have hip_unif : frobInner E ΔUnif = blockwiseNuclearNorm E / Real.sqrt ((P * Q : ℕ) : ℝ) := by
+    rw [hopt_unif.2.2.2.1, inv_mul_eq_div]
+  have hdom : frobInner E ΔUnif ≤ frobInner E ΔStar := by
+    rw [hip_unif, hopt_star.2.2.2.1, div_le_iff₀ hsqrtPQ_pos]
+    have hcs : blockwiseNuclearNorm E ^ 2 ≤ ((P * Q : ℕ) : ℝ) * blockwiseNuclearL2Sq E := by
+      have h1 := Finset.sum_mul_sq_le_sq_mul_sq (Finset.univ : Finset (Fin P × Fin Q))
+        (fun _ => (1 : ℝ)) (fun pq => nuclearNormRect (blockExtract E pq.1 pq.2))
+      have hcard : (∑ _pq : Fin P × Fin Q, (1 : ℝ) ^ 2) = ((P * Q : ℕ) : ℝ) := by
+        simp [Fintype.card_prod, Nat.cast_mul]
+      simpa only [one_mul, hcard, Fintype.sum_prod_type, blockwiseNuclearNorm, blockwiseNuclearL2Sq] using h1
+    have hsq : blockwiseNuclearNorm E ^ 2 ≤
+        (Real.sqrt (blockwiseNuclearL2Sq E) * Real.sqrt ((P * Q : ℕ) : ℝ)) ^ 2 := by
+      rw [mul_pow, Real.sq_sqrt (blockwiseNuclearL2Sq_nonneg E), Real.sq_sqrt (le_of_lt hPQ_pos)]
+      linarith
+    have hnn_nuc : 0 ≤ blockwiseNuclearNorm E :=
+      Finset.sum_nonneg (fun _ _ => Finset.sum_nonneg (fun _ _ => nuclearNormRect_nonneg _))
+    nlinarith [mul_nonneg (Real.sqrt_nonneg (blockwiseNuclearL2Sq E)) (le_of_lt hsqrtPQ_pos)]
+  have hcap : frobInner E ΔStar ≤ Real.sqrt ((P * Q : ℕ) : ℝ) * frobInner E ΔUnif := by
+    rw [hip_unif, hopt_star.2.2.2.1, mul_div_cancel₀ _ (ne_of_gt hsqrtPQ_pos)]
+    have hsum_sq_le : ∀ (s : Finset (Fin P × Fin Q)) (f : Fin P × Fin Q → ℝ), (∀ a ∈ s, 0 ≤ f a) →
+        ∑ a ∈ s, f a ^ 2 ≤ (∑ a ∈ s, f a) ^ 2 := by
+      intro s f hf
+      induction s using Finset.induction_on with
+      | empty => simp
+      | @insert a s ha ih =>
+        rw [Finset.sum_insert ha, Finset.sum_insert ha, add_sq]
+        have hih := ih (fun b hb => hf b (Finset.mem_insert_of_mem hb))
+        have hcross : 0 ≤ 2 * f a * ∑ b ∈ s, f b :=
+          mul_nonneg (mul_nonneg (by norm_num) (hf a (Finset.mem_insert_self a s)))
+            (Finset.sum_nonneg (fun b hb => hf b (Finset.mem_insert_of_mem hb)))
+        linarith
+    have hle : blockwiseNuclearL2Sq E ≤ blockwiseNuclearNorm E ^ 2 := by
+      have h1 := hsum_sq_le Finset.univ (fun pq => nuclearNormRect (blockExtract E pq.1 pq.2))
+        (fun _ _ => nuclearNormRect_nonneg _)
+      simpa only [Fintype.sum_prod_type, blockwiseNuclearL2Sq, blockwiseNuclearNorm] using h1
+    have hnn_nuc : 0 ≤ blockwiseNuclearNorm E :=
+      Finset.sum_nonneg (fun _ _ => Finset.sum_nonneg (fun _ _ => nuclearNormRect_nonneg _))
+    calc Real.sqrt (blockwiseNuclearL2Sq E)
+        ≤ Real.sqrt (blockwiseNuclearNorm E ^ 2) := Real.sqrt_le_sqrt hle
+      _ = blockwiseNuclearNorm E := Real.sqrt_sq hnn_nuc
+  exact ⟨hop_unif, hopt_star.2.2.1, hip_unif, hdom, hcap⟩
+
+/-- **Sharp Anisotropic `√(P Q)×` Gain Witness (`blockwise_nuclear_l2_anisotropic_witness`):**
+When 1 active tile `(0, 0)` out of `P · Q` holds `c • I_B` (`0 < P, Q, B, c`) and the other
+`P · Q - 1` tiles vanish, ATG-optimal nuclear-weighted blockwise polar attains **exact `√(P Q)×`**
+higher gradient alignment than uniform `1 / √(P Q)` scaling (both globally contractive `opNormRect ≤ 1`
+by `blockwise_nuclear_l2_dominates_uniform`)! -/
+theorem blockwise_nuclear_l2_anisotropic_witness {P Q B : ℕ} (hP : 0 < P) (hQ : 0 < Q) (hB : 0 < B)
+    {c : ℝ} (hc : 0 < c) :
+    let p0 : Fin P := ⟨0, hP⟩
+    let q0 : Fin Q := ⟨0, hQ⟩
+    let E : Rect (P * B) (Q * B) :=
+      blockAssemble (fun p q => if p = p0 ∧ q = q0 then c • (1 : Rect B B) else 0)
+    let ΔUnif := (Real.sqrt ((P * Q : ℕ) : ℝ))⁻¹ • blockwisePartialPolar E
+    let ΔStar := blockwiseNuclearL2Polar E
+    frobInner E ΔStar = (B : ℝ) * c ∧
+    frobInner E ΔUnif = ((B : ℝ) * c) / Real.sqrt ((P * Q : ℕ) : ℝ) ∧
+    frobInner E ΔStar = Real.sqrt ((P * Q : ℕ) : ℝ) * frobInner E ΔUnif ∧
+    frobInner E ΔStar / frobInner E ΔUnif = Real.sqrt ((P * Q : ℕ) : ℝ) := by
+  dsimp only
+  let p0 : Fin P := ⟨0, hP⟩
+  let q0 : Fin Q := ⟨0, hQ⟩
+  let E : Rect (P * B) (Q * B) :=
+    blockAssemble (fun p q => if p = p0 ∧ q = q0 then c • (1 : Rect B B) else 0)
+  have hnuc_zero : nuclearNormRect (0 : Rect B B) = 0 := by
+    unfold nuclearNormRect
+    refine Finset.sum_eq_zero (fun i _ => ?_)
+    rw [svdSingVal_eq_norm]; simp
+  have hnuc_scale : nuclearNormRect (c • (1 : Rect B B)) = (B : ℝ) * c := by
+    unfold nuclearNormRect
+    have hterm : ∀ i : Fin B, svdSingVal (c • (1 : Rect B B)) i = c := by
+      intro i
+      rw [svdSingVal_eq_norm, map_smul, LinearMap.smul_apply, toEuclideanLin_one, norm_smul,
+          Real.norm_of_nonneg (le_of_lt hc), (svdRightBasis _).orthonormal.1 i, mul_one]
+    simp [hterm]
+  have hnuc_blk : ∀ p q, nuclearNormRect (blockExtract E p q) =
+      if p = p0 ∧ q = q0 then (B : ℝ) * c else 0 := by
+    intro p q
+    dsimp only [E]
+    rw [blockExtract_blockAssemble]
+    split_ifs with h
+    · exact hnuc_scale
+    · exact hnuc_zero
+  have hsum_nuc : blockwiseNuclearNorm E = (B : ℝ) * c := by
+    unfold blockwiseNuclearNorm
+    simp_rw [hnuc_blk]
+    rw [Finset.sum_eq_single p0]
+    · rw [Finset.sum_eq_single q0]
+      · simp
+      · intro q _ hq; simp [hq]
+      · intro h; exact absurd (Finset.mem_univ _) h
+    · intro p _ hp
+      refine Finset.sum_eq_zero (fun q _ => by simp [hp])
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hsum_l2 : blockwiseNuclearL2Sq E = ((B : ℝ) * c) ^ 2 := by
+    unfold blockwiseNuclearL2Sq
+    simp_rw [hnuc_blk]
+    rw [Finset.sum_eq_single p0]
+    · rw [Finset.sum_eq_single q0]
+      · simp
+      · intro q _ hq; simp [hq]
+      · intro h; exact absurd (Finset.mem_univ _) h
+    · intro p _ hp
+      refine Finset.sum_eq_zero (fun q _ => by simp [hp])
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hBc_pos : 0 < (B : ℝ) * c := mul_pos (Nat.cast_pos.mpr hB) hc
+  have hsqrtPQ_pos : 0 < Real.sqrt ((P * Q : ℕ) : ℝ) :=
+    Real.sqrt_pos.mpr (Nat.cast_pos.mpr (Nat.mul_pos hP hQ))
+  have hstar_eq : frobInner E (blockwiseNuclearL2Polar E) = (B : ℝ) * c := by
+    rw [(blockwise_nuclear_l2_polar_optimal E).2.2.2.1, hsum_l2, Real.sqrt_sq (le_of_lt hBc_pos)]
+  have hunif_eq : frobInner E ((Real.sqrt ((P * Q : ℕ) : ℝ))⁻¹ • blockwisePartialPolar E) =
+      ((B : ℝ) * c) / Real.sqrt ((P * Q : ℕ) : ℝ) := by
+    rw [(blockwise_nuclear_l2_dominates_uniform hP hQ E).2.2.1, hsum_nuc]
+  refine ⟨hstar_eq, hunif_eq, ?_, ?_⟩
+  · rw [hstar_eq, hunif_eq, mul_div_cancel₀ _ (ne_of_gt hsqrtPQ_pos)]
+  · rw [hstar_eq, hunif_eq]
+    field_simp [ne_of_gt hBc_pos, ne_of_gt hsqrtPQ_pos]
+
+/-- Every extracted sub-block `(p, q)` has operator norm bounded by the full matrix operator norm:
+`opNormRect (blockExtract Δ p q) ≤ opNormRect Δ`. -/
+theorem blockExtract_opNorm_le {P Q B : ℕ} (Δ : Rect (P * B) (Q * B))
+    (p : Fin P) (q : Fin Q) :
+    opNormRect (blockExtract Δ p q) ≤ opNormRect Δ := by
+  rw [opNormRect_le_iff (opNormRect_nonneg Δ)]
+  intro v
+  let x : Vec (Q * B) :=
+    (EuclideanSpace.equiv (Fin (Q * B)) ℝ).symm (fun idx =>
+      if (finProdFinEquiv.symm idx).1 = q then v.ofLp (finProdFinEquiv.symm idx).2 else 0)
+  have hx_slice : ∀ q' : Fin Q, vecSlice x q' = if q' = q then v else 0 := by
+    intro q'
+    ext j
+    change (if (finProdFinEquiv.symm (finProdFinEquiv (q', j))).1 = q then
+        v.ofLp (finProdFinEquiv.symm (finProdFinEquiv (q', j))).2 else 0) = _
+    simp only [Equiv.symm_apply_apply]
+    split_ifs <;> simp
+  have hx_norm : ‖x‖ = ‖v‖ := by
+    have hsq : ‖x‖ ^ 2 = ‖v‖ ^ 2 := by
+      rw [← vecSlice_norm_sq_sum x, Finset.sum_eq_single q]
+      · simp [hx_slice q]
+      · intro q' _ hq'; simp [hx_slice q', hq']
+      · intro h; exact absurd (Finset.mem_univ _) h
+    nlinarith [norm_nonneg x, norm_nonneg v]
+  have hy_slice : vecSlice (Δ.toEuclideanLin x) p = (blockExtract Δ p q).toEuclideanLin v := by
+    rw [vecSlice_toEuclideanLin, Finset.sum_eq_single q]
+    · rw [hx_slice q]; simp
+    · intro q' _ hq'; rw [hx_slice q']; simp [hq']
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hslice_le : ‖(blockExtract Δ p q).toEuclideanLin v‖ ≤ ‖Δ.toEuclideanLin x‖ := by
+    have hsq : ‖(blockExtract Δ p q).toEuclideanLin v‖ ^ 2 ≤ ‖Δ.toEuclideanLin x‖ ^ 2 := by
+      rw [← hy_slice, ← vecSlice_norm_sq_sum (Δ.toEuclideanLin x)]
+      exact Finset.single_le_sum (f := fun p' => ‖vecSlice (Δ.toEuclideanLin x) p'‖ ^ 2)
+        (fun _ _ => sq_nonneg _) (Finset.mem_univ p)
+    nlinarith [norm_nonneg ((blockExtract Δ p q).toEuclideanLin v), norm_nonneg (Δ.toEuclideanLin x)]
+  calc ‖(blockExtract Δ p q).toEuclideanLin v‖
+      ≤ ‖Δ.toEuclideanLin x‖ := hslice_le
+    _ ≤ opNormRect Δ * ‖x‖ := opNormRect_mulVec_le Δ x
+    _ = opNormRect Δ * ‖v‖ := by rw [hx_norm]
+
+/-- Block-diagonal matrix assembling `P` independent `B × B` diagonal blocks `T : Fin P → Rect B B`
+(modeling each block-diagonal leg `B₁, B₂, B₃` of a Clos-3 linear map). -/
+def blockDiagAssemble {P B : ℕ} (T : Fin P → Rect B B) : Rect (P * B) (P * B) :=
+  blockAssemble (fun p q => if p = q then T p else 0)
+
+/-- Upper spectral-norm bound for a block-diagonal matrix: `∀ p, opNormRect (T p) ≤ M →
+opNormRect (blockDiagAssemble T) ≤ M` (exact `1×` coupling, zero cross-block inflation). -/
+theorem blockDiag_opNorm_le {P B : ℕ} (T : Fin P → Rect B B) {M : ℝ} (hM : 0 ≤ M)
+    (hT : ∀ p : Fin P, opNormRect (T p) ≤ M) :
+    opNormRect (blockDiagAssemble T) ≤ M := by
+  rw [opNormRect_le_iff hM]
+  intro x
+  have hslice_eq : ∀ p : Fin P,
+      vecSlice ((blockDiagAssemble T).toEuclideanLin x) p = (T p).toEuclideanLin (vecSlice x p) := by
+    intro p
+    rw [vecSlice_toEuclideanLin]
+    rw [Finset.sum_eq_single p]
+    · unfold blockDiagAssemble; rw [blockExtract_blockAssemble]; simp
+    · intro q _ hqp
+      unfold blockDiagAssemble; rw [blockExtract_blockAssemble]
+      have hne : p ≠ q := Ne.symm hqp
+      simp [hne]
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hnorm_sq : ‖(blockDiagAssemble T).toEuclideanLin x‖ ^ 2 ≤ (M * ‖x‖) ^ 2 := by
+    rw [← vecSlice_norm_sq_sum ((blockDiagAssemble T).toEuclideanLin x), mul_pow,
+        ← vecSlice_norm_sq_sum x, Finset.mul_sum]
+    refine Finset.sum_le_sum (fun p _ => ?_)
+    rw [hslice_eq p]
+    have h1 : ‖(T p).toEuclideanLin (vecSlice x p)‖ ≤ M * ‖vecSlice x p‖ :=
+      (opNormRect_mulVec_le (T p) (vecSlice x p)).trans
+        (mul_le_mul_of_nonneg_right (hT p) (norm_nonneg _))
+    have h2 := pow_le_pow_left₀ (norm_nonneg _) h1 2
+    rwa [mul_pow] at h2
+  nlinarith [norm_nonneg ((blockDiagAssemble T).toEuclideanLin x), mul_nonneg hM (norm_nonneg x)]
+
+theorem le_blockDiag_opNorm {P B : ℕ} (T : Fin P → Rect B B) (p : Fin P) :
+    opNormRect (T p) ≤ opNormRect (blockDiagAssemble T) := by
+  have h := blockExtract_opNorm_le (blockDiagAssemble T) p p
+  simpa only [blockDiagAssemble, blockExtract_blockAssemble, ↓reduceIte] using h
+
+/-- **Exact `1×` Spectral Coupling of Clos-3 Block-Diagonal Legs (`blockDiag_opNorm_eq_max`):**
+Unlike dense `P × Q` block partitions (which incur up to `√(P Q)` cross-block spectral coupling),
+a block-diagonal matrix `blockDiagAssemble T` (such as every leg of a Clos-3 map!) satisfies
+`opNormRect (blockDiagAssemble T) = max_p opNormRect (T p)` for nonempty `0 < P` — ZERO cross-block
+inflation (`1×` coupling)! -/
+theorem blockDiag_opNorm_eq_max {P B : ℕ} (hP : 0 < P) (T : Fin P → Rect B B) :
+    opNormRect (blockDiagAssemble T) =
+      Finset.univ.sup' ⟨⟨0, hP⟩, Finset.mem_univ _⟩ (fun p : Fin P => opNormRect (T p)) := by
+  set M := Finset.univ.sup' ⟨⟨0, hP⟩, Finset.mem_univ _⟩ (fun p : Fin P => opNormRect (T p))
+  have hM_nn : 0 ≤ M :=
+    (opNormRect_nonneg _).trans
+      (Finset.le_sup' (f := fun p : Fin P => opNormRect (T p)) (Finset.mem_univ ⟨0, hP⟩))
+  refine le_antisymm
+    (blockDiag_opNorm_le T hM_nn (fun p =>
+      Finset.le_sup' (f := fun p : Fin P => opNormRect (T p)) (Finset.mem_univ p))) ?_
+  exact Finset.sup'_le _ _ (fun p _ => le_blockDiag_opNorm T p)
+
+/-- **Unrestricted Global Spectral Optimality of Clos-3 Block-Diagonal Independent Polar
+(`blockDiag_partialPolar_globally_optimal`):**
+Because Clos-3 block-diagonal legs satisfy exact `1×` coupling (`blockDiag_opNorm_eq_max`),
+independent per-block `partialPolar` achieves global `opNormRect ≤ 1` with **ZERO `1/√(PQ)` or
+`α*` attenuation** AND maximizes `⟨blockDiagAssemble E_blk, Δ⟩_F` over **ALL arbitrary dense
+matrices `Δ : Rect (P * B) (P * B)` with `opNormRect Δ ≤ 1`**, attaining the full unattenuated
+sum `∑_p ‖E_p‖_*`! -/
+theorem blockDiag_partialPolar_globally_optimal {P B : ℕ} (E_blk : Fin P → Rect B B) :
+    let U_diag := blockDiagAssemble (fun p => partialPolar (E_blk p))
+    opNormRect U_diag ≤ 1 ∧
+    (∀ Δ : Rect (P * B) (P * B),
+      opNormRect Δ ≤ 1 →
+      frobInner (blockDiagAssemble E_blk) Δ ≤ ∑ p : Fin P, nuclearNormRect (E_blk p)) ∧
+    frobInner (blockDiagAssemble E_blk) U_diag = ∑ p : Fin P, nuclearNormRect (E_blk p) := by
+  dsimp only
+  let U_diag := blockDiagAssemble (fun p => partialPolar (E_blk p))
+  have hop : opNormRect U_diag ≤ 1 :=
+    blockDiag_opNorm_le (fun p => partialPolar (E_blk p)) zero_le_one
+      (fun p => (rect_partialPolar_isDualWitness (E_blk p)).1)
+  have hfrob_any : ∀ (Δ : Rect (P * B) (P * B)),
+      frobInner (blockDiagAssemble E_blk) Δ =
+        ∑ p : Fin P, frobInner (E_blk p) (blockExtract Δ p p) := by
+    intro Δ
+    rw [frobInner_blockExtract]
+    refine Finset.sum_congr rfl (fun p _ => ?_)
+    rw [Finset.sum_eq_single p]
+    · unfold blockDiagAssemble; rw [blockExtract_blockAssemble]; simp
+    · intro q _ hqp
+      unfold blockDiagAssemble; rw [blockExtract_blockAssemble]
+      have hne : p ≠ q := Ne.symm hqp
+      simp [hne, frobInner]
+    · intro h; exact absurd (Finset.mem_univ _) h
+  have hupper : ∀ Δ : Rect (P * B) (P * B),
+      opNormRect Δ ≤ 1 →
+      frobInner (blockDiagAssemble E_blk) Δ ≤ ∑ p : Fin P, nuclearNormRect (E_blk p) := by
+    intro Δ hΔ
+    rw [hfrob_any Δ]
+    refine Finset.sum_le_sum (fun p _ => ?_)
+    exact rect_spectral_nuclear_duality (E_blk p) (blockExtract Δ p p)
+      ((blockExtract_opNorm_le Δ p p).trans hΔ)
+  have hatt : frobInner (blockDiagAssemble E_blk) U_diag = ∑ p : Fin P, nuclearNormRect (E_blk p) := by
+    rw [hfrob_any U_diag]
+    refine Finset.sum_congr rfl (fun p _ => ?_)
+    dsimp only [U_diag, blockDiagAssemble]
+    rw [blockExtract_blockAssemble]
+    simp only [↓reduceIte, rect_partialPolar_attains]
+  exact ⟨hop, hupper, hatt⟩
+
+/-- **Exact Blockwise Cubic NS FLOP Reduction (`blockwise_ns_flops_speedup`):**
+Partitioning a `(P * B) × (Q * B)` matrix into `P × Q` tiles of size `B × B` gives reference
+cubic NS FLOPs `4 T (P B) (Q B) B` (quadratic `O(d² B)`) vs dense `4 T (P B) (Q B) min(P B, Q B)`
+(cubic `O(d³)`), yielding exact work ratio **`min P Q`** (strict reduction whenever `min P Q > 1`)! -/
+theorem blockwise_ns_flops_speedup {P Q B T : ℕ} (hP : 0 < P) (hQ : 0 < Q)
+    (hB : 0 < B) (hT : 0 < T) :
+    blockwiseNSFlops (P * B) (Q * B) B T = 4 * T * (P * B) * (Q * B) * B ∧
+    rectNSCubicFlops (P * B) (Q * B) T = min P Q * blockwiseNSFlops (P * B) (Q * B) B T ∧
+    (rectNSCubicFlops (P * B) (Q * B) T : ℝ) / (blockwiseNSFlops (P * B) (Q * B) B T : ℝ) =
+      (min P Q : ℝ) := by
+  have hblk : blockwiseNSFlops (P * B) (Q * B) B T = 4 * T * (P * B) * (Q * B) * B := by
+    unfold blockwiseNSFlops rectNSCubicFlops
+    rw [Nat.mul_div_cancel P hB, Nat.mul_div_cancel Q hB, min_self]
+    ring
+  have hmin : min (P * B) (Q * B) = min P Q * B := by
+    rcases le_total P Q with h | h
+    · rw [min_eq_left h, min_eq_left (Nat.mul_le_mul_right B h)]
+    · rw [min_eq_right h, min_eq_right (Nat.mul_le_mul_right B h)]
+  have hnat : rectNSCubicFlops (P * B) (Q * B) T = min P Q * blockwiseNSFlops (P * B) (Q * B) B T := by
+    rw [hblk]
+    unfold rectNSCubicFlops
+    rw [hmin]
+    ring
+  refine ⟨hblk, hnat, ?_⟩
+  have hpos : (0 : ℝ) < (blockwiseNSFlops (P * B) (Q * B) B T : ℝ) := by
+    rw [hblk]; positivity
+  have hnatR : (rectNSCubicFlops (P * B) (Q * B) T : ℝ) =
+      (min P Q : ℝ) * (blockwiseNSFlops (P * B) (Q * B) B T : ℝ) := by exact_mod_cast hnat
+  rw [hnatR, mul_div_cancel_right₀ _ (ne_of_gt hpos)]
+
+/-- **Concrete Blockwise Polar FLOP Witnesses (`blockwise_ns_flops_scale_witness`):**
+- `256 × 256` with `B = 32` (`8 × 8` tiles, `T = 7`): `469,762,048 → 58,720,256` (exact `8×`).
+- `1024 × 1024` with `B = 64` (`16 × 16` tiles, `T = 7`): exact `16×` cut.
+- `2048 × 2048` with `B = 64` (`32 × 32` tiles, `T = 7`): exact `32×` cut (`B = 32` gives `64×`). -/
+theorem blockwise_ns_flops_scale_witness :
+    blockwiseNSFlops 256 256 32 7 = 58720256 ∧
+    rectNSCubicFlops 256 256 7 = 8 * blockwiseNSFlops 256 256 32 7 ∧
+    rectNSCubicFlops 1024 1024 7 = 16 * blockwiseNSFlops 1024 1024 64 7 ∧
+    rectNSCubicFlops 2048 2048 7 = 32 * blockwiseNSFlops 2048 2048 64 7 ∧
+    rectNSCubicFlops 2048 2048 7 = 64 * blockwiseNSFlops 2048 2048 32 7 := by
+  decide
+
+/-! ### V.3 Reduced-Frequency / Cadence-`K` Orthogonalisation -/
+
+/-- Exact Frobenius self-alignment of cheap `O(m n)` zero-NS Frobenius normalization:
+`⟨G, rectFrobNormalize G⟩_F = ‖G‖_F` (handling both `G ≠ 0` and exact `G = 0`). -/
+theorem frobInner_rectFrobNormalize_self {m n : ℕ} (G : Rect m n) :
+    frobInner G (rectFrobNormalize G) = Real.sqrt (frobSqRect G) := by
+  unfold rectFrobNormalize
+  by_cases hpos : 0 < frobSqRect G
+  · simp only [hpos, ↓reduceIte]
+    rw [frobInner_symm, frobInner_smul_left, frobInner_symm]
+    change (Real.sqrt (frobSqRect G))⁻¹ * frobSqRect G = Real.sqrt (frobSqRect G)
+    have hsq : Real.sqrt (frobSqRect G) ^ 2 = frobSqRect G := Real.sq_sqrt (le_of_lt hpos)
+    have hne : Real.sqrt (frobSqRect G) ≠ 0 := ne_of_gt (Real.sqrt_pos.mpr hpos)
+    field_simp [hne]
+    exact hsq.symm
+  · simp only [hpos, ↓reduceIte]
+    have h0 : frobSqRect G = 0 := le_antisymm (not_lt.mp hpos) (frobSqRect_nonneg G)
+    rw [h0, Real.sqrt_zero]
+    unfold frobInner; simp
+
+/-- **Zero-NS Off-Cadence Fallback Guard Feasibility (`frob_fallback_guard_feasible`):**
+For ANY matrix gradient `G`, trust floor `F_g > 0`, and guard ratio `γ ≤ 1`, the cheap `O(m n)`
+Frobenius-normalized gradient `rectFrobNormalize G` (requiring **0 NS iterations**) satisfies
+`opNormRect (rectFrobNormalize G) ≤ 1` AND passes the exact alignment guard! -/
+theorem frob_fallback_guard_feasible {m n : ℕ} (G : Rect m n) {F_g γ : ℝ}
+    (hF : 0 < F_g) (hγ1 : γ ≤ 1) :
+    opNormRect (rectFrobNormalize G) ≤ 1 ∧
+    γ * rmsTrust F_g (Real.sqrt (frobSqRect G)) * Real.sqrt (frobSqRect G) ≤
+      rmsTrust F_g (Real.sqrt (frobSqRect G)) * frobInner G (rectFrobNormalize G) := by
+  refine ⟨rect_frob_normalize_contractive G, ?_⟩
+  rw [frobInner_rectFrobNormalize_self G]
+  have hh_nn : 0 ≤ rmsTrust F_g (Real.sqrt (frobSqRect G)) :=
+    (rmsTrust_upper hF (Real.sqrt_nonneg _)).1
+  have hg_nn : 0 ≤ Real.sqrt (frobSqRect G) := Real.sqrt_nonneg _
+  have h1 : γ * (rmsTrust F_g (Real.sqrt (frobSqRect G)) * Real.sqrt (frobSqRect G)) ≤
+      1 * (rmsTrust F_g (Real.sqrt (frobSqRect G)) * Real.sqrt (frobSqRect G)) :=
+    mul_le_mul_of_nonneg_right hγ1 (mul_nonneg hh_nn hg_nn)
+  linarith
+
+/-- Cadence-`K` (`K ≥ 1`) guarded per-group step selector (`cadenceGuardedGroupStep`):
+- **On-cadence (`t % K = 0`):** invokes `atgGuardedGroupStep T_ns` (running polar NS on candidate
+  and/or certified cubic-NS restart).
+- **Off-cadence (`t % K ≠ 0`):** proposes a cached/momentum direction `(hCand, UCand)` with
+  `opNormRect UCand ≤ 1` (0 NS calls) and falls back on guard failure to the cheap `O(m n)`
+  Frobenius-normalized gradient `(hG, rectFrobNormalize G)` (**0 NS calls** even on fallback!). -/
+noncomputable def cadenceGuardedGroupStep {m n : ℕ} (K T_ns t : ℕ) (F_g γ : ℝ)
+    (G UCand : Rect m n) (hCand : ℝ) : ℝ × Rect m n :=
+  if t % K = 0 then
+    atgGuardedGroupStep T_ns F_g γ G UCand hCand
+  else
+    let hG := rmsTrust F_g (Real.sqrt (frobSqRect G))
+    if 0 ≤ hCand ∧ γ * hG * Real.sqrt (frobSqRect G) ≤ hCand * frobInner G UCand then
+      (hCand, UCand)
+    else
+      (hG, rectFrobNormalize G)
+
+/-- Explicit characterization confirming that every off-cadence guard failure uses exact `0`-NS
+`rectFrobNormalize G`. -/
+theorem cadence_off_fallback_zero_ns {m n : ℕ} (K T_ns t : ℕ) (F_g γ : ℝ)
+    (G UCand : Rect m n) (hCand : ℝ)
+    (hoff : t % K ≠ 0)
+    (hfail : ¬ (0 ≤ hCand ∧
+      γ * rmsTrust F_g (Real.sqrt (frobSqRect G)) * Real.sqrt (frobSqRect G) ≤
+        hCand * frobInner G UCand)) :
+    cadenceGuardedGroupStep K T_ns t F_g γ G UCand hCand =
+      (rmsTrust F_g (Real.sqrt (frobSqRect G)), rectFrobNormalize G) := by
+  unfold cadenceGuardedGroupStep
+  simp [hoff, hfail]
+
+/-- Concrete product-space iterate trajectory under cadence-`K` guarded orthogonalisation. -/
+noncomputable def cadenceProductTrajectory {G_cnt : ℕ} {m n : Fin G_cnt → ℕ}
+    (K T_ns : ℕ) (c F : Fin G_cnt → ℝ) (η γ : ℝ)
+    (grad : (∀ g, Rect (m g) (n g)) → (∀ g, Rect (m g) (n g)))
+    (UCand : ℕ → ∀ g, Rect (m g) (n g)) (hCand : ℕ → Fin G_cnt → ℝ)
+    (θ₀ : ∀ g, Rect (m g) (n g)) : ℕ → (∀ g, Rect (m g) (n g))
+  | 0 => θ₀
+  | t + 1 =>
+      let θ := cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t
+      fun g =>
+        let step := cadenceGuardedGroupStep K T_ns t (F g) γ (grad θ g) (UCand t g) (hCand t g)
+        θ g - (η * c g * step.1) • step.2
+
+/-- Exact count of on-cadence steps `{t < T | t % K = 0}` equals `⌈T / K⌉ = (T + K - 1) / K`
+for every `K ≥ 1` and every `T : ℕ` (including `T = 0`). -/
+theorem cadence_on_steps_card_exact (T K : ℕ) (hK : 0 < K) :
+    ((Finset.range T).filter (fun t => t % K = 0)).card = (T + K - 1) / K := by
+  induction T with
+  | zero =>
+    simp only [Finset.range_zero, Finset.filter_empty, Finset.card_empty, zero_add]
+    exact (Nat.div_eq_of_lt (by omega)).symm
+  | succ n ih =>
+    rw [Finset.range_add_one, Finset.filter_insert]
+    by_cases hmod : n % K = 0
+    · simp only [hmod, ↓reduceIte, Finset.card_insert_of_notMem
+        (fun h => Finset.notMem_range_self (Finset.mem_filter.mp h).1), ih]
+      have hdiv_eq : n = K * (n / K) := by
+        have := Nat.div_add_mod n K
+        omega
+      have h1 : (n + K - 1) / K = n / K := by
+        have hrew : n + K - 1 = (K - 1) + K * (n / K) := by omega
+        rw [hrew, Nat.add_mul_div_left _ _ hK, Nat.div_eq_of_lt (by omega), zero_add]
+      have h2 : (n + 1 + K - 1) / K = n / K + 1 := by
+        have hrew : n + 1 + K - 1 = 0 + K * (n / K + 1) := by
+          have : K * (n / K + 1) = K * (n / K) + K := by ring
+          omega
+        rw [hrew, Nat.add_mul_div_left _ _ hK, Nat.zero_div, zero_add]
+      omega
+    · simp only [hmod, ↓reduceIte, ih]
+      have hdm := Nat.div_add_mod n K
+      have hr_lt : n % K < K := Nat.mod_lt n hK
+      have hr_pos : 0 < n % K := Nat.pos_of_ne_zero hmod
+      have h1 : (n + K - 1) / K = n / K + 1 := by
+        have hrew : n + K - 1 = (n % K - 1) + K * (n / K + 1) := by
+          have : K * (n / K + 1) = K * (n / K) + K := by ring
+          omega
+        rw [hrew, Nat.add_mul_div_left _ _ hK, Nat.div_eq_of_lt (by omega), zero_add]
+      have h2 : (n + 1 + K - 1) / K = n / K + 1 := by
+        have hrew : n + 1 + K - 1 = (n % K) + K * (n / K + 1) := by
+          have : K * (n / K + 1) = K * (n / K) + K := by ring
+          omega
+        rw [hrew, Nat.add_mul_div_left _ _ hK, Nat.div_eq_of_lt hr_lt, zero_add]
+      omega
+
+/-- **FLAGSHIP END-TO-END CADENCE-`K` GENUINE-GRADIENT DESCENT & STATIONARITY THEOREM
+(`cadence_guarded_atg_stationarity`):**
+Under two-sided `L_P`-smoothness (`hsym`, which formally identifies `grad` as the genuine
+directional derivative of `obj` everywhere via `smooth_symmetric_model_grad_is_directional_deriv`!)
+and cadence-`K` (`K ≥ 1`) guarded orthogonalisation — with exact `⌈T / K⌉` on-cadence steps
+(`t % K = 0`) and zero-NS `rectFrobNormalize G` off-cadence fallback (`t % K ≠ 0`):
+1. (**Genuine Directional Differentiability**) For every parameter point `θ'` and direction `D`,
+   `s ↦ obj (θ' + s • D)` is differentiable at `0` with exact derivative `∑_g ⟨grad θ' g, D g⟩_F`.
+2. (**Every-Step Radius & Safeguarded Descent**) Every step `t < T` (on-cadence AND off-cadence!)
+   obeys `opNormRect (Δ_t g) / c_g ≤ η H_t` and `obj (θ (t + 1)) - obj (θ t) ≤ -(η γ C / 2) H_t²`
+   (derived end-to-end with ZERO assumed `hstep`!).
+3. (**Best-Iterate `O(T^{-1/2})` Genuine-Gradient Stationarity**) There exists an iterate `t* < T`
+   satisfying `H_{t*} ≤ √(2 (obj θ₀ - F_inf) / (T η γ C))`, and whenever that bound is `< 1`,
+   every parameter group `g` simultaneously satisfies the unclipped Frobenius gradient bound
+   `‖grad (θ t*) g‖_F ≤ F_g √(2 (obj θ₀ - F_inf) / (T η γ C))`! -/
+theorem cadence_guarded_atg_stationarity {G_cnt T K T_ns : ℕ}
+    (hG : 0 < G_cnt) (hT : 0 < T) (hK : 0 < K) {m n : Fin G_cnt → ℕ}
+    (c F : Fin G_cnt → ℝ) {η γ L_P F_inf : ℝ}
+    (hc : ∀ g, 0 < c g) (hF : ∀ g, 0 < F g)
+    (hγ0 : 0 < γ) (hγ1 : γ ≤ 1) (hL : 0 < L_P)
+    (obj : (∀ g, Rect (m g) (n g)) → ℝ)
+    (grad : (∀ g, Rect (m g) (n g)) → (∀ g, Rect (m g) (n g)))
+    (hlow : ∀ θ, F_inf ≤ obj θ)
+    (hsym : ∀ (θ Δ : ∀ g, Rect (m g) (n g)) (R : ℝ), 0 ≤ R →
+      (∀ g, opNormRect (Δ g) / c g ≤ R) →
+      |obj (fun g => θ g + Δ g) - obj θ - ∑ g : Fin G_cnt, frobInner (grad θ g) (Δ g)| ≤
+        (L_P / 2) * R ^ 2)
+    (UCand : ℕ → ∀ g, Rect (m g) (n g)) (hCand : ℕ → Fin G_cnt → ℝ)
+    (θ₀ : ∀ g, Rect (m g) (n g))
+    (hUCand_op : ∀ t g, opNormRect (UCand t g) ≤ 1)
+    (hCand_le : ∀ t g,
+      hCand t g ≤ rmsTrust (F g)
+        (Real.sqrt (frobSqRect (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g))))
+    (hη0 : 0 < η)
+    (hη_cap : η ≤ γ * (Finset.univ.inf' ⟨⟨0, hG⟩, Finset.mem_univ _⟩ (fun g => c g * F g)) / L_P) :
+    let C : ℝ := Finset.univ.inf' ⟨⟨0, hG⟩, Finset.mem_univ _⟩ (fun g => c g * F g)
+    let θ := cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀
+    let H : ℕ → ℝ := fun t => Finset.univ.sup' ⟨⟨0, hG⟩, Finset.mem_univ _⟩
+      (fun g => rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))))
+    (∀ (θ' D : ∀ g, Rect (m g) (n g)),
+      HasDerivAt (fun s : ℝ => obj (fun g => θ' g + s • D g))
+        (∑ g : Fin G_cnt, frobInner (grad θ' g) (D g)) 0) ∧
+    0 < C ∧
+    ((Finset.range T).filter (fun t => t % K = 0)).card = (T + K - 1) / K ∧
+    (∀ t g, opNormRect ((η * c g * (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1) •
+      (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2) / c g ≤ η * H t) ∧
+    (∀ t < T, obj (θ (t + 1)) - obj (θ t) ≤ -(η * γ * C / 2) * H t ^ 2) ∧
+    ∃ tStar < T,
+      H tStar ≤ Real.sqrt (2 * (obj θ₀ - F_inf) / ((T : ℝ) * η * γ * C)) ∧
+      (Real.sqrt (2 * (obj θ₀ - F_inf) / ((T : ℝ) * η * γ * C)) < 1 →
+        ∀ g : Fin G_cnt,
+          Real.sqrt (frobSqRect (grad (θ tStar) g)) ≤
+            F g * Real.sqrt (2 * (obj θ₀ - F_inf) / ((T : ℝ) * η * γ * C))) := by
+  dsimp only
+  have hderiv : ∀ (θ' D : ∀ g, Rect (m g) (n g)),
+      HasDerivAt (fun s : ℝ => obj (fun g => θ' g + s • D g))
+        (∑ g : Fin G_cnt, frobInner (grad θ' g) (D g)) 0 := by
+    intro θ' D
+    let R_D : ℝ := Finset.univ.sup' ⟨⟨0, hG⟩, Finset.mem_univ _⟩ (fun g => opNormRect (D g) / c g)
+    have hRD : 0 ≤ R_D :=
+      (div_nonneg (opNormRect_nonneg _) (le_of_lt (hc ⟨0, hG⟩))).trans
+        (Finset.le_sup' (f := fun g => opNormRect (D g) / c g) (Finset.mem_univ ⟨0, hG⟩))
+    have hD : ∀ g, opNormRect (D g) / c g ≤ R_D :=
+      fun g => Finset.le_sup' (f := fun g => opNormRect (D g) / c g) (Finset.mem_univ g)
+    exact smooth_symmetric_model_grad_is_directional_deriv c (le_of_lt hL) obj grad θ' D hRD hD
+      (hsym θ')
+  have hsmooth : ∀ (θ' Δ : ∀ g, Rect (m g) (n g)) (R : ℝ), 0 ≤ R →
+      (∀ g, opNormRect (Δ g) / c g ≤ R) →
+      obj (fun g => θ' g - Δ g) - obj θ' ≤
+        -(∑ g : Fin G_cnt, frobInner (grad θ' g) (Δ g)) + (L_P / 2) * R ^ 2 := by
+    intro θ' Δ R hR hΔ
+    let Δneg : ∀ g, Rect (m g) (n g) := fun g => -Δ g
+    have hneg_eq : ∀ g, Δneg g = (-1 : ℝ) • Δ g := by
+      intro g; ext i j; simp [Δneg]
+    have hΔneg : ∀ g, opNormRect (Δneg g) / c g ≤ R := by
+      intro g
+      rw [hneg_eq g, opNormRect_smul_eq]
+      simpa using hΔ g
+    have h1 := (le_abs_self _).trans (hsym θ' Δneg R hR hΔneg)
+    have hsub : (fun g => θ' g + Δneg g) = (fun g => θ' g - Δ g) := by
+      funext g; dsimp only [Δneg]; rw [sub_eq_add_neg]
+    have hip : ∑ g : Fin G_cnt, frobInner (grad θ' g) (Δneg g) =
+        -(∑ g : Fin G_cnt, frobInner (grad θ' g) (Δ g)) := by
+      rw [← Finset.sum_neg_distrib]
+      refine Finset.sum_congr rfl (fun g _ => ?_)
+      rw [hneg_eq g, frobInner_symm, frobInner_smul_left, frobInner_symm]; ring
+    rw [hsub, hip] at h1
+    linarith
+  set C : ℝ := Finset.univ.inf' ⟨⟨0, hG⟩, Finset.mem_univ _⟩ (fun g => c g * F g)
+  set θ := cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀
+  set H : ℕ → ℝ := fun t => Finset.univ.sup' ⟨⟨0, hG⟩, Finset.mem_univ _⟩
+    (fun g => rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))))
+  have hC_pos : 0 < C := by
+    obtain ⟨gMin, _, hgMin⟩ := Finset.exists_mem_eq_inf' ⟨⟨0, hG⟩, Finset.mem_univ _⟩ (fun g => c g * F g)
+    have hC_eq : C = c gMin * F gMin := hgMin
+    rw [hC_eq]; exact mul_pos (hc gMin) (hF gMin)
+  have hC_le : ∀ g : Fin G_cnt, C ≤ c g * F g :=
+    fun g => Finset.inf'_le (f := fun g => c g * F g) (Finset.mem_univ g)
+  have hH_nn : ∀ t, 0 ≤ H t := fun t =>
+    (rmsTrust_upper (hF ⟨0, hG⟩) (Real.sqrt_nonneg _)).1.trans
+      (Finset.le_sup' (f := fun g => rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))))
+        (Finset.mem_univ ⟨0, hG⟩))
+  have hstep_props : ∀ t g,
+      let st := cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)
+      0 ≤ st.1 ∧
+      st.1 ≤ rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))) ∧
+      opNormRect st.2 ≤ 1 ∧
+      γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))) * Real.sqrt (frobSqRect (grad (θ t) g)) ≤
+        st.1 * frobInner (grad (θ t) g) st.2 := by
+    intro t g
+    dsimp only [cadenceGuardedGroupStep]
+    by_cases hon : t % K = 0
+    · simp only [hon, ↓reduceIte, atgGuardedGroupStep]
+      by_cases hacc : 0 ≤ hCand t g ∧
+          γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))) *
+            Real.sqrt (frobSqRect (grad (θ t) g)) ≤ hCand t g * frobInner (grad (θ t) g) (UCand t g)
+      · simp only [hacc]
+        exact ⟨hacc.1, hCand_le t g, hUCand_op t g, hacc.2⟩
+      · simp only [hacc, ↓reduceIte]
+        exact ⟨(rmsTrust_upper (hF g) (Real.sqrt_nonneg _)).1, le_rfl,
+          rectNS_cubic_iter_contractive (grad (θ t) g) T_ns,
+          guarded_restart_feasible (grad (θ t) g) T_ns (hF g) hγ1⟩
+    · simp only [hon, ↓reduceIte]
+      by_cases hacc : 0 ≤ hCand t g ∧
+          γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g))) *
+            Real.sqrt (frobSqRect (grad (θ t) g)) ≤ hCand t g * frobInner (grad (θ t) g) (UCand t g)
+      · simp only [hacc]
+        exact ⟨hacc.1, hCand_le t g, hUCand_op t g, hacc.2⟩
+      · simp only [hacc, ↓reduceIte]
+        have hfb := frob_fallback_guard_feasible (grad (θ t) g) (hF g) hγ1
+        exact ⟨(rmsTrust_upper (hF g) (Real.sqrt_nonneg _)).1, le_rfl, hfb.1, hfb.2⟩
+  have hrad_step : ∀ t g,
+      opNormRect ((η * c g * (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1) •
+        (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2) / c g ≤ η * H t := by
+    intro t g
+    have hp := hstep_props t g
+    have hle_H : (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1 ≤ H t :=
+      hp.2.1.trans (Finset.le_sup'
+        (f := fun g => rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ t) g)))) (Finset.mem_univ g))
+    rw [opNormRect_smul_eq, abs_of_nonneg (mul_nonneg (mul_nonneg (le_of_lt hη0) (le_of_lt (hc g))) hp.1)]
+    have hdiv : η * c g * (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1 *
+        opNormRect (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2 / c g =
+        η * ((cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1 *
+          opNormRect (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2) := by
+      field_simp [ne_of_gt (hc g)]
+    rw [hdiv]
+    have h1 : (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1 *
+        opNormRect (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2 ≤
+        (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1 * 1 :=
+      mul_le_mul_of_nonneg_left hp.2.2.1 hp.1
+    rw [mul_one] at h1
+    exact mul_le_mul_of_nonneg_left (h1.trans hle_H) (le_of_lt hη0)
+  have hderived_step : ∀ t < T, obj (θ (t + 1)) - obj (θ t) ≤ -η * (γ * C - L_P * η / 2) * H t ^ 2 := by
+    intro t _
+    let Δt : ∀ g, Rect (m g) (n g) := fun g =>
+      (η * c g * (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1) •
+        (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2
+    have hnext : θ (t + 1) = fun g => θ t g - Δt g := rfl
+    have hsm := hsmooth (θ t) Δt (η * H t) (mul_nonneg (le_of_lt hη0) (hH_nn t)) (hrad_step t)
+    rw [← hnext] at hsm
+    have halign_prod := (guarded_product_alignment hG c F
+      (fun g => Real.sqrt (frobSqRect (grad (θ t) g)))
+      (fun g => (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1)
+      (fun g => frobInner (grad (θ t) g)
+        (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2)
+      (le_of_lt hγ0) hc hF (fun g => Real.sqrt_nonneg _) hC_le
+      (fun g => (hstep_props t g).1)
+      (fun g => (hstep_props t g).2.1)
+      (fun g => (hstep_props t g).2.2.2)).2
+    have hsum_ip : ∑ g : Fin G_cnt, frobInner (grad (θ t) g) (Δt g) =
+        η * ∑ g : Fin G_cnt, c g * ((cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).1 *
+          frobInner (grad (θ t) g)
+            (cadenceGuardedGroupStep K T_ns t (F g) γ (grad (θ t) g) (UCand t g) (hCand t g)).2) := by
+      rw [Finset.mul_sum]
+      refine Finset.sum_congr rfl (fun g _ => ?_)
+      dsimp only [Δt]
+      unfold frobInner
+      rw [Finset.mul_sum, Finset.mul_sum, Finset.mul_sum]
+      refine Finset.sum_congr rfl (fun i _ => ?_)
+      rw [Finset.mul_sum, Finset.mul_sum, Finset.mul_sum]
+      refine Finset.sum_congr rfl (fun j _ => ?_)
+      simp only [Matrix.smul_apply, smul_eq_mul]; ring
+    have hlin_dec : η * (γ * C * H t ^ 2) ≤ ∑ g : Fin G_cnt, frobInner (grad (θ t) g) (Δt g) := by
+      rw [hsum_ip]; exact mul_le_mul_of_nonneg_left halign_prod (le_of_lt hη0)
+    have hquad_rew : (L_P / 2) * (η * H t) ^ 2 = (L_P * η ^ 2 / 2) * H t ^ 2 := by ring
+    linarith
+  have hstat := guarded_trust_stationarity_bound hT (fun t => obj (θ t)) H
+    hη0 hγ0 hC_pos hL hη_cap (fun t => hlow (θ t)) hH_nn hderived_step
+  obtain ⟨tStar, htStar_lt, htStar_bd⟩ := hstat.2
+  refine ⟨hderiv, hC_pos, cadence_on_steps_card_exact T K hK, hrad_step, hstat.1, tStar, htStar_lt, htStar_bd, ?_⟩
+  intro hlt1 g
+  have hHg : rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ tStar) g))) ≤ H tStar :=
+    Finset.le_sup' (f := fun g => rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ tStar) g))))
+      (Finset.mem_univ g)
+  have hlt1_g : rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ tStar) g))) < 1 :=
+    lt_of_le_of_lt (hHg.trans htStar_bd) hlt1
+  have hunclip : rmsTrust (F g) (Real.sqrt (frobSqRect (grad (θ tStar) g))) =
+      Real.sqrt (frobSqRect (grad (θ tStar) g)) / F g := by
+    unfold rmsTrust at hlt1_g ⊢
+    by_cases h1 : 1 ≤ Real.sqrt (frobSqRect (grad (θ tStar) g)) / F g
+    · rw [min_eq_left h1] at hlt1_g; exact absurd hlt1_g (lt_irrefl 1)
+    · exact min_eq_right (le_of_not_ge h1)
+  have hdiv_le : Real.sqrt (frobSqRect (grad (θ tStar) g)) / F g ≤
+      Real.sqrt (2 * (obj θ₀ - F_inf) / ((T : ℝ) * η * γ * C)) := by
+    rw [← hunclip]; exact hHg.trans htStar_bd
+  have hmul := (div_le_iff₀ (hF g)).mp hdiv_le
+  linarith [mul_comm (F g) (Real.sqrt (2 * (obj θ₀ - F_inf) / ((T : ℝ) * η * γ * C)))]
+
+/-- Analytical ordinary-branch per-step NS FLOP schedule at cadence `K`: `nsFlops` on-cadence
+(`t % K = 0`), `0` off-cadence (`t % K ≠ 0`). -/
+def cadenceStepNSFlops (K nsFlops t : ℕ) : ℕ :=
+  if t % K = 0 then nsFlops else 0
+
+/-- Analytical total ordinary-branch NS FLOPs across `T` optimization steps at cadence `K`. -/
+def cadenceTotalNSFlops (T K nsFlops : ℕ) : ℕ :=
+  ∑ t ∈ Finset.range T, cadenceStepNSFlops K nsFlops t
+
+/-- Analytical worst-case per-step NS FLOP schedule counting `2 * nsFlops` on an on-cadence step
+(candidate + guard restart) and `0` on every off-cadence step (zero-NS fallback). -/
+def cadenceStepMaxNSFlops (K nsFlops t : ℕ) : ℕ :=
+  if t % K = 0 then 2 * nsFlops else 0
+
+/-- **Analytical Cadence-`K` NS Schedule Theorem (`cadence_amortized_ns_work`):**
+Exact arithmetic characterization of the analytical cadence-`K` NS cost schedules (`cadenceTotalNSFlops`
+and `cadenceStepMaxNSFlops`; coupled directly to executed trajectory guard outcomes in
+`cadence_exec_amortized_ns_work` below!). -/
+theorem cadence_amortized_ns_work (T K nsFlops : ℕ) (hK : 0 < K) :
+    cadenceTotalNSFlops T K nsFlops = ((T + K - 1) / K) * nsFlops ∧
+    cadenceTotalNSFlops T K nsFlops ≤ T * nsFlops ∧
+    (∑ t ∈ Finset.range T, cadenceStepMaxNSFlops K nsFlops t) =
+      2 * ((T + K - 1) / K) * nsFlops ∧
+    (K ∣ T → K * cadenceTotalNSFlops T K nsFlops = T * nsFlops) ∧
+    (K ∣ T → 0 < T → 0 < nsFlops →
+      (cadenceTotalNSFlops T K nsFlops : ℝ) / ((T * nsFlops : ℕ) : ℝ) = 1 / (K : ℝ)) := by
+  have hord : cadenceTotalNSFlops T K nsFlops = ((T + K - 1) / K) * nsFlops := by
+    unfold cadenceTotalNSFlops cadenceStepNSFlops
+    rw [Finset.sum_ite, Finset.sum_const_zero, add_zero, Finset.sum_const, smul_eq_mul,
+        cadence_on_steps_card_exact T K hK]
+  have hle : cadenceTotalNSFlops T K nsFlops ≤ T * nsFlops := by
+    rw [hord]
+    have hceil_le : (T + K - 1) / K ≤ T := by
+      cases T with
+      | zero => simp [Nat.div_eq_of_lt (show K - 1 < K by omega)]
+      | succ n =>
+        have h1 : n + 1 + K - 1 = n + K := by omega
+        rw [h1, Nat.add_div_right n hK]
+        have hdiv_le : n / K ≤ n := Nat.div_le_self n K
+        omega
+    exact Nat.mul_le_mul_right nsFlops hceil_le
+  have hmax : (∑ t ∈ Finset.range T, cadenceStepMaxNSFlops K nsFlops t) =
+      2 * ((T + K - 1) / K) * nsFlops := by
+    unfold cadenceStepMaxNSFlops
+    rw [Finset.sum_ite, Finset.sum_const_zero, add_zero, Finset.sum_const, smul_eq_mul,
+        cadence_on_steps_card_exact T K hK]
+    ring
+  have hdiv : K ∣ T → K * cadenceTotalNSFlops T K nsFlops = T * nsFlops := by
+    rintro ⟨q, rfl⟩
+    rw [hord]
+    have hq : (K * q + K - 1) / K = q := by
+      have hrew : K * q + K - 1 = (K - 1) + K * q := by omega
+      rw [hrew, Nat.add_mul_div_left _ _ hK, Nat.div_eq_of_lt (by omega), zero_add]
+    rw [hq, mul_assoc]
+  refine ⟨hord, hle, hmax, hdiv, ?_⟩
+  intro hdvd hTpos hnsPos
+  have hKposR : (0 : ℝ) < (K : ℝ) := Nat.cast_pos.mpr hK
+  have hdenPosR : (0 : ℝ) < ((T * nsFlops : ℕ) : ℝ) :=
+    Nat.cast_pos.mpr (Nat.mul_pos hTpos hnsPos)
+  have hmulR : (K : ℝ) * (cadenceTotalNSFlops T K nsFlops : ℝ) = ((T * nsFlops : ℕ) : ℝ) := by
+    exact_mod_cast hdiv hdvd
+  rw [div_eq_div_iff (ne_of_gt hdenPosR) (ne_of_gt hKposR)]
+  linarith
+
+/-- Execution-linked per-step NS FLOPs of `cadenceProductTrajectory`:
+charges candidate-generation NS cost `candCost t` PLUS, on on-cadence steps (`t % K = 0`) only,
+per-group restart NS cost `groupNSFlops g` for each group `g` whose candidate fails the exact
+alignment guard of `cadenceGuardedGroupStep` (off-cadence guard failures fall back to zero-NS
+`rectFrobNormalize` and incur `0` restart NS FLOPs). -/
+noncomputable def cadenceExecStepNSFlops {G_cnt : ℕ} {m n : Fin G_cnt → ℕ}
+    (K T_ns : ℕ) (c F : Fin G_cnt → ℝ) (η γ : ℝ)
+    (grad : (∀ g, Rect (m g) (n g)) → (∀ g, Rect (m g) (n g)))
+    (UCand : ℕ → ∀ g, Rect (m g) (n g)) (hCand : ℕ → Fin G_cnt → ℝ)
+    (θ₀ : ∀ g, Rect (m g) (n g))
+    (candCost : ℕ → ℕ) (groupNSFlops : Fin G_cnt → ℕ) (t : ℕ) : ℕ :=
+  let θt := cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t
+  candCost t +
+    if t % K = 0 then
+      ∑ g : Fin G_cnt,
+        if 0 ≤ hCand t g ∧
+           γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad θt g))) *
+             Real.sqrt (frobSqRect (grad θt g)) ≤
+             hCand t g * frobInner (grad θt g) (UCand t g)
+        then 0 else groupNSFlops g
+    else 0
+
+/-- **Execution-Linked Cadence-`K` Amortized NS Work Theorem (`cadence_exec_amortized_ns_work`):**
+Couples the executed `cadenceProductTrajectory` guard decisions directly to charged NS FLOPs.
+Whenever candidate generation follows the cadence-`K` contract (`candCost t = ∑_g groupNSFlops g`
+on-cadence, `candCost t = 0` off-cadence via cached/momentum reuse):
+1. Every off-cadence step (`t % K ≠ 0`) incurs **exact `0` NS FLOPs** (even if all groups fail
+   the guard, because off-cadence fallback is zero-NS `rectFrobNormalize`).
+2. Every on-cadence step (`t % K = 0`) incurs between `N_step` (zero restarts) and `2 * N_step`
+   (all groups restart).
+3. Across `T` executed steps, total charged NS FLOPs obeys the exact sandwich
+   `⌈T / K⌉ · N_step ≤ ∑_{t < T} W_t ≤ 2 ⌈T / K⌉ · N_step`, hitting exact `⌈T / K⌉ · N_step`
+   whenever all on-cadence candidates pass the guard (and `K · ∑_{t < T} W_t ≤ 2 T N_step`
+   when `K ∣ T`). -/
+theorem cadence_exec_amortized_ns_work {G_cnt : ℕ} {m n : Fin G_cnt → ℕ}
+    (T K T_ns : ℕ) (hK : 0 < K) (c F : Fin G_cnt → ℝ) (η γ : ℝ)
+    (grad : (∀ g, Rect (m g) (n g)) → (∀ g, Rect (m g) (n g)))
+    (UCand : ℕ → ∀ g, Rect (m g) (n g)) (hCand : ℕ → Fin G_cnt → ℝ)
+    (θ₀ : ∀ g, Rect (m g) (n g))
+    (candCost : ℕ → ℕ) (groupNSFlops : Fin G_cnt → ℕ)
+    (hCand_on : ∀ t, t % K = 0 → candCost t = ∑ g : Fin G_cnt, groupNSFlops g)
+    (hCand_off : ∀ t, t % K ≠ 0 → candCost t = 0) :
+    let N_step := ∑ g : Fin G_cnt, groupNSFlops g
+    let W := cadenceExecStepNSFlops K T_ns c F η γ grad UCand hCand θ₀ candCost groupNSFlops
+    (∀ t, t % K ≠ 0 → W t = 0) ∧
+    (∀ t, t % K = 0 → N_step ≤ W t ∧ W t ≤ 2 * N_step) ∧
+    ((T + K - 1) / K) * N_step ≤ (∑ t ∈ Finset.range T, W t) ∧
+    (∑ t ∈ Finset.range T, W t) ≤ 2 * ((T + K - 1) / K) * N_step ∧
+    ((∀ t < T, t % K = 0 → ∀ g : Fin G_cnt,
+      let θt := cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t
+      0 ≤ hCand t g ∧
+        γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad θt g))) *
+          Real.sqrt (frobSqRect (grad θt g)) ≤
+          hCand t g * frobInner (grad θt g) (UCand t g)) →
+      (∑ t ∈ Finset.range T, W t) = ((T + K - 1) / K) * N_step) ∧
+    (K ∣ T → K * (∑ t ∈ Finset.range T, W t) ≤ 2 * (T * N_step)) := by
+  dsimp only
+  set N_step := ∑ g : Fin G_cnt, groupNSFlops g
+  set W := cadenceExecStepNSFlops K T_ns c F η γ grad UCand hCand θ₀ candCost groupNSFlops
+  have hoff : ∀ t, t % K ≠ 0 → W t = 0 := by
+    intro t ht
+    dsimp only [W, cadenceExecStepNSFlops]
+    simp [ht, hCand_off t ht]
+  have hon : ∀ t, t % K = 0 → N_step ≤ W t ∧ W t ≤ 2 * N_step := by
+    intro t ht
+    dsimp only [W, cadenceExecStepNSFlops]
+    simp only [ht, ↓reduceIte, hCand_on t ht]
+    have hrest_le : (∑ g : Fin G_cnt,
+        if 0 ≤ hCand t g ∧
+           γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g))) *
+             Real.sqrt (frobSqRect (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g)) ≤
+             hCand t g * frobInner (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g) (UCand t g)
+        then 0 else groupNSFlops g) ≤ N_step := by
+      refine Finset.sum_le_sum (fun g _ => ?_)
+      split_ifs <;> omega
+    change N_step ≤ N_step + _ ∧ N_step + _ ≤ 2 * N_step
+    omega
+  have hsched := cadence_amortized_ns_work T K N_step hK
+  have hlb : ((T + K - 1) / K) * N_step ≤ ∑ t ∈ Finset.range T, W t := by
+    rw [← hsched.1]
+    unfold cadenceTotalNSFlops cadenceStepNSFlops
+    refine Finset.sum_le_sum (fun t _ => ?_)
+    by_cases ht : t % K = 0
+    · simp only [ht, ↓reduceIte]; exact (hon t ht).1
+    · simp only [ht, ↓reduceIte]; omega
+  have hub : (∑ t ∈ Finset.range T, W t) ≤ 2 * ((T + K - 1) / K) * N_step := by
+    rw [← hsched.2.2.1]
+    unfold cadenceStepMaxNSFlops
+    refine Finset.sum_le_sum (fun t _ => ?_)
+    by_cases ht : t % K = 0
+    · simp only [ht, ↓reduceIte]; exact (hon t ht).2
+    · simp only [ht, ↓reduceIte, hoff t ht]; exact le_rfl
+  have hzero_rest : (∀ t < T, t % K = 0 → ∀ g : Fin G_cnt,
+      let θt := cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t
+      0 ≤ hCand t g ∧
+        γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad θt g))) *
+          Real.sqrt (frobSqRect (grad θt g)) ≤
+          hCand t g * frobInner (grad θt g) (UCand t g)) →
+      (∑ t ∈ Finset.range T, W t) = ((T + K - 1) / K) * N_step := by
+    intro hall
+    rw [← hsched.1]
+    unfold cadenceTotalNSFlops cadenceStepNSFlops
+    refine Finset.sum_congr rfl (fun t ht_mem => ?_)
+    have ht_lt : t < T := Finset.mem_range.mp ht_mem
+    by_cases ht : t % K = 0
+    · simp only [ht, ↓reduceIte]
+      dsimp only [W, cadenceExecStepNSFlops]
+      simp only [ht, ↓reduceIte, hCand_on t ht]
+      have hz : (∑ g : Fin G_cnt,
+          if 0 ≤ hCand t g ∧
+             γ * rmsTrust (F g) (Real.sqrt (frobSqRect (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g))) *
+               Real.sqrt (frobSqRect (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g)) ≤
+               hCand t g * frobInner (grad (cadenceProductTrajectory K T_ns c F η γ grad UCand hCand θ₀ t) g) (UCand t g)
+          then 0 else groupNSFlops g) = 0 := by
+        refine Finset.sum_eq_zero (fun g _ => ?_)
+        have hg := hall t ht_lt ht g
+        simp [hg]
+      rw [hz, add_zero]
+    · simp only [ht, ↓reduceIte, hoff t ht]
+  have hdvd : K ∣ T → K * (∑ t ∈ Finset.range T, W t) ≤ 2 * (T * N_step) := by
+    intro hKT
+    have h1 := Nat.mul_le_mul_left K hub
+    have h2 : K * (2 * ((T + K - 1) / K) * N_step) = 2 * (K * cadenceTotalNSFlops T K N_step) := by
+      rw [hsched.1]; ring
+    rw [h2, hsched.2.2.2.1 hKT] at h1
+    exact h1
+  exact ⟨hoff, hon, hlb, hub, hzero_rest, hdvd⟩
+
+/-- **Concrete Combined Width-Scaling Mitigation Witness (`v67_width_scaling_combined_witness`):**
+Over a `1,600`-step T2b training run (`4 ∣ 1600`, `8 ∣ 1600`), comparing against the ordinary-branch
+full-frequency dense baseline (`5,464,814,387,200` NS FLOPs), combining Clos-3 semantic head
+(`400,590,848` NS FLOPs/on-step) with cadence `K = 4` (`400` on-steps) or `K = 8` (`200` on-steps):
+- **Ordinary branch (0 on-cadence restarts):** `160,236,339,200` (`> 34×` cut at `K = 4`) and
+  `80,118,169,600` (`> 68×` cut at `K = 8`).
+- **Worst-case executed (100% on-cadence guard restarts, `2×` on-step NS, `0` off-step NS):**
+  `320,472,678,400` (`> 17×` cut at `K = 4`) and `160,236,339,200` (`> 34×` cut at `K = 8`)! -/
+theorem v67_width_scaling_combined_witness :
+    4 ∣ 1600 ∧ 8 ∣ 1600 ∧
+    (1600 + 4 - 1) / 4 = 400 ∧
+    (1600 + 8 - 1) / 8 = 200 ∧
+    1600 * v67ChartTotalNSFlops 7 = 5464814387200 ∧
+    -- Ordinary branch (0 on-cadence restarts)
+    400 * v67ChartClos3SemTotalNSFlops 7 = 160236339200 ∧
+    200 * v67ChartClos3SemTotalNSFlops 7 = 80118169600 ∧
+    34 * (400 * v67ChartClos3SemTotalNSFlops 7) < 1600 * v67ChartTotalNSFlops 7 ∧
+    68 * (200 * v67ChartClos3SemTotalNSFlops 7) < 1600 * v67ChartTotalNSFlops 7 ∧
+    -- Worst-case executed (100% on-cadence guard restarts, 2x on-step NS)
+    2 * 400 * v67ChartClos3SemTotalNSFlops 7 = 320472678400 ∧
+    2 * 200 * v67ChartClos3SemTotalNSFlops 7 = 160236339200 ∧
+    17 * (2 * 400 * v67ChartClos3SemTotalNSFlops 7) < 1600 * v67ChartTotalNSFlops 7 ∧
+    34 * (2 * 200 * v67ChartClos3SemTotalNSFlops 7) < 1600 * v67ChartTotalNSFlops 7 := by
+  decide
+
+/-! ### V.4 ATG Box-Bounded `RMSNorm` Stability & Exact-Real SwiGLU FP16-Range / Q30-Guard Certificates -/
+
+/-- Exact coordinatewise hard-box projection onto `[lo, hi]`: `max lo (min hi x)`.
+Stateless clamping operator incurring **0 extra per-parameter persistent FP32 optimizer payload bytes**
+(`atgStateBytes N = 4 * N`, excluding host metadata/telemetry/allocator overhead). -/
+def boxProject (lo hi x : ℝ) : ℝ :=
+  max lo (min hi x)
+
+/-- Hard-box projection maps every real into `[lo, hi]` whenever `lo ≤ hi`. -/
+theorem boxProject_mem {lo hi : ℝ} (h : lo ≤ hi) (x : ℝ) :
+    lo ≤ boxProject lo hi x ∧ boxProject lo hi x ≤ hi := by
+  unfold boxProject
+  refine ⟨le_max_left _ _, max_le h (min_le_left _ _)⟩
+
+/-- Symmetric hard-box projection enforces `|boxProject (-B) B x| ≤ B` for every `x : ℝ` (`0 ≤ B`). -/
+theorem abs_boxProject_symm_le {B : ℝ} (hB : 0 ≤ B) (x : ℝ) :
+    |boxProject (-B) B x| ≤ B := by
+  have h := boxProject_mem (show -B ≤ B by linarith) x
+  exact abs_le.mpr ⟨h.1, h.2⟩
+
+/-- Single scalar `scalar_softsign` momentum step (exact match to `ChordATGOptim` in
+`optim_chord_v67.py` with `wd = 0` and optional Nesterov lookahead):
+`m' = β m + (1 - β) g`, `e = β m' + (1 - β) g` (if `nesterov`) else `m'`, `γ' = γ - η * softSign f e`. -/
+noncomputable def softSignMomentumStep (β η f : ℝ) (nesterov : Bool) (st : ℝ × ℝ) (g : ℝ) :
+    ℝ × ℝ :=
+  let m' := β * st.2 + (1 - β) * g
+  let e := if nesterov then β * m' + (1 - β) * g else m'
+  (st.1 - η * softSign f e, m')
+
+/-- Unbounded `scalar_softsign` parameter+momentum trajectory `(γ_t, m_t)` (`box_bounds = None`). -/
+noncomputable def unboundedSoftSignTraj (β η f : ℝ) (nesterov : Bool) (γ₀ m₀ : ℝ)
+    (g : ℕ → ℝ) : ℕ → ℝ × ℝ
+  | 0 => (γ₀, m₀)
+  | t + 1 => softSignMomentumStep β η f nesterov (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g t) (g t)
+
+/-- ATG box-bounded `scalar_softsign` parameter+momentum trajectory `(γ_t, m_t)` applying
+`boxProject (-B) B` after each step (`box_bounds = (-B, +B)`, `0` extra state bytes). -/
+noncomputable def boxSoftSignTraj (B β η f : ℝ) (nesterov : Bool) (γ₀ m₀ : ℝ)
+    (g : ℕ → ℝ) : ℕ → ℝ × ℝ
+  | 0 => (γ₀, m₀)
+  | t + 1 =>
+    let nxt := softSignMomentumStep β η f nesterov (boxSoftSignTraj B β η f nesterov γ₀ m₀ g t) (g t)
+    (boxProject (-B) B nxt.1, nxt.2)
+
+/-- **Linear Divergence of Unbounded `scalar_softsign` (`unbounded_softSign_linear_divergence`):**
+For ANY `0 ≤ β < 1`, `η > 0`, `f > 0`, `g_min > 0`, and BOTH standard (`nesterov = false`) and
+Nesterov (`nesterov = true`) momentum: let `c = min 1 ((1 - β) * g_min / f) > 0`.
+1. Under constant negative gradient sign (`m₀ ≤ 0`, `∀ t, g t ≤ -g_min`), unbounded `scalar_softsign`
+   grows at least linearly: `γ₀ + T * (η * c) ≤ γ_T` for EVERY `T : ℕ` (taking full `+η` steps
+   whenever `(1 - β) * g_min ≥ f`, even for arbitrarily small `g_min = 10⁻³` at `f = 10⁻⁴`!).
+2. Symmetrically, under constant positive gradient sign (`0 ≤ m₀`, `∀ t, g_min ≤ g t`),
+   `γ_T ≤ γ₀ - T * (η * c)` for EVERY `T : ℕ`.
+3. Consequently, for ANY finite threshold `M : ℝ`, unbounded `scalar_softsign` escapes strictly
+   above `M` (resp. below `-M`) in finite steps `T : ℕ`. -/
+theorem unbounded_softSign_linear_divergence {β η f g_min : ℝ}
+    (hβ0 : 0 ≤ β) (hβ1 : β < 1) (hη : 0 < η) (hf : 0 < f) (hgmin : 0 < g_min)
+    (nesterov : Bool) (γ₀ m₀ : ℝ) (g : ℕ → ℝ) :
+    let c := min 1 ((1 - β) * g_min / f)
+    0 < c ∧
+    ((m₀ ≤ 0 → (∀ t, g t ≤ -g_min) →
+      (∀ T : ℕ, γ₀ + (T : ℝ) * (η * c) ≤ (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1) ∧
+      (∀ M : ℝ, ∃ T : ℕ, M < (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1))) ∧
+    ((0 ≤ m₀ → (∀ t, g_min ≤ g t) →
+      (∀ T : ℕ, (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1 ≤ γ₀ - (T : ℝ) * (η * c)) ∧
+      (∀ M : ℝ, ∃ T : ℕ, (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1 < -M))) := by
+  dsimp only
+  set c := min 1 ((1 - β) * g_min / f)
+  have h1mβ : 0 < 1 - β := by linarith
+  have hc_pos : 0 < c := lt_min zero_lt_one (div_pos (mul_pos h1mβ hgmin) hf)
+  have hηc_pos : 0 < η * c := mul_pos hη hc_pos
+  have hss_neg : ∀ e : ℝ, e ≤ -((1 - β) * g_min) → c ≤ -softSign f e := by
+    intro e he
+    have he_neg : e < 0 := by nlinarith
+    have habs_e : |e| = -e := abs_of_neg he_neg
+    have hge_pos : (1 - β) * g_min ≤ -e := by linarith
+    unfold softSign
+    rw [habs_e]
+    by_cases hle : -e ≤ f
+    · rw [max_eq_right hle]
+      have hdiv : (1 - β) * g_min / f ≤ -(e / f) := by
+        rw [show -(e / f) = (-e) / f by ring]
+        exact div_le_div_of_nonneg_right hge_pos (le_of_lt hf)
+      exact (min_le_right _ _).trans hdiv
+    · push Not at hle
+      rw [max_eq_left (le_of_lt hle)]
+      have hne : e ≠ 0 := ne_of_lt he_neg
+      have h1 : -(e / -e) = 1 := by field_simp [hne]
+      rw [h1]
+      exact min_le_left _ _
+  have hss_pos : ∀ e : ℝ, (1 - β) * g_min ≤ e → c ≤ softSign f e := by
+    intro e he
+    have he_pos : 0 < e := by nlinarith
+    have habs_e : |e| = e := abs_of_pos he_pos
+    unfold softSign
+    rw [habs_e]
+    by_cases hle : e ≤ f
+    · rw [max_eq_right hle]
+      have hdiv : (1 - β) * g_min / f ≤ e / f :=
+        div_le_div_of_nonneg_right he (le_of_lt hf)
+      exact (min_le_right _ _).trans hdiv
+    · push Not at hle
+      rw [max_eq_left (le_of_lt hle)]
+      have hne : e ≠ 0 := ne_of_gt he_pos
+      have h1 : e / e = 1 := by field_simp [hne]
+      rw [h1]
+      exact min_le_left _ _
+  refine ⟨hc_pos, ?_, ?_⟩
+  · intro hm₀ hneg
+    have hinv : ∀ T : ℕ,
+        γ₀ + (T : ℝ) * (η * c) ≤ (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1 ∧
+        (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 ≤ 0 := by
+      intro T
+      induction T with
+      | zero => simp [unboundedSoftSignTraj, hm₀]
+      | succ T ih =>
+        rcases ih with ⟨hγ, hm⟩
+        unfold unboundedSoftSignTraj softSignMomentumStep
+        dsimp only
+        have hm'_le : β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 + (1 - β) * g T ≤
+            -((1 - β) * g_min) := by
+          have h1 : β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 ≤ 0 :=
+            mul_nonpos_of_nonneg_of_nonpos hβ0 hm
+          have h2 : (1 - β) * g T ≤ (1 - β) * (-g_min) :=
+            mul_le_mul_of_nonneg_left (hneg T) (le_of_lt h1mβ)
+          linarith
+        have hm'_nonpos : β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 + (1 - β) * g T ≤ 0 := by
+          nlinarith
+        set m' := β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 + (1 - β) * g T
+        have he_le : (if nesterov then β * m' + (1 - β) * g T else m') ≤ -((1 - β) * g_min) := by
+          cases nesterov
+          · simpa using hm'_le
+          · simp only [↓reduceIte]
+            have h1 : β * m' ≤ 0 := mul_nonpos_of_nonneg_of_nonpos hβ0 hm'_nonpos
+            have h2 : (1 - β) * g T ≤ (1 - β) * (-g_min) :=
+              mul_le_mul_of_nonneg_left (hneg T) (le_of_lt h1mβ)
+            linarith
+        have hstep := hss_neg _ he_le
+        refine ⟨?_, hm'_nonpos⟩
+        have hcast : ((T + 1 : ℕ) : ℝ) = (T : ℝ) + 1 := by push_cast; ring
+        rw [hcast]
+        nlinarith
+    refine ⟨fun T => (hinv T).1, fun M => ?_⟩
+    obtain ⟨T, hT⟩ := exists_nat_gt ((M - γ₀) / (η * c))
+    refine ⟨T, ?_⟩
+    have hmul : M - γ₀ < (T : ℝ) * (η * c) := (div_lt_iff₀ hηc_pos).mp hT
+    linarith [(hinv T).1]
+  · intro hm₀ hpos
+    have hinv : ∀ T : ℕ,
+        (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1 ≤ γ₀ - (T : ℝ) * (η * c) ∧
+        0 ≤ (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 := by
+      intro T
+      induction T with
+      | zero => simp [unboundedSoftSignTraj, hm₀]
+      | succ T ih =>
+        rcases ih with ⟨hγ, hm⟩
+        unfold unboundedSoftSignTraj softSignMomentumStep
+        dsimp only
+        have hm'_ge : (1 - β) * g_min ≤
+            β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 + (1 - β) * g T := by
+          have h1 : 0 ≤ β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 :=
+            mul_nonneg hβ0 hm
+          have h2 : (1 - β) * g_min ≤ (1 - β) * g T :=
+            mul_le_mul_of_nonneg_left (hpos T) (le_of_lt h1mβ)
+          linarith
+        have hm'_nn : 0 ≤ β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 + (1 - β) * g T := by
+          nlinarith
+        set m' := β * (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).2 + (1 - β) * g T
+        have he_ge : (1 - β) * g_min ≤ (if nesterov then β * m' + (1 - β) * g T else m') := by
+          cases nesterov
+          · simpa using hm'_ge
+          · simp only [↓reduceIte]
+            have h1 : 0 ≤ β * m' := mul_nonneg hβ0 hm'_nn
+            have h2 : (1 - β) * g_min ≤ (1 - β) * g T :=
+              mul_le_mul_of_nonneg_left (hpos T) (le_of_lt h1mβ)
+            linarith
+        have hstep := hss_pos _ he_ge
+        refine ⟨?_, hm'_nn⟩
+        have hcast : ((T + 1 : ℕ) : ℝ) = (T : ℝ) + 1 := by push_cast; ring
+        rw [hcast]
+        nlinarith
+    refine ⟨fun T => (hinv T).1, fun M => ?_⟩
+    obtain ⟨T, hT⟩ := exists_nat_gt ((γ₀ + M) / (η * c))
+    refine ⟨T, ?_⟩
+    have hmul : γ₀ + M < (T : ℝ) * (η * c) := (div_lt_iff₀ hηc_pos).mp hT
+    linarith [(hinv T).1]
+
+/-- Logistic SiLU activation `SiLU(x) = x / (1 + exp(-x))`. -/
+noncomputable def siluAct (x : ℝ) : ℝ :=
+  x / (1 + Real.exp (-x))
+
+/-- Scalar quadratic SwiGLU gating product `SiLU(a) * b`. -/
+noncomputable def swigluScalar (a b : ℝ) : ℝ :=
+  siluAct a * b
+
+/-- Coordinatewise `RMSNorm` with learnable gain vector `γ`: `(RMSNorm_γ(x))_i = γ_i * rmsNorm ε x i`. -/
+noncomputable def rmsNormGain {d : ℕ} (ε : ℝ) (γ x : Fin d → ℝ) (i : Fin d) : ℝ :=
+  γ i * rmsNorm ε x i
+
+/-- Exact-real vector SwiGLU hidden product `(SiLU(W_g y) ⊙ (W_u y))_k` (modeled in exact real
+arithmetic `ℝ`; finite-precision intermediate binary16 rounding is outside this exact-real model). -/
+noncomputable def swigluHidden {d d_ff : ℕ} (W_g W_u : Rect d_ff d) (y : Fin d → ℝ)
+    (k : Fin d_ff) : ℝ :=
+  swigluScalar (W_g.mulVec y k) (W_u.mulVec y k)
+
+/-- Exact-real bias-free SwiGLU FFN output `W_d (SiLU(W_g y) ⊙ (W_u y))`. -/
+noncomputable def swigluOut {d d_ff : ℕ} (W_g W_u : Rect d_ff d) (W_d : Rect d d_ff)
+    (y : Fin d → ℝ) : Fin d → ℝ :=
+  W_d.mulVec (swigluHidden W_g W_u y)
+
+/-- Global upper bound `|SiLU(x)| ≤ |x|` for every `x : ℝ`. -/
+theorem abs_siluAct_le (x : ℝ) : |siluAct x| ≤ |x| := by
+  unfold siluAct
+  have hden : 1 < 1 + Real.exp (-x) := by linarith [Real.exp_pos (-x)]
+  have hden_pos : 0 < 1 + Real.exp (-x) := by linarith
+  rw [abs_div, abs_of_pos hden_pos]
+  exact div_le_self (abs_nonneg x) (le_of_lt hden)
+
+/-- Positive-half lower bound `x / 2 ≤ SiLU(x)` for every `x ≥ 0`. -/
+theorem siluAct_ge_half {x : ℝ} (hx : 0 ≤ x) : x / 2 ≤ siluAct x := by
+  unfold siluAct
+  have hexp : Real.exp (-x) ≤ 1 := Real.exp_le_one_iff.mpr (by linarith)
+  have hden_le : 1 + Real.exp (-x) ≤ 2 := by linarith
+  have hden_pos : 0 < 1 + Real.exp (-x) := by linarith [Real.exp_pos (-x)]
+  rw [div_le_div_iff₀ (by norm_num : (0 : ℝ) < 2) hden_pos]
+  nlinarith
+
+/-- **Finite-Step Shared-Gain Hidden SwiGLU Threshold Crossing (`> 65,520` & `checkedRoundQ30`
+Guard `≥ 2^62`) under Unbounded `scalar_softsign` (`unbounded_rmsNorm_swiglu_overflows_fp16_and_q30`):**
+When a shared scalar `RMSNorm` gain `fun _ => γ_t` evolves under unbounded `scalar_softsign`
+(`box_bounds = None`, `wd = 0`) with constant negative gradient sign (`g t ≤ -g_min < 0`, `m₀ ≤ 0`),
+on ANY gate/up pair `(w_g, w_u)` and input `x` with positive aligned unit-gain pre-activations
+`a₀ = ⟨w_g, rmsNorm ε x⟩ > 0`, `b₀ = ⟨w_u, rmsNorm ε x⟩ > 0`:
+1. Whenever `0 ≤ γ_T`, the exact-real hidden product grows quadratically:
+   `(a₀ * b₀ / 2) * γ_T^2 ≤ swigluScalar ⟨w_g, RMSNorm_{γ_T}(x)⟩ ⟨w_u, RMSNorm_{γ_T}(x)⟩`.
+2. There exists a finite step `T_fp16 : ℕ` where the exact-real hidden product strictly exceeds
+   **`65,520`** (exceeding both IEEE 754 binary16 max-finite `65,504` and the `65,520`
+   round-to-nearest-even binary16 overflow boundary!).
+3. There exists a finite step `T_q30 : ℕ` where the exact-real hidden product strictly exceeds `2^30`
+   AND violates `checkedRoundQ30`'s conservative `2^62` scaled-magnitude rejection guard
+   (`(2 : ℝ)^62 ≤ |act T_q30 * 2^30|`, a hypothetical guard violation on the hidden activation;
+   see `unbounded_rmsNorm_swigluOut_q30_guard_violation` below for an explicit projected FFN
+   output `swigluOut` guard violation with `W_d = I`!). -/
+theorem unbounded_rmsNorm_swiglu_overflows_fp16_and_q30 {d : ℕ}
+    {ε β η f g_min : ℝ}
+    (hβ0 : 0 ≤ β) (hβ1 : β < 1) (hη : 0 < η) (hf : 0 < f) (hgmin : 0 < g_min)
+    (nesterov : Bool) (γ₀ m₀ : ℝ) (g : ℕ → ℝ)
+    (hm₀ : m₀ ≤ 0) (hneg : ∀ t, g t ≤ -g_min)
+    (w_g w_u x : Fin d → ℝ)
+    (ha₀ : 0 < vecDot w_g (rmsNorm ε x))
+    (hb₀ : 0 < vecDot w_u (rmsNorm ε x)) :
+    let γ : ℕ → ℝ := fun T => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1
+    let a₀ := vecDot w_g (rmsNorm ε x)
+    let b₀ := vecDot w_u (rmsNorm ε x)
+    let act : ℕ → ℝ := fun T =>
+      swigluScalar (vecDot w_g (rmsNormGain ε (fun _ => γ T) x))
+                   (vecDot w_u (rmsNormGain ε (fun _ => γ T) x))
+    (∀ T : ℕ, 0 ≤ γ T → (a₀ * b₀ / 2) * (γ T) ^ 2 ≤ act T) ∧
+    (∃ T_fp16 : ℕ, (65520 : ℝ) < act T_fp16) ∧
+    (∃ T_q30 : ℕ, (2 : ℝ) ^ (30 : ℕ) < act T_q30 ∧
+      (2 : ℝ) ^ (62 : ℕ) ≤ |act T_q30 * (2 : ℝ) ^ (30 : ℕ)|) := by
+  dsimp only
+  set γ : ℕ → ℝ := fun T => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1
+  set a₀ := vecDot w_g (rmsNorm ε x)
+  set b₀ := vecDot w_u (rmsNorm ε x)
+  have hdot : ∀ (w : Fin d → ℝ) (s : ℝ),
+      vecDot w (rmsNormGain ε (fun _ => s) x) = s * vecDot w (rmsNorm ε x) := by
+    intro w s
+    unfold vecDot rmsNormGain
+    rw [Finset.mul_sum]
+    exact Finset.sum_congr rfl fun j _ => by ring
+  have hquad : ∀ T : ℕ, 0 ≤ γ T →
+      (a₀ * b₀ / 2) * (γ T) ^ 2 ≤
+        swigluScalar (vecDot w_g (rmsNormGain ε (fun _ => γ T) x))
+                     (vecDot w_u (rmsNormGain ε (fun _ => γ T) x)) := by
+    intro T hγ_nn
+    rw [hdot w_g (γ T), hdot w_u (γ T)]
+    unfold swigluScalar
+    have h1 := siluAct_ge_half (mul_nonneg hγ_nn (le_of_lt ha₀))
+    have h2 : 0 ≤ γ T * b₀ := mul_nonneg hγ_nn (le_of_lt hb₀)
+    have h3 : (γ T * a₀ / 2) * (γ T * b₀) ≤ siluAct (γ T * a₀) * (γ T * b₀) :=
+      mul_le_mul_of_nonneg_right h1 h2
+    linarith [show (γ T * a₀ / 2) * (γ T * b₀) = (a₀ * b₀ / 2) * (γ T) ^ 2 by ring]
+  have hdiv := (unbounded_softSign_linear_divergence hβ0 hβ1 hη hf hgmin nesterov γ₀ m₀ g).2.1 hm₀ hneg
+  have hab_pos : 0 < a₀ * b₀ / 2 := by positivity
+  refine ⟨hquad, ?_, ?_⟩
+  · set M_fp16 := max 0 (Real.sqrt (65520 / (a₀ * b₀ / 2)))
+    obtain ⟨T, hT⟩ := hdiv.2 M_fp16
+    refine ⟨T, ?_⟩
+    have hγ_nn : 0 ≤ γ T := le_trans (le_max_left _ _) (le_of_lt hT)
+    have hγ_gt : Real.sqrt (65520 / (a₀ * b₀ / 2)) < γ T :=
+      lt_of_le_of_lt (le_max_right _ _) hT
+    have hsq_gt : 65520 / (a₀ * b₀ / 2) < (γ T) ^ 2 := by
+      have hnonneg : 0 ≤ 65520 / (a₀ * b₀ / 2) := by positivity
+      calc 65520 / (a₀ * b₀ / 2)
+          = (Real.sqrt (65520 / (a₀ * b₀ / 2))) ^ 2 := (Real.sq_sqrt hnonneg).symm
+        _ < (γ T) ^ 2 := by nlinarith [Real.sqrt_nonneg (65520 / (a₀ * b₀ / 2))]
+    have hmul : (65520 : ℝ) < (a₀ * b₀ / 2) * (γ T) ^ 2 := by
+      have h := mul_lt_mul_of_pos_left hsq_gt hab_pos
+      rwa [mul_div_cancel₀ _ (ne_of_gt hab_pos)] at h
+    exact lt_of_lt_of_le hmul (hquad T hγ_nn)
+  · set M_q30 := max 0 (Real.sqrt ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2)))
+    obtain ⟨T, hT⟩ := hdiv.2 M_q30
+    refine ⟨T, ?_, ?_⟩
+    · have hγ_nn : 0 ≤ γ T := le_trans (le_max_left _ _) (le_of_lt hT)
+      have hγ_gt : Real.sqrt ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2)) < γ T :=
+        lt_of_le_of_lt (le_max_right _ _) hT
+      have hsq_gt : (2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2) < (γ T) ^ 2 := by
+        have hnonneg : 0 ≤ (2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2) := by positivity
+        calc (2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2)
+            = (Real.sqrt ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2))) ^ 2 := (Real.sq_sqrt hnonneg).symm
+          _ < (γ T) ^ 2 := by nlinarith [Real.sqrt_nonneg ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2))]
+      have hmul : (2 : ℝ) ^ (32 : ℕ) < (a₀ * b₀ / 2) * (γ T) ^ 2 := by
+        have h := mul_lt_mul_of_pos_left hsq_gt hab_pos
+        rwa [mul_div_cancel₀ _ (ne_of_gt hab_pos)] at h
+      have hlt : (2 : ℝ) ^ (30 : ℕ) < (2 : ℝ) ^ (32 : ℕ) := by norm_num
+      linarith [hquad T hγ_nn]
+    · have hγ_nn : 0 ≤ γ T := le_trans (le_max_left _ _) (le_of_lt hT)
+      have hγ_gt : Real.sqrt ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2)) < γ T :=
+        lt_of_le_of_lt (le_max_right _ _) hT
+      have hsq_gt : (2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2) < (γ T) ^ 2 := by
+        have hnonneg : 0 ≤ (2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2) := by positivity
+        calc (2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2)
+            = (Real.sqrt ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2))) ^ 2 := (Real.sq_sqrt hnonneg).symm
+          _ < (γ T) ^ 2 := by nlinarith [Real.sqrt_nonneg ((2 : ℝ) ^ (32 : ℕ) / (a₀ * b₀ / 2))]
+      have hmul : (2 : ℝ) ^ (32 : ℕ) < (a₀ * b₀ / 2) * (γ T) ^ 2 := by
+        have h := mul_lt_mul_of_pos_left hsq_gt hab_pos
+        rwa [mul_div_cancel₀ _ (ne_of_gt hab_pos)] at h
+      have hact_gt : (2 : ℝ) ^ (32 : ℕ) <
+          swigluScalar (vecDot w_g (rmsNormGain ε (fun _ => γ T) x))
+                       (vecDot w_u (rmsNormGain ε (fun _ => γ T) x)) :=
+        lt_of_lt_of_le hmul (hquad T hγ_nn)
+      have hact_pos : 0 < swigluScalar (vecDot w_g (rmsNormGain ε (fun _ => γ T) x))
+                                       (vecDot w_u (rmsNormGain ε (fun _ => γ T) x)) :=
+        lt_trans (by positivity) hact_gt
+      rw [abs_of_pos (mul_pos hact_pos (by positivity))]
+      have hpow : (2 : ℝ) ^ (62 : ℕ) = (2 : ℝ) ^ (32 : ℕ) * (2 : ℝ) ^ (30 : ℕ) := by norm_num
+      rw [hpow]
+      exact le_of_lt (mul_lt_mul_of_pos_right hact_gt (by positivity))
+
+/-- **Projected FFN Output (`swigluOut`) Q30 Guard Violation under Unbounded `scalar_softsign`
+(`unbounded_rmsNorm_swigluOut_q30_guard_violation`, B3):**
+Directly instantiates `unbounded_rmsNorm_swiglu_overflows_fp16_and_q30` on an explicit identity
+SwiGLU block (`W_g = W_u = W_d = I_d`, `x = 1`, ANY `d > 0`, `ε > 0`), proving that the
+**projected FFN output `swigluOut`** (matching where `_quantize_q30_checked` is applied in
+`models_chord_v66.py`) strictly exceeds `65,520` at finite step `T_fp16` and violates
+`checkedRoundQ30`'s `2^62` scaled-magnitude rejection guard at finite step `T_q30` on EVERY
+coordinate `r : Fin d`! -/
+theorem unbounded_rmsNorm_swigluOut_q30_guard_violation {d : ℕ} (hd : 0 < d)
+    {ε β η f g_min : ℝ} (hε : 0 < ε)
+    (hβ0 : 0 ≤ β) (hβ1 : β < 1) (hη : 0 < η) (hf : 0 < f) (hgmin : 0 < g_min)
+    (nesterov : Bool) (γ₀ m₀ : ℝ) (g : ℕ → ℝ)
+    (hm₀ : m₀ ≤ 0) (hneg : ∀ t, g t ≤ -g_min) :
+    let γ : ℕ → ℝ := fun T => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1
+    let x : Fin d → ℝ := fun _ => 1
+    let z : ℕ → Fin d → ℝ := fun T =>
+      swigluOut (1 : Rect d d) (1 : Rect d d) (1 : Rect d d) (rmsNormGain ε (fun _ => γ T) x)
+    (∃ T_fp16 : ℕ, ∀ r : Fin d, (65520 : ℝ) < z T_fp16 r) ∧
+    (∃ T_q30 : ℕ, ∀ r : Fin d,
+      (2 : ℝ) ^ (30 : ℕ) < z T_q30 r ∧
+      (2 : ℝ) ^ (62 : ℕ) ≤ |z T_q30 r * (2 : ℝ) ^ (30 : ℕ)|) := by
+  dsimp only
+  let i0 : Fin d := ⟨0, hd⟩
+  let e0 : Fin d → ℝ := fun j => if j = i0 then 1 else 0
+  let x : Fin d → ℝ := fun _ => 1
+  have hden_pos : 0 < Real.sqrt ((∑ _j : Fin d, (1 : ℝ) ^ 2) / (d : ℝ) + ε) :=
+    rmsNorm_denom_pos hε x
+  have hrms_eq : ∀ j : Fin d,
+      rmsNorm ε x j = 1 / Real.sqrt ((∑ _k : Fin d, (1 : ℝ) ^ 2) / (d : ℝ) + ε) := fun _ => rfl
+  have hdot_e0 : vecDot e0 (rmsNorm ε x) =
+      1 / Real.sqrt ((∑ _k : Fin d, (1 : ℝ) ^ 2) / (d : ℝ) + ε) := by
+    unfold vecDot e0
+    simp only [ite_mul, one_mul, zero_mul, Finset.sum_ite_eq', Finset.mem_univ, ↓reduceIte, hrms_eq]
+  have ha₀ : 0 < vecDot e0 (rmsNorm ε x) := by rw [hdot_e0]; positivity
+  have hT6 := unbounded_rmsNorm_swiglu_overflows_fp16_and_q30
+    (ε := ε) hβ0 hβ1 hη hf hgmin nesterov γ₀ m₀ g hm₀ hneg e0 e0 x ha₀ ha₀
+  have hz_eq : ∀ (T : ℕ) (r : Fin d),
+      swigluOut (1 : Rect d d) (1 : Rect d d) (1 : Rect d d)
+          (rmsNormGain ε (fun _ => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1) x) r =
+        swigluScalar
+          (vecDot e0 (rmsNormGain ε (fun _ => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1) x))
+          (vecDot e0 (rmsNormGain ε (fun _ => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1) x)) := by
+    intro T r
+    unfold swigluOut swigluHidden
+    simp only [Matrix.one_mulVec]
+    have hdot_g :
+        vecDot e0 (rmsNormGain ε (fun _ => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1) x) =
+          rmsNormGain ε (fun _ => (unboundedSoftSignTraj β η f nesterov γ₀ m₀ g T).1) x r := by
+      unfold vecDot e0 rmsNormGain
+      simp only [ite_mul, one_mul, zero_mul, Finset.sum_ite_eq', Finset.mem_univ, ↓reduceIte, hrms_eq]
+    rw [hdot_g]
+  rcases hT6.2.1 with ⟨T_fp16, hfp16⟩
+  rcases hT6.2.2 with ⟨T_q30, hq1, hq2⟩
+  refine ⟨⟨T_fp16, fun r => ?_⟩, ⟨T_q30, fun r => ?_⟩⟩
+  · rw [hz_eq T_fp16 r]; exact hfp16
+  · rw [hz_eq T_q30 r]; exact ⟨hq1, hq2⟩
+
+/-- **Permanent All-Step `‖RMSNorm_{γ_T}(x)‖₂ ≤ B_norm · √d` Bound under ATG Box-Bounded
+`scalar_softsign` (`box_softSign_rmsNorm_l2_bound`):**
+Applying stateless `boxProject (-B_norm) B_norm` inside `scalar_softsign` enforces for ANY
+arbitrary gradient sequence `g : ℕ → Fin d → ℝ`, ANY `d > 0`, `ε > 0`, `B_norm ≥ 0`, and EVERY
+step `T : ℕ` (assuming `|γ₀ i| ≤ B_norm` at `T = 0`, and unconditionally for ALL `T ≥ 1`!):
+1. **Permanent Box Invariance:** `∀ i, |γ_T i| ≤ B_norm`.
+2. **All-Input Euclidean Norm Cap:** `‖RMSNorm_{γ_T}(x)‖₂² ≤ B_norm² * d` and
+   `‖RMSNorm_{γ_T}(x)‖₂ ≤ B_norm * √d` for EVERY `x : Fin d → ℝ` (including `x = 0` and
+   arbitrarily large `‖x‖₂`).
+3. **Zero Extra Persistent Optimizer State:** `atgStateBytes N = 4 * N` (identical to O6). -/
+theorem box_softSign_rmsNorm_l2_bound {d : ℕ} (hd : 0 < d) {ε B_norm β η f : ℝ}
+    (hε : 0 < ε) (hB : 0 ≤ B_norm) (nesterov : Bool)
+    (γ₀ m₀ : Fin d → ℝ) (g : ℕ → Fin d → ℝ) :
+    let γ : ℕ → Fin d → ℝ :=
+      fun T i => (boxSoftSignTraj B_norm β η f nesterov (γ₀ i) (m₀ i) (fun t => g t i) T).1
+    (∀ T : ℕ, 1 ≤ T → ∀ i : Fin d, |γ T i| ≤ B_norm) ∧
+    ((∀ i : Fin d, |γ₀ i| ≤ B_norm) → ∀ T : ℕ, ∀ i : Fin d, |γ T i| ≤ B_norm) ∧
+    (∀ (γv : Fin d → ℝ), (∀ i : Fin d, |γv i| ≤ B_norm) → ∀ x : Fin d → ℝ,
+      normSq (rmsNormGain ε γv x) ≤ B_norm ^ 2 * (d : ℝ) ∧
+      Real.sqrt (normSq (rmsNormGain ε γv x)) ≤ B_norm * Real.sqrt (d : ℝ)) ∧
+    (∀ N : ℕ, atgStateBytes N = 4 * N) := by
+  dsimp only
+  have hT_ge1 : ∀ T : ℕ, 1 ≤ T → ∀ i : Fin d,
+      |(boxSoftSignTraj B_norm β η f nesterov (γ₀ i) (m₀ i) (fun t => g t i) T).1| ≤ B_norm := by
+    intro T hT i
+    cases T with
+    | zero => omega
+    | succ T' =>
+      unfold boxSoftSignTraj
+      exact abs_boxProject_symm_le hB _
+  have hT_all : (∀ i : Fin d, |γ₀ i| ≤ B_norm) → ∀ T : ℕ, ∀ i : Fin d,
+      |(boxSoftSignTraj B_norm β η f nesterov (γ₀ i) (m₀ i) (fun t => g t i) T).1| ≤ B_norm := by
+    intro h0 T i
+    cases T with
+    | zero => exact h0 i
+    | succ T' => exact hT_ge1 (T' + 1) (Nat.succ_pos T') i
+  have hl2 : ∀ (γv : Fin d → ℝ), (∀ i : Fin d, |γv i| ≤ B_norm) → ∀ x : Fin d → ℝ,
+      normSq (rmsNormGain ε γv x) ≤ B_norm ^ 2 * (d : ℝ) ∧
+      Real.sqrt (normSq (rmsNormGain ε γv x)) ≤ B_norm * Real.sqrt (d : ℝ) := by
+    intro γv hγ x
+    have hd_pos : (0 : ℝ) < (d : ℝ) := Nat.cast_pos.mpr hd
+    set S := ∑ j : Fin d, (x j) ^ 2
+    set denomSq := S / (d : ℝ) + ε
+    have hS_nn : 0 ≤ S := Finset.sum_nonneg fun j _ => sq_nonneg (x j)
+    have hden_pos : 0 < denomSq := by
+      have : 0 ≤ S / (d : ℝ) := div_nonneg hS_nn (le_of_lt hd_pos)
+      linarith
+    have hS_div_le : S / denomSq ≤ (d : ℝ) := by
+      rw [div_le_iff₀ hden_pos]
+      have h1 : S = (d : ℝ) * (S / (d : ℝ)) := by field_simp [ne_of_gt hd_pos]
+      have h2 : (d : ℝ) * (S / (d : ℝ)) ≤ (d : ℝ) * denomSq :=
+        mul_le_mul_of_nonneg_left (by dsimp only [denomSq]; linarith) (le_of_lt hd_pos)
+      linarith
+    have hnsq : normSq (rmsNormGain ε γv x) ≤ B_norm ^ 2 * (d : ℝ) := by
+      unfold normSq rmsNormGain rmsNorm
+      have hpt : ∀ i : Fin d,
+          (γv i * (x i / Real.sqrt denomSq)) ^ 2 ≤ B_norm ^ 2 * ((x i) ^ 2 / denomSq) := by
+        intro i
+        have hγsq : (γv i) ^ 2 ≤ B_norm ^ 2 := by
+          have := pow_le_pow_left₀ (abs_nonneg (γv i)) (hγ i) 2
+          rwa [sq_abs] at this
+        have hrew : (γv i * (x i / Real.sqrt denomSq)) ^ 2 = (γv i) ^ 2 * ((x i) ^ 2 / denomSq) := by
+          rw [mul_pow, div_pow, Real.sq_sqrt (le_of_lt hden_pos)]
+        rw [hrew]
+        exact mul_le_mul_of_nonneg_right hγsq (div_nonneg (sq_nonneg _) (le_of_lt hden_pos))
+      calc ∑ i : Fin d, (γv i * (x i / Real.sqrt denomSq)) ^ 2
+          ≤ ∑ i : Fin d, B_norm ^ 2 * ((x i) ^ 2 / denomSq) := Finset.sum_le_sum fun i _ => hpt i
+        _ = B_norm ^ 2 * (S / denomSq) := by
+            rw [← Finset.mul_sum, ← Finset.sum_div]
+        _ ≤ B_norm ^ 2 * (d : ℝ) := mul_le_mul_of_nonneg_left hS_div_le (sq_nonneg _)
+    refine ⟨hnsq, ?_⟩
+    calc Real.sqrt (normSq (rmsNormGain ε γv x))
+        ≤ Real.sqrt (B_norm ^ 2 * (d : ℝ)) := Real.sqrt_le_sqrt hnsq
+      _ = Real.sqrt (B_norm ^ 2) * Real.sqrt (d : ℝ) := Real.sqrt_mul (sq_nonneg _) _
+      _ = B_norm * Real.sqrt (d : ℝ) := by rw [Real.sqrt_sq hB]
+  exact ⟨hT_ge1, hT_all, hl2, fun _ => rfl⟩
+
+private theorem sqrt_normSq_mulVec_le_opNorm {m n : ℕ} (A : Rect m n) (y : Fin n → ℝ) :
+    Real.sqrt (normSq (A.mulVec y)) ≤ opNormRect A * Real.sqrt (normSq y) := by
+  let yv : Vec n := (EuclideanSpace.equiv (Fin n) ℝ).symm y
+  have hyv_norm : ‖yv‖ = Real.sqrt (normSq y) := by
+    rw [EuclideanSpace.norm_eq]
+    congr 1
+    unfold normSq
+    refine Finset.sum_congr rfl fun j _ => ?_
+    simp [yv, Real.norm_eq_abs, sq_abs]
+  have hAy_norm : ‖A.toEuclideanLin yv‖ = Real.sqrt (normSq (A.mulVec y)) := by
+    rw [EuclideanSpace.norm_eq]
+    congr 1
+    unfold normSq
+    refine Finset.sum_congr rfl fun i _ => ?_
+    rw [toEuclideanLin_ofLp]
+    simp [yv, Real.norm_eq_abs, sq_abs]
+  rw [← hAy_norm, ← hyv_norm]
+  exact opNormRect_mulVec_le A yv
+
+private theorem abs_mulVec_le_opNorm {m n : ℕ} (A : Rect m n) (y : Fin n → ℝ) (i : Fin m) :
+    |(A.mulVec y) i| ≤ opNormRect A * Real.sqrt (normSq y) := by
+  have hsq : ((A.mulVec y) i) ^ 2 ≤ normSq (A.mulVec y) :=
+    Finset.single_le_sum (f := fun j : Fin m => ((A.mulVec y) j) ^ 2)
+      (fun j _ => sq_nonneg _) (Finset.mem_univ i)
+  have h1 : |(A.mulVec y) i| ≤ Real.sqrt (normSq (A.mulVec y)) := by
+    rw [← Real.sqrt_sq_eq_abs]
+    exact Real.sqrt_le_sqrt hsq
+  exact h1.trans (sqrt_normSq_mulVec_le_opNorm A y)
+
+/-- **Exact-Real All-Step Quadratic SwiGLU FP16-Magnitude (`< 65,504`) & Q30-Guard (`< 2^30`,
+Exact `checkedRoundQ30` Non-Wraparound & `1/2`-ULP Accuracy) Certificate
+(`box_rmsNorm_swiglu_fp16_q30_safe`, B1 & A2):**
+Under ATG box-bounded `RMSNorm` (`|γ_T i| ≤ B_norm`, maintained for ALL training steps `T : ℕ`
+by `boxSoftSignTraj` at `0` extra per-parameter FP32 momentum bytes) and conditional operator-norm
+bounds `opNormRect W_g, W_u, W_d` (note: clipping `RMSNorm` gains alone does not maintain matrix
+operator norms, and intermediate rounded FP16 arithmetic is outside this exact-real `ℝ` model):
+for EVERY input `x : Fin d → ℝ` and EVERY step `T : ℕ`:
+1. **Exact-Real Hidden SwiGLU Magnitude Bound:**
+   `∀ k, |swigluHidden W_g W_u y k| ≤ opNormRect W_g * opNormRect W_u * B_norm^2 * d`.
+   Whenever this bound is `< 65,504`, EVERY exact-real hidden product stays strictly below IEEE 754
+   binary16 max-finite magnitude `65,504`!
+2. **Exact-Real Full FFN Output Bound (no `√d_ff` loss!):**
+   `‖swigluOut W_g W_u W_d y‖₂ ≤ opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm^2 * d`,
+   hence every coordinate `|z r|` obeys the same `T`-independent cap.
+3. **Permanent Exact-Real Q30 Guard & `1/2`-ULP Quantization Accuracy:** Whenever
+   `opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm^2 * d < 2^30`, EVERY coordinate `z r`
+   satisfies `|z r| < 2^30`, `|z r * 2^30| < 2^62` (`checkedRoundQ30` non-wraparound guard), exact
+   integer recovery `(checkedRoundQ30 (z r)).toInt = roundNearestEven (z r * 2^30)`, AND explicit
+   `1/2`-ULP accuracy `|(checkedRoundQ30 (z r)).toInt / 2^30 - z r| ≤ 1 / (2 * 2^30)`! -/
+theorem box_rmsNorm_swiglu_fp16_q30_safe {d d_ff : ℕ} (hd : 0 < d) {ε B_norm β η f : ℝ}
+    (hε : 0 < ε) (hB : 0 ≤ B_norm) (nesterov : Bool)
+    (γ₀ m₀ : Fin d → ℝ) (g : ℕ → Fin d → ℝ) (hγ₀ : ∀ i : Fin d, |γ₀ i| ≤ B_norm)
+    (W_g W_u : Rect d_ff d) (W_d : Rect d d_ff) (T : ℕ) (x : Fin d → ℝ) :
+    let γ_T : Fin d → ℝ :=
+      fun i => (boxSoftSignTraj B_norm β η f nesterov (γ₀ i) (m₀ i) (fun t => g t i) T).1
+    let y := rmsNormGain ε γ_T x
+    let h_ff := swigluHidden W_g W_u y
+    let z := swigluOut W_g W_u W_d y
+    (∀ k : Fin d_ff, |h_ff k| ≤ opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ)) ∧
+    Real.sqrt (normSq z) ≤
+      opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) ∧
+    (∀ r : Fin d, |z r| ≤
+      opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ)) ∧
+    (opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) < 65504 →
+      ∀ k : Fin d_ff, |h_ff k| < 65504) ∧
+    (opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) < (2 : ℝ) ^ (30 : ℕ) →
+      ∀ r : Fin d,
+        |z r| < (2 : ℝ) ^ (30 : ℕ) ∧
+        |z r * (2 : ℝ) ^ (30 : ℕ)| < (2 : ℝ) ^ (62 : ℕ) ∧
+        (checkedRoundQ30 (z r)).toInt = roundNearestEven (z r * (2 : ℝ) ^ (30 : ℕ)) ∧
+        |((checkedRoundQ30 (z r)).toInt : ℝ) / (2 : ℝ) ^ (30 : ℕ) - z r| ≤
+          1 / (2 * (2 : ℝ) ^ (30 : ℕ))) := by
+  dsimp only
+  set γ_T : Fin d → ℝ :=
+    fun i => (boxSoftSignTraj B_norm β η f nesterov (γ₀ i) (m₀ i) (fun t => g t i) T).1
+  set y := rmsNormGain ε γ_T x
+  set h_ff := swigluHidden W_g W_u y
+  set z := swigluOut W_g W_u W_d y
+  have hbox := box_softSign_rmsNorm_l2_bound hd hε hB (β := β) (η := η) (f := f) nesterov γ₀ m₀ g
+  have hγ_le : ∀ i : Fin d, |γ_T i| ≤ B_norm := hbox.2.1 hγ₀ T
+  have hy_bd := hbox.2.2.1 γ_T hγ_le x
+  have hy_sq : normSq y ≤ B_norm ^ 2 * (d : ℝ) := hy_bd.1
+  have hy_l2 : Real.sqrt (normSq y) ≤ B_norm * Real.sqrt (d : ℝ) := hy_bd.2
+  have hWg_nn : 0 ≤ opNormRect W_g := opNormRect_nonneg W_g
+  have hWu_nn : 0 ≤ opNormRect W_u := opNormRect_nonneg W_u
+  have hWd_nn : 0 ≤ opNormRect W_d := opNormRect_nonneg W_d
+  have hh_coord : ∀ k : Fin d_ff,
+      |h_ff k| ≤ opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by
+    intro k
+    unfold h_ff swigluHidden swigluScalar
+    rw [abs_mul]
+    have ha : |siluAct (W_g.mulVec y k)| ≤ opNormRect W_g * Real.sqrt (normSq y) :=
+      (abs_siluAct_le _).trans (abs_mulVec_le_opNorm W_g y k)
+    have hb : |W_u.mulVec y k| ≤ opNormRect W_u * Real.sqrt (normSq y) :=
+      abs_mulVec_le_opNorm W_u y k
+    calc |siluAct (W_g.mulVec y k)| * |W_u.mulVec y k|
+        ≤ (opNormRect W_g * Real.sqrt (normSq y)) * (opNormRect W_u * Real.sqrt (normSq y)) :=
+          mul_le_mul ha hb (abs_nonneg _) (mul_nonneg hWg_nn (Real.sqrt_nonneg _))
+      _ = opNormRect W_g * opNormRect W_u * normSq y := by
+          rw [show (opNormRect W_g * Real.sqrt (normSq y)) * (opNormRect W_u * Real.sqrt (normSq y)) =
+            opNormRect W_g * opNormRect W_u * (Real.sqrt (normSq y)) ^ 2 by ring,
+            Real.sq_sqrt (normSq_nonneg y)]
+      _ ≤ opNormRect W_g * opNormRect W_u * (B_norm ^ 2 * (d : ℝ)) :=
+          mul_le_mul_of_nonneg_left hy_sq (mul_nonneg hWg_nn hWu_nn)
+      _ = opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by ring
+  have hh_l2 : Real.sqrt (normSq h_ff) ≤ opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by
+    have hsq : normSq h_ff ≤ (opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ)) ^ 2 := by
+      have hterm : ∀ k : Fin d_ff,
+          (h_ff k) ^ 2 ≤ (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 * (W_g.mulVec y k) ^ 2 := by
+        intro k
+        unfold h_ff swigluHidden swigluScalar
+        have ha : (siluAct (W_g.mulVec y k)) ^ 2 ≤ (W_g.mulVec y k) ^ 2 := by
+          have := pow_le_pow_left₀ (abs_nonneg _) (abs_siluAct_le (W_g.mulVec y k)) 2
+          rwa [sq_abs, sq_abs] at this
+        have hb : (W_u.mulVec y k) ^ 2 ≤ (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 := by
+          have := pow_le_pow_left₀ (abs_nonneg _) (abs_mulVec_le_opNorm W_u y k) 2
+          rwa [sq_abs] at this
+        calc (siluAct (W_g.mulVec y k) * W_u.mulVec y k) ^ 2
+            = (W_u.mulVec y k) ^ 2 * (siluAct (W_g.mulVec y k)) ^ 2 := by ring
+          _ ≤ (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 * (W_g.mulVec y k) ^ 2 :=
+              mul_le_mul hb ha (sq_nonneg _) (sq_nonneg _)
+      have hWg_sq : normSq (W_g.mulVec y) ≤ (opNormRect W_g * Real.sqrt (normSq y)) ^ 2 := by
+        have h1 := sqrt_normSq_mulVec_le_opNorm W_g y
+        have h2 := pow_le_pow_left₀ (Real.sqrt_nonneg _) h1 2
+        rwa [Real.sq_sqrt (normSq_nonneg _)] at h2
+      calc normSq h_ff
+          = ∑ k : Fin d_ff, (h_ff k) ^ 2 := rfl
+        _ ≤ ∑ k : Fin d_ff, (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 * (W_g.mulVec y k) ^ 2 :=
+            Finset.sum_le_sum fun k _ => hterm k
+        _ = (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 * normSq (W_g.mulVec y) := by
+            rw [← Finset.mul_sum]; rfl
+        _ ≤ (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 * (opNormRect W_g * Real.sqrt (normSq y)) ^ 2 :=
+            mul_le_mul_of_nonneg_left hWg_sq (sq_nonneg _)
+        _ = (opNormRect W_g * opNormRect W_u * normSq y) ^ 2 := by
+            have hsqy : (Real.sqrt (normSq y)) ^ 2 = normSq y := Real.sq_sqrt (normSq_nonneg y)
+            calc (opNormRect W_u * Real.sqrt (normSq y)) ^ 2 * (opNormRect W_g * Real.sqrt (normSq y)) ^ 2
+                = opNormRect W_g ^ 2 * opNormRect W_u ^ 2 * ((Real.sqrt (normSq y)) ^ 2) ^ 2 := by ring
+              _ = opNormRect W_g ^ 2 * opNormRect W_u ^ 2 * (normSq y) ^ 2 := by rw [hsqy]
+              _ = (opNormRect W_g * opNormRect W_u * normSq y) ^ 2 := by ring
+        _ ≤ (opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ)) ^ 2 := by
+            have hbase : opNormRect W_g * opNormRect W_u * normSq y ≤
+                opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by
+              have h1 := mul_le_mul_of_nonneg_left hy_sq (mul_nonneg hWg_nn hWu_nn)
+              linarith
+            exact pow_le_pow_left₀ (mul_nonneg (mul_nonneg hWg_nn hWu_nn) (normSq_nonneg y)) hbase 2
+    have hnn : 0 ≤ opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by positivity
+    calc Real.sqrt (normSq h_ff)
+        ≤ Real.sqrt ((opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ)) ^ 2) :=
+          Real.sqrt_le_sqrt hsq
+      _ = opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := Real.sqrt_sq hnn
+  have hz_l2 : Real.sqrt (normSq z) ≤
+      opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by
+    calc Real.sqrt (normSq (W_d.mulVec h_ff))
+        ≤ opNormRect W_d * Real.sqrt (normSq h_ff) := sqrt_normSq_mulVec_le_opNorm W_d h_ff
+      _ ≤ opNormRect W_d * (opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ)) :=
+          mul_le_mul_of_nonneg_left hh_l2 hWd_nn
+      _ = opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by ring
+  have hz_coord : ∀ r : Fin d,
+      |z r| ≤ opNormRect W_d * opNormRect W_g * opNormRect W_u * B_norm ^ 2 * (d : ℝ) := by
+    intro r
+    have hsq : (z r) ^ 2 ≤ normSq z :=
+      Finset.single_le_sum (f := fun j : Fin d => (z j) ^ 2)
+        (fun j _ => sq_nonneg _) (Finset.mem_univ r)
+    have h1 : |z r| ≤ Real.sqrt (normSq z) := by
+      rw [← Real.sqrt_sq_eq_abs]; exact Real.sqrt_le_sqrt hsq
+    exact h1.trans hz_l2
+  refine ⟨hh_coord, hz_l2, hz_coord, fun hfp16 k => lt_of_le_of_lt (hh_coord k) hfp16, ?_⟩
+  intro hq30 r
+  have hz_lt : |z r| < (2 : ℝ) ^ (30 : ℕ) := lt_of_le_of_lt (hz_coord r) hq30
+  have hguard : |z r * (2 : ℝ) ^ (30 : ℕ)| < (2 : ℝ) ^ (62 : ℕ) := by
+    rw [abs_mul, abs_of_pos (by positivity : (0 : ℝ) < (2 : ℝ) ^ (30 : ℕ))]
+    have h1 : |z r| * (2 : ℝ) ^ (30 : ℕ) < (2 : ℝ) ^ (30 : ℕ) * (2 : ℝ) ^ (30 : ℕ) :=
+      mul_lt_mul_of_pos_right hz_lt (by positivity)
+    have h2 : (2 : ℝ) ^ (30 : ℕ) * (2 : ℝ) ^ (30 : ℕ) < (2 : ℝ) ^ (62 : ℕ) := by norm_num
+    linarith
+  have hex := checkedRoundQ30_exact hguard
+  exact ⟨hz_lt, hguard, hex.1, hex.2⟩
+
+/-- **Synthetic Constant-LR, Constant-Gradient Gain-Drift & Conditional `B_norm = 4` Envelope Witness
+(`v67_box_rmsNorm_fp16_q30_witness`, B1, B2 & A3):**
+A **synthetic constant-learning-rate (`η = 1e-3`), constant-gradient (`g = -1e-3`), unclipped**
+witness illustrating a possible unbounded `scalar_softsign` `RMSNorm` gain-drift mechanism over
+`12,512` updates (distinct from warmup+cosine-scheduled live runs, and contrasted with ATG
+`B_norm = 4`):
+1. **Synthetic unbounded drift over `12,512` steps (standard & Nesterov):** `γ_12512 ≥ 13.512`,
+   so at fixed unit-gain pre-activation scale `a₀ = b₀ = 27`,
+   `swigluScalar (γ_12512 * 27) (γ_12512 * 27) > 65,520` (exceeding both IEEE 754 binary16
+   max-finite `65,504` and the `65,520` round-to-nearest-even overflow boundary!).
+2. **ATG Box-Bounded (`B_norm = 4`) exact-real contrast:** for ALL `T : ℕ` and arbitrary gradients
+   `g`, `|γ_T| ≤ 4`, keeping `|swigluScalar (γ_T * 27) (γ_T * 27)| ≤ 11,664 < 65,504` (`> 5.6×`
+   exact-real headroom below binary16 max-finite).
+3. **Conditional exact-real spectral envelopes at `B_norm = 4`** (under explicit operator-norm
+   premises `opNormRect ≤ 3` at `d = 256` and `opNormRect ≤ 2` at `d = 768`; box-clipping `RMSNorm`
+   gains alone does not maintain matrix operator norms, and intermediate rounded FP16 arithmetic is
+   outside this exact-real model):
+   - Width `d = 256`: `3 · 3 · 4² · 256 = 36,864 < 65,504` (hidden) and `3³ · 4² · 256 = 110,592`
+     (`< 2^30` with `> 9,700×` Q30 headroom).
+   - Width `d = 768`: `2 · 2 · 4² · 768 = 49,152 < 65,504` (hidden) and `2³ · 4² · 768 = 98,304`
+     (`< 2^30` with `> 10,900×` Q30 headroom).
+4. **One-moment FP32 payload accounting:** `atgStateBytes 1364556 = 5458224` (`4N` O6 unchanged). -/
+theorem v67_box_rmsNorm_fp16_q30_witness :
+    (∀ nesterov : Bool,
+      let γ_unb := (unboundedSoftSignTraj (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0
+        (fun _ => -(1 / 1000)) 12512).1
+      (13512 / 1000 : ℝ) ≤ γ_unb ∧
+      (65520 : ℝ) < swigluScalar (γ_unb * 27) (γ_unb * 27)) ∧
+    (∀ (nesterov : Bool) (T : ℕ) (g : ℕ → ℝ),
+      let γ_box := (boxSoftSignTraj 4 (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0 g T).1
+      |γ_box| ≤ 4 ∧
+      |swigluScalar (γ_box * 27) (γ_box * 27)| ≤ 11664 ∧
+      (11664 : ℝ) < 65504) ∧
+    ((3 : ℝ) * 3 * 4 ^ 2 * 256 = 36864 ∧ (36864 : ℝ) < 65504 ∧
+      (3 : ℝ) * 3 * 3 * 4 ^ 2 * 256 = 110592 ∧ (110592 : ℝ) * 9700 < (2 : ℝ) ^ (30 : ℕ) ∧
+      (2 : ℝ) * 2 * 4 ^ 2 * 768 = 49152 ∧ (49152 : ℝ) < 65504 ∧
+      (2 : ℝ) * 2 * 2 * 4 ^ 2 * 768 = 98304 ∧ (98304 : ℝ) * 10900 < (2 : ℝ) ^ (30 : ℕ) ∧
+      atgStateBytes 1364556 = 5458224) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro nesterov
+    dsimp only
+    have hdiv := (unbounded_softSign_linear_divergence
+      (β := 9 / 10) (η := 1 / 1000) (f := 1 / 10000) (g_min := 1 / 1000)
+      (by norm_num) (by norm_num) (by norm_num) (by norm_num) (by norm_num)
+      nesterov 1 0 (fun _ => -(1 / 1000))).2.1 (by norm_num) (fun _ => le_rfl)
+    have hγ : (13512 / 1000 : ℝ) ≤
+        (unboundedSoftSignTraj (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0
+          (fun _ => -(1 / 1000)) 12512).1 := by
+      have h1 := hdiv.1 12512
+      have hc : min (1 : ℝ) ((1 - 9 / 10) * (1 / 1000) / (1 / 10000)) = 1 := by norm_num
+      rw [hc] at h1
+      norm_num at h1 ⊢
+      linarith
+    refine ⟨hγ, ?_⟩
+    set γ_unb := (unboundedSoftSignTraj (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0
+      (fun _ => -(1 / 1000)) 12512).1
+    unfold swigluScalar
+    have hpos : 0 ≤ γ_unb * 27 := by linarith
+    have hsilu := siluAct_ge_half hpos
+    have hmul : (γ_unb * 27 / 2) * (γ_unb * 27) ≤ siluAct (γ_unb * 27) * (γ_unb * 27) :=
+      mul_le_mul_of_nonneg_right hsilu hpos
+    nlinarith
+  · intro nesterov T g
+    dsimp only
+    have hbox := (box_softSign_rmsNorm_l2_bound (d := 1) (by omega)
+      (ε := 1) (B_norm := 4) (β := 9 / 10) (η := 1 / 1000) (f := 1 / 10000)
+      (by norm_num) (by norm_num) nesterov (fun _ => 1) (fun _ => 0) (fun t _ => g t)).2.1
+      (fun _ => by norm_num) T 0
+    refine ⟨hbox, ?_, by norm_num⟩
+    set γ_box := (boxSoftSignTraj 4 (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0 g T).1
+    unfold swigluScalar
+    rw [abs_mul]
+    have h1 : |siluAct (γ_box * 27)| ≤ |γ_box * 27| := abs_siluAct_le _
+    have h2 : |γ_box * 27| ≤ 4 * 27 := by
+      rw [abs_mul, abs_of_pos (by norm_num : (0 : ℝ) < 27)]
+      linarith
+    calc |siluAct (γ_box * 27)| * |γ_box * 27|
+        ≤ (4 * 27) * (4 * 27) := mul_le_mul (h1.trans h2) h2 (abs_nonneg _) (by norm_num)
+      _ = 11664 := by norm_num
+  · norm_num [atgStateBytes]
+
+/-- **Explicit Non-Vacuity Instantiation of BOTH Unbounded Divergence/Guard-Violation & Box-Bounded
+Exact-Real Safety (`v67_box_rmsNorm_nonvacuous_instantiation`, B3, A1 & A2):**
+1. Explicitly applies `unbounded_rmsNorm_swiglu_overflows_fp16_and_q30` AND
+   `unbounded_rmsNorm_swigluOut_q30_guard_violation` on concrete `w_g = w_u = x = 1` and
+   `W_g = W_u = W_d = I_256` (`d = 256, ε = 1e-5`, both momentum modes), returning finite steps
+   `T_fp16` (`> 65,520`) and `T_q30` (`≥ 2^62` scaled Q30 guard violation directly on `swigluOut`!).
+2. Explicitly applies `box_rmsNorm_swiglu_fp16_q30_safe` on `d = d_ff = 256`, `W_g = W_u = W_d = I_256`,
+   `B_norm = 4`, `ε = 1e-5`, arbitrary `T : ℕ`, arbitrary `g`, and arbitrary `x : Fin 256 → ℝ`,
+   certifying exact-real `|h_ff k| < 65,504`, `|z r| < 2^30`, `|z r * 2^30| < 2^62`, exact Q30
+   rounding, and explicit `1/2`-ULP error `≤ 1 / (2 * 2^30)`. -/
+theorem v67_box_rmsNorm_nonvacuous_instantiation :
+    (∀ (nesterov : Bool),
+      let γ : ℕ → ℝ := fun T =>
+        (unboundedSoftSignTraj (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0
+          (fun _ => -(1 / 1000)) T).1
+      let x : Fin 256 → ℝ := fun _ => 1
+      let z : ℕ → Fin 256 → ℝ := fun T =>
+        swigluOut (1 : Rect 256 256) (1 : Rect 256 256) (1 : Rect 256 256)
+          (rmsNormGain (1 / 100000) (fun _ => γ T) x)
+      (∃ T_fp16 : ℕ, ∀ r : Fin 256, (65520 : ℝ) < z T_fp16 r) ∧
+      (∃ T_q30 : ℕ, ∀ r : Fin 256,
+        (2 : ℝ) ^ (30 : ℕ) < z T_q30 r ∧
+        (2 : ℝ) ^ (62 : ℕ) ≤ |z T_q30 r * (2 : ℝ) ^ (30 : ℕ)|)) ∧
+    (∀ (nesterov : Bool) (T : ℕ) (g : ℕ → Fin 256 → ℝ) (x : Fin 256 → ℝ),
+      let γ_T : Fin 256 → ℝ :=
+        fun i => (boxSoftSignTraj 4 (9 / 10) (1 / 1000) (1 / 10000) nesterov 1 0 (fun t => g t i) T).1
+      let y := rmsNormGain (1 / 100000) γ_T x
+      let h_ff := swigluHidden (1 : Rect 256 256) (1 : Rect 256 256) y
+      let z := swigluOut (1 : Rect 256 256) (1 : Rect 256 256) (1 : Rect 256 256) y
+      (∀ k : Fin 256, |h_ff k| < 65504) ∧
+      (∀ r : Fin 256,
+        |z r| < (2 : ℝ) ^ (30 : ℕ) ∧
+        |z r * (2 : ℝ) ^ (30 : ℕ)| < (2 : ℝ) ^ (62 : ℕ) ∧
+        (checkedRoundQ30 (z r)).toInt = roundNearestEven (z r * (2 : ℝ) ^ (30 : ℕ)) ∧
+        |((checkedRoundQ30 (z r)).toInt : ℝ) / (2 : ℝ) ^ (30 : ℕ) - z r| ≤
+          1 / (2 * (2 : ℝ) ^ (30 : ℕ)))) := by
+  refine ⟨?_, ?_⟩
+  · intro nesterov
+    exact unbounded_rmsNorm_swigluOut_q30_guard_violation (d := 256) (by omega)
+      (ε := 1 / 100000) (β := 9 / 10) (η := 1 / 1000) (f := 1 / 10000) (g_min := 1 / 1000)
+      (by norm_num) (by norm_num) (by norm_num) (by norm_num) (by norm_num) (by norm_num)
+      nesterov 1 0 (fun _ => -(1 / 1000)) (by norm_num) (fun _ => le_rfl)
+  · intro nesterov T g x
+    dsimp only
+    have hsafe := box_rmsNorm_swiglu_fp16_q30_safe (d := 256) (d_ff := 256) (by omega)
+      (ε := 1 / 100000) (B_norm := 4) (β := 9 / 10) (η := 1 / 1000) (f := 1 / 10000)
+      (by norm_num) (by norm_num) nesterov (fun _ => 1) (fun _ => 0) g
+      (fun _ => by norm_num) (1 : Rect 256 256) (1 : Rect 256 256) (1 : Rect 256 256) T x
+    have h1 : opNormRect (1 : Rect 256 256) = 1 := opNormRect_one (by omega)
+    refine ⟨hsafe.2.2.2.1 (by rw [h1]; norm_num), hsafe.2.2.2.2 (by rw [h1]; norm_num)⟩
 
 end V67
 end Chord

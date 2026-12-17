@@ -24,3 +24,5 @@ import Chord.SemanticPagingV66
 import Chord.MultimodalAndSemanticV66
 import Chord.OptimizationAndPagingBoundsV66
 import Chord.ATGVisionAndUnifiedOptV67
+import Chord.SemanticScalingAndCertsV67
+import Chord.InferenceComplexityV67

@@ -1,0 +1,326 @@
+{
+  "meta": {
+    "suite": "t4_mqar",
+    "smoke": false,
+    "device": "cuda",
+    "gpu_name": "Tesla T4",
+    "torch_version": "2.14.1+cu130",
+    "d_model": 128,
+    "n_layers": 2,
+    "n_heads": 4,
+    "lr_chord": 0.0015,
+    "lr_mha": 0.001,
+    "weight_decay": 0.01,
+    "chord_rms_floor": 0.0001,
+    "chord_guard_gamma": 0.1,
+    "chord_fast_mode": true,
+    "early_stop_acc": null,
+    "fixed_budget_head_to_head": true,
+    "seed": 2026,
+    "use_megakernel": true,
+    "timestamp_utc": "2026-12-17T11:53:55Z",
+    "zoology_provenance": {
+      "upstream_repo_reference": "https://github.com/HazyResearch/zoology.git",
+      "pinned_commit_reference": "1ad20d193b6113cae1e8f3c655c300d7b4b3f4bb",
+      "loaded_multiquery_ar_file": "/content/zoology/zoology/data/multiquery_ar.py",
+      "package_root": "/content/zoology/zoology",
+      "dist_version": null,
+      "git_commit": "1ad20d193b6113cae1e8f3c655c300d7b4b3f4bb",
+      "git_remote": "https://github.com/HazyResearch/zoology.git",
+      "git_dirty": false,
+      "upstream_train_module_loaded": true,
+      "upstream_model_module_loaded": true
+    }
+  },
+  "tasks": {
+    "mqar_official": {
+      "task_origin": "upstream_zoology",
+      "vocab_size": 8192,
+      "max_seq_len": 512,
+      "dataset_fingerprints": {
+        "train": {
+          "n_batches": 394,
+          "n_examples": 50000,
+          "inputs_sha256": "f06672e754b522e351b6d2c84b1efc3c2feeda82a0560bf8727ce8a3ebe86ebe",
+          "labels_sha256": "4d1ed411504e384ec8ae20dc8de4c806cb4011a314f6de6dbcf82beced27c8a9"
+        },
+        "test": {
+          "n_batches": 64,
+          "n_examples": 4000,
+          "inputs_sha256": "a6a561c364c7fe3c43f37eb9d9dea3a3469bb4fab7ceb03551ac563d9d19953d",
+          "labels_sha256": "4fe9508b070fbf176948748e02d266e1bc8193090daec3ccaa84d95387296be4"
+        }
+      },
+      "ChordV67_ATG_O6": {
+        "arm_name": "ChordV67_ATG_O6",
+        "implementation": "ChordV67ZoologyModel+ChordATGOptim_O6_Guarded",
+        "total_params": 1308974,
+        "optimizer_allocated_params": 1275950,
+        "optimizer_type": "ChordATGOptim",
+        "optimizer_persistent_bytes": 5103800,
+        "adamw_groups": 0,
+        "guard_enabled": true,
+        "rms_floor": 0.0001,
+        "guard_gamma": 0.1,
+        "fast_mode": true,
+        "guard_checks": 191528128,
+        "guard_restarts": 72801138,
+        "learning_rate": 0.0015,
+        "weight_decay": 0.01,
+        "optimizer_group_summary": [
+          {
+            "kind": "clos3_block",
+            "num_params": 106496,
+            "lr_mult": 3.590724483386473,
+            "effective_initial_lr": 0.00538609,
+            "weight_decay": 0.00092832,
+            "box_bounds": null
+          },
+          {
+            "kind": "tied_vocab_row",
+            "num_params": 1048576,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.0,
+            "box_bounds": null
+          },
+          {
+            "kind": "pos_row",
+            "num_params": 256,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.0,
+            "box_bounds": null
+          },
+          {
+            "kind": "filter_dw",
+            "num_params": 7168,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.01,
+            "box_bounds": null
+          },
+          {
+            "kind": "scalar_softsign",
+            "num_params": 896,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.0,
+            "box_bounds": [
+              -4.0,
+              4.0
+            ]
+          },
+          {
+            "kind": "scalar_softsign",
+            "num_params": 4,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.0,
+            "box_bounds": [
+              -4.0,
+              4.0
+            ]
+          },
+          {
+            "kind": "scalar_softsign",
+            "num_params": 4,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.0,
+            "box_bounds": [
+              -8.0,
+              8.0
+            ]
+          },
+          {
+            "kind": "rect_matrix",
+            "num_params": 142336,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.01,
+            "box_bounds": null
+          },
+          {
+            "kind": "scalar_softsign",
+            "num_params": 3238,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.0015,
+            "weight_decay": 0.0,
+            "box_bounds": null
+          }
+        ],
+        "scheduler": "per_step_warmup(1260)+cosine_min0.1x(T=12608)",
+        "amp_enabled": true,
+        "early_stop_acc": null,
+        "metric_implementation": "upstream_zoology.train.compute_metrics",
+        "theoretical_recurrent_state_bytes_at_max_len": 606208,
+        "megakernel_enabled": true,
+        "megakernel_patch_counts": {
+          "backbone_v41": {
+            "rmsnorm": 5,
+            "clos3_expand": 6,
+            "ffn_swiglu": 2,
+            "block_g": 2,
+            "mixer_v4": 2,
+            "terminal_readout_v4": 1,
+            "semantic_dense_v4": 1,
+            "semantic_flash_v41": 1,
+            "chord_stack_v4": 1,
+            "fast_train_hooks": 5,
+            "polar_optim_v4": 0
+          },
+          "vision_cuda_scans": 0,
+          "fused_clos3_layers": 4,
+          "atg_optim_fused": true,
+          "fast_train": true,
+          "backend_dispatch_counts": {
+            "atg_batched_cuda_steps": 0,
+            "atg_hybrid_batched_cuda_steps": 12607,
+            "atg_batched_cuda_launches": 50428
+          }
+        },
+        "epochs_run": 32,
+        "attempted_steps": 12608,
+        "optimizer_step_calls": 12608,
+        "amp_skipped_steps": 0,
+        "optimizer_nonfinite_skips": 0,
+        "committed_steps": 12608,
+        "committed_steps_min": 12608,
+        "committed_steps_max": 12608,
+        "training_updates_valid": true,
+        "wall_sec": 3442.583,
+        "peak_vram_mb": 7803.62,
+        "final_train_loss": 1.2e-05,
+        "final_val_accuracy": 0.999617,
+        "final_val_loss": 0.001775,
+        "final_val_by_slice": {
+          "input_seq_len": {
+            "64": 0.99975,
+            "128": 0.9995,
+            "256": 0.999687,
+            "512": 0.999531
+          },
+          "num_kv_pairs": {
+            "4": 0.99975,
+            "8": 0.9995,
+            "16": 0.999687,
+            "32": 0.999531
+          }
+        },
+        "best_val_accuracy": 0.999633,
+        "best_val_loss": 0.001902,
+        "best_val_epoch": 14,
+        "best_val_by_slice": {
+          "input_seq_len": {
+            "64": 0.99975,
+            "128": 0.9995,
+            "256": 0.999687,
+            "512": 0.999594
+          },
+          "num_kv_pairs": {
+            "4": 0.99975,
+            "8": 0.9995,
+            "16": 0.999687,
+            "32": 0.999594
+          }
+        },
+        "epoch_to_target_995": 2,
+        "n_eval_examples": 4000,
+        "params_finite": true,
+        "opt_state_finite": true,
+        "all_train_losses_finite": true,
+        "all_eval_finite": true,
+        "no_optimizer_nonfinite_skips": true,
+        "all_finite": true
+      },
+      "Zoology_Dense_MHA": {
+        "arm_name": "Zoology_Dense_MHA",
+        "implementation": "zoology.model.LanguageModel",
+        "total_params": 1510912,
+        "optimizer_allocated_params": 1510912,
+        "optimizer_type": "AdamW",
+        "optimizer_persistent_bytes": 12087408,
+        "adamw_groups": 1,
+        "guard_enabled": false,
+        "rms_floor": 0.0,
+        "guard_gamma": 0.0,
+        "fast_mode": false,
+        "guard_checks": 0,
+        "guard_restarts": 0,
+        "learning_rate": 0.001,
+        "weight_decay": 0.01,
+        "optimizer_group_summary": [
+          {
+            "kind": "default",
+            "num_params": 1510912,
+            "lr_mult": 1.0,
+            "effective_initial_lr": 0.001,
+            "weight_decay": 0.01,
+            "box_bounds": null
+          }
+        ],
+        "scheduler": "CosineAnnealingLR(T_max=32,eta_min=0.0)",
+        "amp_enabled": true,
+        "early_stop_acc": null,
+        "metric_implementation": "upstream_zoology.train.compute_metrics",
+        "theoretical_recurrent_state_bytes_at_max_len": 1048576,
+        "megakernel_enabled": false,
+        "megakernel_patch_counts": {},
+        "epochs_run": 32,
+        "attempted_steps": 12608,
+        "optimizer_step_calls": 12605,
+        "amp_skipped_steps": 3,
+        "optimizer_nonfinite_skips": 0,
+        "committed_steps": 12605,
+        "committed_steps_min": 12605,
+        "committed_steps_max": 12605,
+        "training_updates_valid": true,
+        "wall_sec": 1060.737,
+        "peak_vram_mb": 8352.21,
+        "final_train_loss": 0.000283,
+        "final_val_accuracy": 0.999891,
+        "final_val_loss": 0.001514,
+        "final_val_by_slice": {
+          "input_seq_len": {
+            "64": 1.0,
+            "128": 0.999625,
+            "256": 0.999938,
+            "512": 1.0
+          },
+          "num_kv_pairs": {
+            "4": 1.0,
+            "8": 0.999625,
+            "16": 0.999938,
+            "32": 1.0
+          }
+        },
+        "best_val_accuracy": 0.999922,
+        "best_val_loss": 0.001516,
+        "best_val_epoch": 25,
+        "best_val_by_slice": {
+          "input_seq_len": {
+            "64": 1.0,
+            "128": 0.99975,
+            "256": 0.999938,
+            "512": 1.0
+          },
+          "num_kv_pairs": {
+            "4": 1.0,
+            "8": 0.99975,
+            "16": 0.999938,
+            "32": 1.0
+          }
+        },
+        "epoch_to_target_995": 17,
+        "n_eval_examples": 4000,
+        "params_finite": true,
+        "opt_state_finite": true,
+        "all_train_losses_finite": true,
+        "all_eval_finite": true,
+        "no_optimizer_nonfinite_skips": true,
+        "all_finite": true
+      }
+    }
+  }
+}
