@@ -48,7 +48,7 @@ import weakref
 import struct
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dc_replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -333,12 +333,14 @@ def _safe_triple_product(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> t
         return torch.where(fin, out, torch.full_like(out, float("inf")))
 
 
-def _safe_pos_prod_upper_tensor(*tensors: torch.Tensor) -> Tuple[torch.Tensor, bool]:
-    """Vectorized outward-enclosed, overflow/underflow-safe nonnegative FP64 product on ``tensors[0].device``.
+def _safe_pos_prod_upper_tensor_dev(*tensors: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact IEEE-754 ``frexp``/``ldexp`` outward-enclosed nonnegative FP64 product on GPU (ZERO ``.item()``!).
 
-    Immune to intermediate overflow/underflow (e.g. ``1e200 * 1e-200 * 1e-200 * 1e200 == 1.0``),
-    bounds any positive subnormal underflow strictly from above by ``tiny64`` (never rounding
-    positive error bounds down to ``0.0``), and fails closed to ``+inf`` on negative/nonfinite/overflow.
+    Avoids ``log``/``exp`` additive rounding underbounds and ``exp(-708) > tiny64`` underflow clamps:
+    accumulates exact integer binary exponents ``e_sum`` and mantissas in ``[0.5, 1.0)`` via
+    vectorized ``torch.frexp``, applies exact outward mantissa rounding ``1 + (4*k + 8)*u64``,
+    maps true subnormal products (``e_sum < -1021``) strictly upward to ``tiny64``, and fails
+    closed to ``+inf`` on negative/nonfinite/overflow. Returns ``(prod, has_inf_0d_bool_tensor)``.
     """
     with _no_autocast_ctx():
         u64_l = _dtype_unit_roundoff(torch.float64)
@@ -348,25 +350,38 @@ def _safe_pos_prod_upper_tensor(*tensors: torch.Tensor) -> Tuple[torch.Tensor, b
         dev = ts[0].device
         bad = torch.zeros(shape, dtype=torch.bool, device=dev)
         any_zero = torch.zeros(shape, dtype=torch.bool, device=dev)
-        log_sum = torch.zeros(shape, dtype=torch.float64, device=dev)
+        m_prod = torch.full(shape, 0.5, dtype=torch.float64, device=dev)
+        e_sum = torch.ones(shape, dtype=torch.int64, device=dev)
         for t in ts:
             tb = t.expand(shape)
             bad |= (~torch.isfinite(tb)) | (tb < 0.0)
             is_z = tb == 0.0
             any_zero |= is_z
             safe_t = torch.where((~is_z) & (~bad), tb, torch.ones_like(tb))
-            log_sum = log_sum + torch.log(safe_t)
-        margin = 1.0 + float(16 * (len(ts) + 2)) * u64_l
+            m_i, e_i = torch.frexp(safe_t)
+            m_prod = m_prod * m_i
+            m_prod, dm = torch.frexp(m_prod)
+            e_sum = e_sum + e_i.to(dtype=torch.int64) + dm.to(dtype=torch.int64)
+        margin = 1.0 + float(4 * len(ts) + 8) * u64_l
+        m_up, dm_u = torch.frexp(m_prod * margin)
+        e_sum = e_sum + dm_u.to(dtype=torch.int64)
         pos_mask = (~bad) & (~any_zero)
-        overflow = pos_mask & (log_sum > 709.0)
-        underflow = pos_mask & (log_sum < -708.0)
-        safe_log = torch.where(pos_mask & (~overflow) & (~underflow), log_sum, torch.zeros_like(log_sum))
-        prod = torch.exp(safe_log) * margin
+        overflow = pos_mask & (e_sum > 1024)
+        underflow = pos_mask & (e_sum < -1021)
+        safe_e = torch.where(pos_mask & (~overflow) & (~underflow), e_sum, torch.zeros_like(e_sum))
+        prod = torch.ldexp(m_up, safe_e)
+        overflow = overflow | (pos_mask & (~underflow) & (~torch.isfinite(prod)))
         prod = torch.where(underflow, torch.full_like(prod, tiny64_l), prod)
         prod = torch.where(any_zero & (~bad), torch.zeros_like(prod), prod)
         prod = torch.where(bad | overflow, torch.full_like(prod, float("inf")), prod)
-        has_inf = bool((bad | overflow | (~torch.isfinite(prod))).any().item())
-        return prod, has_inf
+        has_inf_t = (bad | overflow | (~torch.isfinite(prod))).any()
+        return prod, has_inf_t
+
+
+def _safe_pos_prod_upper_tensor(*tensors: torch.Tensor) -> Tuple[torch.Tensor, bool]:
+    """Vectorized outward-enclosed, overflow/underflow-safe nonnegative FP64 product on ``tensors[0].device``."""
+    prod, has_inf_t = _safe_pos_prod_upper_tensor_dev(*tensors)
+    return prod, bool(has_inf_t.item())
 
 
 def _safe_pos_prod_upper_scalar(*vals: float) -> float:
@@ -5460,6 +5475,8 @@ def _merge_swiglu_neurons_gpu_fast(
     work_dev: torch.device,
     work_dt: torch.dtype,
     mk: Any,
+    ward_exact: bool = False,
+    x_samples_u: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
     """100% vectorized device-resident SwiGLU clustering, rank-1 merge, and exact FP64 certificate.
 
@@ -5469,8 +5486,13 @@ def _merge_swiglu_neurons_gpu_fast(
          directly on ``work_dev`` (dispatching Family A ``v70_swiglu_conflict_gram_cuda`` on CUDA).
       2. Runs parallel mutual-nearest-neighbor disjoint-pair Ward agglomerative clustering in
          ``O(log(d_ff / target_i))`` GPU rounds with exact symmetric compatibility intersection.
+         When ``ward_exact=True`` (Chord v7.3 Defects A–C fix), uses exact squared Ward linkage
+         ``w_p * ||g_i - g_j||_Sigma^2``, metric-weighted deployed gate centroids matching the
+         clustering weights, and (when ``x_samples_u`` is supplied) exact tiled FP64 gate-conditioned
+         empirical rank-1 amplitude fits.
       3. Runs batched reduced QR + SVD rank-1 weighted merge and outward-enclosed FP64 Lean
-         ``swiglu_cluster_merge_error`` certification grouped by cluster size (typically <= 8 sizes).
+         ``swiglu_cluster_merge_error`` certification grouped by cluster size with fused device-side
+         reductions (minimal host syncs).
     """
     wg_orig_w = _to_f64(w_gate).to(device=work_dev)
     wu_orig_w = _to_f64(w_up).to(device=work_dev)
@@ -5486,6 +5508,12 @@ def _merge_swiglu_neurons_gpu_fast(
     d_ff, d_in = int(wg64.shape[0]), int(wg64.shape[1])
     d_out = int(wd64.shape[0])
     r_b = math.sqrt(float(d_in)) if r_bound is None else _validate_finite_scalar(r_bound, "r_bound", min_val=0.0)
+    x_samp_w: Optional[torch.Tensor] = None
+    if ward_exact and x_samples_u is not None and int(x_samples_u.numel()) > 0:
+        x_samp_w = x_samples_u.detach().to(device=work_dev)
+        if x_samp_w.ndim != 2 or int(x_samp_w.shape[1]) != d_in:
+            raise ValueError(f"x_samples_u shape {tuple(x_samp_w.shape)} != (*, {d_in})")
+        _validate_finite(x_samp_w, "x_samples_u")
 
     def _finish_dev(t_g: torch.Tensor, t_u: torch.Tensor, t_d: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if orig_dev == work_dev:
@@ -5501,6 +5529,7 @@ def _merge_swiglu_neurons_gpu_fast(
                 "max_cluster_size": 1,
                 "sign_conflict_merges": 0,
                 "gpu_fast_compile": True,
+                "ward_exact": bool(ward_exact),
             }
         pad = target_i - d_ff
         wg_p = torch.cat([wg_orig_w, torch.zeros((pad, d_in), dtype=torch.float64, device=work_dev)], dim=0)
@@ -5513,6 +5542,7 @@ def _merge_swiglu_neurons_gpu_fast(
             "max_cluster_size": 1,
             "sign_conflict_merges": 0,
             "gpu_fast_compile": True,
+            "ward_exact": bool(ward_exact),
         }
 
     wg = _to_solver(wg64, dtype=work_dt, device=work_dev)
@@ -5538,6 +5568,8 @@ def _merge_swiglu_neurons_gpu_fast(
 
     # Exact FP64 regularized-metric gate directions for 100% FP64-exact sign-conflict prevention & reporting!
     g_metric_64 = wg64 if sigma_sqrt_64 is None else (wg64 @ sigma_sqrt_64)
+    u_metric_64 = wu64 if sigma_sqrt_64 is None else (wu64 @ sigma_sqrt_64)
+    d_metric_64 = wd64 if g_down_sqrt_64 is None else (g_down_sqrt_64 @ wd64)
     g_norms_64 = _safe_vec_norm(g_metric_64, dim=1, keepdim=True, dtype=torch.float64)
     g_unit_64 = torch.where(
         g_norms_64 > 0.0,
@@ -5548,11 +5580,18 @@ def _merge_swiglu_neurons_gpu_fast(
     g_metric = g_metric_64.to(dtype=work_dt)
     u_metric = wu if sigma_sqrt is None else (wu @ sigma_sqrt)
     d_metric = wd if g_down_sqrt is None else (g_down_sqrt @ wd)
-    importance = _safe_triple_product(
-        _safe_vec_norm(d_metric, dim=0),
-        _safe_vec_norm(u_metric, dim=1),
-        _safe_vec_norm(g_metric, dim=1),
-    )
+    if ward_exact:
+        d_mn_64 = _safe_vec_norm(d_metric_64, dim=0)
+        u_mn_64 = _safe_vec_norm(u_metric_64, dim=1)
+        g_mn_64 = g_norms_64.squeeze(1)
+        importance = _safe_triple_product(d_mn_64, u_mn_64, g_mn_64)
+    else:
+        # Bit-exact FP32 ward_legacy baseline parity with a31234de (B8!)
+        importance = _safe_triple_product(
+            _safe_vec_norm(d_metric, dim=0),
+            _safe_vec_norm(u_metric, dim=1),
+            _safe_vec_norm(g_metric, dim=1),
+        )
     g_unit = g_unit_64.to(dtype=work_dt)
 
     # Step 1: Parallel mutual-NN Ward agglomerative clustering with EXACT FP64 member-level sign compatibility
@@ -5611,7 +5650,11 @@ def _merge_swiglu_neurons_gpu_fast(
         compat_act = compat_orig.clone()
 
         imp_fin = torch.where(torch.isfinite(importance), importance, torch.ones_like(importance))
-        imp_max = imp_fin.max().clamp(min=1e-30)
+        if ward_exact:
+            imp_max_raw = imp_fin.max()
+            imp_max = torch.where(imp_max_raw > 0.0, imp_max_raw, torch.ones_like(imp_max_raw))
+        else:
+            imp_max = imp_fin.max().clamp(min=1e-30)
         rep_w_init = torch.clamp(imp_fin / imp_max, min=1e-30).to(dtype=work_dt)
         rep_w = rep_w_init.clone()
         rep_g = g_metric.clone()
@@ -5629,8 +5672,9 @@ def _merge_swiglu_neurons_gpu_fast(
             m_cur = int(rg.shape[0])
             if m_cur <= 4096:
                 dist_m = torch.cdist(rg, rg, p=2)
+                dist_eff = (dist_m * dist_m) if ward_exact else dist_m
                 w_p = (rw.unsqueeze(1) * rw.unsqueeze(0)) / (rw.unsqueeze(1) + rw.unsqueeze(0))
-                cost_m = w_p * dist_m
+                cost_m = w_p * dist_eff
                 eye_m = torch.eye(m_cur, dtype=torch.bool, device=work_dev)
                 if not use_penalty:
                     cost_eff = torch.where(comp & (~eye_m), cost_m, torch.full_like(cost_m, float("inf")))
@@ -5653,8 +5697,9 @@ def _merge_swiglu_neurons_gpu_fast(
             for r0 in range(0, m_cur, 2048):
                 r1 = min(m_cur, r0 + 2048)
                 dist_b = torch.cdist(rg[r0:r1], rg, p=2)
+                dist_eff_b = (dist_b * dist_b) if ward_exact else dist_b
                 w_p = (rw[r0:r1].unsqueeze(1) * rw.unsqueeze(0)) / (rw[r0:r1].unsqueeze(1) + rw.unsqueeze(0))
-                cost_b = w_p * dist_b
+                cost_b = w_p * dist_eff_b
                 rows_ar = torch.arange(r0, r1, dtype=torch.long, device=work_dev).unsqueeze(1)
                 not_diag = rows_ar != cols_ar
                 if not use_penalty:
@@ -5674,9 +5719,6 @@ def _merge_swiglu_neurons_gpu_fast(
             nn_idx, nn_cost = _row_nearest_neighbors(rep_g, rep_w, compat_act, use_penalty=False)
             finite_nn = torch.isfinite(nn_cost)
             if not bool(finite_nn.any().item()):
-                # Greedy deadlock before target_i: attempt exact vectorized GPU bipartite 2-coloring
-                # of the original conflict graph so 2-hemisphere configs (e.g. [0, 80, 110, 190 deg] -> 2)
-                # partition into 2 conflict-free cliques without forcing cross-hemisphere conflicts!
                 if (not tried_bipartite) and target_i >= 2:
                     tried_bipartite = True
                     conf_orig = ~compat_orig
@@ -5723,7 +5765,6 @@ def _merge_swiglu_neurons_gpu_fast(
                 same_c = (compat_act[zc_idx] == compat_act[zc_tgt]).all(dim=1)
                 is_dup = torch.zeros(n_active, dtype=torch.bool, device=work_dev)
                 is_dup[zc_idx[same_g & same_c]] = True
-                # Keep only leaf duplicates whose target leader is NOT itself a duplicate child
                 is_dup = is_dup & (~is_dup[nn_idx])
                 dup_q = torch.nonzero(is_dup, as_tuple=False).reshape(-1)
                 n_dup = int(dup_q.numel())
@@ -5774,7 +5815,6 @@ def _merge_swiglu_neurons_gpu_fast(
             rep_g[p_idx] = (wp.unsqueeze(1) * rep_g[p_idx] + wq.unsqueeze(1) * rep_g[q_idx]) / wsum.unsqueeze(1)
             rep_w[p_idx] = wsum
 
-            # Exact symmetric member-level sign-compatibility intersection across simultaneous disjoint pairs
             compat_act[p_idx] = compat_act[p_idx] & compat_act[q_idx]
             compat_act[:, p_idx] = compat_act[:, p_idx] & compat_act[:, q_idx]
 
@@ -5793,6 +5833,7 @@ def _merge_swiglu_neurons_gpu_fast(
             n_active = int(rep_g.shape[0])
 
     # Step 2: 100% batched vectorized cluster merge + outward-enclosed FP64 Lean certificate!
+    # Fused device-side reductions eliminate per-chunk host syncs (#666 §11!).
     u64 = _dtype_unit_roundoff(torch.float64)
     counts = torch.bincount(cluster_of, minlength=target_i)
     starts = torch.cumsum(counts, dim=0) - counts
@@ -5802,9 +5843,37 @@ def _merge_swiglu_neurons_gpu_fast(
     u_out_w = torch.empty((target_i, d_in), dtype=torch.float64, device=work_dev)
     d_out_w = torch.empty((d_out, target_i), dtype=torch.float64, device=work_dev)
 
-    total_cert = 0.0
-    sign_conflicts = 0
-    any_nonzero_merged = False
+    total_cert_t = torch.zeros((), dtype=torch.float64, device=work_dev)
+    sign_conflicts_t = torch.zeros((), dtype=torch.long, device=work_dev)
+    any_bad_cert_t = torch.zeros((), dtype=torch.bool, device=work_dev)
+    any_nonzero_merged_t = torch.zeros((), dtype=torch.bool, device=work_dev)
+
+    def _subnormal_or_nonfinite_tensor(t: torch.Tensor) -> torch.Tensor:
+        if t.numel() == 0:
+            return torch.zeros((), dtype=torch.bool, device=t.device)
+        if t.dtype == torch.float64:
+            bits = t.detach().view(torch.int64)
+            exp_mask = 0x7FF0000000000000
+            frac_mask = 0x000FFFFFFFFFFFFF
+        elif t.dtype == torch.float32:
+            bits = t.detach().view(torch.int32)
+            exp_mask = 0x7F800000
+            frac_mask = 0x007FFFFF
+        elif t.dtype == torch.float16:
+            bits = t.detach().view(torch.int16)
+            exp_mask = 0x7C00
+            frac_mask = 0x03FF
+        elif t.dtype == torch.bfloat16:
+            bits = t.detach().view(torch.int16)
+            exp_mask = 0x7F80
+            frac_mask = 0x007F
+        else:
+            return ~torch.isfinite(t).all()
+        exp_bits = bits & exp_mask
+        frac_bits = bits & frac_mask
+        is_sub = (exp_bits == 0) & (frac_bits != 0)
+        is_nonfin = exp_bits == exp_mask
+        return (is_sub | is_nonfin).any()
 
     # 2a. Singleton clusters (counts == 1): bit-exact original FP64 gather!
     single_c = torch.nonzero(counts == 1, as_tuple=False).reshape(-1)
@@ -5813,12 +5882,12 @@ def _merge_swiglu_neurons_gpu_fast(
         g_s = wg_orig_w[single_orig]
         u_s = wu_orig_w[single_orig]
         d_s = wd_orig_w[:, single_orig]
-        if (
-            _has_ieee_subnormal_or_nonfinite(g_s)
-            or _has_ieee_subnormal_or_nonfinite(u_s)
-            or _has_ieee_subnormal_or_nonfinite(d_s)
-        ):
-            total_cert = float("inf")
+        any_bad_cert_t = (
+            any_bad_cert_t
+            | _subnormal_or_nonfinite_tensor(g_s)
+            | _subnormal_or_nonfinite_tensor(u_s)
+            | _subnormal_or_nonfinite_tensor(d_s)
+        )
         g_out_w[single_c] = g_s
         u_out_w[single_c] = u_s
         d_out_w[:, single_c] = d_s
@@ -5829,8 +5898,12 @@ def _merge_swiglu_neurons_gpu_fast(
     max_cluster_size = int(counts.max().item()) if int(counts.numel()) > 0 else 1
     r_b_t = torch.tensor(float(r_b), dtype=torch.float64, device=work_dev)
     rb_bad = (not math.isfinite(r_b)) or r_b < 0.0 or _scalar_is_ieee_subnormal_or_nonfinite(r_b)
+    if rb_bad:
+        any_bad_cert_t = torch.ones((), dtype=torch.bool, device=work_dev)
     c11_t = torch.tensor(1.1, dtype=torch.float64, device=work_dev)
     g_fp_dist = _gamma_dtype(d_in + 4, torch.float64)
+    if not math.isfinite(g_fp_dist):
+        any_bad_cert_t = torch.ones((), dtype=torch.bool, device=work_dev)
 
     if n_merged > 0:
         uniq_sizes = torch.unique(counts[multi_mask])
@@ -5842,7 +5915,10 @@ def _merge_swiglu_neurons_gpu_fast(
             idx_mat = order_by_c[starts[c_ids].unsqueeze(1) + offsets]  # [n_cm, m_sz]
             chunk_c = max(1, min(n_cm, 2048 // max(1, m_sz)))
             eye_m_sz = torch.eye(m_sz, dtype=torch.bool, device=work_dev).unsqueeze(0)
+            eye_m_f64 = torch.eye(m_sz, dtype=torch.float64, device=work_dev).unsqueeze(0)
             g_amp_fp = _gamma_dtype(m_sz + min(d_out, d_in) + 8, torch.float64)
+            if not math.isfinite(g_amp_fp):
+                any_bad_cert_t = torch.ones((), dtype=torch.bool, device=work_dev)
 
             for k0 in range(0, n_cm, chunk_c):
                 k1 = min(n_cm, k0 + chunk_c)
@@ -5853,7 +5929,7 @@ def _merge_swiglu_neurons_gpu_fast(
                 # Exact FP64 batched member-level sign conflict check in regularized Sigma^{1/2} geometry
                 gu_b = g_unit_64[idx_sub]  # [B_c, m_sz, d_in] FP64
                 gram_b = torch.bmm(gu_b, gu_b.transpose(1, 2)).masked_fill(eye_m_sz, 1.0)
-                sign_conflicts += int((gram_b.amin(dim=(-2, -1)) < -1e-6).sum().item())
+                sign_conflicts_t = sign_conflicts_t + (gram_b.amin(dim=(-2, -1)) < -1e-6).sum(dtype=torch.long)
 
                 g_b = wg[idx_sub]
                 u_b = wu[idx_sub]
@@ -5864,42 +5940,67 @@ def _merge_swiglu_neurons_gpu_fast(
                 u_eff_b = u_metric[idx_sub]
                 d_eff_b = d_metric[:, idx_sub].permute(1, 0, 2).contiguous()
 
-                raw_unsafe = (
-                    _has_ieee_subnormal_or_nonfinite(g_b)
-                    or _has_ieee_subnormal_or_nonfinite(u_b)
-                    or _has_ieee_subnormal_or_nonfinite(d_b)
-                    or _has_ieee_subnormal_or_nonfinite(g_ref_b)
-                    or _has_ieee_subnormal_or_nonfinite(u_ref_b)
-                    or _has_ieee_subnormal_or_nonfinite(d_ref_b)
+                raw_unsafe_t = (
+                    _subnormal_or_nonfinite_tensor(g_b)
+                    | _subnormal_or_nonfinite_tensor(u_b)
+                    | _subnormal_or_nonfinite_tensor(d_b)
+                    | _subnormal_or_nonfinite_tensor(g_ref_b)
+                    | _subnormal_or_nonfinite_tensor(u_ref_b)
+                    | _subnormal_or_nonfinite_tensor(d_ref_b)
                 )
 
                 # Batched log-domain weighted gate centroid in exact FP64
-                d_n_b = _safe_vec_norm(d_b, dim=1)  # [B_c, m_sz] FP64
-                u_n_b = _safe_vec_norm(u_b, dim=2)  # [B_c, m_sz] FP64
+                # Defect B fix (ward_exact=True): match exact metric-weighted clustering importance w_i!
                 d_ref_n = _safe_vec_norm(d_ref_b, dim=1)
                 u_ref_n = _safe_vec_norm(u_ref_b, dim=2)
-                norms_finite = bool(
-                    torch.isfinite(d_n_b).all().item()
-                    and torch.isfinite(u_n_b).all().item()
-                    and torch.isfinite(d_ref_n).all().item()
-                    and torch.isfinite(u_ref_n).all().item()
-                )
-                pos_amp = (d_n_b > 0.0) & (u_n_b > 0.0) & torch.isfinite(d_n_b) & torch.isfinite(u_n_b)
-                any_pos = pos_amp.any(dim=1)  # [B_c]
-                log_amp = torch.where(
-                    pos_amp,
-                    torch.log(torch.where(pos_amp, d_n_b, torch.ones_like(d_n_b)))
-                    + torch.log(torch.where(pos_amp, u_n_b, torch.ones_like(u_n_b))),
-                    torch.full_like(d_n_b, float("-inf")),
-                )
+                if ward_exact:
+                    d_w_b = d_mn_64[idx_sub]
+                    u_w_b = u_mn_64[idx_sub]
+                    g_w_b = g_mn_64[idx_sub]
+                    norms_bad_t = (
+                        (~torch.isfinite(d_w_b).all())
+                        | (~torch.isfinite(u_w_b).all())
+                        | (~torch.isfinite(g_w_b).all())
+                        | (~torch.isfinite(d_ref_n).all())
+                        | (~torch.isfinite(u_ref_n).all())
+                    )
+                    pos_amp = (
+                        (d_w_b > 0.0) & (u_w_b > 0.0) & (g_w_b > 0.0)
+                        & torch.isfinite(d_w_b) & torch.isfinite(u_w_b) & torch.isfinite(g_w_b)
+                    )
+                    any_pos = pos_amp.any(dim=1)
+                    log_amp = torch.where(
+                        pos_amp,
+                        torch.log(torch.where(pos_amp, d_w_b, torch.ones_like(d_w_b)))
+                        + torch.log(torch.where(pos_amp, u_w_b, torch.ones_like(u_w_b)))
+                        + torch.log(torch.where(pos_amp, g_w_b, torch.ones_like(g_w_b))),
+                        torch.full_like(d_w_b, float("-inf")),
+                    )
+                else:
+                    d_n_b = _safe_vec_norm(d_b, dim=1)  # [B_c, m_sz] FP64
+                    u_n_b = _safe_vec_norm(u_b, dim=2)  # [B_c, m_sz] FP64
+                    norms_bad_t = (
+                        (~torch.isfinite(d_n_b).all())
+                        | (~torch.isfinite(u_n_b).all())
+                        | (~torch.isfinite(d_ref_n).all())
+                        | (~torch.isfinite(u_ref_n).all())
+                    )
+                    pos_amp = (d_n_b > 0.0) & (u_n_b > 0.0) & torch.isfinite(d_n_b) & torch.isfinite(u_n_b)
+                    any_pos = pos_amp.any(dim=1)  # [B_c]
+                    log_amp = torch.where(
+                        pos_amp,
+                        torch.log(torch.where(pos_amp, d_n_b, torch.ones_like(d_n_b)))
+                        + torch.log(torch.where(pos_amp, u_n_b, torch.ones_like(u_n_b))),
+                        torch.full_like(d_n_b, float("-inf")),
+                    )
                 max_la = torch.where(any_pos, log_amp.amax(dim=1), torch.zeros(bc, dtype=torch.float64, device=work_dev))
-                w_rel = torch.where(pos_amp, torch.exp(log_amp - max_la.unsqueeze(1)), torch.zeros_like(d_n_b))
+                w_rel = torch.where(pos_amp, torch.exp(log_amp - max_la.unsqueeze(1)), torch.zeros_like(log_amp))
                 w_sum = torch.where(any_pos, w_rel.sum(dim=1), torch.ones(bc, dtype=torch.float64, device=work_dev))
                 unif_w = torch.full((bc, m_sz), 1.0 / float(m_sz), dtype=torch.float64, device=work_dev)
                 weights = torch.where(any_pos.unsqueeze(1), w_rel / w_sum.unsqueeze(1), unif_w)
                 g_bar_64 = (weights.unsqueeze(-1) * g_ref_b).sum(dim=1)  # [B_c, d_in] FP64
 
-                # Batched scale-safe rank-1 SVD merge of sum_i d_eff_i u_eff_i^T
+                # Batched scale-safe rank-1 SVD merge (unconditional metric SVD fallback)
                 d_sc = d_eff_b.abs().amax(dim=(1, 2))  # [B_c]
                 u_sc = u_eff_b.abs().amax(dim=(1, 2))  # [B_c]
                 valid_sc = (d_sc > 0.0) & (u_sc > 0.0) & torch.isfinite(d_sc) & torch.isfinite(u_sc)
@@ -5926,7 +6027,8 @@ def _merge_swiglu_neurons_gpu_fast(
                 pos_s1 = valid_sc & (s1_64 > 0.0) & torch.isfinite(s1_64)
                 in_range = (log_root > -log_lim) & (log_root < log_lim)
                 ok_root = pos_s1 & in_range
-                root_unsafe = bool((nonfin_sc | (pos_s1 & (~in_range))).any().item())
+                root_unsafe_vec = nonfin_sc | (pos_s1 & (~in_range))
+                root_unsafe_t = root_unsafe_vec.any()
 
                 root_s1 = torch.where(
                     ok_root,
@@ -5940,32 +6042,119 @@ def _merge_swiglu_neurons_gpu_fast(
                 d_hat_64 = d_hat.to(dtype=torch.float64)
                 u_hat_64 = u_hat.to(dtype=torch.float64)
 
+                # Defect C fix (ward_exact=True with x_samples_u): exact tiled FP64 gate-conditioned
+                # rank-1 empirical amplitude fit min_{rank<=1} ||B_{g_bar} C - A_C (G^{1/2} D_C)^T||_F^2 + lam||C||_F^2!
+                if ward_exact and x_samp_w is not None:
+                    n_xs = int(x_samp_w.shape[0])
+                    tile_n = 512 if m_sz >= 4 else 1024
+                    sb_acc = torch.zeros((bc, m_sz, m_sz), dtype=torch.float64, device=work_dev)
+                    cb_acc = torch.zeros((bc, m_sz, m_sz), dtype=torch.float64, device=work_dev)
+                    aa_diag_acc = torch.zeros((bc, m_sz), dtype=torch.float64, device=work_dev)
+                    tgt_sq_acc = torch.zeros((bc,), dtype=torch.float64, device=work_dev)
+                    d_eff64_b = (
+                        d_ref_b
+                        if g_down_sqrt_64 is None
+                        else torch.einsum("od,bdk->bok", g_down_sqrt_64, d_ref_b)
+                    )
+                    g_ref_flat = g_ref_b.reshape(bc * m_sz, d_in)
+                    u_ref_flat = u_ref_b.reshape(bc * m_sz, d_in)
+                    for t0 in range(0, n_xs, tile_n):
+                        t1 = min(n_xs, t0 + tile_n)
+                        xt = x_samp_w[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)  # [nt, d_in]
+                        nt = int(xt.shape[0])
+                        zg_bar = xt @ g_bar_64.transpose(0, 1)  # [nt, B_c]
+                        phi_bar = silu_exact(zg_bar).transpose(0, 1).unsqueeze(-1)  # [B_c, nt, 1]
+                        zg_m = (xt @ g_ref_flat.transpose(0, 1)).reshape(nt, bc, m_sz).permute(1, 0, 2)  # [B_c, nt, m_sz]
+                        zu_m = (xt @ u_ref_flat.transpose(0, 1)).reshape(nt, bc, m_sz).permute(1, 0, 2)  # [B_c, nt, m_sz]
+                        b_tile = phi_bar * zu_m  # [B_c, nt, m_sz]
+                        a_tile = silu_exact(zg_m) * zu_m  # [B_c, nt, m_sz]
+                        t_tile = torch.bmm(a_tile, d_eff64_b.transpose(1, 2))  # [B_c, nt, d_out]
+                        tgt_sq_acc = tgt_sq_acc + (t_tile * t_tile).sum(dim=(1, 2))
+                        sb_acc = sb_acc + torch.bmm(b_tile.transpose(1, 2), b_tile)
+                        cb_acc = cb_acc + torch.bmm(b_tile.transpose(1, 2), a_tile)
+                        aa_diag_acc = aa_diag_acc + (a_tile * a_tile).sum(dim=1)
+                    sb_sym = 0.5 * (sb_acc + sb_acc.transpose(1, 2))
+                    sb_diag = torch.diagonal(sb_sym, dim1=-2, dim2=-1).clamp(min=0.0)  # [B_c, m_sz]
+                    sb_tr = sb_diag.sum(dim=-1)  # [B_c]
+                    # Gauge-invariant standardization of BOTH S_B rows/cols AND (C_B, D_eff) columns so QR/SVD
+                    # is bit-invariant under arbitrary positive rescalings (u_i, d_i) -> (c_i u_i, d_i / c_i)!
+                    dn_eff64_b = _safe_vec_norm(d_eff64_b, dim=1)  # [B_c, m_sz]
+                    sc_sb = torch.sqrt(sb_diag)
+                    eff_sb = sc_sb * dn_eff64_b
+                    eff_sb_max = eff_sb.amax(dim=-1, keepdim=True)
+                    act_sb = (sc_sb > 0.0) & (eff_sb > 1e-12 * torch.where(eff_sb_max > 0.0, eff_sb_max, torch.ones_like(eff_sb_max)))
+                    inv_sc_sb = torch.where(act_sb, 1.0 / torch.where(act_sb, sc_sb, torch.ones_like(sc_sb)), torch.zeros_like(sc_sb))
+                    s_a_gc = torch.sqrt(aa_diag_acc.clamp(min=0.0))
+                    eff_a_gc = s_a_gc * dn_eff64_b
+                    eff_a_max = eff_a_gc.amax(dim=-1, keepdim=True)
+                    act_a_gc = (s_a_gc > 0.0) & (eff_a_gc > 1e-12 * torch.where(eff_a_max > 0.0, eff_a_max, torch.ones_like(eff_a_max)))
+                    inv_sa_gc = torch.where(act_a_gc, 1.0 / torch.where(act_a_gc, s_a_gc, torch.ones_like(s_a_gc)), torch.zeros_like(s_a_gc))
+                    d_eff64_std = d_eff64_b * torch.where(act_a_gc, s_a_gc, torch.zeros_like(s_a_gc)).unsqueeze(1)
+                    d_sc64 = d_eff64_std.abs().amax(dim=(1, 2))
+                    zero_tgt = (tgt_sq_acc == 0.0) & torch.isfinite(tgt_sq_acc)
+                    gc_valid = (
+                        (~zero_tgt)
+                        & (sb_tr > 0.0)
+                        & torch.isfinite(sb_tr)
+                        & torch.isfinite(cb_acc).all(dim=(1, 2))
+                        & (d_sc64 > 0.0)
+                        & torch.isfinite(d_sc64)
+                    )
+                    sb_corr = (sb_sym * inv_sc_sb.unsqueeze(2)) * inv_sc_sb.unsqueeze(1)
+                    sb_corr = 0.5 * (sb_corr + sb_corr.transpose(1, 2))
+                    sb_reg = torch.where(
+                        gc_valid.view(bc, 1, 1),
+                        sb_corr + 1e-6 * eye_m_f64,
+                        eye_m_f64.expand(bc, m_sz, m_sz),
+                    )
+                    evals_sb, evecs_sb = torch.linalg.eigh(sb_reg)
+                    inv_sq_sb = torch.bmm(
+                        evecs_sb * evals_sb.clamp(min=1e-30).rsqrt().unsqueeze(1),
+                        evecs_sb.transpose(1, 2),
+                    )
+                    d_sc64_s = torch.where(gc_valid, d_sc64, torch.ones_like(d_sc64))
+                    d_eff64_sc = torch.where(gc_valid.view(bc, 1, 1), d_eff64_std / d_sc64_s.view(bc, 1, 1), torch.zeros_like(d_eff64_std))
+                    qd_gc, rd_gc = torch.linalg.qr(d_eff64_sc, mode="reduced")
+                    cb_corr = (cb_acc * inv_sc_sb.unsqueeze(2)) * inv_sa_gc.unsqueeze(1)
+                    m_gc = torch.bmm(torch.bmm(inv_sq_sb, cb_corr), rd_gc.transpose(1, 2))
+                    m_gc_safe = torch.where(gc_valid.view(bc, 1, 1), m_gc, torch.zeros_like(m_gc))
+                    ug_c, sg_c, vhg_c = torch.linalg.svd(m_gc_safe, full_matrices=False)
+                    c_u_corr = torch.bmm(inv_sq_sb, ug_c[:, :, 0:1]).squeeze(-1)  # [B_c, m_sz]
+                    c_u_gc = c_u_corr * inv_sc_sb  # unwhiten back to original u_ref_b coordinates!
+                    u_gc_raw = torch.bmm(c_u_gc.unsqueeze(1), u_ref_b).squeeze(1)  # [B_c, d_in]
+                    d_eff_gc = (sg_c[:, 0] * d_sc64_s).unsqueeze(1) * torch.bmm(qd_gc, vhg_c[:, 0:1, :].transpose(1, 2)).squeeze(-1)
+                    d_gc_raw = d_eff_gc if g_down_inv_64 is None else (d_eff_gc @ g_down_inv_64.transpose(0, 1))
+                    # Gauge-balance (u_gc, d_gc) preserving d_gc @ u_gc^T identically
+                    un_gc = _safe_vec_norm(u_gc_raw, dim=1)
+                    dn_gc = _safe_vec_norm(d_gc_raw, dim=1)
+                    bal_ok = gc_valid & (un_gc > 0.0) & (dn_gc > 0.0) & torch.isfinite(un_gc) & torch.isfinite(dn_gc)
+                    bal_sc = torch.where(bal_ok, torch.sqrt(dn_gc / torch.where(bal_ok, un_gc, torch.ones_like(un_gc))), torch.ones_like(un_gc))
+                    u_gc_bal = torch.where(bal_ok.unsqueeze(1), u_gc_raw * bal_sc.unsqueeze(1), torch.zeros_like(u_gc_raw))
+                    d_gc_bal = torch.where(bal_ok.unsqueeze(1), d_gc_raw / bal_sc.unsqueeze(1), torch.zeros_like(d_gc_raw))
+                    gc_ok = bal_ok & torch.isfinite(u_gc_bal).all(dim=1) & torch.isfinite(d_gc_bal).all(dim=1)
+                    # B7: When empirical teacher cluster output is identically zero, return exact zero down_proj!
+                    u_hat_64 = torch.where(zero_tgt.unsqueeze(1), torch.zeros_like(u_hat_64), torch.where(gc_ok.unsqueeze(1), u_gc_bal, u_hat_64))
+                    d_hat_64 = torch.where(zero_tgt.unsqueeze(1), torch.zeros_like(d_hat_64), torch.where(gc_ok.unsqueeze(1), d_gc_bal, d_hat_64))
+                    root_unsafe_vec = torch.where(gc_ok | zero_tgt, torch.zeros_like(root_unsafe_vec), root_unsafe_vec)
+                    root_unsafe_t = root_unsafe_vec.any()
+
                 g_out_w[c_sub] = g_bar_64
                 u_out_w[c_sub] = u_hat_64
                 d_out_w[:, c_sub] = d_hat_64.transpose(0, 1)
 
-                orig_nz_b = bool(((u_ref_b.abs().amax(dim=(1, 2)) > 0.0) & (d_ref_b.abs().amax(dim=(1, 2)) > 0.0)).any().item())
-                hat_nz_b = bool(((u_hat_64.abs().amax(dim=1) > 0.0) & (d_hat_64.abs().amax(dim=1) > 0.0)).any().item())
-                if orig_nz_b or hat_nz_b:
-                    any_nonzero_merged = True
+                orig_nz_t = ((u_ref_b.abs().amax(dim=(1, 2)) > 0.0) & (d_ref_b.abs().amax(dim=(1, 2)) > 0.0)).any()
+                hat_nz_t = ((u_hat_64.abs().amax(dim=1) > 0.0) & (d_hat_64.abs().amax(dim=1) > 0.0)).any()
+                any_nonzero_merged_t = any_nonzero_merged_t | orig_nz_t | hat_nz_t
 
-                # Outward-enclosed batched FP64 Lean swiglu_cluster_merge_error certificate
-                if (
-                    raw_unsafe
-                    or root_unsafe
-                    or rb_bad
-                    or (not norms_finite)
-                    or (not math.isfinite(g_fp_dist))
-                    or (not math.isfinite(g_amp_fp))
-                    or _has_ieee_subnormal_or_nonfinite(g_bar_64)
-                    or _has_ieee_subnormal_or_nonfinite(u_hat_64)
-                    or _has_ieee_subnormal_or_nonfinite(d_hat_64)
-                ):
-                    total_cert = float("inf")
-                    continue
-
-                if not math.isfinite(total_cert):
-                    continue
+                # Outward-enclosed batched FP64 Lean swiglu_cluster_merge_error certificate (fused device flags!)
+                chunk_bad_t = (
+                    raw_unsafe_t
+                    | root_unsafe_t
+                    | norms_bad_t
+                    | _subnormal_or_nonfinite_tensor(g_bar_64)
+                    | _subnormal_or_nonfinite_tensor(u_hat_64)
+                    | _subnormal_or_nonfinite_tensor(d_hat_64)
+                )
 
                 gbar_norm = _safe_vec_norm(g_bar_64, dim=1)  # [B_c]
                 g_vec_norms = _safe_vec_norm(g_ref_b, dim=2)  # [B_c, m_sz]
@@ -5973,10 +6162,8 @@ def _merge_swiglu_neurons_gpu_fast(
                 gate_dists_up = (
                     gate_dists_raw + 4.0 * u64 * (g_vec_norms + gbar_norm.unsqueeze(1))
                 ) * (1.0 + g_fp_dist)
-                gate_terms, gate_inf = _safe_pos_prod_upper_tensor(c11_t, d_ref_n, u_ref_n, gate_dists_up, r_b_t, r_b_t)
-                if gate_inf or _has_ieee_subnormal_or_nonfinite(gate_terms):
-                    total_cert = float("inf")
-                    continue
+                gate_terms, gate_inf_t = _safe_pos_prod_upper_tensor_dev(c11_t, d_ref_n, u_ref_n, gate_dists_up, r_b_t, r_b_t)
+                chunk_bad_t = chunk_bad_t | gate_inf_t | _subnormal_or_nonfinite_tensor(gate_terms)
                 gate_term_vec = gate_terms.sum(dim=1) * (1.0 + float(m_sz + 4) * u64)
 
                 # Batched exact amplitude discrepancy ||sum d_i u_i^T - d_hat u_hat^T||_2
@@ -5985,10 +6172,9 @@ def _merge_swiglu_neurons_gpu_fast(
                 u_aug = torch.cat([u_ref_b, u_hat_64.unsqueeze(1)], dim=1)     # [B_c, m_sz+1, d_in]
                 dn_aug = _safe_vec_norm(d_aug, dim=1)  # [B_c, m_sz+1]
                 un_aug = _safe_vec_norm(u_aug, dim=2)  # [B_c, m_sz+1]
-                if bool(((~torch.isfinite(dn_aug)) | (~torch.isfinite(un_aug))).any().item()):
-                    total_cert = float("inf")
-                    continue
-                pos_term = (dn_aug > 0.0) & (un_aug > 0.0)
+                aug_nonfin_t = ((~torch.isfinite(dn_aug)) | (~torch.isfinite(un_aug))).any()
+                chunk_bad_t = chunk_bad_t | aug_nonfin_t
+                pos_term = (dn_aug > 0.0) & (un_aug > 0.0) & torch.isfinite(dn_aug) & torch.isfinite(un_aug)
                 nz_a = pos_term.any(dim=1)  # [B_c]
                 log_du = torch.where(
                     pos_term,
@@ -5997,9 +6183,7 @@ def _merge_swiglu_neurons_gpu_fast(
                     torch.full_like(dn_aug, float("-inf")),
                 )
                 log_max = torch.where(nz_a, log_du.amax(dim=1), torch.zeros(bc, dtype=torch.float64, device=work_dev))
-                if bool((nz_a & (log_max.abs() > 2800.0)).any().item()):
-                    total_cert = float("inf")
-                    continue
+                chunk_bad_t = chunk_bad_t | (nz_a & (log_max.abs() > 2800.0)).any()
                 w_bal = torch.where(
                     pos_term,
                     torch.exp(0.5 * torch.clamp(log_du - log_max.unsqueeze(1), min=-1400.0, max=0.0)),
@@ -6021,9 +6205,9 @@ def _merge_swiglu_neurons_gpu_fast(
                 _, ru_a = torch.linalg.qr(u_aug_u.transpose(1, 2), mode="reduced")
                 sv0 = torch.linalg.svdvals(torch.bmm(rd_a, ru_a.transpose(1, 2)))[:, 0]
                 term_norms_u = (_safe_vec_norm(d_aug_u, dim=1) * _safe_vec_norm(u_aug_u, dim=2)).sum(dim=1)
-                sv0_upper = sv0 + g_amp_fp * term_norms_u
+                sv0_upper = (sv0 + g_amp_fp * term_norms_u) * (1.0 + 8192.0 * u64)
                 qtr_sc = torch.exp(0.25 * torch.clamp(log_max, min=-2800.0, max=2800.0))
-                amp_prod, amp_inf = _safe_pos_prod_upper_tensor(
+                amp_prod, amp_inf_t = _safe_pos_prod_upper_tensor_dev(
                     torch.where(nz_a, sv0_upper, torch.zeros_like(sv0_upper)),
                     qtr_sc,
                     qtr_sc,
@@ -6034,16 +6218,23 @@ def _merge_swiglu_neurons_gpu_fast(
                     r_b_t,
                 )
                 amp_term_vec = torch.where(nz_a, amp_prod, torch.zeros_like(amp_prod))
-                if amp_inf or _has_ieee_subnormal_or_nonfinite(amp_term_vec):
-                    total_cert = float("inf")
-                    continue
+                chunk_bad_t = chunk_bad_t | amp_inf_t | _subnormal_or_nonfinite_tensor(amp_term_vec)
 
                 cert_vec = (gate_term_vec + amp_term_vec) * (1.0 + 16.0 * u64)
-                if _has_ieee_subnormal_or_nonfinite(cert_vec):
-                    total_cert = float("inf")
-                    continue
-                chunk_sum = float(cert_vec.sum(dtype=torch.float64).item()) * (1.0 + float(bc + 8) * u64)
-                total_cert = (total_cert + chunk_sum) * (1.0 + 4.0 * u64) if math.isfinite(chunk_sum) else float("inf")
+                chunk_bad_t = chunk_bad_t | _subnormal_or_nonfinite_tensor(cert_vec)
+                chunk_sum_t = cert_vec.sum(dtype=torch.float64) * (1.0 + float(bc + 8) * u64)
+                chunk_bad_t = chunk_bad_t | (~torch.isfinite(chunk_sum_t))
+                any_bad_cert_t = any_bad_cert_t | chunk_bad_t
+                total_cert_t = torch.where(
+                    any_bad_cert_t,
+                    torch.full_like(total_cert_t, float("inf")),
+                    (total_cert_t + chunk_sum_t) * (1.0 + 4.0 * u64),
+                )
+
+    # Single host sync for Step 2 certificate & conflict scalars!
+    total_cert = float("inf") if bool(any_bad_cert_t.item()) else float(total_cert_t.item())
+    sign_conflicts = int(sign_conflicts_t.item())
+    any_nonzero_merged = bool(any_nonzero_merged_t.item())
 
     # Step 3: Vectorized FP64 forward-evaluation accumulation rounding enclosure (ZERO .cpu()/.tolist()!)
     all_clean_fp64 = (
@@ -6066,15 +6257,12 @@ def _merge_swiglu_neurons_gpu_fast(
             dn_m = _safe_vec_norm(d_out_w, dim=0)
             un_m = _safe_vec_norm(u_out_w, dim=1)
             gn_m = _safe_vec_norm(g_out_w, dim=1)
-            t_o, inf_o = _safe_pos_prod_upper_tensor(dn_o, un_o, gn_o, r_b_t, r_b_t)
-            t_m, inf_m = _safe_pos_prod_upper_tensor(dn_m, un_m, gn_m, r_b_t, r_b_t)
-            if inf_o or inf_m or _has_ieee_subnormal_or_nonfinite(t_o) or _has_ieee_subnormal_or_nonfinite(t_m):
-                total_cert = float("inf")
-            else:
-                s_o = float(t_o.sum(dtype=torch.float64).item())
-                s_m = float(t_m.sum(dtype=torch.float64).item())
-                fp_add = (g_fp_orig * s_o + g_fp_mrg * s_m) * (1.0 + 32.0 * u64)
-                total_cert = (total_cert + fp_add) * (1.0 + 16.0 * u64) if math.isfinite(fp_add) else float("inf")
+            t_o, inf_o_t = _safe_pos_prod_upper_tensor_dev(dn_o, un_o, gn_o, r_b_t, r_b_t)
+            t_m, inf_m_t = _safe_pos_prod_upper_tensor_dev(dn_m, un_m, gn_m, r_b_t, r_b_t)
+            fp_bad_t = inf_o_t | inf_m_t | _subnormal_or_nonfinite_tensor(t_o) | _subnormal_or_nonfinite_tensor(t_m)
+            fp_add_t = (g_fp_orig * t_o.sum(dtype=torch.float64) + g_fp_mrg * t_m.sum(dtype=torch.float64)) * (1.0 + 32.0 * u64)
+            fp_add = float(torch.where(fp_bad_t, torch.full_like(fp_add_t, float("inf")), fp_add_t).item())
+            total_cert = (total_cert + fp_add) * (1.0 + 16.0 * u64) if math.isfinite(fp_add) else float("inf")
 
     g_res, u_res, d_res = _finish_dev(g_out_w, u_out_w, d_out_w)
     return g_res, u_res, d_res, {
@@ -6083,6 +6271,7 @@ def _merge_swiglu_neurons_gpu_fast(
         "max_cluster_size": int(max_cluster_size),
         "sign_conflict_merges": int(sign_conflicts),
         "gpu_fast_compile": True,
+        "ward_exact": bool(ward_exact),
     }
 
 
@@ -6100,22 +6289,52 @@ def merge_swiglu_neurons_gauge_invariant(
     solver_dtype: Optional[Union[torch.dtype, str]] = None,
     use_megakernel: Optional[bool] = None,
     gpu_fast_compile: Optional[bool] = None,
+    ward_exact: bool = False,
+    x_samples_u: Optional[torch.Tensor] = None,
+    deployed_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
     """Gauge-invariant SwiGLU neuron clustering and reduced-rank merging.
 
-    On CUDA (or when ``gpu_fast_compile=True``), executes 100% vectorized on ``compute_device``
-    with ZERO ``.cpu()``, ZERO ``.tolist()``, and ZERO ``Fraction`` calls while enforcing hard
-    member-level sign compatibility and outward-enclosed FP64 Lean ``swiglu_cluster_merge_error``
-    bounds. On CPU (``gpu_fast_compile=False``/default), preserves the exact canonical-ordering
-    Fraction tie-breaking baseline.
+    On CUDA (or when ``gpu_fast_compile=True`` or ``ward_exact=True``), executes 100% vectorized
+    on ``compute_device`` with ZERO ``.cpu()``, ZERO ``.tolist()``, and ZERO ``Fraction`` calls
+    while enforcing hard member-level sign compatibility and outward-enclosed FP64 Lean
+    ``swiglu_cluster_merge_error`` bounds. On CPU (``gpu_fast_compile=False``/default with
+    ``ward_exact=False``), preserves the exact canonical-ordering Fraction tie-breaking baseline.
+    When ``deployed_dtype`` is provided (e.g. ``bf16``/``fp16``/``fp32``), encloses the post-cast
+    deployed quantization delta strictly into ``total_merge_cert_bound``.
     """
     with _no_autocast_ctx():
-        return _merge_swiglu_neurons_gauge_invariant_impl(
+        g_res, u_res, d_res, info = _merge_swiglu_neurons_gauge_invariant_impl(
             w_gate, w_up, w_down, target_ffn_size,
             sigma_x=sigma_x, g_down=g_down, r_bound=r_bound, ridge=ridge,
             compute_device=compute_device, solver_dtype=solver_dtype,
             use_megakernel=use_megakernel, gpu_fast_compile=gpu_fast_compile,
+            ward_exact=ward_exact, x_samples_u=x_samples_u,
         )
+        if deployed_dtype is not None and deployed_dtype != torch.float64:
+            work_dev = _resolve_compute_device(compute_device, g_res.device)
+            g_w = g_res.detach().to(device=work_dev, dtype=torch.float64)
+            u_w = u_res.detach().to(device=work_dev, dtype=torch.float64)
+            d_w = d_res.detach().to(device=work_dev, dtype=torch.float64)
+            g_q = g_w.to(dtype=deployed_dtype).to(dtype=torch.float64)
+            u_q = u_w.to(dtype=deployed_dtype).to(dtype=torch.float64)
+            d_q = d_w.to(dtype=deployed_dtype).to(dtype=torch.float64)
+            k_out = int(g_w.shape[0])
+            d_in = int(g_w.shape[1])
+            r_b = math.sqrt(float(d_in)) if r_bound is None else float(r_bound)
+            idx_k = torch.arange(k_out, dtype=torch.long, device=work_dev)
+            q_cert = _compute_swiglu_hybrid_cert_f64(
+                g_w, u_w, d_w, g_q, u_q, d_q,
+                r_bound=r_b,
+                deleted_idx=torch.empty(0, dtype=torch.long, device=work_dev),
+                singleton_orig_idx=idx_k,
+                singleton_out_idx=idx_k,
+            )
+            base_c = float(info["total_merge_cert_bound"])
+            u64 = _dtype_unit_roundoff(torch.float64)
+            comb_c = (base_c + q_cert) * (1.0 + 4.0 * u64) if (math.isfinite(base_c) and math.isfinite(q_cert)) else float("inf")
+            info["total_merge_cert_bound"] = float(comb_c)
+        return g_res, u_res, d_res, info
 
 
 def _merge_swiglu_neurons_gauge_invariant_impl(
@@ -6132,6 +6351,8 @@ def _merge_swiglu_neurons_gauge_invariant_impl(
     solver_dtype: Optional[Union[torch.dtype, str]] = None,
     use_megakernel: Optional[bool] = None,
     gpu_fast_compile: Optional[bool] = None,
+    ward_exact: bool = False,
+    x_samples_u: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
     target_i = _validate_int_scalar(target_ffn_size, "target_ffn_size", min_val=1)
     r_val = _validate_finite_scalar(ridge, "ridge", min_val=0.0)
@@ -6144,7 +6365,7 @@ def _merge_swiglu_neurons_gauge_invariant_impl(
     )
     use_mk = (work_dev.type == "cuda") if use_megakernel is None else bool(use_megakernel)
     mk = _try_import_v70_megakernel(use_mk and (work_dt in (torch.float32, torch.float64)), work_dev)
-    use_gpu_fast = (work_dev.type == "cuda") if gpu_fast_compile is None else bool(gpu_fast_compile)
+    use_gpu_fast = (work_dev.type == "cuda" or bool(ward_exact)) if gpu_fast_compile is None else bool(gpu_fast_compile)
     if use_gpu_fast:
         return _merge_swiglu_neurons_gpu_fast(
             w_gate,
@@ -6159,6 +6380,8 @@ def _merge_swiglu_neurons_gauge_invariant_impl(
             work_dev=work_dev,
             work_dt=work_dt,
             mk=mk,
+            ward_exact=bool(ward_exact),
+            x_samples_u=x_samples_u,
         )
 
     # Keep exact FP64 original inputs for B12b exact Fraction tie-breaking & B12c certificates!
@@ -6417,6 +6640,2346 @@ def _merge_swiglu_neurons_gauge_invariant_impl(
 
 
 # =============================================================================
+# 4b. Chord v7.3 GPU-Native SwiGLU Rank-#1 Engine:
+#     Energy Prune, Group OBS + Dual Woodbury, Selective 2x2 Hybrid Merge,
+#     Unified Lean hybrid_cert, & Exact-Budget Nonuniform Width DP
+# =============================================================================
+
+
+def _tensor_subnormal_or_nonfinite_v73(t: torch.Tensor) -> torch.Tensor:
+    """Device-resident 0-D bool tensor: True iff ``t`` has any IEEE subnormal, Inf, or NaN."""
+    if t.numel() == 0:
+        return torch.zeros((), dtype=torch.bool, device=t.device)
+    if t.dtype == torch.float64:
+        bits = t.detach().view(torch.int64)
+        exp_mask = 0x7FF0000000000000
+        frac_mask = 0x000FFFFFFFFFFFFF
+    elif t.dtype == torch.float32:
+        bits = t.detach().view(torch.int32)
+        exp_mask = 0x7F800000
+        frac_mask = 0x007FFFFF
+    elif t.dtype == torch.float16:
+        bits = t.detach().view(torch.int16)
+        exp_mask = 0x7C00
+        frac_mask = 0x03FF
+    elif t.dtype == torch.bfloat16:
+        bits = t.detach().view(torch.int16)
+        exp_mask = 0x7F80
+        frac_mask = 0x007F
+    else:
+        return ~torch.isfinite(t).all()
+    exp_bits = bits & exp_mask
+    frac_bits = bits & frac_mask
+    return (((exp_bits == 0) & (frac_bits != 0)) | (exp_bits == exp_mask)).any()
+
+
+def _compute_swiglu_hybrid_cert_f64(
+    wg_orig: torch.Tensor,
+    wu_orig: torch.Tensor,
+    wd_orig: torch.Tensor,
+    wg_out: torch.Tensor,
+    wu_out: torch.Tensor,
+    wd_out: torch.Tensor,
+    *,
+    r_bound: float,
+    deleted_idx: torch.Tensor,
+    singleton_orig_idx: torch.Tensor,
+    singleton_out_idx: torch.Tensor,
+    merged_pairs_orig: Optional[torch.Tensor] = None,
+    merged_pairs_out: Optional[torch.Tensor] = None,
+) -> float:
+    """Outward-enclosed FP64 Lean ``hybrid_cert`` across deleted, compensated-singleton, & merged-pair neurons.
+
+    100% vectorized on ``wg_orig.device`` (ZERO ``.cpu()``, ZERO ``.tolist()``, ZERO ``Fraction``).
+    Certifies the exact Lean ``hybrid_cert`` upper bound for all ``||x||_2 <= r_bound``:
+      1. Deleted ``i in P``: ``R^2 ||d_i|| ||u_i|| ||g_i||`` (0 gate error).
+      2. Retained singletons ``i -> j``: ``R^2 ||d_orig[i] - d_out[j]|| ||u_i|| ||g_i||``
+         (with exact outward FP64 subtraction rounding; 0 when bit-equal).
+      3. Merged pairs ``(i1, i2) -> j``: ``1.1 * R^2 * sum_{r in {i1,i2}} ||d_r|| ||u_r|| ||g_r - g_out[j]||``
+         ``+ R^2 * ||d_{i1} u_{i1}^T + d_{i2} u_{i2}^T - d_out[j] u_out[j]^T||_2 * ||g_out[j]||``
+         using the FINAL deployed ``(g_out, u_out, d_out)`` (including any post-merge down compensation!).
+      4. Plus exact FP64 forward-evaluation accumulation rounding enclosure across both sums.
+    """
+    dev = wg_orig.device
+    m_orig, d_in = int(wg_orig.shape[0]), int(wg_orig.shape[1])
+    d_out, k_out = int(wd_out.shape[0]), int(wd_out.shape[1])
+    u64 = _dtype_unit_roundoff(torch.float64)
+    rb_bad = (not math.isfinite(r_bound)) or r_bound < 0.0 or _scalar_is_ieee_subnormal_or_nonfinite(r_bound)
+    if rb_bad:
+        return float("inf")
+
+    # Verify exact disjoint complete partition of both original [0..m_orig) and output [0..k_out) indices!
+    orig_parts = [deleted_idx.reshape(-1), singleton_orig_idx.reshape(-1)]
+    out_parts = [singleton_out_idx.reshape(-1)]
+    n_mp = 0
+    if merged_pairs_orig is not None and int(merged_pairs_orig.numel()) > 0:
+        assert merged_pairs_out is not None
+        n_mp = int(merged_pairs_orig.shape[0])
+        if tuple(merged_pairs_orig.shape) != (n_mp, 2) or tuple(merged_pairs_out.shape) != (n_mp,):
+            raise ValueError("Invalid merged_pairs shapes in _compute_swiglu_hybrid_cert_f64")
+        orig_parts.append(merged_pairs_orig.reshape(-1))
+        out_parts.append(merged_pairs_out.reshape(-1))
+    all_orig = torch.cat(orig_parts, dim=0)
+    all_out = torch.cat(out_parts, dim=0)
+    if int(all_orig.numel()) != m_orig or int(all_out.numel()) != k_out:
+        raise ValueError(
+            f"Incomplete SwiGLU hybrid_cert partition: orig={int(all_orig.numel())}/{m_orig}, "
+            f"out={int(all_out.numel())}/{k_out}"
+        )
+    if m_orig > 0 or k_out > 0:
+        part_ok_t = torch.ones((), dtype=torch.bool, device=dev)
+        if m_orig > 0:
+            part_ok_t = part_ok_t & (torch.bincount(all_orig, minlength=m_orig) == 1).all()
+        if k_out > 0:
+            part_ok_t = part_ok_t & (torch.bincount(all_out, minlength=k_out) == 1).all()
+        if not bool(part_ok_t.item()):
+            raise ValueError("Neuron indices in SwiGLU hybrid_cert are not a disjoint cover of orig/out")
+
+    any_bad_t = (
+        _tensor_subnormal_or_nonfinite_v73(wg_orig)
+        | _tensor_subnormal_or_nonfinite_v73(wu_orig)
+        | _tensor_subnormal_or_nonfinite_v73(wd_orig)
+        | _tensor_subnormal_or_nonfinite_v73(wg_out)
+        | _tensor_subnormal_or_nonfinite_v73(wu_out)
+        | _tensor_subnormal_or_nonfinite_v73(wd_out)
+    )
+    r_b_t = torch.tensor(float(r_bound), dtype=torch.float64, device=dev)
+    c11_t = torch.tensor(1.1, dtype=torch.float64, device=dev)
+    total_t = torch.zeros((), dtype=torch.float64, device=dev)
+    any_change_t = torch.zeros((), dtype=torch.bool, device=dev)
+
+    dn_o = _safe_vec_norm(wd_orig, dim=0)
+    un_o = _safe_vec_norm(wu_orig, dim=1)
+    gn_o = _safe_vec_norm(wg_orig, dim=1)
+
+    # 1. Deleted neurons P: R^2 * ||d_i|| * ||u_i|| * ||g_i||
+    n_del = int(deleted_idx.numel())
+    if n_del > 0 or m_orig != k_out:
+        # Changing GEMM width (even when deleting a zero-down-column neuron!) alters FP accumulation order,
+        # so outward forward-evaluation rounding enclosure MUST remain active (B1!).
+        any_change_t = torch.ones((), dtype=torch.bool, device=dev)
+    if n_del > 0:
+        t_del, inf_del_t = _safe_pos_prod_upper_tensor_dev(
+            dn_o[deleted_idx], un_o[deleted_idx], gn_o[deleted_idx], r_b_t, r_b_t
+        )
+        any_bad_t = any_bad_t | inf_del_t | _tensor_subnormal_or_nonfinite_v73(t_del)
+        del_sum = t_del.sum(dtype=torch.float64) * (1.0 + float(n_del + 8) * u64)
+        total_t = (total_t + del_sum) * (1.0 + 4.0 * u64)
+
+    # 2. Retained singletons S (supporting BOTH down-compensation AND post-cast deployed dtype quantization!):
+    #    Exact Lean triangle inequality:
+    #      1.1 * R^2 * ||d_orig|| * ||u_orig|| * ||g_orig - g_out||
+    #      + R^2 * ||g_out|| * (||d_orig - d_out|| * ||u_orig|| + ||d_out|| * ||u_orig - u_out||)
+    #    which collapses to exact 0 when bit-equal and exact R^2 * ||d_orig - d_out|| * ||u|| * ||g|| when g,u match!
+    n_sing = int(singleton_orig_idx.numel())
+    if n_sing > 0:
+        g_s_orig = wg_orig[singleton_orig_idx]
+        g_s_out = wg_out[singleton_out_idx]
+        u_s_orig = wu_orig[singleton_orig_idx]
+        u_s_out = wu_out[singleton_out_idx]
+        d_s_orig = wd_orig[:, singleton_orig_idx]
+        d_s_out = wd_out[:, singleton_out_idx]
+        g_fp_d = _gamma_dtype(d_out + 4, torch.float64)
+        g_fp_in = _gamma_dtype(d_in + 4, torch.float64)
+        if (not math.isfinite(g_fp_d)) or (not math.isfinite(g_fp_in)):
+            any_bad_t = torch.ones((), dtype=torch.bool, device=dev)
+
+        g_same = (g_s_orig == g_s_out).all(dim=1)
+        u_same = (u_s_orig == u_s_out).all(dim=1)
+        d_same = (d_s_orig == d_s_out).all(dim=0)
+        all_same = g_same & u_same & d_same
+
+        dn_so = dn_o[singleton_orig_idx]
+        un_so = un_o[singleton_orig_idx]
+        gn_so = gn_o[singleton_orig_idx]
+        gn_s_out = _safe_vec_norm(g_s_out, dim=1)
+        un_s_out = _safe_vec_norm(u_s_out, dim=1)
+        dn_s_out = _safe_vec_norm(d_s_out, dim=0)
+
+        dg_raw = _safe_vec_norm(g_s_orig - g_s_out, dim=1)
+        dg_up = torch.where(g_same, torch.zeros_like(dg_raw), (dg_raw + 4.0 * u64 * (gn_so + gn_s_out)) * (1.0 + g_fp_in))
+        du_raw = _safe_vec_norm(u_s_orig - u_s_out, dim=1)
+        du_up = torch.where(u_same, torch.zeros_like(du_raw), (du_raw + 4.0 * u64 * (un_so + un_s_out)) * (1.0 + g_fp_in))
+        dd_raw = _safe_vec_norm(d_s_orig - d_s_out, dim=0)
+        dd_up = torch.where(d_same, torch.zeros_like(dd_raw), (dd_raw + 4.0 * u64 * (dn_so + dn_s_out)) * (1.0 + g_fp_d))
+
+        t_sg, inf_sg_t = _safe_pos_prod_upper_tensor_dev(c11_t, dn_so, un_so, dg_up, r_b_t, r_b_t)
+        t_sd, inf_sd_t = _safe_pos_prod_upper_tensor_dev(dd_up, un_so, gn_s_out, r_b_t, r_b_t)
+        t_su, inf_su_t = _safe_pos_prod_upper_tensor_dev(dn_s_out, du_up, gn_s_out, r_b_t, r_b_t)
+        any_bad_t = (
+            any_bad_t
+            | inf_sg_t
+            | inf_sd_t
+            | inf_su_t
+            | _tensor_subnormal_or_nonfinite_v73(t_sg)
+            | _tensor_subnormal_or_nonfinite_v73(t_sd)
+            | _tensor_subnormal_or_nonfinite_v73(t_su)
+        )
+        t_sing = torch.where(all_same, torch.zeros_like(t_sd), (t_sg + t_sd + t_su) * (1.0 + 16.0 * u64))
+        any_bad_t = any_bad_t | _tensor_subnormal_or_nonfinite_v73(t_sing)
+        sing_sum = t_sing.sum(dtype=torch.float64) * (1.0 + float(n_sing + 8) * u64)
+        any_change_t = any_change_t | (~all_same).any()
+        if n_sing > 1:
+            sing_reordered = (torch.argsort(singleton_orig_idx) != torch.argsort(singleton_out_idx)).any()
+            any_change_t = any_change_t | sing_reordered
+        total_t = (total_t + sing_sum) * (1.0 + 4.0 * u64)
+
+    # 3. Merged pairs (i1, i2) -> j: exact batched Lean swiglu_cluster_merge_error enclosure!
+    if n_mp > 0:
+        assert merged_pairs_orig is not None and merged_pairs_out is not None
+        g_fp_dist = _gamma_dtype(d_in + 4, torch.float64)
+        g_amp_fp = _gamma_dtype(2 + min(d_out, d_in) + 8, torch.float64)
+        if (not math.isfinite(g_fp_dist)) or (not math.isfinite(g_amp_fp)):
+            any_bad_t = torch.ones((), dtype=torch.bool, device=dev)
+        chunk_p = max(1, min(n_mp, 512))
+        for p0 in range(0, n_mp, chunk_p):
+            p1 = min(n_mp, p0 + chunk_p)
+            idx_p = merged_pairs_orig[p0:p1]  # [bp, 2]
+            out_p = merged_pairs_out[p0:p1]  # [bp]
+            bp = int(out_p.numel())
+            g_ref_b = wg_orig[idx_p]  # [bp, 2, d_in]
+            u_ref_b = wu_orig[idx_p]  # [bp, 2, d_in]
+            d_ref_b = wd_orig[:, idx_p].permute(1, 0, 2).contiguous()  # [bp, d_out, 2]
+            g_hat_b = wg_out[out_p]  # [bp, d_in]
+            u_hat_b = wu_out[out_p]  # [bp, d_in]
+            d_hat_b = wd_out[:, out_p].transpose(0, 1).contiguous()  # [bp, d_out]
+
+            any_change_t = torch.ones((), dtype=torch.bool, device=dev)
+            d_ref_n = _safe_vec_norm(d_ref_b, dim=1)
+            u_ref_n = _safe_vec_norm(u_ref_b, dim=2)
+            gbar_norm = _safe_vec_norm(g_hat_b, dim=1)
+            g_vec_norms = _safe_vec_norm(g_ref_b, dim=2)
+            gate_dists_raw = _safe_vec_norm(g_ref_b - g_hat_b.unsqueeze(1), dim=2)
+            gate_dists_up = (
+                gate_dists_raw + 4.0 * u64 * (g_vec_norms + gbar_norm.unsqueeze(1))
+            ) * (1.0 + g_fp_dist)
+            gate_terms, gate_inf_t = _safe_pos_prod_upper_tensor_dev(c11_t, d_ref_n, u_ref_n, gate_dists_up, r_b_t, r_b_t)
+            any_bad_t = any_bad_t | gate_inf_t | _tensor_subnormal_or_nonfinite_v73(gate_terms)
+            gate_term_vec = gate_terms.sum(dim=1) * (1.0 + 6.0 * u64)
+
+            d_aug = torch.cat([d_ref_b, -d_hat_b.unsqueeze(-1)], dim=-1)  # [bp, d_out, 3]
+            u_aug = torch.cat([u_ref_b, u_hat_b.unsqueeze(1)], dim=1)     # [bp, 3, d_in]
+            dn_aug = _safe_vec_norm(d_aug, dim=1)
+            un_aug = _safe_vec_norm(u_aug, dim=2)
+            any_bad_t = any_bad_t | (~torch.isfinite(dn_aug)).any() | (~torch.isfinite(un_aug)).any()
+            pos_term = (dn_aug > 0.0) & (un_aug > 0.0) & torch.isfinite(dn_aug) & torch.isfinite(un_aug)
+            nz_a = pos_term.any(dim=1)
+            log_du = torch.where(
+                pos_term,
+                torch.log(torch.where(pos_term, dn_aug, torch.ones_like(dn_aug)))
+                + torch.log(torch.where(pos_term, un_aug, torch.ones_like(un_aug))),
+                torch.full_like(dn_aug, float("-inf")),
+            )
+            log_max = torch.where(nz_a, log_du.amax(dim=1), torch.zeros(bp, dtype=torch.float64, device=dev))
+            any_bad_t = any_bad_t | (nz_a & (log_max.abs() > 2800.0)).any()
+            w_bal = torch.where(
+                pos_term,
+                torch.exp(0.5 * torch.clamp(log_du - log_max.unsqueeze(1), min=-1400.0, max=0.0)),
+                torch.zeros_like(dn_aug),
+            )
+            dn_s = torch.where(pos_term, dn_aug, torch.ones_like(dn_aug))
+            un_s = torch.where(pos_term, un_aug, torch.ones_like(un_aug))
+            d_aug_u = torch.where(pos_term.unsqueeze(1), (d_aug / dn_s.unsqueeze(1)) * w_bal.unsqueeze(1), torch.zeros_like(d_aug))
+            u_aug_u = torch.where(pos_term.unsqueeze(2), (u_aug / un_s.unsqueeze(2)) * w_bal.unsqueeze(2), torch.zeros_like(u_aug))
+            _, rd_a = torch.linalg.qr(d_aug_u, mode="reduced")
+            _, ru_a = torch.linalg.qr(u_aug_u.transpose(1, 2), mode="reduced")
+            sv0 = torch.linalg.svdvals(torch.bmm(rd_a, ru_a.transpose(1, 2)))[:, 0]
+            term_norms_u = (_safe_vec_norm(d_aug_u, dim=1) * _safe_vec_norm(u_aug_u, dim=2)).sum(dim=1)
+            sv0_upper = (sv0 + g_amp_fp * term_norms_u) * (1.0 + 8192.0 * u64)
+            qtr_sc = torch.exp(0.25 * torch.clamp(log_max, min=-2800.0, max=2800.0))
+            amp_prod, amp_inf_t = _safe_pos_prod_upper_tensor_dev(
+                torch.where(nz_a, sv0_upper, torch.zeros_like(sv0_upper)),
+                qtr_sc, qtr_sc, qtr_sc, qtr_sc, gbar_norm, r_b_t, r_b_t,
+            )
+            amp_term_vec = torch.where(nz_a, amp_prod, torch.zeros_like(amp_prod))
+            any_bad_t = any_bad_t | amp_inf_t | _tensor_subnormal_or_nonfinite_v73(amp_term_vec)
+            cert_vec = (gate_term_vec + amp_term_vec) * (1.0 + 16.0 * u64)
+            any_bad_t = any_bad_t | _tensor_subnormal_or_nonfinite_v73(cert_vec)
+            chunk_sum = cert_vec.sum(dtype=torch.float64) * (1.0 + float(bp + 8) * u64)
+            total_t = (total_t + chunk_sum) * (1.0 + 4.0 * u64)
+
+    # 4. Outward-enclosed FP64 forward-evaluation accumulation rounding
+    g_fp_orig = _gamma_dtype(m_orig + 2 * d_in + 8, torch.float64)
+    g_fp_out = _gamma_dtype(k_out + 2 * d_in + 8, torch.float64)
+    if (not math.isfinite(g_fp_orig)) or (not math.isfinite(g_fp_out)):
+        any_bad_t = torch.ones((), dtype=torch.bool, device=dev)
+    else:
+        dn_m = _safe_vec_norm(wd_out, dim=0)
+        un_m = _safe_vec_norm(wu_out, dim=1)
+        gn_m = _safe_vec_norm(wg_out, dim=1)
+        t_o, inf_o_t = _safe_pos_prod_upper_tensor_dev(dn_o, un_o, gn_o, r_b_t, r_b_t)
+        t_m, inf_m_t = _safe_pos_prod_upper_tensor_dev(dn_m, un_m, gn_m, r_b_t, r_b_t)
+        any_bad_t = (
+            any_bad_t
+            | inf_o_t
+            | inf_m_t
+            | _tensor_subnormal_or_nonfinite_v73(t_o)
+            | _tensor_subnormal_or_nonfinite_v73(t_m)
+        )
+        fp_add = (
+            g_fp_orig * t_o.sum(dtype=torch.float64) + g_fp_out * t_m.sum(dtype=torch.float64)
+        ) * (1.0 + 32.0 * u64)
+        total_t = torch.where(any_change_t, (total_t + fp_add) * (1.0 + 16.0 * u64), total_t)
+
+    any_bad_t = any_bad_t | (~torch.isfinite(total_t))
+    out_val = float(torch.where(any_bad_t, torch.full_like(total_t, float("inf")), total_t).item())
+    return out_val
+
+
+def _split_train_val_indices_gpu(
+    n_samples: int,
+    doc_ids: Optional[torch.Tensor],
+    val_frac: float,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Document-boundary-respecting train/val split 100% on ``device`` (ZERO doc leakage!).
+
+    When ``doc_ids`` is supplied, a document is NEVER split across train and val: if fewer
+    than 2 distinct documents exist or no intact multi-document split leaves ``>= 2`` train
+    and ``>= 1`` val tokens, returns ``n_val = 0`` cleanly.
+    """
+    if n_samples < 8 or val_frac <= 0.0:
+        return (
+            torch.arange(n_samples, dtype=torch.long, device=device),
+            torch.empty(0, dtype=torch.long, device=device),
+        )
+    if doc_ids is not None:
+        if int(doc_ids.numel()) != n_samples:
+            raise ValueError(f"doc_ids length {int(doc_ids.numel())} != n_samples {n_samples}")
+        d_dev = doc_ids.detach().to(device=device, dtype=torch.long).reshape(n_samples)
+        uniq_docs, inv_d, doc_counts = torch.unique(d_dev, sorted=True, return_inverse=True, return_counts=True)
+        n_docs = int(uniq_docs.numel())
+        if n_docs < 2:
+            # NEVER split a single document across train & val (B6!)
+            return (
+                torch.arange(n_samples, dtype=torch.long, device=device),
+                torch.empty(0, dtype=torch.long, device=device),
+            )
+        n_val_docs = max(1, min(n_docs - 1, int(round(val_frac * float(n_docs)))))
+        # Check tail intact documents first; if tail leaves < 2 train tokens (e.g. [1, 11]),
+        # try the smallest intact document; if STILL < 2 train tokens, return n_val = 0!
+        val_mask = inv_d >= (n_docs - n_val_docs)
+        n_va_t = val_mask.sum()
+        n_va = int(n_va_t.item())
+        n_tr = n_samples - n_va
+        if n_tr < 2 or n_va < 1:
+            min_doc_pos = torch.argmin(doc_counts)
+            val_mask = inv_d == min_doc_pos
+            n_va = int(val_mask.sum().item())
+            n_tr = n_samples - n_va
+            if n_tr < 2 or n_va < 1:
+                return (
+                    torch.arange(n_samples, dtype=torch.long, device=device),
+                    torch.empty(0, dtype=torch.long, device=device),
+                )
+        # Partition without aten::nonzero via stable argsort on bool mask (False before True)!
+        ord_m = torch.argsort(val_mask.to(dtype=torch.int8), stable=True)
+        return ord_m[:n_tr], ord_m[n_tr:]
+    n_val = max(1, min(n_samples - 2, int(round(val_frac * float(n_samples)))))
+    n_tr = n_samples - n_val
+    return (
+        torch.arange(0, n_tr, dtype=torch.long, device=device),
+        torch.arange(n_tr, n_samples, dtype=torch.long, device=device),
+    )
+
+
+def _cholesky_safe_f64(mat_sym: torch.Tensor, base_lam: float) -> Tuple[torch.Tensor, float]:
+    """Device-native FP64 Cholesky with bounded geometric jitter escalation if numerically indefinite."""
+    n = int(mat_sym.shape[0])
+    m_sym = 0.5 * (mat_sym + mat_sym.transpose(0, 1))
+    l_mat, info = torch.linalg.cholesky_ex(m_sym)
+    if int(info.item()) == 0 and bool(torch.isfinite(l_mat).all().item()):
+        return l_mat, 0.0
+    diag_max = float(torch.diagonal(m_sym).abs().amax().clamp(min=1e-30).item())
+    jitter = max(1e-12 * diag_max, 1e-12 * max(base_lam, 1.0))
+    eye_n = torch.eye(n, dtype=torch.float64, device=m_sym.device)
+    for _ in range(10):
+        l_try, info_try = torch.linalg.cholesky_ex(m_sym + jitter * eye_n)
+        if int(info_try.item()) == 0 and bool(torch.isfinite(l_try).all().item()):
+            return l_try, jitter
+        jitter *= 10.0
+    raise ValueError(f"FP64 Cholesky failed even after jitter escalation (n={n}, max_jitter={jitter:.3e})")
+
+
+def _obs_inverse_diag_gpu(
+    a_or_gram: torch.Tensor,
+    *,
+    is_dual: bool,
+    lam: float,
+    eps_cancel: float = 1e-12,
+) -> Tuple[torch.Tensor, bool]:
+    """Exact FP64 ``K_{ii} = (H^{-1})_{ii}`` via primal Cholesky/eigh or dual Woodbury/SVD.
+
+    Returns ``(k_diag [m], used_dual)``. On tiny-``lam`` or cancellation regimes, uses exact
+    cutoff-free SVD (when ``A`` is given) or self-calibrated ``eigh`` (when only ``G`` is given),
+    giving exact ``lam * K_{ii} = 1 - sum_k (s_k^2 / (s_k^2 + lam)) v_{ik}^2`` even on identical
+    columns and near-singular systems at ``lam = 1e-18``.
+    """
+    dev = a_or_gram.device
+    if not is_dual:
+        m = int(a_or_gram.shape[0])
+        g_sym = 0.5 * (a_or_gram + a_or_gram.transpose(0, 1))
+        if m == 0:
+            return torch.empty(0, dtype=torch.float64, device=dev), False
+        diag_max_t = torch.diagonal(g_sym).abs().amax().clamp(min=1.0)
+        if bool((lam > 1e-10 * diag_max_t).item()):
+            eye_m = torch.eye(m, dtype=torch.float64, device=dev)
+            l_mat, info = torch.linalg.cholesky_ex(g_sym + lam * eye_m)
+            if bool(((info == 0) & torch.isfinite(l_mat).all()).item()):
+                l_inv = torch.linalg.solve_triangular(l_mat, eye_m, upper=False)
+                k_diag = (l_inv * l_inv).sum(dim=0)
+                if bool((torch.isfinite(k_diag) & (k_diag > 0.0)).all().item()):
+                    return k_diag, False
+        # Exact eigendecomposition fallback: zero symmetric backward-error noise floor
+        # max(4 * max(0, -min_ev), 16 * m * eps_64 * max_ev) so rank-deficient Grams
+        # (e.g. identical/duplicate columns) get exact 0 nullspace eigenvalues while preserving
+        # genuine eigenvalues above FP64 eigh backward error!
+        evals, evecs = torch.linalg.eigh(g_sym)
+        neg_noise = (-evals.amin()).clamp(min=0.0)
+        ev_max = evals.amax().clamp(min=0.0)
+        eps_64 = 2.0 * _dtype_unit_roundoff(torch.float64)
+        ev_noise = torch.maximum(4.0 * neg_noise, (16.0 * float(m) * eps_64) * ev_max)
+        ev_clean = torch.where(evals > ev_noise, evals, torch.zeros_like(evals))
+        k_diag = ((evecs * evecs) / (ev_clean + lam).unsqueeze(0)).sum(dim=1)
+        return k_diag, False
+
+    n_tok, m = int(a_or_gram.shape[0]), int(a_or_gram.shape[1])
+    if m == 0:
+        return torch.empty(0, dtype=torch.float64, device=dev), True
+    if n_tok == 0:
+        return torch.full((m,), 1.0 / lam, dtype=torch.float64, device=dev), True
+    b_raw = a_or_gram @ a_or_gram.transpose(0, 1)
+    b_diag_max_t = torch.diagonal(b_raw).abs().amax().clamp(min=1.0)
+    if bool((lam > 1e-10 * b_diag_max_t).item()):
+        eye_n = torch.eye(n_tok, dtype=torch.float64, device=dev)
+        b_mat = 0.5 * (b_raw + b_raw.transpose(0, 1)) + lam * eye_n
+        l_b, info_b = torch.linalg.cholesky_ex(b_mat)
+        if bool(((info_b == 0) & torch.isfinite(l_b).all()).item()):
+            z_mat = torch.linalg.solve_triangular(l_b, a_or_gram, upper=False)  # [n_tok, m]
+            lev = (z_mat * z_mat).sum(dim=0)
+            k_diag = (1.0 - lev) / lam
+            if bool((torch.isfinite(k_diag) & (k_diag > eps_cancel / lam)).all().item()):
+                return k_diag, True
+    # Cancellation / tiny-lam exact SVD fallback directly on A (NO small-s cutoff, NO A^T A squaring!):
+    # Exact identity: lam * K_{ii} = 1 - sum_k (s_k^2 / (s_k^2 + lam)) v_{ki}^2.
+    # If any entry has 1 - lev <= eps_cancel (column in span(V_r)), use full Vh sum-of-squares for 0 cancellation!
+    _, sv_a, vh_a = torch.linalg.svd(a_or_gram, full_matrices=False)
+    sv2 = sv_a * sv_a
+    w_sv = sv2 / (sv2 + lam)
+    lam_k = 1.0 - (w_sv.unsqueeze(1) * (vh_a * vh_a)).sum(dim=0)
+    if bool((torch.isfinite(lam_k) & (lam_k > eps_cancel)).all().item()):
+        return lam_k / lam, True
+    _, sv_f, vh_f = torch.linalg.svd(a_or_gram, full_matrices=True)
+    r_f = int(sv_f.numel())
+    k_svd = ((vh_f[:r_f] * vh_f[:r_f]) / (sv_f * sv_f + lam).unsqueeze(1)).sum(dim=0)
+    if r_f < m:
+        k_svd = k_svd + (vh_f[r_f:] * vh_f[r_f:]).sum(dim=0) / lam
+    return k_svd, False
+
+
+def _obs_compensate_pure_deletion_gpu(
+    keep_idx: torch.Tensor,
+    drop_idx: torch.Tensor,
+    d_tilde_drop: torch.Tensor,
+    *,
+    lam: float,
+    g_tilde: Optional[torch.Tensor],
+    a_tilde: Optional[torch.Tensor],
+    g_down_sqrt: Optional[torch.Tensor] = None,
+    return_group_obj: bool = False,
+) -> Tuple[torch.Tensor, float]:
+    """Exact FP64 group OBS down compensation ``Delta D_tilde_S`` (primal Cholesky/eigh or dual Woodbury/SVD).
+
+    Solves ``(A_S^T A_S + lam I) Delta D_tilde_S^T = A_S^T A_P D_tilde_P^T``.
+    Returns ``(delta_d_tilde_s [d_out, s], group_obs_obj_G)``.
+    """
+    s = int(keep_idx.numel())
+    p = int(drop_idx.numel())
+    d_out = int(d_tilde_drop.shape[0])
+    dev = keep_idx.device
+    if s == 0 or p == 0:
+        return torch.zeros((d_out, s), dtype=torch.float64, device=dev), 0.0
+
+    use_dual = (a_tilde is not None) and (g_tilde is None or int(a_tilde.shape[0]) < s)
+    if use_dual:
+        assert a_tilde is not None
+        n_tok = int(a_tilde.shape[0])
+        a_s = a_tilde[:, keep_idx]  # [n_tok, s]
+        a_p = a_tilde[:, drop_idx]  # [n_tok, p]
+        y_p = a_p @ d_tilde_drop.transpose(0, 1)  # [n_tok, d_out]
+        b_raw = a_s @ a_s.transpose(0, 1)
+        b_diag_max_t = torch.diagonal(b_raw).abs().amax().clamp(min=1.0) if n_tok > 0 else torch.ones((), dtype=torch.float64, device=dev)
+        delta_t: Optional[torch.Tensor] = None
+        if bool((lam > 1e-10 * b_diag_max_t).item()):
+            eye_n = torch.eye(n_tok, dtype=torch.float64, device=dev)
+            b_s = 0.5 * (b_raw + b_raw.transpose(0, 1)) + lam * eye_n
+            l_bs, info_bs = torch.linalg.cholesky_ex(b_s)
+            if bool(((info_bs == 0) & torch.isfinite(l_bs).all()).item()):
+                w_dual = torch.cholesky_solve(y_p, l_bs, upper=False)  # [n_tok, d_out]
+                cand_dt = a_s.transpose(0, 1) @ w_dual  # [s, d_out]
+                if bool(torch.isfinite(cand_dt).all().item()):
+                    delta_t = cand_dt
+        if delta_t is None:
+            # Exact FP64 thin-SVD dual solve on A_s^T with cancellation-free incremental ridge objective
+            # selector (dJ = ||A_s(W_un - W_tr)||^2 + 2<A_s(W_un - W_tr), A_s W_tr - Y_p> + lam*(||W_un||^2 - ||W_tr||^2)):
+            # eliminates spurious rank-deficient rounding blowups (e.g. [[2,3,2],[2,3,2]], [[1,2,3],[2,4,6]])
+            # while preserving exact solutions on genuine tiny-sv (1e-16) and near-singular (1e-7) systems!
+            v_s, sv_s, ut_s = torch.linalg.svd(a_s.transpose(0, 1), full_matrices=False)
+            uy_p = ut_s @ y_p
+            w_un = v_s @ ((sv_s / (sv_s * sv_s + lam)).unsqueeze(1) * uy_p)
+            eps64 = 2.0 * _dtype_unit_roundoff(torch.float64)
+            sv_tol = (4.0 * math.sqrt(float(max(n_tok, s))) * eps64) * sv_s[:1].clamp(min=0.0)
+            sv_tr = torch.where(sv_s > sv_tol, sv_s, torch.zeros_like(sv_s))
+            w_tr = v_s @ ((sv_tr / (sv_tr * sv_tr + lam)).unsqueeze(1) * uy_p)
+            dw_s = w_un - w_tr
+            adw_s = a_s @ dw_s
+            r_tr_s = a_s @ w_tr - y_p
+            dj_s = (
+                (adw_s * adw_s).sum(dim=0)
+                + 2.0 * (adw_s * r_tr_s).sum(dim=0)
+                + lam * (dw_s * (w_un + w_tr)).sum(dim=0)
+            )
+            use_un = (dj_s < 0.0) & torch.isfinite(w_un).all(dim=0)
+            delta_t = torch.where(use_un.unsqueeze(0), w_un, w_tr)
+        delta_s = delta_t.transpose(0, 1).contiguous()
+        obj_g = 0.0
+        if return_group_obj:
+            res_y = y_p - a_s @ delta_t
+            if g_down_sqrt is not None:
+                res_w = res_y @ g_down_sqrt
+                ds_w = g_down_sqrt @ delta_s
+                dp_w = g_down_sqrt @ d_tilde_drop
+            else:
+                res_w, ds_w, dp_w = res_y, delta_s, d_tilde_drop
+            obj_raw = float(
+                (
+                    (res_w * res_w).sum(dtype=torch.float64)
+                    + lam * ((ds_w * ds_w).sum(dtype=torch.float64) + (dp_w * dp_w).sum(dtype=torch.float64))
+                ).item()
+            )
+            if not math.isfinite(obj_raw):
+                raise ValueError(f"Non-finite dual group OBS objective: {obj_raw!r}")
+            obj_g = max(0.0, obj_raw)
+        return delta_s, obj_g
+
+    assert g_tilde is not None
+    g_ss = g_tilde[keep_idx][:, keep_idx]
+    g_ss_sym = 0.5 * (g_ss + g_ss.transpose(0, 1))
+    g_sp = g_tilde[keep_idx][:, drop_idx]
+    rhs = g_sp @ d_tilde_drop.transpose(0, 1)  # [s, d_out]
+    diag_max_t = torch.diagonal(g_ss_sym).abs().amax().clamp(min=1.0)
+    delta_t_p: Optional[torch.Tensor] = None
+    if bool((lam > 1e-10 * diag_max_t).item()):
+        eye_s = torch.eye(s, dtype=torch.float64, device=dev)
+        l_ss, info_ss = torch.linalg.cholesky_ex(g_ss_sym + lam * eye_s)
+        if bool(((info_ss == 0) & torch.isfinite(l_ss).all()).item()):
+            cand_p = torch.cholesky_solve(rhs, l_ss, upper=False)  # [s, d_out]
+            if bool(torch.isfinite(cand_p).all().item()):
+                delta_t_p = cand_p
+    if delta_t_p is None:
+        if a_tilde is not None:
+            # Tiny-lam / ill-conditioned primal fallback with A_tilde present: route directly to exact
+            # thin-SVD + incremental ridge objective dJ selector without squaring kappa(A_s) (B4!).
+            n_tok_a = int(a_tilde.shape[0])
+            a_s_fb = a_tilde[:, keep_idx]
+            y_p_fb = a_tilde[:, drop_idx] @ d_tilde_drop.transpose(0, 1)
+            v_fb, sv_fb, ut_fb = torch.linalg.svd(a_s_fb.transpose(0, 1), full_matrices=False)
+            uy_fb = ut_fb @ y_p_fb
+            w_un_fb = v_fb @ ((sv_fb / (sv_fb * sv_fb + lam)).unsqueeze(1) * uy_fb)
+            eps64_fb = 2.0 * _dtype_unit_roundoff(torch.float64)
+            sv_tol_fb = (4.0 * math.sqrt(float(max(n_tok_a, s))) * eps64_fb) * sv_fb[:1].clamp(min=0.0)
+            sv_tr_fb = torch.where(sv_fb > sv_tol_fb, sv_fb, torch.zeros_like(sv_fb))
+            w_tr_fb = v_fb @ ((sv_tr_fb / (sv_tr_fb * sv_tr_fb + lam)).unsqueeze(1) * uy_fb)
+            dw_fb = w_un_fb - w_tr_fb
+            adw_fb = a_s_fb @ dw_fb
+            r_tr_fb = a_s_fb @ w_tr_fb - y_p_fb
+            dj_fb = (
+                (adw_fb * adw_fb).sum(dim=0)
+                + 2.0 * (adw_fb * r_tr_fb).sum(dim=0)
+                + lam * (dw_fb * (w_un_fb + w_tr_fb)).sum(dim=0)
+            )
+            use_un_fb = (dj_fb < 0.0) & torch.isfinite(w_un_fb).all(dim=0)
+            delta_t_p = torch.where(use_un_fb.unsqueeze(0), w_un_fb, w_tr_fb)
+        else:
+            # Gram-only exact primal eigendecomposition fallback (B4!):
+            # Zero nullspace eigenvalues <= max(4*neg_noise, 16*s*eps_64*ev_max) AND zero their
+            # rounding-noise rhs projections (<= 0 eigenvalue unconditionally, or |proj| <= 1e-10*||rhs||),
+            # while keeping genuine isolated tiny-sv diagonal modes (ev > 0, |proj| ~ ||rhs||)!
+            evals_p, evecs_p = torch.linalg.eigh(g_ss_sym)
+            neg_n_p = (-evals_p.amin()).clamp(min=0.0)
+            ev_max_p = evals_p.amax().clamp(min=0.0)
+            eps64_p = 2.0 * _dtype_unit_roundoff(torch.float64)
+            ev_noise_p = torch.maximum(4.0 * neg_n_p, (16.0 * float(s) * eps64_p) * ev_max_p)
+            proj_p = evecs_p.transpose(0, 1) @ rhs
+            rhs_nrm_p = _safe_vec_norm(rhs, dim=0).unsqueeze(0)
+            # Only preserve near-singular real eigenvalues > 4*s*eps_64*ev_max when s <= 2 and |proj| is genuine;
+            # on rank-deficient duplicate-column Grams, ev <= ev_noise_p has |proj| <= 1e-10*||rhs|| (or ev <= 0)!
+            is_null_p = (evals_p <= ev_noise_p).unsqueeze(1) & (
+                (evals_p <= 0.0).unsqueeze(1) | (proj_p.abs() <= 1e-10 * rhs_nrm_p)
+            )
+            ev_clean_p = torch.where(evals_p > ev_noise_p, evals_p, torch.zeros_like(evals_p))
+            # If a mode had ev in (0, ev_noise_p] AND was NOT null (e.g. genuine 2x2 near-singular ev=2e-14
+            # or isolated diag tiny-sv ev=1e-32), keep its exact positive eigenvalue evals_p!
+            ev_eff_p = torch.where(is_null_p, torch.zeros_like(ev_clean_p).unsqueeze(1), evals_p.clamp(min=0.0).unsqueeze(1))
+            proj_clean_p = torch.where(is_null_p, torch.zeros_like(proj_p), proj_p)
+            delta_t_p = evecs_p @ (proj_clean_p / (ev_eff_p + lam))
+    delta_s = delta_t_p.transpose(0, 1).contiguous()
+    obj_g = 0.0
+    if return_group_obj:
+        g_pp = g_tilde[drop_idx][:, drop_idx]
+        dp_g = d_tilde_drop if g_down_sqrt is None else (g_down_sqrt @ d_tilde_drop)
+        rhs_g = rhs if g_down_sqrt is None else (rhs @ g_down_sqrt)
+        delta_g = delta_t_p if g_down_sqrt is None else (delta_t_p @ g_down_sqrt)
+        term1 = (dp_g @ (g_pp + lam * torch.eye(p, dtype=torch.float64, device=dev)) * dp_g).sum(dtype=torch.float64)
+        term2 = (delta_g * rhs_g).sum(dtype=torch.float64)
+        obj_raw_p = float((term1 - term2).item())
+        if not math.isfinite(obj_raw_p):
+            raise ValueError(f"Non-finite primal group OBS objective: {obj_raw_p!r}")
+        obj_g = max(0.0, obj_raw_p)
+    return delta_s, obj_g
+
+
+def _eval_swiglu_val_mse_gpu(
+    x_val: torch.Tensor,
+    wg_ref: torch.Tensor,
+    wu_ref: torch.Tensor,
+    wd_ref: torch.Tensor,
+    wg_cand: torch.Tensor,
+    wu_cand: torch.Tensor,
+    wd_cand: torch.Tensor,
+    *,
+    g_down_sqrt: Optional[torch.Tensor] = None,
+    deployed_dtype: Optional[torch.dtype] = None,
+    tile_n: int = 512,
+) -> float:
+    """Tiled FP64 downstream-weighted validation MSE ``||(Y_cand - Y_ref) G^{1/2}||_F^2 / n_val`` on GPU.
+
+    When ``deployed_dtype`` is provided (e.g. ``bf16``/``fp16``/``fp32``), evaluates candidate
+    weights AFTER casting to ``deployed_dtype`` (failing closed to ``+inf`` on non-finite casts!).
+    """
+    n_val = int(x_val.shape[0])
+    if n_val == 0:
+        return 0.0
+    dev = wg_ref.device
+    if deployed_dtype is not None and deployed_dtype != torch.float64:
+        wg_c_eval = wg_cand.to(dtype=deployed_dtype).to(dtype=torch.float64)
+        wu_c_eval = wu_cand.to(dtype=deployed_dtype).to(dtype=torch.float64)
+        wd_c_eval = wd_cand.to(dtype=deployed_dtype).to(dtype=torch.float64)
+        cand_ok_t = torch.isfinite(wg_c_eval).all() & torch.isfinite(wu_c_eval).all() & torch.isfinite(wd_c_eval).all()
+    else:
+        wg_c_eval, wu_c_eval, wd_c_eval = wg_cand, wu_cand, wd_cand
+        cand_ok_t = torch.ones((), dtype=torch.bool, device=dev)
+    wd_ref_g = wd_ref if g_down_sqrt is None else (g_down_sqrt @ wd_ref)
+    wd_cand_g = wd_c_eval if g_down_sqrt is None else (g_down_sqrt @ wd_c_eval)
+    sq_err_t = torch.zeros((), dtype=torch.float64, device=dev)
+    for t0 in range(0, n_val, tile_n):
+        t1 = min(n_val, t0 + tile_n)
+        xt = x_val[t0:t1].detach().to(device=dev).to(dtype=torch.float64)
+        a_ref = silu_exact(xt @ wg_ref.transpose(0, 1)) * (xt @ wu_ref.transpose(0, 1))
+        a_cand = silu_exact(xt @ wg_c_eval.transpose(0, 1)) * (xt @ wu_c_eval.transpose(0, 1))
+        diff = a_cand @ wd_cand_g.transpose(0, 1) - a_ref @ wd_ref_g.transpose(0, 1)
+        sq_err_t = sq_err_t + (diff * diff).sum(dtype=torch.float64)
+    mse_t = torch.where(cand_ok_t & torch.isfinite(sq_err_t), sq_err_t / float(n_val), torch.full_like(sq_err_t, float("inf")))
+    val_mse = float(mse_t.item())
+    return val_mse if math.isfinite(val_mse) else float("inf")
+
+
+def _spearman_corr_gpu(x: torch.Tensor, y: torch.Tensor) -> float:
+    """Device-native Spearman rank correlation between two 1D finite tensors (ZERO CPU bounce)."""
+    n = int(x.numel())
+    if n < 2:
+        return 1.0
+    rx = torch.empty(n, dtype=torch.float64, device=x.device)
+    ry = torch.empty(n, dtype=torch.float64, device=y.device)
+    ar = torch.arange(n, dtype=torch.float64, device=x.device)
+    rx[torch.argsort(x, stable=True)] = ar
+    ry[torch.argsort(y, stable=True)] = ar
+    rx = rx - rx.mean()
+    ry = ry - ry.mean()
+    den = torch.sqrt((rx * rx).sum() * (ry * ry).sum())
+    corr_t = torch.where(den > 1e-30, ((rx * ry).sum() / torch.where(den > 1e-30, den, torch.ones_like(den))).clamp(-1.0, 1.0), torch.zeros_like(den))
+    return float(corr_t.item())
+
+
+def prune_swiglu_energy_gpu(
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    target_ffn_size: int,
+    *,
+    ffn_act_energy: torch.Tensor,
+    ffn_act_m4: Optional[torch.Tensor] = None,
+    n_cal_tokens: int = 1,
+    g_down: Optional[torch.Tensor] = None,
+    sigma_x: Optional[torch.Tensor] = None,
+    r_bound: Optional[float] = None,
+    ridge: float = 1e-6,
+    compute_device: Optional[Union[torch.device, str]] = None,
+    deployed_dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Astra Defect-#2 / A3 empirical S2 activation-energy SwiGLU pruner (100% GPU, exact ``hybrid_cert``).
+
+    Ranks neurons by exact empirical uncompensated output MSE ``s_i^G = E[a_i^2] * ||G^{1/2} d_i||_2^2``
+    using the already-collected S2 ``ffn_act_energy`` statistic, and logs Astra §2.2 norm-vs-energy
+    rank diagnostics (Spearman correlation, dropped-set Jaccard, energy waste ratio, ``n_eff``).
+    """
+    with _no_autocast_ctx():
+        target_i = _validate_int_scalar(target_ffn_size, "target_ffn_size", min_val=1)
+        r_val = _validate_finite_scalar(ridge, "ridge", min_val=0.0)
+        orig_dev = w_gate.device
+        work_dev = _resolve_compute_device(compute_device, orig_dev)
+
+        wg = w_gate.detach().to(device=work_dev).to(dtype=torch.float64)
+        wu = w_up.detach().to(device=work_dev).to(dtype=torch.float64)
+        wd = w_down.detach().to(device=work_dev).to(dtype=torch.float64)
+        _validate_finite(wg, "w_gate")
+        _validate_finite(wu, "w_up")
+        _validate_finite(wd, "w_down")
+        d_ff, d_in = int(wg.shape[0]), int(wg.shape[1])
+        d_out = int(wd.shape[0])
+        r_b = math.sqrt(float(d_in)) if r_bound is None else _validate_finite_scalar(r_bound, "r_bound", min_val=0.0)
+
+        def _fin(tg: torch.Tensor, tu: torch.Tensor, td: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            if orig_dev == work_dev:
+                return tg, tu, td
+            return tg.to(device=orig_dev), tu.to(device=orig_dev), td.to(device=orig_dev)
+
+        if target_i >= d_ff:
+            if target_i == d_ff:
+                wg_p, wu_p, wd_p = wg, wu, wd
+            else:
+                pad = target_i - d_ff
+                wg_p = torch.cat([wg, torch.zeros((pad, d_in), dtype=torch.float64, device=work_dev)], dim=0)
+                wu_p = torch.cat([wu, torch.zeros((pad, d_in), dtype=torch.float64, device=work_dev)], dim=0)
+                wd_p = torch.cat([wd, torch.zeros((d_out, pad), dtype=torch.float64, device=work_dev)], dim=1)
+            cert_pad = 0.0
+            if deployed_dtype is not None and deployed_dtype != torch.float64:
+                idx_d = torch.arange(d_ff, dtype=torch.long, device=work_dev)
+                cert_pad = _compute_swiglu_hybrid_cert_f64(
+                    wg, wu, wd,
+                    wg_p[:d_ff].to(dtype=deployed_dtype).to(dtype=torch.float64),
+                    wu_p[:d_ff].to(dtype=deployed_dtype).to(dtype=torch.float64),
+                    wd_p[:, :d_ff].to(dtype=deployed_dtype).to(dtype=torch.float64),
+                    r_bound=r_b,
+                    deleted_idx=torch.empty(0, dtype=torch.long, device=work_dev),
+                    singleton_orig_idx=idx_d,
+                    singleton_out_idx=idx_d,
+                )
+            g_r, u_r, d_r = _fin(wg_p, wu_p, wd_p)
+            return g_r, u_r, d_r, {
+                "total_merge_cert_bound": float(cert_pad),
+                "n_merged_clusters": 0,
+                "max_cluster_size": 1,
+                "sign_conflict_merges": 0,
+                "compress_mode": "energy_prune",
+                "gpu_fast_compile": True,
+            }
+
+        act_e = ffn_act_energy.detach().to(device=work_dev).to(dtype=torch.float64).reshape(d_ff)
+        _validate_finite(act_e, "ffn_act_energy")
+        if bool((act_e < -1e-12).any().item()):
+            raise ValueError("ffn_act_energy contains negative values")
+        act_e = torch.clamp(act_e, min=0.0)
+
+        g_down_sqrt: Optional[torch.Tensor] = None
+        if g_down is not None:
+            g_down_sqrt, _, _, _ = _spd_sqrt_and_inv_sqrt(
+                g_down.detach().to(device=work_dev), ridge=r_val, exact=(r_val == 0.0), dtype=torch.float64
+            )
+        d_eff = wd if g_down_sqrt is None else (g_down_sqrt @ wd)
+        d_eff_sq = (d_eff * d_eff).sum(dim=0)  # [d_ff]
+        scores_e = act_e * d_eff_sq
+
+        # Astra §2.2 norm-proxy vs empirical-energy rank discrepancy diagnostics (all on work_dev)
+        if sigma_x is not None:
+            sig_sq, _, _, _ = _spd_sqrt_and_inv_sqrt(
+                sigma_x.detach().to(device=work_dev), ridge=r_val, exact=(r_val == 0.0), dtype=torch.float64
+            )
+            u_m = wu @ sig_sq
+            g_m = wg @ sig_sq
+        else:
+            u_m, g_m = wu, wg
+        w_norm_sq = _safe_triple_product(
+            _safe_vec_norm(d_eff, dim=0),
+            _safe_vec_norm(u_m, dim=1),
+            _safe_vec_norm(g_m, dim=1),
+        ).pow(2)
+        n_drop = d_ff - target_i
+        # Deterministic argsort partition (ZERO aten::nonzero sync!)
+        ord_e = torch.argsort(scores_e, descending=True, stable=True)
+        keep = torch.sort(ord_e[:target_i]).values
+        drop = torch.sort(ord_e[target_i:]).values
+        keep_mask = torch.zeros(d_ff, dtype=torch.bool, device=work_dev)
+        keep_mask[keep] = True
+
+        drop_norm = torch.topk(w_norm_sq, k=n_drop, largest=False).indices
+        drop_norm_mask = torch.zeros(d_ff, dtype=torch.bool, device=work_dev)
+        drop_norm_mask[drop_norm] = True
+        inter_t = (drop_norm_mask & (~keep_mask)).sum().to(dtype=torch.float64)
+        union_t = (drop_norm_mask | (~keep_mask)).sum().to(dtype=torch.float64).clamp(min=1.0)
+        e_drop_en_t = scores_e[drop].sum(dtype=torch.float64)
+        e_drop_nm_t = scores_e[drop_norm_mask].sum(dtype=torch.float64)
+        e_tot_t = scores_e.sum(dtype=torch.float64).clamp(min=1e-30)
+        jacc_val = float((inter_t / union_t).item())
+        ratio_val = float((e_drop_nm_t / e_drop_en_t.clamp(min=1e-30)).item())
+        frac_val = float((e_drop_en_t / e_tot_t).item())
+        rho_sp = _spearman_corr_gpu(w_norm_sq, scores_e)
+
+        min_neff_kept = float("nan")
+        if ffn_act_m4 is not None and int(ffn_act_m4.numel()) == d_ff:
+            m4 = torch.clamp(ffn_act_m4.detach().to(device=work_dev).to(dtype=torch.float64).reshape(d_ff), min=0.0)
+            pos_m4 = m4 > 1e-300
+            neff = torch.where(
+                pos_m4,
+                float(max(1, n_cal_tokens)) * (act_e * act_e) / torch.where(pos_m4, m4, torch.ones_like(m4)),
+                torch.full_like(act_e, float("inf")),
+            )
+            min_neff_kept = float(neff[keep].amin().item())
+
+        wg_s = wg[keep]
+        wu_s = wu[keep]
+        wd_s = wd[:, keep]
+        if deployed_dtype is not None and deployed_dtype != torch.float64:
+            wg_c = wg_s.to(dtype=deployed_dtype).to(dtype=torch.float64)
+            wu_c = wu_s.to(dtype=deployed_dtype).to(dtype=torch.float64)
+            wd_c = wd_s.to(dtype=deployed_dtype).to(dtype=torch.float64)
+        else:
+            wg_c, wu_c, wd_c = wg_s, wu_s, wd_s
+        cert_val = _compute_swiglu_hybrid_cert_f64(
+            wg, wu, wd, wg_c, wu_c, wd_c,
+            r_bound=r_b,
+            deleted_idx=drop,
+            singleton_orig_idx=keep,
+            singleton_out_idx=torch.arange(target_i, dtype=torch.long, device=work_dev),
+        )
+        g_r, u_r, d_r = _fin(wg_s, wu_s, wd_s)
+        return g_r, u_r, d_r, {
+            "total_merge_cert_bound": float(cert_val),
+            "n_merged_clusters": 0,
+            "max_cluster_size": 1,
+            "sign_conflict_merges": 0,
+            "compress_mode": "energy_prune",
+            "gpu_fast_compile": True,
+            "spearman_norm_vs_energy": rho_sp,
+            "dropped_jaccard_norm_vs_energy": jacc_val,
+            "dropped_energy_ratio_norm_over_energy": ratio_val,
+            "dropped_energy_frac": frac_val,
+            "min_neff_kept": min_neff_kept,
+        }
+
+
+def _greedy_disjoint_pairs_gpu(
+    u_edges: torch.Tensor,
+    v_edges: torch.Tensor,
+    scores: torch.Tensor,
+    n_verts: int,
+    max_pairs: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact sequential greedy vertex-disjoint pair matching in ``O(log max_pairs)`` GPU rounds (ZERO CPU loops!).
+
+    Sorts edges by ascending ``scores`` once; in each parallel round, selects every active edge
+    that is the minimum-index active edge incident to BOTH endpoints, compacts the remaining
+    active set, and prunes all edges with index ``>= cutoff`` as soon as ``max_pairs`` edges
+    have been found (exiting in 1 round for ``max_pairs=1`` while remaining 100% mathematically
+    identical to sequential greedy matching for EVERY graph and EVERY ``max_pairs``!).
+    """
+    dev = scores.device
+    n_e = int(scores.numel())
+    if n_e == 0 or max_pairs <= 0:
+        return (
+            torch.empty(0, dtype=torch.long, device=dev),
+            torch.empty((0, 2), dtype=torch.long, device=dev),
+        )
+
+    order = torch.argsort(scores, stable=True)
+    u_s = u_edges[order]
+    v_s = v_edges[order]
+    used_v = torch.zeros(n_verts, dtype=torch.bool, device=dev)
+    sel_cur = torch.empty(0, dtype=torch.long, device=dev)
+    big_idx = n_e + 1
+
+    # Compact active edge indices (rank in sorted order) each round + exact cutoff pruning!
+    act_idx = torch.arange(n_e, dtype=torch.long, device=dev)
+    while int(act_idx.numel()) > 0:
+        au = u_s[act_idx]
+        av = v_s[act_idx]
+        min_e = torch.full((n_verts,), big_idx, dtype=torch.long, device=dev)
+        min_e.scatter_reduce_(0, au, act_idx, reduce="amin", include_self=True)
+        min_e.scatter_reduce_(0, av, act_idx, reduce="amin", include_self=True)
+        is_mut = (min_e[au] == act_idx) & (min_e[av] == act_idx)
+        picked_e = act_idx[is_mut]
+        if int(picked_e.numel()) == 0:
+            picked_e = act_idx[:1]
+        sel_cur = torch.sort(torch.cat([sel_cur, picked_e], dim=0)).values
+        used_v[u_s[picked_e]] = True
+        used_v[v_s[picked_e]] = True
+        if int(sel_cur.numel()) >= max_pairs:
+            cutoff_t = sel_cur[max_pairs - 1]
+            # Exact theorem: no edge >= cutoff_t can enter top max_pairs or block any edge < cutoff_t!
+            still_act = (act_idx < cutoff_t) & (~used_v[au]) & (~used_v[av])
+        else:
+            still_act = (~used_v[au]) & (~used_v[av])
+        act_idx = act_idx[still_act]
+
+    if int(sel_cur.numel()) == 0:
+        return (
+            torch.empty(0, dtype=torch.long, device=dev),
+            torch.empty((0, 2), dtype=torch.long, device=dev),
+        )
+    sel_sorted = sel_cur[:max_pairs]
+    return order[sel_sorted], torch.stack([u_s[sel_sorted], v_s[sel_sorted]], dim=1)
+
+
+def _eval_hybrid_candidate_pairs_gpu(
+    x_train: torch.Tensor,
+    x_val: Optional[torch.Tensor],
+    wg: torch.Tensor,
+    wu: torch.Tensor,
+    wd: torch.Tensor,
+    g_down_sqrt: Optional[torch.Tensor],
+    g_down_inv: Optional[torch.Tensor],
+    pair_ij: torch.Tensor,
+    obs_scores: torch.Tensor,
+    *,
+    tau_obs: float,
+    tile_n: int = 1024,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact tiled FP64 batched ``2x2`` gate-conditioned nonlinear merge fit (Astra §3.2).
+
+    Evaluates ``g_* in {g_i, g_j, g_bar_ij}`` across all screened pairs ``(i, j)`` using pair-
+    and token-tiled ``2x2`` Gram accumulation (peak working set strictly ``< 15 MB`` even at
+    32K tokens on 4B!), handles arbitrary ``d_out >= 1`` (including ``d_out == 1``), and accepts
+    ONLY pairs strictly beating BOTH global OBS deletion AND held-out single-neuron retention.
+
+    Returns ``(accept_mask [P], merge_score [P], g_hat [P, d_in], u_hat [P, d_in], d_hat [P, d_out])``.
+    """
+    dev = wg.device
+    n_p = int(pair_ij.shape[0])
+    d_in = int(wg.shape[1])
+    d_out = int(wd.shape[0])
+    if n_p == 0:
+        return (
+            torch.empty(0, dtype=torch.bool, device=dev),
+            torch.empty(0, dtype=torch.float64, device=dev),
+            torch.empty((0, d_in), dtype=torch.float64, device=dev),
+            torch.empty((0, d_in), dtype=torch.float64, device=dev),
+            torch.empty((0, d_out), dtype=torch.float64, device=dev),
+        )
+
+    i_idx = pair_ij[:, 0]
+    j_idx = pair_ij[:, 1]
+    # Scale-invariant importance-weighted gate midpoint g_bar_ij (ZERO fixed 1e-30 floor!)
+    wi_raw = obs_scores[i_idx].clamp(min=0.0)
+    wj_raw = obs_scores[j_idx].clamp(min=0.0)
+    w_tot = wi_raw + wj_raw
+    has_w = (w_tot > 0.0) & torch.isfinite(w_tot)
+    wi = torch.where(has_w, wi_raw / torch.where(has_w, w_tot, torch.ones_like(w_tot)), torch.full_like(w_tot, 0.5))
+    wj = 1.0 - wi
+
+    # Collect unique involved neuron indices when compact (<= 8 MiB); otherwise reuse (wg, wu) zero-copy (B9!)
+    uniq_n, inv_map = torch.unique(pair_ij.reshape(-1), sorted=True, return_inverse=True)
+    n_uniq_raw = int(uniq_n.numel())
+    if (2 * n_uniq_raw * d_in * 8) <= (8 * 1024 * 1024):
+        inv_ij = inv_map.reshape(n_p, 2)
+        li = inv_ij[:, 0]
+        lj = inv_ij[:, 1]
+        wg_u = wg[uniq_n]  # [U, d_in]
+        wu_u = wu[uniq_n]  # [U, d_in]
+        n_uniq = n_uniq_raw
+    else:
+        li = i_idx
+        lj = j_idx
+        wg_u = wg
+        wu_u = wu
+        n_uniq = int(wg.shape[0])
+
+    # Right-size token tile AND pair chunks dynamically from (d_in, d_out, n_uniq) so peak live FP64
+    # scratch stays strictly < 15 MiB even at 4B/32K (d_in = 2048..4096, n_p = 16384, B9!)
+    chunk_p_tok = max(1, min(n_p, 256))
+    max_nt = max(1, (10 * 1024 * 1024 // 8) // max(1, d_in + 2 * n_uniq + 12 * chunk_p_tok))
+    tile_n_eff = max(1, min(int(tile_n), max_nt))
+    chunk_p_qr = max(1, min(n_p, (8 * 1024 * 1024) // max(1, (10 * d_out + 5 * d_in) * 8)))
+
+    # Tiled FP64 accumulation of [P, 3, 2, 2] Grams S_B, C_B and [P, 2, 2] target Gram GA_tr!
+    sb_all = torch.zeros((n_p, 3, 2, 2), dtype=torch.float64, device=dev)
+    cb_all = torch.zeros((n_p, 3, 2, 2), dtype=torch.float64, device=dev)
+    ga_tr = torch.zeros((n_p, 2, 2), dtype=torch.float64, device=dev)
+    n_tr = int(x_train.shape[0])
+    for t0 in range(0, n_tr, tile_n_eff):
+        t1 = min(n_tr, t0 + tile_n_eff)
+        xt = x_train[t0:t1].detach().to(device=dev).to(dtype=torch.float64)  # [nt, d_in]
+        z_u = xt @ wg_u.transpose(0, 1)  # [nt, U]
+        u_u = xt @ wu_u.transpose(0, 1)  # [nt, U]
+        for p0 in range(0, n_p, chunk_p_tok):
+            p1 = min(n_p, p0 + chunk_p_tok)
+            zi = z_u[:, li[p0:p1]]  # [nt, bp]
+            zj = z_u[:, lj[p0:p1]]
+            zbar = wi[p0:p1].unsqueeze(0) * zi + wj[p0:p1].unsqueeze(0) * zj
+            ui = u_u[:, li[p0:p1]]
+            uj = u_u[:, lj[p0:p1]]
+            phi_i = silu_exact(zi)
+            phi_j = silu_exact(zj)
+            phi_bar = silu_exact(zbar)
+            ai = phi_i * ui
+            aj = phi_j * uj
+
+            ga_tr[p0:p1, 0, 0] += (ai * ai).sum(dim=0)
+            ga_tr[p0:p1, 0, 1] += (ai * aj).sum(dim=0)
+            ga_tr[p0:p1, 1, 1] += (aj * aj).sum(dim=0)
+
+            for c_k, phi_c in enumerate((phi_i, phi_j, phi_bar)):
+                b0 = phi_c * ui
+                b1 = phi_c * uj
+                sb_all[p0:p1, c_k, 0, 0] += (b0 * b0).sum(dim=0)
+                sb_all[p0:p1, c_k, 0, 1] += (b0 * b1).sum(dim=0)
+                sb_all[p0:p1, c_k, 1, 1] += (b1 * b1).sum(dim=0)
+                cb_all[p0:p1, c_k, 0, 0] += (b0 * ai).sum(dim=0)
+                cb_all[p0:p1, c_k, 0, 1] += (b0 * aj).sum(dim=0)
+                cb_all[p0:p1, c_k, 1, 0] += (b1 * ai).sum(dim=0)
+                cb_all[p0:p1, c_k, 1, 1] += (b1 * aj).sum(dim=0)
+    ga_tr[:, 1, 0] = ga_tr[:, 0, 1]
+    sb_all[:, :, 1, 0] = sb_all[:, :, 0, 1]
+
+    # Chunked gauge-invariant QR/SVD + candidate recovery (strictly < 10 MiB scratch at d_in=2048/4096, B9!)
+    d_eff_full = wd if g_down_sqrt is None else (g_down_sqrt @ wd)
+    r_d = min(d_out, 2)  # Exact reduced-QR inner rank (handles d_out == 1 cleanly without crashing!)
+    eye2 = torch.eye(2, dtype=torch.float64, device=dev).view(1, 1, 2, 2)
+    need_val_gd3 = x_val is not None and int(x_val.shape[0]) > 0
+
+    gd_mat = torch.empty((n_p, 2, 2), dtype=torch.float64, device=dev)
+    gd3 = torch.empty((n_p, 3, 3), dtype=torch.float64, device=dev) if need_val_gd3 else None
+    err_tr_best = torch.empty((n_p,), dtype=torch.float64, device=dev)
+    best_c = torch.empty((n_p,), dtype=torch.long, device=dev)
+    c_u = torch.empty((n_p, 2), dtype=torch.float64, device=dev)
+    bal_sc = torch.ones((n_p,), dtype=torch.float64, device=dev)
+    g_hat = torch.empty((n_p, d_in), dtype=torch.float64, device=dev)
+    u_hat = torch.empty((n_p, d_in), dtype=torch.float64, device=dev)
+    d_hat = torch.empty((n_p, d_out), dtype=torch.float64, device=dev)
+    finite_ok = torch.zeros((n_p,), dtype=torch.bool, device=dev)
+
+    for p0 in range(0, n_p, chunk_p_qr):
+        p1 = min(n_p, p0 + chunk_p_qr)
+        bp = p1 - p0
+        ii_c = i_idx[p0:p1]
+        jj_c = j_idx[p0:p1]
+        wi_c = wi[p0:p1]
+        wj_c = wj[p0:p1]
+        ga_c = ga_tr[p0:p1]
+        sb_c = sb_all[p0:p1]
+        cb_c = cb_all[p0:p1]
+
+        d_pair_c = torch.stack([d_eff_full[:, ii_c], d_eff_full[:, jj_c]], dim=-1).permute(1, 0, 2).contiguous()  # [bp, d_out, 2]
+        dn_pair_c = _safe_vec_norm(d_pair_c, dim=1)  # [bp, 2]
+        d_sc_c = d_pair_c.abs().amax(dim=(1, 2))
+        d_valid_c = (d_sc_c > 0.0) & torch.isfinite(d_sc_c)
+        gd_c = torch.bmm(d_pair_c.transpose(1, 2), d_pair_c)  # [bp, 2, 2]
+        gd_mat[p0:p1] = gd_c
+        tot_tr_c = (ga_c * gd_c).sum(dim=(1, 2)).clamp(min=0.0)
+
+        sb_sym_c = 0.5 * (sb_c + sb_c.transpose(-1, -2))
+        sb_diag_c = torch.stack([sb_sym_c[:, :, 0, 0], sb_sym_c[:, :, 1, 1]], dim=-1).clamp(min=0.0)
+        sc_sb_c = torch.sqrt(sb_diag_c)
+        eff_sb_c = sc_sb_c * dn_pair_c.unsqueeze(1)
+        eff_sb_c_max = eff_sb_c.amax(dim=-1, keepdim=True)
+        act_sb_c = (sc_sb_c > 0.0) & (
+            eff_sb_c > 1e-12 * torch.where(eff_sb_c_max > 0.0, eff_sb_c_max, torch.ones_like(eff_sb_c_max))
+        )
+        inv_sc_sb_c = torch.where(
+            act_sb_c, 1.0 / torch.where(act_sb_c, sc_sb_c, torch.ones_like(sc_sb_c)), torch.zeros_like(sc_sb_c)
+        )
+        sb_corr_c = (sb_sym_c * inv_sc_sb_c.unsqueeze(-1)) * inv_sc_sb_c.unsqueeze(-2)
+        sb_reg_c = 0.5 * (sb_corr_c + sb_corr_c.transpose(-1, -2)) + 1e-6 * eye2
+        ev_c, evec_c = torch.linalg.eigh(sb_reg_c.reshape(bp * 3, 2, 2))
+        inv_sq_c = torch.bmm(
+            evec_c * ev_c.clamp(min=1e-30).rsqrt().unsqueeze(1),
+            evec_c.transpose(1, 2),
+        ).reshape(bp, 3, 2, 2)
+
+        s_pair_ac = torch.sqrt(torch.stack([ga_c[:, 0, 0], ga_c[:, 1, 1]], dim=-1).clamp(min=0.0))
+        eff_pair_ac = s_pair_ac * dn_pair_c
+        eff_pa_cmax = eff_pair_ac.amax(dim=-1, keepdim=True)
+        s_pair_okc = (s_pair_ac > 0.0) & (
+            eff_pair_ac > 1e-12 * torch.where(eff_pa_cmax > 0.0, eff_pa_cmax, torch.ones_like(eff_pa_cmax))
+        )
+        inv_sp_ac = torch.where(
+            s_pair_okc, 1.0 / torch.where(s_pair_okc, s_pair_ac, torch.ones_like(s_pair_ac)), torch.zeros_like(s_pair_ac)
+        )
+        d_pair_stdc = d_pair_c * torch.where(s_pair_okc, s_pair_ac, torch.zeros_like(s_pair_ac)).unsqueeze(1)
+        ds_stdc = d_pair_stdc.abs().amax(dim=(1, 2))
+        ds_std_okc = (ds_stdc > 0.0) & torch.isfinite(ds_stdc)
+        ds_std_sc = torch.where(ds_std_okc, ds_stdc, torch.ones_like(ds_stdc))
+        qd_stdc, rd_stdc = torch.linalg.qr(
+            torch.where(ds_std_okc.view(bp, 1, 1), d_pair_stdc / ds_std_sc.view(bp, 1, 1), torch.zeros_like(d_pair_stdc)),
+            mode="reduced",
+        )
+        cb_corr_c = (cb_c * inv_sc_sb_c.unsqueeze(-1)) * inv_sp_ac.unsqueeze(1).unsqueeze(2)
+        rd_exp_c = rd_stdc.unsqueeze(1).expand(bp, 3, r_d, 2)
+        m_mat_c = torch.matmul(torch.matmul(inv_sq_c, cb_corr_c), rd_exp_c.transpose(-1, -2))
+        um_c, sm_c, vhm_c = torch.linalg.svd(m_mat_c.reshape(bp * 3, 2, r_d), full_matrices=False)
+        um_c = um_c.reshape(bp, 3, 2, r_d)
+        sm_c = sm_c.reshape(bp, 3, r_d)
+        vhm_c = vhm_c.reshape(bp, 3, r_d, r_d)
+
+        sig1_c = sm_c[:, :, 0] * ds_std_sc.unsqueeze(1)
+        err_tr_3c = (tot_tr_c.unsqueeze(1) - sig1_c * sig1_c).clamp(min=0.0)
+        bc_c = torch.argmin(err_tr_3c, dim=1)
+        ar_c = torch.arange(bp, dtype=torch.long, device=dev)
+        best_c[p0:p1] = bc_c
+        err_tr_best[p0:p1] = err_tr_3c[ar_c, bc_c]
+
+        # Select g_hat without allocating a full [bp, 3, d_in] tensor!
+        gi_c = wg[ii_c]
+        gj_c = wg[jj_c]
+        gbar_c = wi_c.unsqueeze(1) * gi_c + wj_c.unsqueeze(1) * gj_c
+        g_hat_c = torch.where(
+            (bc_c == 0).unsqueeze(1), gi_c, torch.where((bc_c == 1).unsqueeze(1), gj_c, gbar_c)
+        )
+        c_u_corr_c = torch.matmul(inv_sq_c, um_c[:, :, :, 0:1]).squeeze(-1)
+        c_u_c = c_u_corr_c[ar_c, bc_c] * inv_sc_sb_c[ar_c, bc_c]
+        c_u[p0:p1] = c_u_c
+        u_hat_raw_c = c_u_c[:, 0:1] * wu[ii_c] + c_u_c[:, 1:2] * wu[jj_c]
+        v1_best_c = vhm_c[ar_c, bc_c, 0, :]
+        d_eff_hat_c = sig1_c[ar_c, bc_c].unsqueeze(1) * torch.bmm(qd_stdc, v1_best_c.unsqueeze(-1)).squeeze(-1)
+        d_hat_raw_c = d_eff_hat_c if g_down_inv is None else (d_eff_hat_c @ g_down_inv.transpose(0, 1))
+        d_valid_c = d_valid_c & ds_std_okc
+
+        un_hc = _safe_vec_norm(u_hat_raw_c, dim=1)
+        dn_hc = _safe_vec_norm(d_hat_raw_c, dim=1)
+        bal_ok_c = d_valid_c & (un_hc > 0.0) & (dn_hc > 0.0) & torch.isfinite(un_hc) & torch.isfinite(dn_hc)
+        bal_sc_c = torch.where(
+            bal_ok_c, torch.sqrt(dn_hc / torch.where(bal_ok_c, un_hc, torch.ones_like(un_hc))), torch.ones_like(un_hc)
+        )
+        bal_sc[p0:p1] = bal_sc_c
+        u_hat_c = torch.where(bal_ok_c.unsqueeze(1), u_hat_raw_c * bal_sc_c.unsqueeze(1), torch.zeros_like(u_hat_raw_c))
+        d_hat_c = torch.where(bal_ok_c.unsqueeze(1), d_hat_raw_c / bal_sc_c.unsqueeze(1), torch.zeros_like(d_hat_raw_c))
+        g_hat[p0:p1] = g_hat_c
+        u_hat[p0:p1] = u_hat_c
+        d_hat[p0:p1] = d_hat_c
+        finite_ok[p0:p1] = (
+            bal_ok_c
+            & torch.isfinite(g_hat_c).all(dim=1)
+            & torch.isfinite(u_hat_c).all(dim=1)
+            & torch.isfinite(d_hat_c).all(dim=1)
+        )
+        if gd3 is not None:
+            d_eff_fin_c = d_hat_c if g_down_sqrt is None else (d_hat_c @ g_down_sqrt.transpose(0, 1))
+            d3_c = torch.cat([d_pair_c, -d_eff_fin_c.unsqueeze(-1)], dim=-1)  # [bp, d_out, 3]
+            gd3[p0:p1] = torch.bmm(d3_c.transpose(1, 2), d3_c)
+
+    # Competing OBS threshold: merge must strictly beat BOTH min(OBS_i, OBS_j) AND the n_drop-th OBS cutoff!
+    min_obs_pair = torch.minimum(obs_scores[i_idx], obs_scores[j_idx])
+    accept_tr = finite_ok & (err_tr_best < 0.999 * min_obs_pair) & (err_tr_best < 0.999 * tau_obs)
+
+    # Rank accepted pairs by ascending negative net saving -(saving) so the pair saving the MOST
+    # distortion wins disjoint matching conflicts (higher saving = smaller rank_score)!
+    rank_score = -(min_obs_pair - err_tr_best)
+    if x_val is not None and int(x_val.shape[0]) > 0:
+        assert gd3 is not None
+        n_va = int(x_val.shape[0])
+        # Compute exact [P, 3, 3] val activation Gram for [a_i, a_j, a_hat] via pair+token tiling!
+        den_i = ga_tr[:, 0, 0] * gd_mat[:, 0, 0]
+        den_j = ga_tr[:, 1, 1] * gd_mat[:, 1, 1]
+        beta_i = torch.where(den_i > 0.0, 1.0 + (ga_tr[:, 0, 1] * gd_mat[:, 0, 1]) / torch.where(den_i > 0.0, den_i, torch.ones_like(den_i)), torch.ones_like(den_i))
+        beta_j = torch.where(den_j > 0.0, 1.0 + (ga_tr[:, 0, 1] * gd_mat[:, 0, 1]) / torch.where(den_j > 0.0, den_j, torch.ones_like(den_j)), torch.ones_like(den_j))
+        beta_i = torch.where(torch.isfinite(beta_i), beta_i, torch.ones_like(beta_i))
+        beta_j = torch.where(torch.isfinite(beta_j), beta_j, torch.ones_like(beta_j))
+
+        ga3_val = torch.zeros((n_p, 3, 3), dtype=torch.float64, device=dev)
+        for t0 in range(0, n_va, tile_n_eff):
+            t1 = min(n_va, t0 + tile_n_eff)
+            xt = x_val[t0:t1].detach().to(device=dev).to(dtype=torch.float64)
+            z_u = xt @ wg_u.transpose(0, 1)
+            u_u = xt @ wu_u.transpose(0, 1)
+            for p0 in range(0, n_p, chunk_p_tok):
+                p1 = min(n_p, p0 + chunk_p_tok)
+                zi = z_u[:, li[p0:p1]]
+                zj = z_u[:, lj[p0:p1]]
+                ui = u_u[:, li[p0:p1]]
+                uj = u_u[:, lj[p0:p1]]
+                ai = silu_exact(zi) * ui
+                aj = silu_exact(zj) * uj
+                bc_p = best_c[p0:p1].unsqueeze(0)
+                z_hat = torch.where(bc_p == 0, zi, torch.where(bc_p == 1, zj, wi[p0:p1].unsqueeze(0) * zi + wj[p0:p1].unsqueeze(0) * zj))
+                a_hat_raw = silu_exact(z_hat) * (c_u[p0:p1, 0].unsqueeze(0) * ui + c_u[p0:p1, 1].unsqueeze(0) * uj)
+                a_hat = a_hat_raw * bal_sc[p0:p1].unsqueeze(0)
+                ga3_val[p0:p1, 0, 0] += (ai * ai).sum(dim=0)
+                ga3_val[p0:p1, 0, 1] += (ai * aj).sum(dim=0)
+                ga3_val[p0:p1, 0, 2] += (ai * a_hat).sum(dim=0)
+                ga3_val[p0:p1, 1, 1] += (aj * aj).sum(dim=0)
+                ga3_val[p0:p1, 1, 2] += (aj * a_hat).sum(dim=0)
+                ga3_val[p0:p1, 2, 2] += (a_hat * a_hat).sum(dim=0)
+        ga3_val[:, 1, 0] = ga3_val[:, 0, 1]
+        ga3_val[:, 2, 0] = ga3_val[:, 0, 2]
+        ga3_val[:, 2, 1] = ga3_val[:, 1, 2]
+
+        err_val_merge = (ga3_val * gd3).sum(dim=(1, 2)).clamp(min=0.0)
+        ci = beta_i - 1.0
+        err_val_keep_i = (
+            (ci * ci) * ga3_val[:, 0, 0] * gd_mat[:, 0, 0]
+            - 2.0 * ci * ga3_val[:, 0, 1] * gd_mat[:, 0, 1]
+            + ga3_val[:, 1, 1] * gd_mat[:, 1, 1]
+        ).clamp(min=0.0)
+        cj = beta_j - 1.0
+        err_val_keep_j = (
+            (cj * cj) * ga3_val[:, 1, 1] * gd_mat[:, 1, 1]
+            - 2.0 * cj * ga3_val[:, 0, 1] * gd_mat[:, 0, 1]
+            + ga3_val[:, 0, 0] * gd_mat[:, 0, 0]
+        ).clamp(min=0.0)
+        best_keep_val = torch.minimum(err_val_keep_i, err_val_keep_j)
+        val_fin = torch.isfinite(err_val_merge) & torch.isfinite(best_keep_val)
+        accept = accept_tr & val_fin & (err_val_merge < 0.999 * best_keep_val)
+        rank_score = -(best_keep_val - err_val_merge)
+    else:
+        accept = accept_tr
+
+    return accept, rank_score, g_hat, u_hat, d_hat
+
+
+def compress_swiglu_obs_gpu(
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    target_ffn_size: int,
+    *,
+    x_samples_u: Optional[torch.Tensor] = None,
+    act_gram: Optional[torch.Tensor] = None,
+    doc_ids: Optional[torch.Tensor] = None,
+    sigma_x: Optional[torch.Tensor] = None,
+    g_down: Optional[torch.Tensor] = None,
+    r_bound: Optional[float] = None,
+    ridge: float = 1e-6,
+    obs_damping_alpha: float = 0.03,
+    obs_damping_grid: Optional[Sequence[float]] = None,
+    obs_block_rounds: int = 1,
+    obs_val_frac: float = 0.15,
+    enable_hybrid_merge: bool = False,
+    obs_merge_cos_thresh: float = 0.98,
+    obs_merge_max_rms_ratio: float = 1.5,
+    obs_merge_topk: int = 8,
+    obs_rare_neff_min: float = 8.0,
+    compute_device: Optional[Union[torch.device, str]] = None,
+    deployed_dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+    """Astra Rank-#1 GPU-native Activation-Gram Group OBS + Dual Woodbury + Selective 2x2 Hybrid Merge.
+
+    100% vectorized on ``compute_device`` (ZERO ``.cpu()``, ZERO ``.tolist()``, ZERO ``Fraction``):
+      - Preserves exact SwiGLU up/down gauge invariance across arbitrary positive rescalings
+        via unit-``u`` canonical activation standardization and relative layer activity thresholds.
+      - Automatically dispatches dual FP64 Woodbury ``B = A_tilde A_tilde^T + lam I`` whenever
+        ``n_train < m`` (with exact cutoff-free SVD/eigh tiny-``lam`` & cancellation fallback).
+      - When ``enable_hybrid_merge=True`` (``obs_hybrid``), screens high-cosine comparable-RMS
+        non-rare pairs (strictly enforcing ``n_eff >= obs_rare_neff_min``), solves tiled FP64
+        ``2x2`` gate-conditioned fits, performs exact sequential-greedy disjoint GPU matching,
+        jointly compensates all surviving features, AND gates acceptance on deployed held-out
+        validation MSE strictly beating pure compensated ``obs_prune``.
+      - Evaluates held-out guards AND certifies the final weights against ``deployed_dtype``
+        (failing closed on non-finite casts / validation MSEs) via outward-enclosed Lean ``hybrid_cert``.
+    """
+    with _no_autocast_ctx():
+        target_i = _validate_int_scalar(target_ffn_size, "target_ffn_size", min_val=1)
+        r_val = _validate_finite_scalar(ridge, "ridge", min_val=0.0)
+        alpha_base = _validate_finite_scalar(obs_damping_alpha, "obs_damping_alpha", min_val=0.0, strict_min=True)
+        rounds_i = _validate_int_scalar(obs_block_rounds, "obs_block_rounds", min_val=1)
+        val_frac_f = _validate_finite_scalar(obs_val_frac, "obs_val_frac", min_val=0.0, max_val=0.5)
+        cos_thr = _validate_finite_scalar(obs_merge_cos_thresh, "obs_merge_cos_thresh", min_val=0.0, strict_min=True, max_val=1.0)
+        rms_rat = _validate_finite_scalar(obs_merge_max_rms_ratio, "obs_merge_max_rms_ratio", min_val=1.0)
+        topk_i = _validate_int_scalar(obs_merge_topk, "obs_merge_topk", min_val=1)
+        neff_min = _validate_finite_scalar(obs_rare_neff_min, "obs_rare_neff_min", min_val=0.0)
+
+        alpha_candidates: List[float] = [alpha_base]
+        if obs_damping_grid is not None:
+            alpha_candidates = [
+                _validate_finite_scalar(a, "obs_damping_grid[i]", min_val=0.0, strict_min=True)
+                for a in obs_damping_grid
+            ]
+            if not alpha_candidates:
+                raise ValueError("obs_damping_grid must be non-empty when specified")
+
+        orig_dev = w_gate.device
+        work_dev = _resolve_compute_device(compute_device, orig_dev)
+        wg = w_gate.detach().to(device=work_dev).to(dtype=torch.float64)
+        wu = w_up.detach().to(device=work_dev).to(dtype=torch.float64)
+        wd = w_down.detach().to(device=work_dev).to(dtype=torch.float64)
+        _validate_finite(wg, "w_gate")
+        _validate_finite(wu, "w_up")
+        _validate_finite(wd, "w_down")
+        d_ff, d_in = int(wg.shape[0]), int(wg.shape[1])
+        d_out = int(wd.shape[0])
+        r_b = math.sqrt(float(d_in)) if r_bound is None else _validate_finite_scalar(r_bound, "r_bound", min_val=0.0)
+        mode_tag = "obs_hybrid" if enable_hybrid_merge else "obs_prune"
+
+        def _fin(tg: torch.Tensor, tu: torch.Tensor, td: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            if orig_dev == work_dev:
+                return tg, tu, td
+            return tg.to(device=orig_dev), tu.to(device=orig_dev), td.to(device=orig_dev)
+
+        def _cast_for_cert(tg: torch.Tensor, tu: torch.Tensor, td: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            if deployed_dtype is not None and deployed_dtype != torch.float64:
+                return (
+                    tg.to(dtype=deployed_dtype).to(dtype=torch.float64),
+                    tu.to(dtype=deployed_dtype).to(dtype=torch.float64),
+                    td.to(dtype=deployed_dtype).to(dtype=torch.float64),
+                )
+            return tg, tu, td
+
+        if target_i >= d_ff:
+            if target_i == d_ff:
+                wg_p, wu_p, wd_p = wg, wu, wd
+            else:
+                pad = target_i - d_ff
+                wg_p = torch.cat([wg, torch.zeros((pad, d_in), dtype=torch.float64, device=work_dev)], dim=0)
+                wu_p = torch.cat([wu, torch.zeros((pad, d_in), dtype=torch.float64, device=work_dev)], dim=0)
+                wd_p = torch.cat([wd, torch.zeros((d_out, pad), dtype=torch.float64, device=work_dev)], dim=1)
+            cert_pad = 0.0
+            if deployed_dtype is not None and deployed_dtype != torch.float64:
+                idx_d = torch.arange(d_ff, dtype=torch.long, device=work_dev)
+                gc, uc, dc = _cast_for_cert(wg_p[:d_ff], wu_p[:d_ff], wd_p[:, :d_ff])
+                cert_pad = _compute_swiglu_hybrid_cert_f64(
+                    wg, wu, wd, gc, uc, dc,
+                    r_bound=r_b,
+                    deleted_idx=torch.empty(0, dtype=torch.long, device=work_dev),
+                    singleton_orig_idx=idx_d,
+                    singleton_out_idx=idx_d,
+                )
+            g_r, u_r, d_r = _fin(wg_p, wu_p, wd_p)
+            return g_r, u_r, d_r, {
+                "total_merge_cert_bound": float(cert_pad),
+                "n_merged_clusters": 0,
+                "max_cluster_size": 1,
+                "sign_conflict_merges": 0,
+                "compress_mode": mode_tag,
+                "gpu_fast_compile": True,
+                "used_dual_woodbury": False,
+                "n_accepted_hybrid_merges": 0,
+            }
+
+        if enable_hybrid_merge and x_samples_u is None:
+            raise ValueError("swiglu_compress_mode='obs_hybrid' requires ffn_x_samples (collect_s2_sketch max_ffn_x_samples > 0)")
+        if x_samples_u is None and act_gram is None:
+            raise ValueError("swiglu_compress_mode='obs_prune' requires ffn_x_samples or ffn_act_gram in S2 sketch")
+
+        g_down_sqrt: Optional[torch.Tensor] = None
+        g_down_inv: Optional[torch.Tensor] = None
+        if g_down is not None:
+            g_down_sqrt, g_down_inv, _, _ = _spd_sqrt_and_inv_sqrt(
+                g_down.detach().to(device=work_dev), ridge=r_val, exact=(r_val == 0.0), dtype=torch.float64
+            )
+
+        # Step 1: Document-safe train / held-out val split & scale-invariant unit-u FP64 activation stats!
+        # Using unit-norm wu_unit = wu / ||u_i|| makes activation standardization AND n_eff 100% immune
+        # to arbitrary positive up/down rescalings (u_i, d_i) -> (c_i u_i, d_i / c_i) across 10^{+-200}!
+        u_norm0 = _safe_vec_norm(wu, dim=1)  # [d_ff]
+        u_nz0 = (u_norm0 > 0.0) & torch.isfinite(u_norm0)
+        safe_u0 = torch.where(u_nz0, u_norm0, torch.ones_like(u_norm0))
+        wu_unit0 = torch.where(u_nz0.unsqueeze(1), wu / safe_u0.unsqueeze(1), torch.zeros_like(wu))
+        wd_bal0 = torch.where(u_nz0.unsqueeze(0), wd * u_norm0.unsqueeze(0), torch.zeros_like(wd))
+        dn_wd_bal_g = _safe_vec_norm(wd_bal0 if g_down_sqrt is None else (g_down_sqrt @ wd_bal0), dim=0)
+        gn_raw0 = _safe_vec_norm(wg, dim=1)
+
+        x_tr: Optional[torch.Tensor] = None
+        x_va: Optional[torch.Tensor] = None
+        g_tilde: Optional[torch.Tensor] = None
+        a_tilde: Optional[torch.Tensor] = None
+        # scale_s_u is RMS of unit-u activation a_u = SiLU(g^T x) * (wu_unit^T x); true RMS is scale_s_u * u_norm0!
+        if x_samples_u is not None:
+            x_all = x_samples_u.detach().to(device=work_dev)
+            if x_all.ndim != 2 or int(x_all.shape[1]) != d_in:
+                raise ValueError(f"x_samples_u shape {tuple(x_all.shape)} != (*, {d_in})")
+            _validate_finite(x_all, "x_samples_u")
+            n_all = int(x_all.shape[0])
+            if n_all < 1:
+                raise ValueError("x_samples_u must contain at least 1 token")
+            tr_idx, va_idx = _split_train_val_indices_gpu(n_all, doc_ids, val_frac_f, work_dev)
+            x_tr = x_all[tr_idx]
+            x_va = x_all[va_idx] if int(va_idx.numel()) > 0 else None
+            n_tr = int(x_tr.shape[0])
+            tile_n = 512 if d_ff > 4096 else 1024
+            sum_a2_u = torch.zeros(d_ff, dtype=torch.float64, device=work_dev)
+            sum_a4_u = torch.zeros(d_ff, dtype=torch.float64, device=work_dev)
+            x_sq_sum = torch.zeros((), dtype=torch.float64, device=work_dev)
+            if n_tr < d_ff:
+                # Dual Woodbury regime (e.g. 4B @ 4K tokens: n_tr ~ 3456 < d_ff = 9216!)
+                a_raw_u = torch.empty((n_tr, d_ff), dtype=torch.float64, device=work_dev)
+                for t0 in range(0, n_tr, tile_n):
+                    t1 = min(n_tr, t0 + tile_n)
+                    xt = x_tr[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)
+                    x_sq_sum = x_sq_sum + (xt * xt).sum(dtype=torch.float64)
+                    at_u = silu_exact(xt @ wg.transpose(0, 1)) * (xt @ wu_unit0.transpose(0, 1))
+                    a_raw_u[t0:t1] = at_u
+                    at2 = at_u * at_u
+                    sum_a2_u += at2.sum(dim=0, dtype=torch.float64)
+                    sum_a4_u += (at2 * at2).sum(dim=0, dtype=torch.float64)
+                scale_s_u = torch.sqrt((sum_a2_u / float(n_tr)).clamp(min=0.0))
+                # Relative scale-invariant activity threshold (B7!): compares against layer max activity & ||g_i|| rms_x^2
+                rms_x2 = (x_sq_sum / float(n_tr)).clamp(min=0.0)
+                act_ref = gn_raw0 * rms_x2
+                eff_amp_s = scale_s_u * dn_wd_bal_g
+                eff_max_s = eff_amp_s.amax()
+                s_u_max = scale_s_u.amax()
+                active_m = u_nz0 & (scale_s_u > 0.0) & (
+                    (scale_s_u > 1e-12 * torch.where(s_u_max > 0.0, s_u_max, torch.ones_like(s_u_max)))
+                    | (scale_s_u > 1e-12 * torch.where(act_ref > 0.0, act_ref, torch.ones_like(act_ref)))
+                    | (eff_amp_s > 1e-12 * torch.where(eff_max_s > 0.0, eff_max_s, torch.ones_like(eff_max_s)))
+                )
+                safe_su = torch.where(active_m, scale_s_u, torch.ones_like(scale_s_u))
+                a_tilde = torch.where(active_m.unsqueeze(0), a_raw_u / safe_su.unsqueeze(0), torch.zeros_like(a_raw_u))
+                del a_raw_u
+            else:
+                # Primal regime (e.g. 0.8B @ 4K/32K, 4B @ 16K/32K): tiled FP64 Gram accumulation!
+                gram_raw_u = torch.zeros((d_ff, d_ff), dtype=torch.float64, device=work_dev)
+                for t0 in range(0, n_tr, tile_n):
+                    t1 = min(n_tr, t0 + tile_n)
+                    xt = x_tr[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)
+                    x_sq_sum = x_sq_sum + (xt * xt).sum(dtype=torch.float64)
+                    at_u = silu_exact(xt @ wg.transpose(0, 1)) * (xt @ wu_unit0.transpose(0, 1))
+                    gram_raw_u += at_u.transpose(0, 1) @ at_u
+                    at2 = at_u * at_u
+                    sum_a2_u += at2.sum(dim=0, dtype=torch.float64)
+                    sum_a4_u += (at2 * at2).sum(dim=0, dtype=torch.float64)
+                gram_raw_u = 0.5 * (gram_raw_u + gram_raw_u.transpose(0, 1))
+                scale_s_u = torch.sqrt((sum_a2_u / float(n_tr)).clamp(min=0.0))
+                rms_x2 = (x_sq_sum / float(n_tr)).clamp(min=0.0)
+                act_ref = gn_raw0 * rms_x2
+                eff_amp_s = scale_s_u * dn_wd_bal_g
+                eff_max_s = eff_amp_s.amax()
+                s_u_max = scale_s_u.amax()
+                active_m = u_nz0 & (scale_s_u > 0.0) & (
+                    (scale_s_u > 1e-12 * torch.where(s_u_max > 0.0, s_u_max, torch.ones_like(s_u_max)))
+                    | (scale_s_u > 1e-12 * torch.where(act_ref > 0.0, act_ref, torch.ones_like(act_ref)))
+                    | (eff_amp_s > 1e-12 * torch.where(eff_max_s > 0.0, eff_max_s, torch.ones_like(eff_max_s)))
+                )
+                inv_su = torch.where(active_m, 1.0 / torch.where(active_m, scale_s_u, torch.ones_like(scale_s_u)), torch.zeros_like(scale_s_u))
+                g_tilde = (gram_raw_u * inv_su.unsqueeze(1)) * inv_su.unsqueeze(0)
+                g_tilde = 0.5 * (g_tilde + g_tilde.transpose(0, 1))
+                del gram_raw_u
+            pos_a4 = (sum_a4_u > 0.0) & torch.isfinite(sum_a4_u) & torch.isfinite(sum_a2_u)
+            n_eff_vec = torch.where(
+                pos_a4,
+                (sum_a2_u * sum_a2_u) / torch.where(pos_a4, sum_a4_u, torch.ones_like(sum_a4_u)),
+                torch.zeros_like(sum_a2_u),
+            )
+            d_tilde_init = torch.where(active_m.unsqueeze(0), wd_bal0 * scale_s_u.unsqueeze(0), torch.zeros_like(wd))
+            unstd_denom = torch.where(active_m, u_norm0 * scale_s_u, torch.ones_like(scale_s_u))
+            unstd_via_bal = True
+        else:
+            assert act_gram is not None
+            gram_raw = act_gram.detach().to(device=work_dev).to(dtype=torch.float64)
+            if tuple(gram_raw.shape) != (d_ff, d_ff):
+                raise ValueError(f"act_gram shape {tuple(gram_raw.shape)} != ({d_ff}, {d_ff})")
+            _validate_finite(gram_raw, "act_gram")
+            gram_raw = 0.5 * (gram_raw + gram_raw.transpose(0, 1))
+            g_sc_chk = float(gram_raw.abs().max().item())
+            if g_sc_chk > 0.0:
+                min_ev_g = float(torch.linalg.eigvalsh(gram_raw / g_sc_chk).min().item())
+                if (not math.isfinite(min_ev_g)) or min_ev_g < -1e-6:
+                    raise ValueError(f"act_gram is not positive semidefinite (normalized min_eig={min_ev_g:.3e})")
+            n_tr = 1
+            diag_g = torch.diagonal(gram_raw).clamp(min=0.0)
+            scale_s = torch.sqrt(diag_g)
+            # Gauge-invariant unit-u activity standardization for Gram-only path (B7!):
+            # Under (u_i, d_i, G_ij) -> (c_i u_i, d_i / c_i, c_i c_j G_ij), BOTH
+            # scale_s_unit = scale_s / ||u_i|| and eff_amp_s = scale_s * ||d_i|| are 100% invariant!
+            scale_s_unit = torch.where(u_nz0, scale_s / safe_u0, scale_s)
+            dn_wd_g = _safe_vec_norm(wd if g_down_sqrt is None else (g_down_sqrt @ wd), dim=0)
+            eff_amp_s = scale_s * dn_wd_g
+            eff_max_s = eff_amp_s.amax()
+            s_max_g = scale_s_unit.amax()
+            active_m = (scale_s > 0.0) & (
+                (eff_amp_s > 1e-12 * torch.where(eff_max_s > 0.0, eff_max_s, torch.ones_like(eff_max_s)))
+                | (scale_s_unit > 1e-12 * torch.where(s_max_g > 0.0, s_max_g, torch.ones_like(s_max_g)))
+            )
+            inv_s = torch.where(active_m, 1.0 / torch.where(active_m, scale_s, torch.ones_like(scale_s)), torch.zeros_like(scale_s))
+            g_tilde = (gram_raw * inv_s.unsqueeze(1)) * inv_s.unsqueeze(0)
+            g_tilde = 0.5 * (g_tilde + g_tilde.transpose(0, 1))
+            n_eff_vec = torch.full((d_ff,), float("inf"), dtype=torch.float64, device=work_dev)
+            d_tilde_init = torch.where(active_m.unsqueeze(0), wd * scale_s.unsqueeze(0), torch.zeros_like(wd))
+            unstd_denom = torch.where(active_m, scale_s, torch.ones_like(scale_s))
+            scale_s_u = scale_s
+            unstd_via_bal = False
+
+        d_eff_tilde = d_tilde_init if g_down_sqrt is None else (g_down_sqrt @ d_tilde_init)
+        d_norm_sq_g = (d_eff_tilde * d_eff_tilde).sum(dim=0)  # [d_ff] gauge-invariant!
+        n_drop = d_ff - target_i
+        lam_base = alpha_base * float(n_tr)
+
+        # Step 2: Initial OBS inverse diagonal K_{ii} (primal Cholesky or dual Woodbury)
+        if a_tilde is not None:
+            k_diag0, used_dual = _obs_inverse_diag_gpu(a_tilde, is_dual=True, lam=lam_base)
+        else:
+            assert g_tilde is not None
+            k_diag0, used_dual = _obs_inverse_diag_gpu(g_tilde, is_dual=False, lam=lam_base)
+        obs_scores0 = torch.where(active_m, d_norm_sq_g / k_diag0.clamp(min=1e-300), torch.zeros_like(d_norm_sq_g))
+
+        # Shared pure Group OBS runner (used both when n_acc_merges == 0 AND for B7 hybrid-vs-OBS deployed val gate!)
+        def _run_pure_obs_pipeline() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any], float]:
+            def _run_pure_obs_for_alpha(alpha_val: float) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+                lam_a = alpha_val * float(n_tr)
+                surv = torch.arange(d_ff, dtype=torch.long, device=work_dev)
+                d_tilde_cur = d_tilde_init.clone()
+                dropped_chunks: List[torch.Tensor] = []
+                rem_drop = n_drop
+                n_r = min(rounds_i, rem_drop)
+                grp_obj_last = 0.0
+                for r_i in range(n_r):
+                    drop_r = (rem_drop + (n_r - r_i) - 1) // (n_r - r_i)
+                    s_cur = int(surv.numel())
+                    if r_i == 0 and abs(alpha_val - alpha_base) <= 1e-15:
+                        kd_r = k_diag0
+                    else:
+                        if a_tilde is not None and n_tr < s_cur:
+                            kd_r, _ = _obs_inverse_diag_gpu(a_tilde[:, surv], is_dual=True, lam=lam_a)
+                        else:
+                            assert g_tilde is not None or a_tilde is not None
+                            g_sub = g_tilde[surv][:, surv] if g_tilde is not None else (a_tilde[:, surv].transpose(0, 1) @ a_tilde[:, surv])
+                            kd_r, _ = _obs_inverse_diag_gpu(g_sub, is_dual=False, lam=lam_a)
+                    d_eff_r = d_tilde_cur if g_down_sqrt is None else (g_down_sqrt @ d_tilde_cur)
+                    sc_r = torch.where(
+                        active_m[surv],
+                        (d_eff_r * d_eff_r).sum(dim=0) / kd_r.clamp(min=1e-300),
+                        torch.zeros(s_cur, dtype=torch.float64, device=work_dev),
+                    )
+                    # Deterministic argsort partition (ZERO aten::nonzero sync inside block-OBS loop, B9!)
+                    ord_r = torch.argsort(sc_r, descending=False, stable=True)
+                    drop_loc = ord_r[:drop_r]
+                    keep_loc = ord_r[drop_r:]
+                    keep_g = surv[keep_loc]
+                    drop_g = surv[drop_loc]
+                    dropped_chunks.append(drop_g)
+                    delta_sub, grp_obj_last = _obs_compensate_pure_deletion_gpu(
+                        keep_g, drop_g, d_tilde_cur[:, drop_loc],
+                        lam=lam_a, g_tilde=g_tilde, a_tilde=a_tilde,
+                        g_down_sqrt=g_down_sqrt, return_group_obj=(r_i == n_r - 1),
+                    )
+                    d_tilde_cur = d_tilde_cur[:, keep_loc] + delta_sub
+                    surv = keep_g
+                    rem_drop -= drop_r
+                # Unstandardize back to deployed W_down coordinates (exact gauge invariance!)
+                act_kept = active_m[surv]
+                if unstd_via_bal:
+                    safe_su_k = torch.where(act_kept, scale_s_u[surv], torch.ones_like(scale_s_u[surv]))
+                    safe_un_k = torch.where(act_kept, safe_u0[surv], torch.ones_like(safe_u0[surv]))
+                    wd_comp = torch.where(act_kept.unsqueeze(0), (d_tilde_cur / safe_su_k.unsqueeze(0)) / safe_un_k.unsqueeze(0), wd[:, surv])
+                else:
+                    safe_sk = torch.where(act_kept, unstd_denom[surv], torch.ones_like(unstd_denom[surv]))
+                    wd_comp = torch.where(act_kept.unsqueeze(0), d_tilde_cur / safe_sk.unsqueeze(0), wd[:, surv])
+                drop_all = torch.cat(dropped_chunks, dim=0) if dropped_chunks else torch.empty(0, dtype=torch.long, device=work_dev)
+                return surv, drop_all, wd_comp, grp_obj_last
+
+            best_alpha = alpha_candidates[0]
+            best_keep, best_drop, best_wd, best_grp_obj = _run_pure_obs_for_alpha(best_alpha)
+            val_mse_best = float("nan")
+            val_mse_nocomp = float("nan")
+            comp_accepted = True
+            if x_va is not None and int(x_va.shape[0]) > 0:
+                val_mse_best = _eval_swiglu_val_mse_gpu(
+                    x_va, wg, wu, wd, wg[best_keep], wu[best_keep], best_wd,
+                    g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+                )
+                for a_cand in alpha_candidates[1:]:
+                    kp_c, dr_c, wd_c, go_c = _run_pure_obs_for_alpha(a_cand)
+                    vm_c = _eval_swiglu_val_mse_gpu(
+                        x_va, wg, wu, wd, wg[kp_c], wu[kp_c], wd_c,
+                        g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+                    )
+                    if math.isfinite(vm_c) and ((not math.isfinite(val_mse_best)) or vm_c < val_mse_best):
+                        best_alpha, best_keep, best_drop, best_wd, best_grp_obj = a_cand, kp_c, dr_c, wd_c, go_c
+                        val_mse_best = vm_c
+                # Fail-closed post-cast held-out no-compensation guard (B5!):
+                # Reject compensation if val_mse_best is non-finite (incl. inf/inf) OR doesn't improve over nocomp!
+                val_mse_nocomp = _eval_swiglu_val_mse_gpu(
+                    x_va, wg, wu, wd, wg[best_keep], wu[best_keep], wd[:, best_keep],
+                    g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+                )
+                if (not math.isfinite(val_mse_best)) or (math.isfinite(val_mse_nocomp) and val_mse_nocomp <= val_mse_best):
+                    best_wd = wd[:, best_keep]
+                    val_mse_best = val_mse_nocomp
+                    comp_accepted = False
+            else:
+                # Even without held-out val, fail closed if compensated weights become non-finite (incl. post-cast!)
+                _, _, wd_chk = _cast_for_cert(wg[best_keep], wu[best_keep], best_wd)
+                if not bool(torch.isfinite(wd_chk).all().item()):
+                    best_wd = wd[:, best_keep]
+                    comp_accepted = False
+
+            ord_k = torch.argsort(best_keep)
+            keep_final = best_keep[ord_k]
+            wg_o = wg[keep_final]
+            wu_o = wu[keep_final]
+            wd_o = best_wd[:, ord_k]
+            gc_o, uc_o, dc_o = _cast_for_cert(wg_o, wu_o, wd_o)
+            cert_val = _compute_swiglu_hybrid_cert_f64(
+                wg, wu, wd, gc_o, uc_o, dc_o,
+                r_bound=r_b,
+                deleted_idx=best_drop,
+                singleton_orig_idx=keep_final,
+                singleton_out_idx=torch.arange(target_i, dtype=torch.long, device=work_dev),
+            )
+            info_p = {
+                "total_merge_cert_bound": float(cert_val),
+                "n_merged_clusters": 0,
+                "max_cluster_size": 1,
+                "sign_conflict_merges": 0,
+                "compress_mode": mode_tag,
+                "gpu_fast_compile": True,
+                "used_dual_woodbury": bool(used_dual),
+                "selected_alpha": float(best_alpha),
+                "compensation_accepted": bool(comp_accepted),
+                "n_accepted_hybrid_merges": 0,
+                "group_obs_train_obj": float(best_grp_obj),
+                "val_mse_post": float(val_mse_best),
+                "val_mse_nocomp": float(val_mse_nocomp),
+            }
+            return wg_o, wu_o, wd_o, info_p, float(val_mse_best)
+
+        # Step 3: Optional Selective Nonlinear 2x2 Hybrid Merges (obs_hybrid, Astra §3.2)
+        n_acc_merges = 0
+        merged_pairs_orig: Optional[torch.Tensor] = None
+        merged_g_hat: Optional[torch.Tensor] = None
+        merged_u_hat: Optional[torch.Tensor] = None
+        merged_d_hat: Optional[torch.Tensor] = None
+        if enable_hybrid_merge and x_tr is not None and d_ff >= 2:
+            if sigma_x is not None:
+                sig_sq, _, _, _ = _spd_sqrt_and_inv_sqrt(
+                    sigma_x.detach().to(device=work_dev), ridge=r_val, exact=(r_val == 0.0), dtype=torch.float64
+                )
+                gm = wg @ sig_sq
+            else:
+                gm = wg
+            gn = _safe_vec_norm(gm, dim=1)
+            gu = torch.where(gn.unsqueeze(1) > 0.0, gm / torch.where(gn > 0.0, gn, torch.ones_like(gn)).unsqueeze(1), torch.zeros_like(gm))
+
+            # Screen top-K positive-cosine neighbors per neuron on GPU (chunked for 4B!)
+            k_nbr = min(topk_i, d_ff - 1)
+            nbr_idx = torch.empty((d_ff, k_nbr), dtype=torch.long, device=work_dev)
+            nbr_cos = torch.empty((d_ff, k_nbr), dtype=torch.float64, device=work_dev)
+            cols_ar = torch.arange(d_ff, dtype=torch.long, device=work_dev).unsqueeze(0)
+            for r0 in range(0, d_ff, 2048):
+                r1 = min(d_ff, r0 + 2048)
+                cos_b = gu[r0:r1] @ gu.transpose(0, 1)
+                rows_ar = torch.arange(r0, r1, dtype=torch.long, device=work_dev).unsqueeze(1)
+                cos_b = cos_b.masked_fill(rows_ar == cols_ar, float("-inf"))
+                tc, ti = torch.topk(cos_b, k=k_nbr, dim=1, largest=True)
+                nbr_cos[r0:r1] = tc
+                nbr_idx[r0:r1] = ti
+
+            src_v = torch.arange(d_ff, dtype=torch.long, device=work_dev).unsqueeze(1).expand(d_ff, k_nbr).reshape(-1)
+            dst_v = nbr_idx.reshape(-1)
+            c_val = nbr_cos.reshape(-1)
+            # Strictly enforce obs_rare_neff_min with ZERO small-n_tr bypass (B6!)
+            ok_vert = active_m & (gn > 0.0) & (n_eff_vec >= neff_min)
+            g_hi = torch.maximum(gn[src_v], gn[dst_v])
+            g_lo = torch.minimum(gn[src_v], gn[dst_v]).clamp(min=1e-300)
+            pair_ok = (
+                (src_v < dst_v)
+                & (c_val >= cos_thr)
+                & ok_vert[src_v]
+                & ok_vert[dst_v]
+                & (g_hi <= rms_rat * g_lo)
+            )
+            if bool(pair_ok.any().item()):
+                # Canonical pair key u * d_ff + v deduplication on GPU
+                u_raw = src_v[pair_ok]
+                v_raw = dst_v[pair_ok]
+                c_raw = c_val[pair_ok]
+                keys = u_raw * d_ff + v_raw
+                ord_k = torch.argsort(keys, stable=True)
+                keys_s = keys[ord_k]
+                u_s = u_raw[ord_k]
+                v_s = v_raw[ord_k]
+                c_s = c_raw[ord_k]
+                is_first = torch.ones(int(keys_s.numel()), dtype=torch.bool, device=work_dev)
+                if int(keys_s.numel()) > 1:
+                    is_first[1:] = keys_s[1:] != keys_s[:-1]
+                u_u = u_s[is_first]
+                v_u = v_s[is_first]
+                c_u_cos = c_s[is_first]
+                max_cand = min(int(u_u.numel()), max(64, 4 * n_drop))
+                if int(u_u.numel()) > max_cand:
+                    top_p = torch.topk(c_u_cos, k=max_cand, largest=True).indices
+                    u_u = u_u[top_p]
+                    v_u = v_u[top_p]
+                pair_ij = torch.stack([u_u, v_u], dim=1)  # [P, 2]
+                tau_obs = float(torch.topk(obs_scores0, k=n_drop, largest=False).values.amax().item())
+                acc_m, sc_m, gh_m, uh_m, dh_m = _eval_hybrid_candidate_pairs_gpu(
+                    x_tr, x_va, wg, wu, wd, g_down_sqrt, g_down_inv,
+                    pair_ij, obs_scores0, tau_obs=tau_obs,
+                    tile_n=(512 if d_ff > 4096 else 1024),
+                )
+                n_acc_cand = int(acc_m.sum().item())
+                if n_acc_cand > 0:
+                    acc_idx = torch.argsort(acc_m.to(dtype=torch.int8), descending=True, stable=True)[:n_acc_cand]
+                    max_hybrid_merges = min(n_drop, d_ff // 2)
+                    sel_local, sel_pairs = _greedy_disjoint_pairs_gpu(
+                        pair_ij[acc_idx, 0],
+                        pair_ij[acc_idx, 1],
+                        sc_m[acc_idx],
+                        d_ff,
+                        max_hybrid_merges,
+                    )
+                    n_acc_merges = int(sel_pairs.shape[0])
+                    if n_acc_merges > 0:
+                        orig_acc_idx = acc_idx[sel_local]
+                        merged_pairs_orig = sel_pairs  # [n_mp, 2]
+                        merged_g_hat = gh_m[orig_acc_idx]  # [n_mp, d_in]
+                        merged_u_hat = uh_m[orig_acc_idx]  # [n_mp, d_in]
+                        merged_d_hat = dh_m[orig_acc_idx]  # [n_mp, d_out]
+
+        # Step 4: OBS Selection + Joint W_down Compensation
+        if n_acc_merges == 0:
+            wg_o, wu_o, wd_o, info_p, _ = _run_pure_obs_pipeline()
+            g_r, u_r, d_r = _fin(wg_o, wu_o, wd_o)
+            return g_r, u_r, d_r, info_p
+
+        # Hybrid path (n_acc_merges > 0): form the m_mid = d_ff - n_acc_merges reduced dictionary
+        assert merged_pairs_orig is not None and merged_g_hat is not None and merged_u_hat is not None and merged_d_hat is not None
+        assert x_tr is not None
+        in_merged = torch.zeros(d_ff, dtype=torch.bool, device=work_dev)
+        in_merged[merged_pairs_orig.reshape(-1)] = True
+        n_untouched = d_ff - 2 * n_acc_merges
+        untouched = torch.argsort(in_merged.to(dtype=torch.int8), stable=True)[:n_untouched]
+        m_mid = n_untouched + n_acc_merges
+        assert m_mid >= target_i
+
+        wg_mid = torch.cat([wg[untouched], merged_g_hat], dim=0)  # [m_mid, d_in]
+        wu_mid = torch.cat([wu[untouched], merged_u_hat], dim=0)  # [m_mid, d_in]
+        wd_mid = torch.cat([wd[:, untouched], merged_d_hat.transpose(0, 1)], dim=1)  # [d_out, m_mid]
+
+        rem_drop = m_mid - target_i
+        tile_n = 512 if d_ff > 4096 else 1024
+        if rem_drop > 0:
+            # Gauge-invariant unit-u OBS saliency over ALL m_mid reduced features!
+            un_mid = _safe_vec_norm(wu_mid, dim=1)
+            un_mid_nz = (un_mid > 0.0) & torch.isfinite(un_mid)
+            safe_un_m = torch.where(un_mid_nz, un_mid, torch.ones_like(un_mid))
+            wu_mid_u = torch.where(un_mid_nz.unsqueeze(1), wu_mid / safe_un_m.unsqueeze(1), torch.zeros_like(wu_mid))
+            wd_mid_bal = torch.where(un_mid_nz.unsqueeze(0), wd_mid * un_mid.unsqueeze(0), torch.zeros_like(wd_mid))
+            dn_mid_g = _safe_vec_norm(wd_mid_bal if g_down_sqrt is None else (g_down_sqrt @ wd_mid_bal), dim=0)
+            sum_m2 = torch.zeros(m_mid, dtype=torch.float64, device=work_dev)
+            if n_tr < m_mid:
+                a_mid_raw = torch.empty((n_tr, m_mid), dtype=torch.float64, device=work_dev)
+                for t0 in range(0, n_tr, tile_n):
+                    t1 = min(n_tr, t0 + tile_n)
+                    xt = x_tr[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)
+                    at_m = silu_exact(xt @ wg_mid.transpose(0, 1)) * (xt @ wu_mid_u.transpose(0, 1))
+                    a_mid_raw[t0:t1] = at_m
+                    sum_m2 += (at_m * at_m).sum(dim=0, dtype=torch.float64)
+                s_mid = torch.sqrt((sum_m2 / float(n_tr)).clamp(min=0.0))
+                eff_mid = s_mid * dn_mid_g
+                eff_m_max = eff_mid.amax()
+                s_m_max = s_mid.amax()
+                act_mid = un_mid_nz & (s_mid > 0.0) & (
+                    (eff_mid > 1e-12 * torch.where(eff_m_max > 0.0, eff_m_max, torch.ones_like(eff_m_max)))
+                    | (s_mid > 1e-12 * torch.where(s_m_max > 0.0, s_m_max, torch.ones_like(s_m_max)))
+                )
+                safe_sm = torch.where(act_mid, s_mid, torch.ones_like(s_mid))
+                a_mid_t = torch.where(act_mid.unsqueeze(0), a_mid_raw / safe_sm.unsqueeze(0), torch.zeros_like(a_mid_raw))
+                del a_mid_raw
+                kd_mid, _ = _obs_inverse_diag_gpu(a_mid_t, is_dual=True, lam=lam_base)
+                del a_mid_t
+            else:
+                g_mid_raw = torch.zeros((m_mid, m_mid), dtype=torch.float64, device=work_dev)
+                for t0 in range(0, n_tr, tile_n):
+                    t1 = min(n_tr, t0 + tile_n)
+                    xt = x_tr[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)
+                    at_m = silu_exact(xt @ wg_mid.transpose(0, 1)) * (xt @ wu_mid_u.transpose(0, 1))
+                    g_mid_raw += at_m.transpose(0, 1) @ at_m
+                    sum_m2 += (at_m * at_m).sum(dim=0, dtype=torch.float64)
+                g_mid_raw = 0.5 * (g_mid_raw + g_mid_raw.transpose(0, 1))
+                s_mid = torch.sqrt((sum_m2 / float(n_tr)).clamp(min=0.0))
+                eff_mid = s_mid * dn_mid_g
+                eff_m_max = eff_mid.amax()
+                s_m_max = s_mid.amax()
+                act_mid = un_mid_nz & (s_mid > 0.0) & (
+                    (eff_mid > 1e-12 * torch.where(eff_m_max > 0.0, eff_m_max, torch.ones_like(eff_m_max)))
+                    | (s_mid > 1e-12 * torch.where(s_m_max > 0.0, s_m_max, torch.ones_like(s_m_max)))
+                )
+                inv_sm = torch.where(act_mid, 1.0 / torch.where(act_mid, s_mid, torch.ones_like(s_mid)), torch.zeros_like(s_mid))
+                g_mid_t = 0.5 * ((g_mid_raw * inv_sm.unsqueeze(1)) * inv_sm.unsqueeze(0) + ((g_mid_raw * inv_sm.unsqueeze(1)) * inv_sm.unsqueeze(0)).transpose(0, 1))
+                del g_mid_raw
+                kd_mid, _ = _obs_inverse_diag_gpu(g_mid_t, is_dual=False, lam=lam_base)
+                del g_mid_t
+            d_mid_std = torch.where(act_mid.unsqueeze(0), wd_mid_bal * s_mid.unsqueeze(0), torch.zeros_like(wd_mid))
+            d_mid_eff = d_mid_std if g_down_sqrt is None else (g_down_sqrt @ d_mid_std)
+            obs_mid = torch.where(act_mid, (d_mid_eff * d_mid_eff).sum(dim=0) / kd_mid.clamp(min=1e-300), torch.zeros(m_mid, dtype=torch.float64, device=work_dev))
+            keep_mid = torch.sort(torch.topk(obs_mid, k=target_i, largest=True).indices).values
+            keep_mid_m = torch.zeros(m_mid, dtype=torch.bool, device=work_dev)
+            keep_mid_m[keep_mid] = True
+            sing_keep_m = keep_mid_m[:n_untouched]
+            mp_keep_m = keep_mid_m[n_untouched:]
+            keep_sing = untouched[sing_keep_m]
+            drop_sing = untouched[~sing_keep_m]
+            n_surv_merges = int(mp_keep_m.sum().item())
+            mp_ord = torch.argsort(mp_keep_m.to(dtype=torch.int8), descending=True, stable=True)
+            surv_mp_idx = torch.sort(mp_ord[:n_surv_merges]).values
+            drop_mp_idx = mp_ord[n_surv_merges:]
+            if int(drop_mp_idx.numel()) > 0:
+                drop_final = torch.cat([drop_sing, merged_pairs_orig[drop_mp_idx].reshape(-1)], dim=0)
+            else:
+                drop_final = drop_sing
+            surv_pairs_orig = merged_pairs_orig[surv_mp_idx] if n_surv_merges > 0 else torch.empty((0, 2), dtype=torch.long, device=work_dev)
+            wg_out = wg_mid[keep_mid]
+            wu_out = wu_mid[keep_mid]
+            wd_init_hyb = wd_mid[:, keep_mid]
+        else:
+            drop_final = torch.empty(0, dtype=torch.long, device=work_dev)
+            keep_sing = untouched
+            surv_pairs_orig = merged_pairs_orig
+            n_surv_merges = n_acc_merges
+            wg_out = wg_mid
+            wu_out = wu_mid
+            wd_init_hyb = wd_mid
+
+        n_sing = int(keep_sing.numel())
+        assert n_sing + n_surv_merges == target_i
+
+        # Build gauge-invariant unit-u tiled FP64 standardized normal equations for joint compensation!
+        un_surv = _safe_vec_norm(wu_out, dim=1)
+        un_surv_nz = (un_surv > 0.0) & torch.isfinite(un_surv)
+        safe_un_s = torch.where(un_surv_nz, un_surv, torch.ones_like(un_surv))
+        wu_out_u = torch.where(un_surv_nz.unsqueeze(1), wu_out / safe_un_s.unsqueeze(1), torch.zeros_like(wu_out))
+        wd_init_bal = torch.where(un_surv_nz.unsqueeze(0), wd_init_hyb * un_surv.unsqueeze(0), torch.zeros_like(wd_init_hyb))
+        dn_surv_g = _safe_vec_norm(wd_init_bal if g_down_sqrt is None else (g_down_sqrt @ wd_init_bal), dim=0)
+        sum_s2 = torch.zeros(target_i, dtype=torch.float64, device=work_dev)
+        if n_tr < target_i:
+            a_surv_raw = torch.empty((n_tr, target_i), dtype=torch.float64, device=work_dev)
+            r_hyb = torch.empty((n_tr, d_out), dtype=torch.float64, device=work_dev)
+            for t0 in range(0, n_tr, tile_n):
+                t1 = min(n_tr, t0 + tile_n)
+                xt = x_tr[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)
+                a_o = silu_exact(xt @ wg.transpose(0, 1)) * (xt @ wu_unit0.transpose(0, 1))
+                a_s = silu_exact(xt @ wg_out.transpose(0, 1)) * (xt @ wu_out_u.transpose(0, 1))
+                a_surv_raw[t0:t1] = a_s
+                r_hyb[t0:t1] = a_o @ wd_bal0.transpose(0, 1) - a_s @ wd_init_bal.transpose(0, 1)
+                sum_s2 += (a_s * a_s).sum(dim=0, dtype=torch.float64)
+            s_surv = torch.sqrt((sum_s2 / float(n_tr)).clamp(min=0.0))
+            eff_surv = s_surv * dn_surv_g
+            eff_sv_max = eff_surv.amax()
+            s_sv_max = s_surv.amax()
+            act_surv = un_surv_nz & (s_surv > 0.0) & (
+                (eff_surv > 1e-12 * torch.where(eff_sv_max > 0.0, eff_sv_max, torch.ones_like(eff_sv_max)))
+                | (s_surv > 1e-12 * torch.where(s_sv_max > 0.0, s_sv_max, torch.ones_like(s_sv_max)))
+            )
+            safe_ss = torch.where(act_surv, s_surv, torch.ones_like(s_surv))
+            a_surv_t = torch.where(act_surv.unsqueeze(0), a_surv_raw / safe_ss.unsqueeze(0), torch.zeros_like(a_surv_raw))
+            del a_surv_raw
+            g_surv_t: Optional[torch.Tensor] = None
+            rhs_hyb: Optional[torch.Tensor] = None
+        else:
+            g_surv_raw = torch.zeros((target_i, target_i), dtype=torch.float64, device=work_dev)
+            rhs_raw = torch.zeros((target_i, d_out), dtype=torch.float64, device=work_dev)
+            for t0 in range(0, n_tr, tile_n):
+                t1 = min(n_tr, t0 + tile_n)
+                xt = x_tr[t0:t1].detach().to(device=work_dev).to(dtype=torch.float64)
+                a_o = silu_exact(xt @ wg.transpose(0, 1)) * (xt @ wu_unit0.transpose(0, 1))
+                a_s = silu_exact(xt @ wg_out.transpose(0, 1)) * (xt @ wu_out_u.transpose(0, 1))
+                r_t = a_o @ wd_bal0.transpose(0, 1) - a_s @ wd_init_bal.transpose(0, 1)
+                g_surv_raw += a_s.transpose(0, 1) @ a_s
+                rhs_raw += a_s.transpose(0, 1) @ r_t
+                sum_s2 += (a_s * a_s).sum(dim=0, dtype=torch.float64)
+            s_surv = torch.sqrt((sum_s2 / float(n_tr)).clamp(min=0.0))
+            eff_surv = s_surv * dn_surv_g
+            eff_sv_max = eff_surv.amax()
+            s_sv_max = s_surv.amax()
+            act_surv = un_surv_nz & (s_surv > 0.0) & (
+                (eff_surv > 1e-12 * torch.where(eff_sv_max > 0.0, eff_sv_max, torch.ones_like(eff_sv_max)))
+                | (s_surv > 1e-12 * torch.where(s_sv_max > 0.0, s_sv_max, torch.ones_like(s_sv_max)))
+            )
+            inv_ss = torch.where(act_surv, 1.0 / torch.where(act_surv, s_surv, torch.ones_like(s_surv)), torch.zeros_like(s_surv))
+            g_surv_t = (g_surv_raw * inv_ss.unsqueeze(1)) * inv_ss.unsqueeze(0)
+            g_surv_t = 0.5 * (g_surv_t + g_surv_t.transpose(0, 1))
+            rhs_hyb = rhs_raw * inv_ss.unsqueeze(1)
+            del g_surv_raw, rhs_raw
+            a_surv_t = None
+            r_hyb = None
+
+        def _solve_hyb_comp(alpha_val: float) -> torch.Tensor:
+            lam_h = alpha_val * float(n_tr)
+            if a_surv_t is not None:
+                assert r_hyb is not None
+                b_raw_h = a_surv_t @ a_surv_t.transpose(0, 1)
+                bh_max_t = torch.diagonal(b_raw_h).abs().amax().clamp(min=1.0) if n_tr > 0 else torch.ones((), dtype=torch.float64, device=work_dev)
+                dt_h: Optional[torch.Tensor] = None
+                if bool((lam_h > 1e-10 * bh_max_t).item()):
+                    eye_n = torch.eye(n_tr, dtype=torch.float64, device=work_dev)
+                    b_h = 0.5 * (b_raw_h + b_raw_h.transpose(0, 1)) + lam_h * eye_n
+                    l_bh, info_bh = torch.linalg.cholesky_ex(b_h)
+                    if bool(((info_bh == 0) & torch.isfinite(l_bh).all()).item()):
+                        cand_dh = a_surv_t.transpose(0, 1) @ torch.cholesky_solve(r_hyb, l_bh, upper=False)
+                        if bool(torch.isfinite(cand_dh).all().item()):
+                            dt_h = cand_dh
+                if dt_h is None:
+                    # Exact thin-SVD dual solve with incremental ridge objective dJ selector (B4!)
+                    v_h, sv_h, ut_h = torch.linalg.svd(a_surv_t.transpose(0, 1), full_matrices=False)
+                    ur_h = ut_h @ r_hyb
+                    wh_un = v_h @ ((sv_h / (sv_h * sv_h + lam_h)).unsqueeze(1) * ur_h)
+                    eps64_h = 2.0 * _dtype_unit_roundoff(torch.float64)
+                    sv_tol_h = (4.0 * math.sqrt(float(max(n_tr, target_i))) * eps64_h) * sv_h[:1].clamp(min=0.0)
+                    sv_tr_h = torch.where(sv_h > sv_tol_h, sv_h, torch.zeros_like(sv_h))
+                    wh_tr = v_h @ ((sv_tr_h / (sv_tr_h * sv_tr_h + lam_h)).unsqueeze(1) * ur_h)
+                    dwh = wh_un - wh_tr
+                    adwh = a_surv_t @ dwh
+                    r_tr_h = a_surv_t @ wh_tr - r_hyb
+                    dj_h = (
+                        (adwh * adwh).sum(dim=0)
+                        + 2.0 * (adwh * r_tr_h).sum(dim=0)
+                        + lam_h * (dwh * (wh_un + wh_tr)).sum(dim=0)
+                    )
+                    use_un_h = (dj_h < 0.0) & torch.isfinite(wh_un).all(dim=0)
+                    dt_h = torch.where(use_un_h.unsqueeze(0), wh_un, wh_tr)
+            else:
+                assert g_surv_t is not None and rhs_hyb is not None
+                gh_sym = 0.5 * (g_surv_t + g_surv_t.transpose(0, 1))
+                gh_max_t = torch.diagonal(gh_sym).abs().amax().clamp(min=1.0) if target_i > 0 else torch.ones((), dtype=torch.float64, device=work_dev)
+                dt_h = None
+                if bool((lam_h > 1e-10 * gh_max_t).item()):
+                    eye_k = torch.eye(target_i, dtype=torch.float64, device=work_dev)
+                    l_h, info_h = torch.linalg.cholesky_ex(gh_sym + lam_h * eye_k)
+                    if bool(((info_h == 0) & torch.isfinite(l_h).all()).item()):
+                        cand_dh = torch.cholesky_solve(rhs_hyb, l_h, upper=False)
+                        if bool(torch.isfinite(cand_dh).all().item()):
+                            dt_h = cand_dh
+                if dt_h is None:
+                    # Exact primal eigh fallback with nullspace projection cleanup (B4!)
+                    ev_h, evec_h = torch.linalg.eigh(gh_sym)
+                    neg_n_h = (-ev_h.amin()).clamp(min=0.0)
+                    ev_max_h = ev_h.amax().clamp(min=0.0)
+                    eps64_hp = 2.0 * _dtype_unit_roundoff(torch.float64)
+                    ev_noise_h = torch.maximum(4.0 * neg_n_h, (16.0 * float(target_i) * eps64_hp) * ev_max_h)
+                    proj_h = evec_h.transpose(0, 1) @ rhs_hyb
+                    rhs_nrm_h = _safe_vec_norm(rhs_hyb, dim=0).unsqueeze(0)
+                    is_null_h = (ev_h <= ev_noise_h).unsqueeze(1) & (
+                        (ev_h <= 0.0).unsqueeze(1) | (proj_h.abs() <= 1e-10 * rhs_nrm_h)
+                    )
+                    ev_eff_h = torch.where(is_null_h, torch.zeros_like(ev_h).unsqueeze(1), ev_h.clamp(min=0.0).unsqueeze(1))
+                    proj_clean_h = torch.where(is_null_h, torch.zeros_like(proj_h), proj_h)
+                    dt_h = evec_h @ (proj_clean_h / (ev_eff_h + lam_h))
+            safe_ss_u = torch.where(act_surv, s_surv, torch.ones_like(s_surv))
+            dd_h = torch.where(act_surv.unsqueeze(0), (dt_h.transpose(0, 1) / safe_ss_u.unsqueeze(0)) / safe_un_s.unsqueeze(0), torch.zeros_like(wd_init_hyb))
+            return wd_init_hyb + dd_h
+
+        best_alpha_h = alpha_candidates[0]
+        wd_out = _solve_hyb_comp(best_alpha_h)
+        val_mse_h = float("nan")
+        val_mse_h_nocomp = float("nan")
+        comp_acc_h = True
+        if x_va is not None and int(x_va.shape[0]) > 0:
+            val_mse_h = _eval_swiglu_val_mse_gpu(
+                x_va, wg, wu, wd, wg_out, wu_out, wd_out,
+                g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+            )
+            for a_c in alpha_candidates[1:]:
+                wd_c = _solve_hyb_comp(a_c)
+                vm_c = _eval_swiglu_val_mse_gpu(
+                    x_va, wg, wu, wd, wg_out, wu_out, wd_c,
+                    g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+                )
+                if math.isfinite(vm_c) and ((not math.isfinite(val_mse_h)) or vm_c < val_mse_h):
+                    best_alpha_h = a_c
+                    wd_out = wd_c
+                    val_mse_h = vm_c
+            val_mse_h_nocomp = _eval_swiglu_val_mse_gpu(
+                x_va, wg, wu, wd, wg_out, wu_out, wd_init_hyb,
+                g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+            )
+            # Fail-closed post-cast held-out no-compensation guard (B5!)
+            if (not math.isfinite(val_mse_h)) or (math.isfinite(val_mse_h_nocomp) and val_mse_h_nocomp <= val_mse_h):
+                wd_out = wd_init_hyb
+                val_mse_h = val_mse_h_nocomp
+                comp_acc_h = False
+
+            # B7: Layer-level deployed held-out validation gate against pure jointly-compensated obs_prune!
+            # Guarantees obs_hybrid NEVER accepts a hybrid merge that loses to pure obs_prune on held-out val!
+            wg_p, wu_p, wd_p, info_p, val_mse_pure = _run_pure_obs_pipeline()
+            if (not math.isfinite(val_mse_h)) or (math.isfinite(val_mse_pure) and val_mse_pure <= val_mse_h):
+                info_p["hybrid_fallback_to_pure_obs"] = True
+                info_p["val_mse_hybrid_rejected"] = float(val_mse_h)
+                g_r, u_r, d_r = _fin(wg_p, wu_p, wd_p)
+                return g_r, u_r, d_r, info_p
+        else:
+            _, _, wd_chk_h = _cast_for_cert(wg_out, wu_out, wd_out)
+            if not bool(torch.isfinite(wd_chk_h).all().item()):
+                wd_out = wd_init_hyb
+                comp_acc_h = False
+            # B7: Even when n_val == 0, gate hybrid against pure compensated OBS on deployed train MSE!
+            tr_mse_h = _eval_swiglu_val_mse_gpu(
+                x_tr, wg, wu, wd, wg_out, wu_out, wd_out,
+                g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+            )
+            wg_p, wu_p, wd_p, info_p, _ = _run_pure_obs_pipeline()
+            tr_mse_p = _eval_swiglu_val_mse_gpu(
+                x_tr, wg, wu, wd, wg_p, wu_p, wd_p,
+                g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+            )
+            if (not math.isfinite(tr_mse_h)) or (math.isfinite(tr_mse_p) and tr_mse_p <= tr_mse_h):
+                info_p["hybrid_fallback_to_pure_obs"] = True
+                info_p["val_mse_hybrid_rejected"] = float(tr_mse_h)
+                g_r, u_r, d_r = _fin(wg_p, wu_p, wd_p)
+                return g_r, u_r, d_r, info_p
+
+        gc_h, uc_h, dc_h = _cast_for_cert(wg_out, wu_out, wd_out)
+        cert_val_h = _compute_swiglu_hybrid_cert_f64(
+            wg, wu, wd, gc_h, uc_h, dc_h,
+            r_bound=r_b,
+            deleted_idx=drop_final,
+            singleton_orig_idx=keep_sing,
+            singleton_out_idx=torch.arange(n_sing, dtype=torch.long, device=work_dev),
+            merged_pairs_orig=surv_pairs_orig if n_surv_merges > 0 else None,
+            merged_pairs_out=torch.arange(n_sing, target_i, dtype=torch.long, device=work_dev) if n_surv_merges > 0 else None,
+        )
+        g_r, u_r, d_r = _fin(wg_out, wu_out, wd_out)
+        return g_r, u_r, d_r, {
+            "total_merge_cert_bound": float(cert_val_h),
+            "n_merged_clusters": int(n_surv_merges),
+            "max_cluster_size": 2 if n_surv_merges > 0 else 1,
+            "sign_conflict_merges": 0,
+            "compress_mode": mode_tag,
+            "gpu_fast_compile": True,
+            "used_dual_woodbury": bool(used_dual),
+            "selected_alpha": float(best_alpha_h),
+            "compensation_accepted": bool(comp_acc_h),
+            "n_accepted_hybrid_merges": int(n_surv_merges),
+            "val_mse_post": float(val_mse_h),
+            "val_mse_nocomp": float(val_mse_h_nocomp),
+        }
+
+
+def solve_nonuniform_ffn_widths_dp_gpu(
+    distortion_table: torch.Tensor,
+    candidate_widths: Sequence[int],
+    total_budget: int,
+    *,
+    quantum: int = 128,
+    layer_weights: Optional[Sequence[int]] = None,
+) -> Tuple[Tuple[int, ...], Dict[str, Any]]:
+    """Exact 100%-GPU Bellman DP matching Lean ``width_bellman`` for exact-budget nonuniform FFN widths.
+
+    Solves ``min_{m_0,...,m_{L-1} in candidate_widths} sum_l D[l, c_l]`` subject to
+    ``sum_l w_l * m_l == total_budget`` (with ``w_l = 1`` by default, or ``w_l = 1 + ffn_stages_per_rail``
+    on reversible-rail Attention sublayers for exact parameter & FLOP conservation, B3!) in
+    vectorized tensor ops on ``distortion_table.device`` (ZERO ``.cpu()``, ZERO ``.tolist()``).
+    """
+    with _no_autocast_ctx():
+        q = _validate_int_scalar(quantum, "quantum", min_val=1)
+        b_tot = _validate_int_scalar(total_budget, "total_budget", min_val=1)
+        if b_tot % q != 0:
+            raise ValueError(f"total_budget={b_tot} is not divisible by quantum={q}")
+        if distortion_table.ndim != 2:
+            raise ValueError(f"distortion_table must be 2D [L, K], got {tuple(distortion_table.shape)}")
+        n_layers, n_cand = int(distortion_table.shape[0]), int(distortion_table.shape[1])
+        if n_layers < 1 or n_cand < 1:
+            raise ValueError(f"Empty distortion_table shape {tuple(distortion_table.shape)}")
+        if len(candidate_widths) != n_cand:
+            raise ValueError(f"len(candidate_widths)={len(candidate_widths)} != K={n_cand}")
+
+        cand_list = [_validate_int_scalar(w, f"candidate_widths[{i}]", min_val=1) for i, w in enumerate(candidate_widths)]
+        if len(set(cand_list)) != len(cand_list):
+            raise ValueError(f"candidate_widths contains duplicate entries: {cand_list}")
+        for i_c, w_c in enumerate(cand_list):
+            if w_c % q != 0:
+                raise ValueError(f"candidate_widths[{i_c}]={w_c} is not divisible by quantum={q}")
+
+        if layer_weights is None:
+            lw_list = [1] * n_layers
+        else:
+            if len(layer_weights) != n_layers:
+                raise ValueError(f"len(layer_weights)={len(layer_weights)} != n_layers={n_layers}")
+            lw_list = [_validate_int_scalar(lw, f"layer_weights[{i}]", min_val=1) for i, lw in enumerate(layer_weights)]
+
+        dev = distortion_table.device
+        d_mat = distortion_table.detach().to(device=dev).to(dtype=torch.float64)
+        _validate_finite(d_mat, "distortion_table")
+        if bool((d_mat < -1e-12).any().item()):
+            raise ValueError("distortion_table contains negative distortion entries")
+        d_mat = torch.clamp(d_mat, min=0.0)
+
+        b_units = b_tot // q
+        u_cand = torch.tensor([w // q for w in cand_list], dtype=torch.long, device=dev)  # [K]
+        b_ar = torch.arange(b_units + 1, dtype=torch.long, device=dev).unsqueeze(1)  # [B+1, 1]
+
+        inf_val = float("inf")
+        dp_v = torch.full((n_layers + 1, b_units + 1), inf_val, dtype=torch.float64, device=dev)
+        dp_choice = torch.full((n_layers, b_units + 1), -1, dtype=torch.long, device=dev)
+        dp_v[0, 0] = 0.0
+
+        # Precompute transitions per distinct layer weight (1 entry when uniform, 2 when reversible rails!)
+        tr_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for l_idx in range(n_layers):
+            lw = lw_list[l_idx]
+            if lw not in tr_cache:
+                prev_b = b_ar - (lw * u_cand).unsqueeze(0)  # [B+1, K]
+                tr_cache[lw] = (prev_b >= 0, torch.clamp(prev_b, min=0))
+            valid_tr, prev_b_safe = tr_cache[lw]
+            prev_costs = dp_v[l_idx][prev_b_safe]  # [B+1, K]
+            cand_costs = torch.where(
+                valid_tr & torch.isfinite(prev_costs),
+                prev_costs + d_mat[l_idx].unsqueeze(0),
+                torch.full_like(prev_costs, inf_val),
+            )
+            best_cost, best_c = cand_costs.min(dim=1)
+            dp_v[l_idx + 1] = best_cost
+            dp_choice[l_idx] = torch.where(torch.isfinite(best_cost), best_c, torch.full_like(best_c, -1))
+
+        opt_cost = float(dp_v[n_layers, b_units].item())
+        if not math.isfinite(opt_cost):
+            raise ValueError(
+                f"No feasible nonuniform FFN allocation for total_budget={b_tot} "
+                f"across {n_layers} layers using candidates={cand_list}"
+            )
+
+        # Fully device-resident backtrack chain using 1D gather (ZERO aten._local_scalar_dense syncs inside loop, B9!)
+        chosen_t = torch.empty(n_layers, dtype=torch.long, device=dev)
+        cur_b_t = torch.tensor([b_units], dtype=torch.long, device=dev)
+        bt_ok_t = torch.ones((1,), dtype=torch.bool, device=dev)
+        z_one = torch.zeros((1,), dtype=torch.long, device=dev)
+        for l_idx in range(n_layers - 1, -1, -1):
+            c_t = dp_choice[l_idx].gather(0, cur_b_t)
+            valid_c = (c_t >= 0) & (c_t < n_cand)
+            bt_ok_t = bt_ok_t & valid_c
+            c_safe = torch.where(valid_c, c_t, z_one)
+            chosen_t[l_idx : l_idx + 1] = c_safe
+            cur_b_t = torch.clamp(cur_b_t - lw_list[l_idx] * u_cand.gather(0, c_safe), min=0)
+        bt_ok_t = bt_ok_t & (cur_b_t == 0)
+        if not bool(bt_ok_t.item()):
+            raise ValueError("Invalid DP backtrack choice or budget mismatch")
+
+        # Coalesced bit-packed unpack of chosen_t (ceil(L / per_word) scalar reads, ZERO .cpu()/.tolist(), B9!)
+        bits_c = max(1, (n_cand - 1).bit_length())
+        per_word = max(1, 62 // bits_c)
+        n_words = (n_layers + per_word - 1) // per_word
+        pad_len = n_words * per_word - n_layers
+        chosen_pad = (
+            torch.cat([chosen_t, torch.zeros(pad_len, dtype=torch.long, device=dev)], dim=0)
+            if pad_len > 0
+            else chosen_t
+        )
+        shifts = torch.arange(per_word, dtype=torch.long, device=dev) * bits_c
+        packed_words = (chosen_pad.reshape(n_words, per_word) << shifts.unsqueeze(0)).sum(dim=1)
+        mask_c = (1 << bits_c) - 1
+        chosen_idx: List[int] = []
+        for w_i in range(n_words):
+            w_val = int(packed_words[w_i].item())
+            for s_i in range(per_word):
+                if len(chosen_idx) < n_layers:
+                    chosen_idx.append((w_val >> (s_i * bits_c)) & mask_c)
+        widths = tuple(cand_list[c_i] for c_i in chosen_idx)
+        weighted_sum = sum(lw * w for lw, w in zip(lw_list, widths))
+        if weighted_sum != b_tot:
+            raise ValueError(f"DP weighted width sum {weighted_sum} != total_budget {b_tot}")
+
+        # Compare against uniform baseline if exact uniform width is in candidate_widths
+        unif_cost = float("nan")
+        sum_lw = sum(lw_list)
+        if b_tot % sum_lw == 0 and (b_tot // sum_lw) in cand_list:
+            u_pos = cand_list.index(b_tot // sum_lw)
+            unif_cost = float(d_mat[:, u_pos].sum(dtype=torch.float64).item())
+            if opt_cost > unif_cost + 1e-11 * max(1.0, unif_cost):
+                raise ValueError(
+                    f"DP Bellman optimality violation: opt_cost={opt_cost:.6e} > uniform_cost={unif_cost:.6e}"
+                )
+
+        return widths, {
+            "dp_optimal_distortion": opt_cost,
+            "uniform_distortion": unif_cost,
+            "distortion_reduction_frac": (
+                (unif_cost - opt_cost) / max(unif_cost, 1e-30) if math.isfinite(unif_cost) and unif_cost > 0.0 else 0.0
+            ),
+            "total_budget": int(b_tot),
+            "quantum": int(q),
+            "layer_weights": list(lw_list),
+            "candidate_widths": list(cand_list),
+            "allocated_widths": list(widths),
+            "min_allocated_width": int(min(widths)),
+            "max_allocated_width": int(max(widths)),
+        }
+
+
+def _build_layer_dp_distortion_row_gpu(
+    wg: torch.Tensor,
+    wu: torch.Tensor,
+    wd: torch.Tensor,
+    candidate_widths: Sequence[int],
+    *,
+    compress_mode: str,
+    ffn_act_energy: Optional[torch.Tensor],
+    x_samples_u: Optional[torch.Tensor],
+    act_gram: Optional[torch.Tensor],
+    doc_ids: Optional[torch.Tensor],
+    g_down: Optional[torch.Tensor],
+    ridge: float,
+    obs_damping_alpha: float,
+    obs_val_frac: float,
+    deployed_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Compute one layer's distortion row ``D[l, :]`` across all ``candidate_widths`` reusing ONE Gram!"""
+    dev = wg.device
+    d_ff = int(wg.shape[0])
+    n_cand = len(candidate_widths)
+    row = torch.zeros(n_cand, dtype=torch.float64, device=dev)
+
+    g_down_sqrt: Optional[torch.Tensor] = None
+    if g_down is not None:
+        g_down_sqrt, _, _, _ = _spd_sqrt_and_inv_sqrt(
+            g_down.detach().to(device=dev), ridge=ridge, exact=(ridge == 0.0), dtype=torch.float64
+        )
+
+    if compress_mode == "energy_prune":
+        if ffn_act_energy is None:
+            raise ValueError("enable_nonuniform_ffn_dp with energy_prune requires ffn_act_energy")
+        act_e = torch.clamp(ffn_act_energy.detach().to(device=dev).to(dtype=torch.float64).reshape(d_ff), min=0.0)
+        d_eff = wd if g_down_sqrt is None else (g_down_sqrt @ wd)
+        scores_e = act_e * (d_eff * d_eff).sum(dim=0)
+        sorted_e = torch.sort(scores_e, descending=False).values
+        csum_e = torch.cat([torch.zeros(1, dtype=torch.float64, device=dev), torch.cumsum(sorted_e, dim=0)])
+        for c_i, w_c in enumerate(candidate_widths):
+            n_drop_c = max(0, d_ff - int(w_c))
+            row[c_i] = csum_e[n_drop_c]
+        return row
+
+    if x_samples_u is None and act_gram is None:
+        # Fallback for ward_legacy / ward_exact without x_samples_u: empirical energy proxy when available!
+        if ffn_act_energy is not None:
+            return _build_layer_dp_distortion_row_gpu(
+                wg, wu, wd, candidate_widths,
+                compress_mode="energy_prune", ffn_act_energy=ffn_act_energy,
+                x_samples_u=None, act_gram=None, doc_ids=None, g_down=g_down,
+                ridge=ridge, obs_damping_alpha=obs_damping_alpha, obs_val_frac=obs_val_frac,
+                deployed_dtype=deployed_dtype,
+            )
+        raise ValueError("enable_nonuniform_ffn_dp requires ffn_x_samples, ffn_act_gram, or ffn_act_energy in S2 sketch")
+
+    # Build scale-invariant unit-u standardized activation Gram (or dual A_tilde) ONCE per layer!
+    u_norm_dp = _safe_vec_norm(wu, dim=1)
+    u_nz_dp = (u_norm_dp > 0.0) & torch.isfinite(u_norm_dp)
+    safe_u_dp = torch.where(u_nz_dp, u_norm_dp, torch.ones_like(u_norm_dp))
+    wu_u_dp = torch.where(u_nz_dp.unsqueeze(1), wu / safe_u_dp.unsqueeze(1), torch.zeros_like(wu))
+    wd_bal_dp = torch.where(u_nz_dp.unsqueeze(0), wd * u_norm_dp.unsqueeze(0), torch.zeros_like(wd))
+    dn_dp_g = _safe_vec_norm(wd_bal_dp if g_down_sqrt is None else (g_down_sqrt @ wd_bal_dp), dim=0)
+    x_tr: Optional[torch.Tensor] = None
+    x_va: Optional[torch.Tensor] = None
+    g_tilde: Optional[torch.Tensor] = None
+    a_tilde: Optional[torch.Tensor] = None
+    if x_samples_u is not None:
+        x_all = x_samples_u.detach().to(device=dev)
+        tr_idx, va_idx = _split_train_val_indices_gpu(int(x_all.shape[0]), doc_ids, obs_val_frac, dev)
+        x_tr = x_all[tr_idx]
+        x_va = x_all[va_idx] if int(va_idx.numel()) > 0 else None
+        n_tr = int(x_tr.shape[0])
+        tile_n = 512 if d_ff > 4096 else 1024
+        sum_a2 = torch.zeros(d_ff, dtype=torch.float64, device=dev)
+        if n_tr < d_ff:
+            a_raw = torch.empty((n_tr, d_ff), dtype=torch.float64, device=dev)
+            for t0 in range(0, n_tr, tile_n):
+                t1 = min(n_tr, t0 + tile_n)
+                xt = x_tr[t0:t1].detach().to(device=dev).to(dtype=torch.float64)
+                at = silu_exact(xt @ wg.transpose(0, 1)) * (xt @ wu_u_dp.transpose(0, 1))
+                a_raw[t0:t1] = at
+                sum_a2 += (at * at).sum(dim=0, dtype=torch.float64)
+            scale_s = torch.sqrt((sum_a2 / float(n_tr)).clamp(min=0.0))
+            eff_dp_s = scale_s * dn_dp_g
+            eff_dp_max = eff_dp_s.amax()
+            s_dp_max = scale_s.amax()
+            active_m = u_nz_dp & (scale_s > 0.0) & (
+                (eff_dp_s > 1e-12 * torch.where(eff_dp_max > 0.0, eff_dp_max, torch.ones_like(eff_dp_max)))
+                | (scale_s > 1e-12 * torch.where(s_dp_max > 0.0, s_dp_max, torch.ones_like(s_dp_max)))
+            )
+            safe_s = torch.where(active_m, scale_s, torch.ones_like(scale_s))
+            a_tilde = torch.where(active_m.unsqueeze(0), a_raw / safe_s.unsqueeze(0), torch.zeros_like(a_raw))
+            del a_raw
+        else:
+            gram_raw = torch.zeros((d_ff, d_ff), dtype=torch.float64, device=dev)
+            for t0 in range(0, n_tr, tile_n):
+                t1 = min(n_tr, t0 + tile_n)
+                xt = x_tr[t0:t1].detach().to(device=dev).to(dtype=torch.float64)
+                at = silu_exact(xt @ wg.transpose(0, 1)) * (xt @ wu_u_dp.transpose(0, 1))
+                gram_raw += at.transpose(0, 1) @ at
+                sum_a2 += (at * at).sum(dim=0, dtype=torch.float64)
+            gram_raw = 0.5 * (gram_raw + gram_raw.transpose(0, 1))
+            scale_s = torch.sqrt((sum_a2 / float(n_tr)).clamp(min=0.0))
+            eff_dp_s = scale_s * dn_dp_g
+            eff_dp_max = eff_dp_s.amax()
+            s_dp_max = scale_s.amax()
+            active_m = u_nz_dp & (scale_s > 0.0) & (
+                (eff_dp_s > 1e-12 * torch.where(eff_dp_max > 0.0, eff_dp_max, torch.ones_like(eff_dp_max)))
+                | (scale_s > 1e-12 * torch.where(s_dp_max > 0.0, s_dp_max, torch.ones_like(s_dp_max)))
+            )
+            inv_s = torch.where(active_m, 1.0 / torch.where(active_m, scale_s, torch.ones_like(scale_s)), torch.zeros_like(scale_s))
+            g_tilde = 0.5 * ((gram_raw * inv_s.unsqueeze(1)) * inv_s.unsqueeze(0) + ((gram_raw * inv_s.unsqueeze(1)) * inv_s.unsqueeze(0)).transpose(0, 1))
+            del gram_raw
+        d_tilde = torch.where(active_m.unsqueeze(0), wd_bal_dp * scale_s.unsqueeze(0), torch.zeros_like(wd))
+        dp_via_bal = True
+    else:
+        assert act_gram is not None
+        g_raw_dev = act_gram.detach().to(device=dev).to(dtype=torch.float64)
+        gram_raw = 0.5 * (g_raw_dev + g_raw_dev.transpose(0, 1))
+        n_tr = 1
+        scale_s = torch.sqrt(torch.diagonal(gram_raw).clamp(min=0.0))
+        scale_s_unit_dp = torch.where(u_nz_dp, scale_s / safe_u_dp, scale_s)
+        dn_dp_raw = _safe_vec_norm(wd if g_down_sqrt is None else (g_down_sqrt @ wd), dim=0)
+        eff_dp_s = scale_s * dn_dp_raw
+        eff_dp_max = eff_dp_s.amax()
+        s_dp_max = scale_s_unit_dp.amax()
+        active_m = (scale_s > 0.0) & (
+            (eff_dp_s > 1e-12 * torch.where(eff_dp_max > 0.0, eff_dp_max, torch.ones_like(eff_dp_max)))
+            | (scale_s_unit_dp > 1e-12 * torch.where(s_dp_max > 0.0, s_dp_max, torch.ones_like(s_dp_max)))
+        )
+        inv_s = torch.where(active_m, 1.0 / torch.where(active_m, scale_s, torch.ones_like(scale_s)), torch.zeros_like(scale_s))
+        g_tilde = 0.5 * ((gram_raw * inv_s.unsqueeze(1)) * inv_s.unsqueeze(0) + ((gram_raw * inv_s.unsqueeze(1)) * inv_s.unsqueeze(0)).transpose(0, 1))
+        d_tilde = torch.where(active_m.unsqueeze(0), wd * scale_s.unsqueeze(0), torch.zeros_like(wd))
+        dp_via_bal = False
+
+    d_eff_t = d_tilde if g_down_sqrt is None else (g_down_sqrt @ d_tilde)
+    lam_a = obs_damping_alpha * float(n_tr)
+    if a_tilde is not None:
+        k_diag, _ = _obs_inverse_diag_gpu(a_tilde, is_dual=True, lam=lam_a)
+    else:
+        assert g_tilde is not None
+        k_diag, _ = _obs_inverse_diag_gpu(g_tilde, is_dual=False, lam=lam_a)
+    obs_sc = torch.where(active_m, (d_eff_t * d_eff_t).sum(dim=0) / k_diag.clamp(min=1e-300), torch.zeros(d_ff, dtype=torch.float64, device=dev))
+    order_desc = torch.argsort(obs_sc, descending=True, stable=True)
+
+    for c_i, w_c in enumerate(candidate_widths):
+        w_ci = int(w_c)
+        if w_ci >= d_ff:
+            row[c_i] = 0.0
+            continue
+        keep_c = order_desc[:w_ci]
+        drop_c = order_desc[w_ci:]
+        delta_sub, grp_obj = _obs_compensate_pure_deletion_gpu(
+            keep_c, drop_c, d_tilde[:, drop_c],
+            lam=lam_a, g_tilde=g_tilde, a_tilde=a_tilde,
+            g_down_sqrt=g_down_sqrt, return_group_obj=(x_va is None),
+        )
+        if x_va is not None and int(x_va.shape[0]) > 0:
+            s_k = scale_s[keep_c]
+            act_k = active_m[keep_c]
+            safe_sk = torch.where(act_k, s_k, torch.ones_like(s_k))
+            if dp_via_bal:
+                safe_uk = torch.where(act_k, safe_u_dp[keep_c], torch.ones_like(safe_u_dp[keep_c]))
+                wd_c = torch.where(act_k.unsqueeze(0), ((d_tilde[:, keep_c] + delta_sub) / safe_sk.unsqueeze(0)) / safe_uk.unsqueeze(0), wd[:, keep_c])
+            else:
+                wd_c = torch.where(act_k.unsqueeze(0), (d_tilde[:, keep_c] + delta_sub) / safe_sk.unsqueeze(0), wd[:, keep_c])
+            vm_comp = _eval_swiglu_val_mse_gpu(
+                x_va, wg, wu, wd, wg[keep_c], wu[keep_c], wd_c,
+                g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+            )
+            vm_nocomp = _eval_swiglu_val_mse_gpu(
+                x_va, wg, wu, wd, wg[keep_c], wu[keep_c], wd[:, keep_c],
+                g_down_sqrt=g_down_sqrt, deployed_dtype=deployed_dtype,
+            )
+            if math.isfinite(vm_comp) and math.isfinite(vm_nocomp):
+                row[c_i] = min(vm_comp, vm_nocomp)
+            elif math.isfinite(vm_nocomp):
+                row[c_i] = vm_nocomp
+            elif math.isfinite(vm_comp):
+                row[c_i] = vm_comp
+            else:
+                raise ValueError(f"Non-finite validation MSE in DP distortion row at candidate width {w_ci}")
+        else:
+            row[c_i] = grp_obj / float(max(1, n_tr))
+    return row
+
+
+# =============================================================================
 # 5. ViT -> Normalized BiExpScan2D Kronecker LS + Rank-S Summary Relay
 # =============================================================================
 
@@ -6614,6 +9177,9 @@ class DeltaSublayerSketch:
     ffn_act_energy: torch.Tensor  # [d_ff]
     sigma_h_in: Optional[torch.Tensor] = None  # [d_T, d_T] pre-input-norm residual covariance
     sigma_h_mid: Optional[torch.Tensor] = None  # [d_T, d_T] pre-post_attn_norm residual covariance
+    ffn_act_m4: Optional[torch.Tensor] = None  # [d_ff] E[a_i^4] for rare-channel n_eff diagnostics
+    ffn_x_samples: Optional[torch.Tensor] = None  # [N_s, d_T] gain-free FFN inputs for OBS/hybrid/DP
+    ffn_act_gram: Optional[torch.Tensor] = None  # optional precomputed [d_ff, d_ff] activation Gram
 
 
 @dataclass
@@ -6627,6 +9193,9 @@ class AttnSublayerSketch:
     ffn_act_energy: torch.Tensor  # [d_ff]
     sigma_h_in: Optional[torch.Tensor] = None  # [d_T, d_T] pre-input-norm residual covariance
     sigma_h_mid: Optional[torch.Tensor] = None  # [d_T, d_T] pre-post_attn_norm residual covariance
+    ffn_act_m4: Optional[torch.Tensor] = None  # [d_ff] E[a_i^4] for rare-channel n_eff diagnostics
+    ffn_x_samples: Optional[torch.Tensor] = None  # [N_s, d_T] gain-free FFN inputs for OBS/hybrid/DP
+    ffn_act_gram: Optional[torch.Tensor] = None  # optional precomputed [d_ff, d_ff] activation Gram
 
 
 @dataclass
@@ -6663,6 +9232,7 @@ class S2CalibrationSketch:
     macro_sketches: List[MacroBlockS2Sketch]
     zero_backprop_verified: bool = False
     calibration_metadata: Dict[str, Any] = field(default_factory=dict)
+    ffn_x_doc_ids: Optional[torch.Tensor] = None  # [N_s] int64 global document segment IDs for ffn_x_samples
 
 
 def compute_centered_logit_metric(
@@ -6812,6 +9382,7 @@ def collect_s2_sketch(
     max_quantile_samples: int = 4096,
     return_device: Optional[Union[torch.device, str]] = None,
     max_sketch_vram_mb: float = 1536.0,
+    max_ffn_x_samples: int = 0,
 ) -> S2CalibrationSketch:
     """Collect forward-only S2 calibration sketch from ``QwenHybridTeacher``.
 
@@ -6835,6 +9406,7 @@ def collect_s2_sketch(
     ridge_val = _validate_finite_scalar(ridge, "ridge", min_val=0.0)
     max_q_samp = _validate_int_scalar(max_quantile_samples, "max_quantile_samples", min_val=1)
     max_vram_mb = _validate_finite_scalar(max_sketch_vram_mb, "max_sketch_vram_mb", min_val=0.0)
+    max_ffn_x_s = _validate_int_scalar(max_ffn_x_samples, "max_ffn_x_samples", min_val=0)
 
     mb_mod = _import_macroblock_module()
     cfg = _get_model_cfg(teacher)
@@ -6877,10 +9449,44 @@ def collect_s2_sketch(
         max_vram_bytes = int(max_vram_mb * 1024.0 * 1024.0)
         sketch_store_dev = acc_dev if (acc_dev.type == "cuda" and est_sketch_bytes <= max_vram_bytes) else torch.device("cpu")
 
-    one_macro_gate_bytes = (n_deltas + 1) * d_ff * max_q_samp * sample_elem_bytes
+    can_stream_macros = (
+        type(teacher) in (mb_mod.QwenHybridTeacher, mb_mod.ChordV70Model)
+        and ("forward_with_traces" not in getattr(teacher, "__dict__", {}))
+        and (not bool(getattr(teacher, "_disable_macro_streaming", False)))
+    )
+    live_macros_stage = 1 if can_stream_macros else n_macros
+    stage_gate_bytes = live_macros_stage * (n_deltas + 1) * d_ff * max_q_samp * sample_elem_bytes
     sample_stage_dev = (
         acc_dev
-        if (acc_dev.type != "cuda" or one_macro_gate_bytes <= 512 * 1024 * 1024)
+        if (acc_dev.type != "cuda" or stage_gate_bytes <= 512 * 1024 * 1024)
+        else torch.device("cpu")
+    )
+
+    # Storage policy for optional v7.3 per-FFN gain-free input samples (0.8B & 4B, 4K & 32K tokens on 24 GiB L4!)
+    if t_is_fp64 or acc_dev.type != "cuda":
+        ffn_x_dt = torch.float64
+        ffn_x_elem_bytes = 8
+    elif t_param.dtype == torch.bfloat16:
+        ffn_x_dt = torch.bfloat16
+        ffn_x_elem_bytes = 2
+    else:
+        est_f32_bytes = n_macros * (n_deltas + 1) * max_ffn_x_s * d_t * 4
+        ffn_x_dt = torch.bfloat16 if est_f32_bytes > 512 * 1024 * 1024 else torch.float32
+        ffn_x_elem_bytes = 2 if ffn_x_dt == torch.bfloat16 else 4
+    est_ffn_x_bytes = n_macros * (n_deltas + 1) * max_ffn_x_s * d_t * ffn_x_elem_bytes
+    max_vram_bytes_eff = int(max_vram_mb * 1024.0 * 1024.0)
+    if return_device is not None:
+        ffn_x_store_dev = torch.device(return_device)
+    else:
+        ffn_x_store_dev = (
+            acc_dev
+            if (acc_dev.type == "cuda" and (est_sketch_bytes + est_ffn_x_bytes) <= max_vram_bytes_eff)
+            else torch.device("cpu")
+        )
+    stage_ffn_x_bytes = live_macros_stage * (n_deltas + 1) * max_ffn_x_s * d_t * ffn_x_elem_bytes
+    ffn_x_stage_dev = (
+        acc_dev
+        if (acc_dev.type != "cuda" or stage_ffn_x_bytes <= 512 * 1024 * 1024)
         else torch.device("cpu")
     )
 
@@ -6902,6 +9508,10 @@ def collect_s2_sketch(
         d = t.detach()
         return d if d.device == sketch_store_dev else d.to(device=sketch_store_dev)
 
+    def _store_ffn_x(t: torch.Tensor) -> torch.Tensor:
+        d = t.detach()
+        return d if d.device == ffn_x_store_dev else d.to(device=ffn_x_store_dev)
+
     def _new_macro_acc() -> Dict[str, Any]:
         return {
             "in_sum": torch.zeros((d_t, d_t), dtype=torch.float64, device=acc_dev),
@@ -6920,6 +9530,9 @@ def collect_s2_sketch(
             "d_beta_sum": [torch.zeros((), dtype=torch.float64, device=acc_dev) for _ in range(n_deltas)],
             "d_ffn_sig": [torch.zeros((d_t, d_t), dtype=torch.float64, device=acc_dev) for _ in range(n_deltas)],
             "d_ffn_act_e": [torch.zeros(d_ff, dtype=torch.float64, device=acc_dev) for _ in range(n_deltas)],
+            "d_ffn_act_m4": [torch.zeros(d_ff, dtype=torch.float64, device=acc_dev) for _ in range(n_deltas)],
+            "d_ffn_x_samples": [[] for _ in range(n_deltas)],
+            "d_ffn_x_cnt": [0 for _ in range(n_deltas)],
             "d_gate_samples": [[] for _ in range(n_deltas)],
             "d_gate_cnt": [0 for _ in range(n_deltas)],
             "a_sig_x": torch.zeros((d_t, d_t), dtype=torch.float64, device=acc_dev),
@@ -6929,6 +9542,9 @@ def collect_s2_sketch(
             "a_gate_cnt": 0,
             "a_ffn_sig": torch.zeros((d_t, d_t), dtype=torch.float64, device=acc_dev),
             "a_ffn_act_e": torch.zeros(d_ff, dtype=torch.float64, device=acc_dev),
+            "a_ffn_act_m4": torch.zeros(d_ff, dtype=torch.float64, device=acc_dev),
+            "a_ffn_x_samples": [],
+            "a_ffn_x_cnt": 0,
             "a_ffn_gate_samples": [],
             "a_ffn_gate_cnt": 0,
         }
@@ -6996,6 +9612,12 @@ def collect_s2_sketch(
                 fxn_gf = torch.where(g_post_d.abs().unsqueeze(0) > 0.0, fxn_gained / safe_gp.unsqueeze(0), torch.zeros_like(fxn_gained))
                 del fxn_gained
             m_acc["d_ffn_sig"][d_idx] += fxn_gf.transpose(0, 1) @ fxn_gf
+            if max_ffn_x_s > 0:
+                rem_fx = max_ffn_x_s - m_acc["d_ffn_x_cnt"][d_idx]
+                if rem_fx > 0:
+                    take_fx = fxn_gf[:rem_fx].to(device=ffn_x_stage_dev, dtype=ffn_x_dt).clone()
+                    m_acc["d_ffn_x_samples"][d_idx].append(take_fx)
+                    m_acc["d_ffn_x_cnt"][d_idx] += int(take_fx.shape[0])
             del fxn_gf
 
             k_t = _to_m(d_tr.pop("k"))
@@ -7030,14 +9652,16 @@ def collect_s2_sketch(
             gp = _to_m(d_tr.pop("ffn_gate_pre")).reshape(n_tok, d_ff)
             up = _to_m(d_tr.pop("ffn_up_pre")).reshape(n_tok, d_ff)
             act = silu_exact(gp) * up
-            m_acc["d_ffn_act_e"][d_idx] += (act * act).sum(dim=0, dtype=torch.float64)
+            act2 = act * act
+            m_acc["d_ffn_act_e"][d_idx] += act2.sum(dim=0, dtype=torch.float64)
+            m_acc["d_ffn_act_m4"][d_idx] += (act2 * act2).sum(dim=0, dtype=torch.float64)
             rem_q = max_q_samp - m_acc["d_gate_cnt"][d_idx]
             if rem_q > 0:
                 take = gp[:rem_q].to(device=sample_stage_dev, dtype=sample_dt).clone()
                 m_acc["d_gate_samples"][d_idx].append(take)
                 m_acc["d_gate_cnt"][d_idx] += int(take.shape[0])
             d_tr.clear()
-            del gp, up, act
+            del gp, up, act, act2
 
         a_tr = m_tr.pop("attn_trace")
         aw = mb_w.attn
@@ -7067,6 +9691,12 @@ def collect_s2_sketch(
             afxn_gf = torch.where(g_post_a.abs().unsqueeze(0) > 0.0, afxn_g / safe_gpa.unsqueeze(0), torch.zeros_like(afxn_g))
             del afxn_g
         m_acc["a_ffn_sig"] += afxn_gf.transpose(0, 1) @ afxn_gf
+        if max_ffn_x_s > 0:
+            rem_afx = max_ffn_x_s - m_acc["a_ffn_x_cnt"]
+            if rem_afx > 0:
+                take_afx = afxn_gf[:rem_afx].to(device=ffn_x_stage_dev, dtype=ffn_x_dt).clone()
+                m_acc["a_ffn_x_samples"].append(take_afx)
+                m_acc["a_ffn_x_cnt"] += int(take_afx.shape[0])
         del afxn_gf
 
         ag_val = a_tr.pop("gate", None)
@@ -7080,7 +9710,9 @@ def collect_s2_sketch(
         agp = _to_m(a_tr.pop("ffn_gate_pre")).reshape(n_tok, d_ff)
         aup = _to_m(a_tr.pop("ffn_up_pre")).reshape(n_tok, d_ff)
         aact = silu_exact(agp) * aup
-        m_acc["a_ffn_act_e"] += (aact * aact).sum(dim=0, dtype=torch.float64)
+        aact2 = aact * aact
+        m_acc["a_ffn_act_e"] += aact2.sum(dim=0, dtype=torch.float64)
+        m_acc["a_ffn_act_m4"] += (aact2 * aact2).sum(dim=0, dtype=torch.float64)
         rem_afg = max_q_samp - m_acc["a_ffn_gate_cnt"]
         if rem_afg > 0:
             take_a = agp[:rem_afg].to(device=sample_stage_dev, dtype=sample_dt).clone()
@@ -7088,7 +9720,7 @@ def collect_s2_sketch(
             m_acc["a_ffn_gate_cnt"] += int(take_a.shape[0])
         a_tr.clear()
         m_tr.clear()
-        del agp, aup, aact
+        del agp, aup, aact, aact2
 
     def _finalize_macro_local(m_idx: int, m_acc: Dict[str, Any], inv_n: float) -> Dict[str, Any]:
         """Finalize all intra-macro FP64 moments, lag SVD, and gate quantiles ON acc_dev, then move to sketch_store_dev."""
@@ -7123,6 +9755,10 @@ def collect_s2_sketch(
             gp_q = _store(_quantiles_5(gp_cat, dim=0))
             m_acc["d_gate_samples"][d_idx].clear()
             del gp_cat
+            d_fx_stored: Optional[torch.Tensor] = None
+            if m_acc["d_ffn_x_samples"][d_idx]:
+                d_fx_stored = _store_ffn_x(torch.cat(m_acc["d_ffn_x_samples"][d_idx], dim=0))
+                m_acc["d_ffn_x_samples"][d_idx].clear()
             d_locals.append(
                 {
                     "sigma_x": _store(sig_x_d),
@@ -7136,6 +9772,8 @@ def collect_s2_sketch(
                     "ffn_sigma_x": _store(ffn_sig_d),
                     "ffn_gate_quantiles": gp_q,
                     "ffn_act_energy": _store(m_acc["d_ffn_act_e"][d_idx] * inv_n),
+                    "ffn_act_m4": _store(m_acc["d_ffn_act_m4"][d_idx] * inv_n),
+                    "ffn_x_samples": d_fx_stored,
                     "sigma_h_in": _store(sig_hin_d),
                     "sigma_h_mid": _store(sig_hmid_d),
                 }
@@ -7153,6 +9791,10 @@ def collect_s2_sketch(
         afg_q = _store(_quantiles_5(afg_cat, dim=0))
         m_acc["a_ffn_gate_samples"].clear()
         del afg_cat
+        a_fx_stored: Optional[torch.Tensor] = None
+        if m_acc["a_ffn_x_samples"]:
+            a_fx_stored = _store_ffn_x(torch.cat(m_acc["a_ffn_x_samples"], dim=0))
+            m_acc["a_ffn_x_samples"].clear()
         a_sig_x = _sym64(m_acc["a_sig_x"] * inv_n)
         a_ffn_sig = _sym64(m_acc["a_ffn_sig"] * inv_n)
         _validate_finite(a_sig_x, f"macro[{m_idx}].attn_sig_x")
@@ -7165,6 +9807,8 @@ def collect_s2_sketch(
             ffn_act_energy=_store(m_acc["a_ffn_act_e"] * inv_n),
             sigma_h_in=_store(_sym64(m_acc["a_sig_hin"] * inv_n)),
             sigma_h_mid=_store(_sym64(m_acc["a_sig_hmid"] * inv_n)),
+            ffn_act_m4=_store(m_acc["a_ffn_act_m4"] * inv_n),
+            ffn_x_samples=a_fx_stored,
         )
         return {
             "sigma_in": _store(_sym64(m_acc["in_sum"] * inv_n)),
@@ -7178,12 +9822,30 @@ def collect_s2_sketch(
 
     sigma_embed_sum = torch.zeros((d_t, d_t), dtype=torch.float64, device=acc_dev)
     sigma_final_sum = torch.zeros((d_t, d_t), dtype=torch.float64, device=acc_dev)
+    ffn_x_doc_chunks: List[torch.Tensor] = []
+    ffn_x_doc_cnt = 0
+    global_doc_offset = 0
     total_tokens = 0
-    can_stream_macros = (
-        type(teacher) in (mb_mod.QwenHybridTeacher, mb_mod.ChordV70Model)
-        and ("forward_with_traces" not in getattr(teacher, "__dict__", {}))
-        and (not bool(getattr(teacher, "_disable_macro_streaming", False)))
-    )
+
+    def _record_ffn_x_doc_ids(seg_b_opt: Optional[torch.Tensor], bsz_d: int, seq_d: int) -> None:
+        nonlocal ffn_x_doc_cnt, global_doc_offset
+        if max_ffn_x_s <= 0:
+            return
+        rem_d = max_ffn_x_s - ffn_x_doc_cnt
+        if rem_d > 0:
+            if seg_b_opt is not None:
+                row_base = torch.arange(bsz_d, dtype=torch.long, device=seg_b_opt.device).unsqueeze(1) * (seq_d + 1)
+                g_ids = (global_doc_offset + row_base + seg_b_opt.to(dtype=torch.long)).reshape(-1)[:rem_d]
+                ffn_x_doc_chunks.append(g_ids.detach().to(device=ffn_x_store_dev).clone())
+                ffn_x_doc_cnt += int(g_ids.numel())
+            else:
+                g_ids = (
+                    global_doc_offset
+                    + torch.arange(bsz_d, dtype=torch.long, device=ffn_x_store_dev).unsqueeze(1).expand(bsz_d, seq_d)
+                ).reshape(-1)[:rem_d]
+                ffn_x_doc_chunks.append(g_ids.clone())
+                ffn_x_doc_cnt += int(g_ids.numel())
+        global_doc_offset += bsz_d * (seq_d + 1) if seg_b_opt is not None else bsz_d
 
     try:
         with _no_autocast_ctx():
@@ -7228,8 +9890,10 @@ def collect_s2_sketch(
                     h_frontier.append(h_emb_raw.detach().to(device=frontier_dev))
                     if doc_ids is not None:
                         seg_b = mb_mod._compute_doc_segment_ids(doc_ids.to(device=t_device), (bsz, seq_len))
+                        _record_ffn_x_doc_ids(seg_b, bsz, seq_len)
                         seg_cache.append(seg_b.to(device=frontier_dev))
                     else:
+                        _record_ffn_x_doc_ids(None, bsz, seq_len)
                         seg_cache.append(None)
 
                 # Stage 2: Stream ONE macro-block at a time across all batches -> peak S2 VRAM = 1 macro-block (B4!)
@@ -7294,6 +9958,7 @@ def collect_s2_sketch(
                             if doc_ids is None
                             else mb_mod._compute_doc_segment_ids(doc_ids, (bsz, seq_len)).to(device=acc_dev)
                         )
+                        _record_ffn_x_doc_ids(seg_dev, bsz, seq_len)
                         macro_tr_list = traces.pop("macro_traces")
                         for m_idx, m_tr in enumerate(macro_tr_list):
                             _accumulate_macro_trace(all_m_acc[m_idx], canonical.macro_blocks[m_idx], m_tr, seg_dev, bsz, seq_len)
@@ -7418,6 +10083,8 @@ def collect_s2_sketch(
                             ffn_act_energy=dl["ffn_act_energy"],
                             sigma_h_in=dl["sigma_h_in"],
                             sigma_h_mid=dl["sigma_h_mid"],
+                            ffn_act_m4=dl["ffn_act_m4"],
+                            ffn_x_samples=dl["ffn_x_samples"],
                         )
                     )
                 macro_sketches.append(
@@ -7466,6 +10133,9 @@ def collect_s2_sketch(
                     grads_unchanged = False
                     break
     zero_bp_ok = autograd_disabled_inside and grads_unchanged
+    ffn_x_doc_ids_out: Optional[torch.Tensor] = (
+        torch.cat(ffn_x_doc_chunks, dim=0) if ffn_x_doc_chunks else None
+    )
     cal_meta = {
         "autograd_disabled": autograd_disabled_inside,
         "teacher_grads_present_after": not no_grads_after,
@@ -7475,6 +10145,10 @@ def collect_s2_sketch(
         "recurrence_effective_l2_qk": True,
         "contiguous_doc_segment_lags": True,
         "max_quantile_samples": max_q_samp,
+        "max_ffn_x_samples": max_ffn_x_s,
+        "ffn_x_samples_collected": int(ffn_x_doc_cnt),
+        "ffn_x_dtype": str(ffn_x_dt) if max_ffn_x_s > 0 else "none",
+        "ffn_x_storage_device": str(ffn_x_store_dev) if max_ffn_x_s > 0 else "none",
         "lag_matrix_kind": "one_block_row_L1_L2_L3",
         "sketch_device": str(acc_dev),
         "sketch_storage_device": str(sketch_store_dev),
@@ -7492,6 +10166,7 @@ def collect_s2_sketch(
         macro_sketches=macro_sketches,
         zero_backprop_verified=zero_bp_ok,
         calibration_metadata=cal_meta,
+        ffn_x_doc_ids=ffn_x_doc_ids_out,
     )
 
 
@@ -7738,6 +10413,21 @@ class TransportConfig:
     solver_dtype: Optional[Union[torch.dtype, str]] = None
     use_megakernel: Optional[bool] = None
     gpu_fast_compile: Optional[bool] = None
+    # Chord v7.3 Rank-#1 SwiGLU compile-optimality opt-in fields (100% backwards-compatible defaults!)
+    swiglu_compress_mode: str = "ward_legacy"  # "ward_legacy" | "ward_exact" | "energy_prune" | "obs_prune" | "obs_hybrid"
+    obs_damping_alpha: float = 0.03
+    obs_damping_grid: Optional[Tuple[float, ...]] = None
+    obs_block_rounds: int = 1
+    obs_val_frac: float = 0.15
+    obs_merge_cos_thresh: float = 0.98
+    obs_merge_max_rms_ratio: float = 1.5
+    obs_merge_topk: int = 8
+    obs_rare_neff_min: float = 8.0
+    enable_nonuniform_ffn_dp: bool = False
+    ffn_dp_quantum: int = 128
+    ffn_dp_min_width: Optional[int] = None
+    ffn_dp_max_width: Optional[int] = None
+    ffn_dp_candidate_widths: Optional[Tuple[int, ...]] = None
 
 
 @dataclass
@@ -8231,10 +10921,14 @@ def _validate_sketch_for_teacher(
         )
 
     def _chk(ten: torch.Tensor, exp_shape: Tuple[int, ...], nm: str) -> None:
+        if not ten.dtype.is_floating_point:
+            raise ValueError(f"{nm} must be a floating-point tensor, got dtype={ten.dtype}")
         if tuple(ten.shape) != exp_shape:
             raise ValueError(f"{nm} shape {tuple(ten.shape)} != expected {exp_shape}")
         t_eval = ten if (dev is None or ten.device == dev) else ten.to(device=dev)
         _validate_finite(t_eval, nm)
+
+    observed_ffn_x_lens: List[Tuple[str, int]] = []
 
     for t_mat, nm in (
         (sketch.sigma_global, "sketch.sigma_global"),
@@ -8281,6 +10975,15 @@ def _validate_sketch_for_teacher(
             _chk(d_sk.sigma_sst, (n_v_h, d_v_t, d_v_t), f"{pfx}.sigma_sst")
             _chk(d_sk.ffn_gate_quantiles, (d_ff_t, 5), f"{pfx}.ffn_gate_quantiles")
             _chk(d_sk.ffn_act_energy, (d_ff_t,), f"{pfx}.ffn_act_energy")
+            if d_sk.ffn_act_m4 is not None:
+                _chk(d_sk.ffn_act_m4, (d_ff_t,), f"{pfx}.ffn_act_m4")
+            if d_sk.ffn_x_samples is not None:
+                if d_sk.ffn_x_samples.ndim != 2 or int(d_sk.ffn_x_samples.shape[0]) < 1:
+                    raise ValueError(f"{pfx}.ffn_x_samples must be non-empty 2D, got {tuple(d_sk.ffn_x_samples.shape)}")
+                _chk(d_sk.ffn_x_samples, (int(d_sk.ffn_x_samples.shape[0]), d_t), f"{pfx}.ffn_x_samples")
+                observed_ffn_x_lens.append((f"{pfx}.ffn_x_samples", int(d_sk.ffn_x_samples.shape[0])))
+            if d_sk.ffn_act_gram is not None:
+                _chk(d_sk.ffn_act_gram, (d_ff_t, d_ff_t), f"{pfx}.ffn_act_gram")
             _validate_finite_scalar(d_sk.decay_mean, f"{pfx}.decay_mean")
             _validate_finite_scalar(d_sk.beta_mean, f"{pfx}.beta_mean")
 
@@ -8294,6 +10997,42 @@ def _validate_sketch_for_teacher(
         _chk(m_sk.attn_sketch.gate_quantiles, (5,), f"{a_pfx}.gate_quantiles")
         _chk(m_sk.attn_sketch.ffn_gate_quantiles, (d_ff_t, 5), f"{a_pfx}.ffn_gate_quantiles")
         _chk(m_sk.attn_sketch.ffn_act_energy, (d_ff_t,), f"{a_pfx}.ffn_act_energy")
+        if m_sk.attn_sketch.ffn_act_m4 is not None:
+            _chk(m_sk.attn_sketch.ffn_act_m4, (d_ff_t,), f"{a_pfx}.ffn_act_m4")
+        if m_sk.attn_sketch.ffn_x_samples is not None:
+            if m_sk.attn_sketch.ffn_x_samples.ndim != 2 or int(m_sk.attn_sketch.ffn_x_samples.shape[0]) < 1:
+                raise ValueError(
+                    f"{a_pfx}.ffn_x_samples must be non-empty 2D, got {tuple(m_sk.attn_sketch.ffn_x_samples.shape)}"
+                )
+            _chk(
+                m_sk.attn_sketch.ffn_x_samples,
+                (int(m_sk.attn_sketch.ffn_x_samples.shape[0]), d_t),
+                f"{a_pfx}.ffn_x_samples",
+            )
+            observed_ffn_x_lens.append((f"{a_pfx}.ffn_x_samples", int(m_sk.attn_sketch.ffn_x_samples.shape[0])))
+        if m_sk.attn_sketch.ffn_act_gram is not None:
+            _chk(m_sk.attn_sketch.ffn_act_gram, (d_ff_t, d_ff_t), f"{a_pfx}.ffn_act_gram")
+
+    if sketch.ffn_x_doc_ids is not None:
+        if (
+            sketch.ffn_x_doc_ids.ndim != 1
+            or int(sketch.ffn_x_doc_ids.numel()) < 1
+            or sketch.ffn_x_doc_ids.dtype not in (
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+                torch.uint8,
+            )
+        ):
+            raise ValueError(
+                f"sketch.ffn_x_doc_ids must be non-empty 1D integer tensor, got shape={tuple(sketch.ffn_x_doc_ids.shape)}, "
+                f"dtype={sketch.ffn_x_doc_ids.dtype}"
+            )
+        n_doc_ids = int(sketch.ffn_x_doc_ids.numel())
+        for nm_x, n_x in observed_ffn_x_lens:
+            if n_x != n_doc_ids:
+                raise ValueError(f"{nm_x} sample count {n_x} != sketch.ffn_x_doc_ids length {n_doc_ids}")
 
 
 def _instantiate_student_on_device(
@@ -8401,7 +11140,78 @@ def _compile_atg_transport_v70_impl(
     _validate_int_scalar(t_cfg.clos_gauge_outer_iters, "transport_cfg.clos_gauge_outer_iters", min_val=0)
     _validate_int_scalar(t_cfg.clos_random_restarts, "transport_cfg.clos_random_restarts", min_val=0)
 
+    if not isinstance(t_cfg.swiglu_compress_mode, str):
+        raise TypeError(
+            f"transport_cfg.swiglu_compress_mode must be str, got {type(t_cfg.swiglu_compress_mode).__name__}"
+        )
+    swiglu_mode = t_cfg.swiglu_compress_mode
+    if swiglu_mode not in ("ward_legacy", "ward_exact", "energy_prune", "obs_prune", "obs_hybrid"):
+        raise ValueError(f"Unsupported transport_cfg.swiglu_compress_mode: {swiglu_mode!r}")
+    obs_alpha_cfg = _validate_finite_scalar(t_cfg.obs_damping_alpha, "transport_cfg.obs_damping_alpha", min_val=0.0, strict_min=True)
+    obs_grid_cfg: Optional[Tuple[float, ...]] = None
+    if t_cfg.obs_damping_grid is not None:
+        obs_grid_cfg = tuple(
+            _validate_finite_scalar(a, f"transport_cfg.obs_damping_grid[{i}]", min_val=0.0, strict_min=True)
+            for i, a in enumerate(t_cfg.obs_damping_grid)
+        )
+        if not obs_grid_cfg:
+            raise ValueError("transport_cfg.obs_damping_grid must be non-empty when set")
+    obs_rounds_cfg = _validate_int_scalar(t_cfg.obs_block_rounds, "transport_cfg.obs_block_rounds", min_val=1)
+    obs_val_frac_cfg = _validate_finite_scalar(t_cfg.obs_val_frac, "transport_cfg.obs_val_frac", min_val=0.0, max_val=0.5)
+    obs_cos_cfg = _validate_finite_scalar(t_cfg.obs_merge_cos_thresh, "transport_cfg.obs_merge_cos_thresh", min_val=0.0, strict_min=True, max_val=1.0)
+    obs_rms_cfg = _validate_finite_scalar(t_cfg.obs_merge_max_rms_ratio, "transport_cfg.obs_merge_max_rms_ratio", min_val=1.0)
+    obs_topk_cfg = _validate_int_scalar(t_cfg.obs_merge_topk, "transport_cfg.obs_merge_topk", min_val=1)
+    obs_neff_cfg = _validate_finite_scalar(t_cfg.obs_rare_neff_min, "transport_cfg.obs_rare_neff_min", min_val=0.0)
+    if not isinstance(t_cfg.enable_nonuniform_ffn_dp, bool):
+        raise TypeError(
+            f"transport_cfg.enable_nonuniform_ffn_dp must be bool, got {type(t_cfg.enable_nonuniform_ffn_dp).__name__}"
+        )
+    enable_ffn_dp = t_cfg.enable_nonuniform_ffn_dp
+    ffn_dp_q = _validate_int_scalar(t_cfg.ffn_dp_quantum, "transport_cfg.ffn_dp_quantum", min_val=1)
+    _min_w_chk: Optional[int] = None
+    _max_w_chk: Optional[int] = None
+    if t_cfg.ffn_dp_min_width is not None:
+        _min_w_chk = _validate_int_scalar(t_cfg.ffn_dp_min_width, "transport_cfg.ffn_dp_min_width", min_val=ffn_dp_q)
+        if _min_w_chk % ffn_dp_q != 0:
+            raise ValueError(f"transport_cfg.ffn_dp_min_width={_min_w_chk} is not a multiple of ffn_dp_quantum={ffn_dp_q}")
+    if t_cfg.ffn_dp_max_width is not None:
+        _max_w_chk = _validate_int_scalar(t_cfg.ffn_dp_max_width, "transport_cfg.ffn_dp_max_width", min_val=ffn_dp_q)
+        if _max_w_chk % ffn_dp_q != 0:
+            raise ValueError(f"transport_cfg.ffn_dp_max_width={_max_w_chk} is not a multiple of ffn_dp_quantum={ffn_dp_q}")
+        if _min_w_chk is not None and _min_w_chk > _max_w_chk:
+            raise ValueError(f"transport_cfg.ffn_dp_min_width={_min_w_chk} > ffn_dp_max_width={_max_w_chk}")
+
     teacher_cfg = _get_model_cfg(teacher)
+    d_ff_t_cfg = int(teacher_cfg.ffn_size)
+    if _min_w_chk is not None and _min_w_chk > d_ff_t_cfg:
+        raise ValueError(f"transport_cfg.ffn_dp_min_width={_min_w_chk} exceeds teacher ffn_size={d_ff_t_cfg}")
+    if _max_w_chk is not None and _max_w_chk > d_ff_t_cfg:
+        raise ValueError(f"transport_cfg.ffn_dp_max_width={_max_w_chk} exceeds teacher ffn_size={d_ff_t_cfg}")
+    validated_cand_widths_dp: Optional[List[int]] = None
+    if t_cfg.ffn_dp_candidate_widths is not None:
+        if len(t_cfg.ffn_dp_candidate_widths) == 0:
+            raise ValueError("transport_cfg.ffn_dp_candidate_widths must be non-empty when set")
+        seen_cw: set[int] = set()
+        cw_vals: List[int] = []
+        for _cw_i, _cw_v in enumerate(t_cfg.ffn_dp_candidate_widths):
+            _cw_int = _validate_int_scalar(
+                _cw_v, f"transport_cfg.ffn_dp_candidate_widths[{_cw_i}]", min_val=1, max_val=d_ff_t_cfg
+            )
+            if _cw_int % ffn_dp_q != 0:
+                raise ValueError(f"transport_cfg.ffn_dp_candidate_widths[{_cw_i}]={_cw_int} is not divisible by ffn_dp_quantum={ffn_dp_q}")
+            if _cw_int in seen_cw:
+                raise ValueError(f"Duplicate entry {_cw_int} in transport_cfg.ffn_dp_candidate_widths")
+            if _min_w_chk is not None and _cw_int < _min_w_chk:
+                raise ValueError(
+                    f"transport_cfg.ffn_dp_candidate_widths[{_cw_i}]={_cw_int} < ffn_dp_min_width={_min_w_chk}"
+                )
+            if _max_w_chk is not None and _cw_int > _max_w_chk:
+                raise ValueError(
+                    f"transport_cfg.ffn_dp_candidate_widths[{_cw_i}]={_cw_int} > ffn_dp_max_width={_max_w_chk}"
+                )
+            seen_cw.add(_cw_int)
+            cw_vals.append(_cw_int)
+        validated_cand_widths_dp = sorted(cw_vals)
     canonical = mb_mod.extract_qwen35_or_38_macroblocks(teacher.state_dict(), teacher_cfg)
     d_t = int(teacher_cfg.hidden_size)
     d_s = int(student_cfg.hidden_size)
@@ -8557,9 +11367,8 @@ def _compile_atg_transport_v70_impl(
             if rv_chk <= 0 or rv_chk > d_v_t:
                 raise ValueError(f"Macro {m_idx} delta {d_idx}: r_v={rv_chk} outside [1, {d_v_t}]")
 
-    student = _instantiate_student_on_device(mb_mod, student_cfg, target_device, target_dtype)
-
-    # Step 1: Select orthonormal residual subspace U in R^{d_T x d_S} directly ON work_dev (0 GPU->CPU->GPU bounce!)
+    # Step 1: Select orthonormal residual subspace U in R^{d_T x d_S} directly ON work_dev BEFORE student instantiation
+    # so optional v7.3 nonuniform FFN width DP can allocate exact per-layer widths before allocating student parameters!
     if oracle_uq is not None:
         u_sub_w = _validate_orthonormal_frame(
             oracle_uq.to(device=work_dev) if work_dev.type == "cuda" else oracle_uq,
@@ -8601,6 +11410,198 @@ def _compile_atg_transport_v70_impl(
             solver_dtype=work_dt,
             keep_on_device=True,
         )
+
+    def _off_subspace_rms_scale_for_basis(sigma_pre: Optional[torch.Tensor], basis_mat: torch.Tensor) -> float:
+        """Scale-safe empirical S2 off-subspace RMSNorm compensation factor in (0, 1] (B8!).
+
+        Normalizes covariance by ``max(|Sigma|)`` BEFORE computing traces so large finite
+        covariances (e.g. ``5e307 * I``) never overflow traces into ``NaN``, and explicitly
+        fails closed (``ValueError``) on any negative or nonfinite total/projected trace,
+        indefinite covariance, numerator, denominator, or ratio BEFORE applying clamps.
+        """
+        if (not t_cfg.use_off_subspace_rms_approx) or mode != "s2_atg_full" or sigma_pre is None:
+            return 1.0
+        sp_raw = sigma_pre if sigma_pre.device == work_dev else sigma_pre.to(device=work_dev)
+        if _has_ieee_subnormal_or_nonfinite(sp_raw):
+            raise ValueError("sigma_pre contains IEEE subnormal or non-finite values")
+        sp = _to_f64(sp_raw)
+        _validate_finite(sp, "sigma_pre")
+        if sp.numel() == 0:
+            return 1.0
+        sp_scale = float(sp.abs().max().item())
+        if not math.isfinite(sp_scale):
+            raise ValueError(f"Non-finite covariance scale in _off_subspace_rms_scale: {sp_scale!r}")
+        if sp_scale == 0.0:
+            return 1.0
+        sp_u = sp / sp_scale
+        min_eig_sp = float(torch.linalg.eigvalsh(0.5 * (sp_u + sp_u.transpose(0, 1))).min().item())
+        if (not math.isfinite(min_eig_sp)) or min_eig_sp < -1e-8:
+            raise ValueError(
+                f"Covariance matrix in _off_subspace_rms_scale is not positive semidefinite (min_eig={min_eig_sp!r})"
+            )
+        tr_tot_u = float(torch.trace(sp_u).item())
+        tr_in_u = float(torch.trace(basis_mat.transpose(0, 1) @ sp_u @ basis_mat).item())
+        if (not math.isfinite(tr_tot_u)) or (not math.isfinite(tr_in_u)):
+            raise ValueError(
+                f"Non-finite normalized covariance traces in _off_subspace_rms_scale: "
+                f"tr_tot_u={tr_tot_u!r}, tr_in_u={tr_in_u!r}"
+            )
+        if tr_tot_u < 0.0 or tr_in_u < 0.0:
+            raise ValueError(
+                f"Negative covariance trace in _off_subspace_rms_scale: "
+                f"tr_tot_u={tr_tot_u!r}, tr_in_u={tr_in_u!r}"
+            )
+        if tr_tot_u == 0.0:
+            return 1.0
+        eps_u = eps_t / sp_scale
+        if not math.isfinite(eps_u):
+            return 1.0
+        num_u = tr_in_u / float(d_t) + eps_u
+        den_u = tr_tot_u / float(d_t) + eps_u
+        if (not math.isfinite(num_u)) or (not math.isfinite(den_u)) or num_u <= 0.0 or den_u <= 0.0:
+            raise ValueError(
+                f"Invalid RMS compensation ratio terms: num_u={num_u!r}, den_u={den_u!r}"
+            )
+        ratio = num_u / den_u
+        if (not math.isfinite(ratio)) or ratio < 0.0:
+            raise ValueError(f"Non-finite or negative RMS compensation ratio: {ratio!r}")
+        out_scale = math.sqrt(min(1.0, max(1e-6, ratio)))
+        if not math.isfinite(out_scale):
+            raise ValueError(f"Non-finite RMS compensation scale: {out_scale!r}")
+        return out_scale
+
+    # Step 1b (Chord v7.3 Rank-#1): Optional exact-budget GPU Bellman DP for nonuniform per-layer FFN widths!
+    ffn_dp_info: Optional[Dict[str, Any]] = None
+    if enable_ffn_dp:
+        if sketch is None:
+            raise ValueError("transport_cfg.enable_nonuniform_ffn_dp=True requires an S2CalibrationSketch")
+        if not hasattr(student_cfg, "per_layer_ffn_sizes"):
+            raise ValueError(
+                "transport_cfg.enable_nonuniform_ffn_dp=True requires ChordV70Config.per_layer_ffn_sizes support"
+            )
+        d_ff_t = int(teacher_cfg.ffn_size)
+        n_ffn_layers = n_macros * (n_deltas + 1)
+        attn_w_mult = (
+            1 + int(getattr(student_cfg, "ffn_stages_per_rail", 0))
+            if bool(getattr(student_cfg, "use_reversible_rails", False))
+            else 1
+        )
+        dp_layer_weights: List[int] = ([1] * n_deltas + [attn_w_mult]) * n_macros
+        existing_pl = getattr(student_cfg, "per_layer_ffn_sizes", None)
+        if existing_pl is not None:
+            if len(existing_pl) != n_ffn_layers:
+                raise ValueError(
+                    f"student_cfg.per_layer_ffn_sizes length {len(existing_pl)} != expected {n_ffn_layers}"
+                )
+            orig_layer_widths = [int(w) for w in existing_pl]
+        else:
+            orig_layer_widths = [int(student_cfg.ffn_size)] * n_ffn_layers
+        total_ffn_budget = int(sum(lw * w for lw, w in zip(dp_layer_weights, orig_layer_widths)))
+        if total_ffn_budget % ffn_dp_q != 0:
+            raise ValueError(
+                f"Total weighted FFN neuron budget {total_ffn_budget} is not divisible by ffn_dp_quantum={ffn_dp_q}"
+            )
+        if validated_cand_widths_dp is not None:
+            cand_widths_dp = list(validated_cand_widths_dp)
+        else:
+            w_base_dp = int(student_cfg.ffn_size)
+            if d_ff_t < ffn_dp_q:
+                raise ValueError(
+                    f"transport_cfg.ffn_dp_quantum={ffn_dp_q} exceeds teacher ffn_size={d_ff_t}; "
+                    f"set ffn_dp_quantum <= {d_ff_t} (or specify ffn_dp_candidate_widths)"
+                )
+            w_max_dp = (
+                (d_ff_t // ffn_dp_q) * ffn_dp_q
+                if _max_w_chk is None
+                else _max_w_chk
+            )
+            w_min_def = max(ffn_dp_q, ((2 * w_base_dp - w_max_dp) // ffn_dp_q) * ffn_dp_q)
+            w_min_dp = (
+                min(w_min_def, w_max_dp)
+                if _min_w_chk is None
+                else _min_w_chk
+            )
+            if w_min_dp > w_max_dp:
+                raise ValueError(f"ffn_dp_min_width={w_min_dp} > ffn_dp_max_width={w_max_dp}")
+            if w_min_dp % ffn_dp_q != 0 or w_max_dp % ffn_dp_q != 0:
+                raise ValueError(
+                    f"ffn_dp_min_width={w_min_dp} and ffn_dp_max_width={w_max_dp} must be multiples of {ffn_dp_q}"
+                )
+            all_mult = list(range(w_min_dp, w_max_dp + 1, ffn_dp_q))
+            if len(all_mult) <= 9:
+                cand_widths_dp = all_mult
+            else:
+                step_idx = max(1, (len(all_mult) - 1) // 8)
+                picked_set = {all_mult[i] for i in range(0, len(all_mult), step_idx)}
+                picked_set.add(w_min_dp)
+                picked_set.add(w_max_dp)
+                if w_min_dp <= w_base_dp <= w_max_dp and (w_base_dp % ffn_dp_q == 0):
+                    picked_set.add(w_base_dp)
+                cand_widths_dp = sorted(picked_set)
+
+        is_id_u_dp = (d_s == d_t) and bool(torch.equal(u_sub_w, torch.eye(d_t, dtype=torch.float64, device=u_sub_w.device)))
+        dist_rows: List[torch.Tensor] = []
+        for m_idx in range(n_macros):
+            mb_w = canonical.macro_blocks[m_idx]
+            m_sk = sketch.macro_sketches[m_idx]
+            g_down_u_dp = (
+                None
+                if (not t_cfg.use_downstream_metric)
+                else (u_sub_w.transpose(0, 1) @ m_sk.g_downstream.detach().to(device=work_dev).to(dtype=torch.float64) @ u_sub_w)
+            )
+            layer_specs_m: List[Tuple[Any, Any]] = [
+                (mb_w.deltas[d_i], m_sk.delta_sketches[d_i]) for d_i in range(n_deltas)
+            ] + [(mb_w.attn, m_sk.attn_sketch)]
+            for sub_w_dp, sub_sk_dp in layer_specs_m:
+                alpha_m_dp = _off_subspace_rms_scale_for_basis(sub_sk_dp.sigma_h_mid, u_sub_w)
+                sc_in_dp = scale_in * alpha_m_dp
+                gp_dp = sub_w_dp.post_attn_norm_gain.detach().to(device=work_dev).to(dtype=torch.float64)
+                wg_dp = sc_in_dp * ((sub_w_dp.gate_proj.detach().to(device=work_dev).to(dtype=torch.float64) * gp_dp.unsqueeze(0)) @ u_sub_w)
+                wu_dp = sc_in_dp * ((sub_w_dp.up_proj.detach().to(device=work_dev).to(dtype=torch.float64) * gp_dp.unsqueeze(0)) @ u_sub_w)
+                wd_dp = lam * (u_sub_w.transpose(0, 1) @ sub_w_dp.down_proj.detach().to(device=work_dev).to(dtype=torch.float64))
+                x_dp_u: Optional[torch.Tensor] = None
+                if sub_sk_dp.ffn_x_samples is not None:
+                    x_src = sub_sk_dp.ffn_x_samples
+                    if is_id_u_dp and abs(sc_in_dp - 1.0) <= 1e-15:
+                        x_dp_u = x_src if x_src.device == work_dev else x_src.to(device=work_dev)
+                    else:
+                        n_xs_dp = int(x_src.shape[0])
+                        proj_dt_dp = torch.float64 if x_src.dtype == torch.float64 else torch.float32
+                        x_dp_u = torch.empty((n_xs_dp, d_s), dtype=proj_dt_dp, device=work_dev)
+                        inv_sc_dp = 1.0 / sc_in_dp
+                        for x0 in range(0, n_xs_dp, 2048):
+                            x1 = min(n_xs_dp, x0 + 2048)
+                            xb = x_src[x0:x1].detach().to(device=work_dev).to(dtype=torch.float64)
+                            x_dp_u[x0:x1] = ((xb @ u_sub_w) * inv_sc_dp).to(dtype=proj_dt_dp)
+                dist_rows.append(
+                    _build_layer_dp_distortion_row_gpu(
+                        wg_dp, wu_dp, wd_dp, cand_widths_dp,
+                        compress_mode=swiglu_mode,
+                        ffn_act_energy=sub_sk_dp.ffn_act_energy,
+                        x_samples_u=x_dp_u,
+                        act_gram=sub_sk_dp.ffn_act_gram,
+                        doc_ids=sketch.ffn_x_doc_ids,
+                        g_down=g_down_u_dp,
+                        ridge=ridge_cfg,
+                        obs_damping_alpha=obs_alpha_cfg,
+                        obs_val_frac=obs_val_frac_cfg,
+                        deployed_dtype=target_dtype,
+                    )
+                )
+                del wg_dp, wu_dp, wd_dp, x_dp_u
+            del g_down_u_dp
+        dist_table = torch.stack(dist_rows, dim=0)  # [L, K]
+        dp_widths, ffn_dp_info = solve_nonuniform_ffn_widths_dp_gpu(
+            dist_table,
+            cand_widths_dp,
+            total_ffn_budget,
+            quantum=ffn_dp_q,
+            layer_weights=dp_layer_weights,
+        )
+        student_cfg = dc_replace(student_cfg, per_layer_ffn_sizes=dp_widths)
+        del dist_table, dist_rows
+
+    student = _instantiate_student_on_device(mb_mod, student_cfg, target_device, target_dtype)
     # Step 2: Determine per-layer Delta head frames (K_h, V_h) & per-macro Attention head indices
     use_asym = (mode == "s2_atg_full") and (sketch is not None) and t_cfg.use_asymmetric_delta_frames
     k_frames_all: List[List[torch.Tensor]] = []
@@ -8808,64 +11809,7 @@ def _compile_atg_transport_v70_impl(
     uq_w64 = _validate_orthonormal_frame(uq_w64, (d_t, d_s), "uq")
 
     def _off_subspace_rms_scale(sigma_pre: Optional[torch.Tensor]) -> float:
-        """Scale-safe empirical S2 off-subspace RMSNorm compensation factor in (0, 1] (B8!).
-
-        Normalizes covariance by ``max(|Sigma|)`` BEFORE computing traces so large finite
-        covariances (e.g. ``5e307 * I``) never overflow traces into ``NaN``, and explicitly
-        fails closed (``ValueError``) on any negative or nonfinite total/projected trace,
-        indefinite covariance, numerator, denominator, or ratio BEFORE applying clamps.
-        """
-        if (not t_cfg.use_off_subspace_rms_approx) or mode != "s2_atg_full" or sigma_pre is None:
-            return 1.0
-        sp_raw = sigma_pre if sigma_pre.device == work_dev else sigma_pre.to(device=work_dev)
-        if _has_ieee_subnormal_or_nonfinite(sp_raw):
-            raise ValueError("sigma_pre contains IEEE subnormal or non-finite values")
-        sp = _to_f64(sp_raw)
-        _validate_finite(sp, "sigma_pre")
-        if sp.numel() == 0:
-            return 1.0
-        sp_scale = float(sp.abs().max().item())
-        if not math.isfinite(sp_scale):
-            raise ValueError(f"Non-finite covariance scale in _off_subspace_rms_scale: {sp_scale!r}")
-        if sp_scale == 0.0:
-            return 1.0
-        sp_u = sp / sp_scale
-        min_eig_sp = float(torch.linalg.eigvalsh(0.5 * (sp_u + sp_u.transpose(0, 1))).min().item())
-        if (not math.isfinite(min_eig_sp)) or min_eig_sp < -1e-8:
-            raise ValueError(
-                f"Covariance matrix in _off_subspace_rms_scale is not positive semidefinite (min_eig={min_eig_sp!r})"
-            )
-        tr_tot_u = float(torch.trace(sp_u).item())
-        tr_in_u = float(torch.trace(uq_w64.transpose(0, 1) @ sp_u @ uq_w64).item())
-        if (not math.isfinite(tr_tot_u)) or (not math.isfinite(tr_in_u)):
-            raise ValueError(
-                f"Non-finite normalized covariance traces in _off_subspace_rms_scale: "
-                f"tr_tot_u={tr_tot_u!r}, tr_in_u={tr_in_u!r}"
-            )
-        if tr_tot_u < 0.0 or tr_in_u < 0.0:
-            raise ValueError(
-                f"Negative covariance trace in _off_subspace_rms_scale: "
-                f"tr_tot_u={tr_tot_u!r}, tr_in_u={tr_in_u!r}"
-            )
-        if tr_tot_u == 0.0:
-            return 1.0
-        eps_u = eps_t / sp_scale
-        if not math.isfinite(eps_u):
-            # eps_t strictly exceeds tiny covariance scale -> exact ratio 1.0
-            return 1.0
-        num_u = tr_in_u / float(d_t) + eps_u
-        den_u = tr_tot_u / float(d_t) + eps_u
-        if (not math.isfinite(num_u)) or (not math.isfinite(den_u)) or num_u <= 0.0 or den_u <= 0.0:
-            raise ValueError(
-                f"Invalid RMS compensation ratio terms: num_u={num_u!r}, den_u={den_u!r}"
-            )
-        ratio = num_u / den_u
-        if (not math.isfinite(ratio)) or ratio < 0.0:
-            raise ValueError(f"Non-finite or negative RMS compensation ratio: {ratio!r}")
-        out_scale = math.sqrt(min(1.0, max(1e-6, ratio)))
-        if not math.isfinite(out_scale):
-            raise ValueError(f"Non-finite RMS compensation scale: {out_scale!r}")
-        return out_scale
+        return _off_subspace_rms_scale_for_basis(sigma_pre, uq_w64)
 
     # Step 4: Project embeddings & final LM head (with strict tied-student protection, B4!)
     absorbed_gains = bool(getattr(student_cfg, "absorbed_rms_gains", True))
@@ -9505,11 +12449,19 @@ def _compile_atg_transport_v70_impl(
     swiglu_merge_certs: List[float] = []
     swiglu_truncation_certs: List[float] = []
     swiglu_sign_conflicts: List[int] = []
+    swiglu_layer_diagnostics: List[Dict[str, Any]] = []
     delta_proj_defects: List[float] = []
     deployed_gauge_modules: Dict[Any, nn.Module] = {}
 
     use_weighted_clos = (mode == "s2_atg_full") and (sketch is not None)
     use_swiglu_merge = (mode == "s2_atg_full") and t_cfg.use_gauge_invariant_swiglu_merge
+    sketch_doc_ids = None if sketch is None else sketch.ffn_x_doc_ids
+    n_cal_tok = 1 if sketch is None else int(sketch.n_tokens)
+
+    def _resolve_target_ffn(m_i: int, s_i: int) -> int:
+        if hasattr(student_cfg, "ffn_size_for_layer"):
+            return int(student_cfg.ffn_size_for_layer(m_i, s_i))
+        return int(student_cfg.ffn_size)
 
     for m_idx in range(n_macros):
         mb_w = canonical.macro_blocks[m_idx]
@@ -9723,10 +12675,27 @@ def _compile_atg_transport_v70_impl(
                 uq=uq_w64,
                 scale_in=scale_in * alpha_d_mid,
                 lam=lam,
-                target_ffn=int(student_cfg.ffn_size),
+                target_ffn=_resolve_target_ffn(m_idx, d_idx),
                 sigma_x=None if d_sk is None else d_sk.ffn_sigma_x,
-                g_down=None if m_sk is None else m_sk.g_downstream,
+                g_down=None if (m_sk is None or not t_cfg.use_downstream_metric) else m_sk.g_downstream,
                 use_gauge_merge=use_swiglu_merge,
+                swiglu_compress_mode=swiglu_mode,
+                ffn_act_energy=None if d_sk is None else d_sk.ffn_act_energy,
+                ffn_act_m4=None if d_sk is None else d_sk.ffn_act_m4,
+                ffn_x_samples=None if d_sk is None else d_sk.ffn_x_samples,
+                ffn_act_gram=None if d_sk is None else d_sk.ffn_act_gram,
+                ffn_x_doc_ids=sketch_doc_ids,
+                n_cal_tokens=n_cal_tok,
+                is_exact_identity_uq=is_exact_identity_uq,
+                obs_damping_alpha=obs_alpha_cfg,
+                obs_damping_grid=obs_grid_cfg,
+                obs_block_rounds=obs_rounds_cfg,
+                obs_val_frac=obs_val_frac_cfg,
+                obs_merge_cos_thresh=obs_cos_cfg,
+                obs_merge_max_rms_ratio=obs_rms_cfg,
+                obs_merge_topk=obs_topk_cfg,
+                obs_rare_neff_min=obs_neff_cfg,
+                layer_diagnostics=swiglu_layer_diagnostics,
                 use_weighted_clos=use_weighted_clos,
                 clos_max_norm=t_cfg.clos_max_norm,
                 clos_als_iters=t_cfg.clos_als_iters,
@@ -9834,10 +12803,27 @@ def _compile_atg_transport_v70_impl(
             uq=uq_w64,
             scale_in=scale_in * alpha_a_mid,
             lam=lam,
-            target_ffn=int(student_cfg.ffn_size),
+            target_ffn=_resolve_target_ffn(m_idx, n_deltas),
             sigma_x=None if a_sk is None else a_sk.ffn_sigma_x,
-            g_down=None if m_sk is None else m_sk.g_downstream,
+            g_down=None if (m_sk is None or not t_cfg.use_downstream_metric) else m_sk.g_downstream,
             use_gauge_merge=use_swiglu_merge,
+            swiglu_compress_mode=swiglu_mode,
+            ffn_act_energy=None if a_sk is None else a_sk.ffn_act_energy,
+            ffn_act_m4=None if a_sk is None else a_sk.ffn_act_m4,
+            ffn_x_samples=None if a_sk is None else a_sk.ffn_x_samples,
+            ffn_act_gram=None if a_sk is None else a_sk.ffn_act_gram,
+            ffn_x_doc_ids=sketch_doc_ids,
+            n_cal_tokens=n_cal_tok,
+            is_exact_identity_uq=is_exact_identity_uq,
+            obs_damping_alpha=obs_alpha_cfg,
+            obs_damping_grid=obs_grid_cfg,
+            obs_block_rounds=obs_rounds_cfg,
+            obs_val_frac=obs_val_frac_cfg,
+            obs_merge_cos_thresh=obs_cos_cfg,
+            obs_merge_max_rms_ratio=obs_rms_cfg,
+            obs_merge_topk=obs_topk_cfg,
+            obs_rare_neff_min=obs_neff_cfg,
+            layer_diagnostics=swiglu_layer_diagnostics,
             use_weighted_clos=use_weighted_clos,
             clos_max_norm=t_cfg.clos_max_norm,
             clos_als_iters=t_cfg.clos_als_iters,
@@ -9906,8 +12892,18 @@ def _compile_atg_transport_v70_impl(
     if work_dev.type == "cuda":
         torch.cuda.empty_cache()
 
+    resolved_ffn_widths = (
+        list(student_cfg.resolved_per_layer_ffn_sizes())
+        if hasattr(student_cfg, "resolved_per_layer_ffn_sizes")
+        else [int(student_cfg.ffn_size)] * (n_macros * (n_deltas + 1))
+    )
     diagnostics = {
         "mode": mode,
+        "swiglu_compress_mode": swiglu_mode,
+        "per_layer_ffn_sizes": resolved_ffn_widths,
+        "ffn_width_dp_allocation": ffn_dp_info,
+        "swiglu_layer_diagnostics": swiglu_layer_diagnostics,
+        "total_swiglu_hybrid_merges": int(sum(int(d.get("n_accepted_hybrid_merges", 0)) for d in swiglu_layer_diagnostics)),
         "subspace_info": sub_info,
         "gauge_info": gauge_info,
         "lam_width": lam,
@@ -9969,26 +12965,45 @@ def _transplant_swiglu_mlp(
     solver_dtype: Optional[Union[torch.dtype, str]] = None,
     use_megakernel: Optional[bool] = None,
     gpu_fast_compile: Optional[bool] = None,
+    swiglu_compress_mode: str = "ward_legacy",
+    ffn_act_energy: Optional[torch.Tensor] = None,
+    ffn_act_m4: Optional[torch.Tensor] = None,
+    ffn_x_samples: Optional[torch.Tensor] = None,
+    ffn_act_gram: Optional[torch.Tensor] = None,
+    ffn_x_doc_ids: Optional[torch.Tensor] = None,
+    n_cal_tokens: int = 1,
+    is_exact_identity_uq: bool = False,
+    obs_damping_alpha: float = 0.03,
+    obs_damping_grid: Optional[Sequence[float]] = None,
+    obs_block_rounds: int = 1,
+    obs_val_frac: float = 0.15,
+    obs_merge_cos_thresh: float = 0.98,
+    obs_merge_max_rms_ratio: float = 1.5,
+    obs_merge_topk: int = 8,
+    obs_rare_neff_min: float = 8.0,
+    layer_diagnostics: Optional[List[Dict[str, Any]]] = None,
     name: str = "mlp",
 ) -> None:
-    """Project teacher SwiGLU into residual frame ``UQ`` and merge/truncate to ``target_ffn``."""
+    """Project teacher SwiGLU into residual frame ``UQ`` and compress to ``target_ffn``."""
     work_dev = _resolve_compute_device(compute_device, torch.device("cpu"))
     use_gpu_fast = (work_dev.type == "cuda") if gpu_fast_compile is None else bool(gpu_fast_compile)
+    use_v73_mode = swiglu_compress_mode != "ward_legacy"
     if work_dev.type == "cuda":
         uq_w = uq if uq.device == work_dev else uq.to(device=work_dev)
-        g_post_w = _to_f64(norm_gain_t).to(device=work_dev)
-        wg_u = scale_in * ((_to_f64(gate_t).to(device=work_dev) * g_post_w.unsqueeze(0)) @ uq_w)
-        wu_u = scale_in * ((_to_f64(up_t).to(device=work_dev) * g_post_w.unsqueeze(0)) @ uq_w)
-        wd_u = lam * (uq_w.transpose(0, 1) @ _to_f64(down_t).to(device=work_dev))
-        sigma_u = None if sigma_x is None else (uq_w.transpose(0, 1) @ _to_f64(sigma_x).to(device=work_dev) @ uq_w)
-        g_down_u = None if g_down is None else (uq_w.transpose(0, 1) @ _to_f64(g_down).to(device=work_dev) @ uq_w)
-        if not use_gpu_fast:
+        g_post_w = norm_gain_t.detach().to(device=work_dev).to(dtype=torch.float64)
+        wg_u = scale_in * ((gate_t.detach().to(device=work_dev).to(dtype=torch.float64) * g_post_w.unsqueeze(0)) @ uq_w)
+        wu_u = scale_in * ((up_t.detach().to(device=work_dev).to(dtype=torch.float64) * g_post_w.unsqueeze(0)) @ uq_w)
+        wd_u = lam * (uq_w.transpose(0, 1) @ down_t.detach().to(device=work_dev).to(dtype=torch.float64))
+        sigma_u = None if sigma_x is None else (uq_w.transpose(0, 1) @ sigma_x.detach().to(device=work_dev).to(dtype=torch.float64) @ uq_w)
+        g_down_u = None if g_down is None else (uq_w.transpose(0, 1) @ g_down.detach().to(device=work_dev).to(dtype=torch.float64) @ uq_w)
+        if (not use_gpu_fast) and (not use_v73_mode):
             wg_u = wg_u.cpu()
             wu_u = wu_u.cpu()
             wd_u = wd_u.cpu()
             sigma_u = None if sigma_u is None else sigma_u.cpu()
             g_down_u = None if g_down_u is None else g_down_u.cpu()
     else:
+        uq_w = uq
         g_post = _to_f64(norm_gain_t).cpu()
         wg_u = scale_in * ((_to_f64(gate_t).cpu() * g_post.unsqueeze(0)) @ uq)
         wu_u = scale_in * ((_to_f64(up_t).cpu() * g_post.unsqueeze(0)) @ uq)
@@ -9996,10 +13011,115 @@ def _transplant_swiglu_mlp(
         sigma_u = None if sigma_x is None else (uq.transpose(0, 1) @ _to_f64(sigma_x).cpu() @ uq)
         g_down_u = None if g_down is None else (uq.transpose(0, 1) @ _to_f64(g_down).cpu() @ uq)
 
-    d_ff_t = wg_u.shape[0]
-    d_in_s = wg_u.shape[1]
+    d_ff_t = int(wg_u.shape[0])
+    d_in_s = int(wg_u.shape[1])
+
+    def _project_ffn_x_u() -> Optional[torch.Tensor]:
+        if ffn_x_samples is None:
+            return None
+        if is_exact_identity_uq and abs(scale_in - 1.0) <= 1e-15:
+            return ffn_x_samples if ffn_x_samples.device == work_dev else ffn_x_samples.to(device=work_dev)
+        n_xs = int(ffn_x_samples.shape[0])
+        proj_dt_x = torch.float64 if ffn_x_samples.dtype == torch.float64 else torch.float32
+        out_x = torch.empty((n_xs, d_in_s), dtype=proj_dt_x, device=work_dev)
+        inv_sc = 1.0 / scale_in
+        for x0 in range(0, n_xs, 2048):
+            x1 = min(n_xs, x0 + 2048)
+            xb = ffn_x_samples[x0:x1].detach().to(device=work_dev).to(dtype=torch.float64)
+            out_x[x0:x1] = ((xb @ uq_w) * inv_sc).to(dtype=proj_dt_x)
+        return out_x
+
+    has_clos_mlp = any(
+        hasattr(getattr(mlp_mod, nm, None), "b1") for nm in ("gate_proj", "up_proj", "down_proj")
+    )
+    mlp_dst_dtype: Optional[torch.dtype] = None
+    if not has_clos_mlp:
+        g_dt = mlp_mod.gate_proj.weight.dtype
+        u_dt = mlp_mod.up_proj.weight.dtype
+        d_dt = mlp_mod.down_proj.weight.dtype
+        if g_dt == u_dt == d_dt:
+            mlp_dst_dtype = d_dt
+
+    layer_info: Dict[str, Any] = {"name": name, "target_ffn": int(target_ffn), "teacher_ffn": d_ff_t, "compress_mode": swiglu_compress_mode}
+
     if target_ffn < d_ff_t:
-        if use_gauge_merge:
+        if swiglu_compress_mode == "energy_prune":
+            if ffn_act_energy is None:
+                raise ValueError(
+                    f"{name}: swiglu_compress_mode='energy_prune' requires S2CalibrationSketch with ffn_act_energy"
+                )
+            wg_s, wu_s, wd_s, m_info = prune_swiglu_energy_gpu(
+                wg_u, wu_u, wd_u, target_ffn,
+                ffn_act_energy=ffn_act_energy,
+                ffn_act_m4=ffn_act_m4,
+                n_cal_tokens=n_cal_tokens,
+                g_down=g_down_u,
+                sigma_x=sigma_u,
+                ridge=ridge,
+                compute_device=work_dev,
+                deployed_dtype=mlp_dst_dtype,
+            )
+            merge_certs.append(0.0)
+            if truncation_certs is not None:
+                truncation_certs.append(float(m_info["total_merge_cert_bound"]))
+            if sign_conflict_counts is not None:
+                sign_conflict_counts.append(0)
+            layer_info.update(m_info)
+        elif swiglu_compress_mode in ("obs_prune", "obs_hybrid"):
+            x_u = _project_ffn_x_u()
+            wg_s, wu_s, wd_s, m_info = compress_swiglu_obs_gpu(
+                wg_u, wu_u, wd_u, target_ffn,
+                x_samples_u=x_u,
+                act_gram=ffn_act_gram,
+                doc_ids=ffn_x_doc_ids,
+                sigma_x=sigma_u,
+                g_down=g_down_u,
+                ridge=ridge,
+                obs_damping_alpha=obs_damping_alpha,
+                obs_damping_grid=obs_damping_grid,
+                obs_block_rounds=obs_block_rounds,
+                obs_val_frac=obs_val_frac,
+                enable_hybrid_merge=(swiglu_compress_mode == "obs_hybrid"),
+                obs_merge_cos_thresh=obs_merge_cos_thresh,
+                obs_merge_max_rms_ratio=obs_merge_max_rms_ratio,
+                obs_merge_topk=obs_merge_topk,
+                obs_rare_neff_min=obs_rare_neff_min,
+                compute_device=work_dev,
+                deployed_dtype=mlp_dst_dtype,
+            )
+            del x_u
+            merge_certs.append(float(m_info["total_merge_cert_bound"]))
+            if truncation_certs is not None:
+                truncation_certs.append(0.0)
+            if sign_conflict_counts is not None:
+                sign_conflict_counts.append(int(m_info.get("sign_conflict_merges", 0)))
+            layer_info.update(m_info)
+        elif swiglu_compress_mode == "ward_exact":
+            x_u = _project_ffn_x_u()
+            wg_s, wu_s, wd_s, m_info = merge_swiglu_neurons_gauge_invariant(
+                wg_u,
+                wu_u,
+                wd_u,
+                target_ffn,
+                sigma_x=sigma_u,
+                g_down=g_down_u,
+                ridge=ridge,
+                compute_device=work_dev,
+                solver_dtype=solver_dtype,
+                use_megakernel=use_megakernel,
+                gpu_fast_compile=True,
+                ward_exact=True,
+                x_samples_u=x_u,
+                deployed_dtype=mlp_dst_dtype,
+            )
+            del x_u
+            merge_certs.append(float(m_info["total_merge_cert_bound"]))
+            if truncation_certs is not None:
+                truncation_certs.append(0.0)
+            if sign_conflict_counts is not None:
+                sign_conflict_counts.append(int(m_info.get("sign_conflict_merges", 0)))
+            layer_info.update(m_info)
+        elif use_gauge_merge:
             wg_s, wu_s, wd_s, m_info = merge_swiglu_neurons_gauge_invariant(
                 wg_u,
                 wu_u,
@@ -10012,12 +13132,14 @@ def _transplant_swiglu_mlp(
                 solver_dtype=solver_dtype,
                 use_megakernel=use_megakernel,
                 gpu_fast_compile=use_gpu_fast,
+                deployed_dtype=mlp_dst_dtype,
             )
             merge_certs.append(float(m_info["total_merge_cert_bound"]))
             if truncation_certs is not None:
                 truncation_certs.append(0.0)
             if sign_conflict_counts is not None:
                 sign_conflict_counts.append(int(m_info.get("sign_conflict_merges", 0)))
+            layer_info.update(m_info)
         else:
             # Naive top-norm neuron selection baseline (no merging) with scale-safe discarded-neuron upper bound!
             # Since |SiLU(z)| = |z| * sigmoid(z) <= |z| for all real z, each dropped neuron i satisfies
@@ -10032,7 +13154,24 @@ def _transplant_swiglu_mlp(
             keep = torch.sort(keep).values
             keep_mask = torch.zeros(d_ff_t, dtype=torch.bool, device=scores.device)
             keep_mask[keep] = True
-            if (
+            wg_s = wg_u[keep]
+            wu_s = wu_u[keep]
+            wd_s = wd_u[:, keep]
+            if mlp_dst_dtype is not None and mlp_dst_dtype != torch.float64:
+                drop_idx_n = torch.argsort(keep_mask.to(dtype=torch.int8), stable=True)[: d_ff_t - target_ffn]
+                dropped_bound = _compute_swiglu_hybrid_cert_f64(
+                    wg_u,
+                    wu_u,
+                    wd_u,
+                    wg_s.to(dtype=mlp_dst_dtype).to(dtype=torch.float64),
+                    wu_s.to(dtype=mlp_dst_dtype).to(dtype=torch.float64),
+                    wd_s.to(dtype=mlp_dst_dtype).to(dtype=torch.float64),
+                    r_bound=math.sqrt(float(d_in_s)),
+                    deleted_idx=drop_idx_n,
+                    singleton_orig_idx=keep,
+                    singleton_out_idx=torch.arange(target_ffn, dtype=torch.long, device=wg_u.device),
+                )
+            elif (
                 _has_ieee_subnormal_or_nonfinite(wd_u)
                 or _has_ieee_subnormal_or_nonfinite(wu_u)
                 or _has_ieee_subnormal_or_nonfinite(wg_u)
@@ -10043,9 +13182,9 @@ def _transplant_swiglu_mlp(
                 dn_dr = d_n_u[drop_m]
                 un_dr = u_n_u[drop_m]
                 gn_dr = g_n_u[drop_m]
-                terms_dr = float(d_in_s) * dn_dr * un_dr * gn_dr * (1.0 + 16.0 * _dtype_unit_roundoff(torch.float64))
-                nz_dr = (dn_dr > 0.0) & (un_dr > 0.0) & (gn_dr > 0.0)
-                if _has_ieee_subnormal_or_nonfinite(terms_dr) or bool((nz_dr & (terms_dr == 0.0)).any().item()):
+                r2_dr = torch.full_like(dn_dr, float(d_in_s))
+                terms_dr, inf_dr_t = _safe_pos_prod_upper_tensor_dev(r2_dr, dn_dr, un_dr, gn_dr)
+                if bool(inf_dr_t.item()) or _has_ieee_subnormal_or_nonfinite(terms_dr):
                     dropped_bound = float("inf")
                 else:
                     dropped_bound = float(terms_dr.sum(dtype=torch.float64).item()) * (
@@ -10066,19 +13205,34 @@ def _transplant_swiglu_mlp(
                         if (math.isfinite(dropped_bound) and math.isfinite(term_i))
                         else float("inf")
                     )
-            wg_s = wg_u[keep]
-            wu_s = wu_u[keep]
-            wd_s = wd_u[:, keep]
             merge_certs.append(0.0)
             if truncation_certs is not None:
                 truncation_certs.append(dropped_bound)
+            layer_info["total_merge_cert_bound"] = float(dropped_bound)
     elif target_ffn == d_ff_t:
         wg_s, wu_s, wd_s = wg_u, wu_u, wd_u
-        merge_certs.append(0.0)
+        if mlp_dst_dtype is not None and mlp_dst_dtype != torch.float64:
+            idx_all = torch.arange(d_ff_t, dtype=torch.long, device=wg_u.device)
+            cert_eq = _compute_swiglu_hybrid_cert_f64(
+                wg_u,
+                wu_u,
+                wd_u,
+                wg_u.to(dtype=mlp_dst_dtype).to(dtype=torch.float64),
+                wu_u.to(dtype=mlp_dst_dtype).to(dtype=torch.float64),
+                wd_u.to(dtype=mlp_dst_dtype).to(dtype=torch.float64),
+                r_bound=math.sqrt(float(d_in_s)),
+                deleted_idx=torch.empty(0, dtype=torch.long, device=wg_u.device),
+                singleton_orig_idx=idx_all,
+                singleton_out_idx=idx_all,
+            )
+        else:
+            cert_eq = 0.0
+        merge_certs.append(float(cert_eq))
         if truncation_certs is not None:
             truncation_certs.append(0.0)
+        layer_info["total_merge_cert_bound"] = float(cert_eq)
     else:
-        wg_s, wu_s, wd_s, _ = merge_swiglu_neurons_gauge_invariant(
+        wg_s, wu_s, wd_s, m_info_pad = merge_swiglu_neurons_gauge_invariant(
             wg_u,
             wu_u,
             wd_u,
@@ -10090,14 +13244,17 @@ def _transplant_swiglu_mlp(
             solver_dtype=solver_dtype,
             use_megakernel=use_megakernel,
             gpu_fast_compile=use_gpu_fast,
+            deployed_dtype=mlp_dst_dtype,
         )
-        merge_certs.append(0.0)
+        cert_pad = float(m_info_pad["total_merge_cert_bound"])
+        merge_certs.append(cert_pad)
         if truncation_certs is not None:
             truncation_certs.append(0.0)
+        layer_info["total_merge_cert_bound"] = cert_pad
 
-    has_clos_mlp = any(
-        hasattr(getattr(mlp_mod, nm, None), "b1") for nm in ("gate_proj", "up_proj", "down_proj")
-    )
+    if layer_diagnostics is not None:
+        layer_diagnostics.append(layer_info)
+
     s_sqrt_u = g_sqrt_u = None
     if has_clos_mlp and use_weighted_clos and sigma_u is not None:
         s_sqrt_u, _, _, _ = _spd_sqrt_and_inv_sqrt(
@@ -16005,6 +19162,635 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
         "R666-B4b reused buffer test is vacuous (batch 0 and batch 1 produced identical sigma_embed)"
     )
 
+    # --- Chord v7.3 Rank-#1 SwiGLU Compile-Optimality Regressions (R73-1..R73-7) ---
+    gen_73 = torch.Generator(device="cpu").manual_seed(73001)
+
+    # R73-1: Defect A-C fixes in ward_exact (exact Ward dist^2, metric-weighted centroid, gate-conditioned 2x2/cluster fit)
+    x_73_wc = torch.randn((96, 8), generator=gen_73, dtype=torch.float64)
+    g_same_73 = torch.tensor([[1.2, -0.4, 0.5, 0.0, 0.1, -0.2, 0.3, 0.4]], dtype=torch.float64)
+    wg_73_wc = g_same_73.repeat(4, 1)
+    wu_73_wc = torch.randn((4, 8), generator=gen_73, dtype=torch.float64)
+    d_col_73 = torch.randn((8, 1), generator=gen_73, dtype=torch.float64)
+    wd_73_wc = d_col_73.repeat(1, 4) * torch.tensor([[1.0, -0.5, 0.7, 0.3]], dtype=torch.float64)
+    gm_wc, um_wc, dm_wc, info_wc = merge_swiglu_neurons_gauge_invariant(
+        wg_73_wc, wu_73_wc, wd_73_wc, 1, r_bound=2.0, compute_device="cpu", gpu_fast_compile=True,
+        ward_exact=True, x_samples_u=x_73_wc,
+    )
+    y_wc_ref = (silu_exact(x_73_wc @ wg_73_wc.T) * (x_73_wc @ wu_73_wc.T)) @ wd_73_wc.T
+    y_wc_mrg = (silu_exact(x_73_wc @ gm_wc.T) * (x_73_wc @ um_wc.T)) @ dm_wc.T
+    wc_rel = float(((y_wc_ref - y_wc_mrg).norm() / y_wc_ref.norm().clamp(min=1e-12)).item())
+    assert info_wc["ward_exact"] is True and wc_rel < 1e-4, f"R73-1 ward_exact identical-gate collinear fit failed: rel={wc_rel:.3e}"
+    xp_73 = torch.randn((64, 8), generator=gen_73, dtype=torch.float64)
+    xp_73 = xp_73 / xp_73.norm(dim=1, keepdim=True).clamp(min=1e-12) * 2.0
+    err_wc_p = float((((silu_exact(xp_73 @ wg_73_wc.T) * (xp_73 @ wu_73_wc.T)) @ wd_73_wc.T) - ((silu_exact(xp_73 @ gm_wc.T) * (xp_73 @ um_wc.T)) @ dm_wc.T)).norm(dim=1).max().item())
+    assert err_wc_p <= info_wc["total_merge_cert_bound"], f"R73-1 ward_exact cert violated: {err_wc_p} > {info_wc['total_merge_cert_bound']}"
+
+    # R73-2: Defect #2 S2 empirical ffn_act_energy pruning (energy_prune beats norm proxy by >100x on negative-gate trap!)
+    x_73_ep = torch.zeros((64, 4), dtype=torch.float64)
+    x_73_ep[:, 0] = 1.0
+    x_73_ep[:, 1:] = 0.05 * torch.randn((64, 3), generator=gen_73, dtype=torch.float64)
+    wg_ep = torch.zeros((8, 4), dtype=torch.float64)
+    wg_ep[:4, 0] = -6.0  # saturated negative gate (large norm, near-zero SiLU!)
+    wg_ep[4:, 0] = 3.0   # active positive gate (smaller norm, huge SiLU!)
+    wu_ep = torch.ones((8, 4), dtype=torch.float64) * 0.5
+    wd_ep = torch.randn((4, 8), generator=gen_73, dtype=torch.float64)
+    wd_ep[:, :4] *= 1.5
+    wd_ep[:, 4:] *= 0.6
+    a_ep = silu_exact(x_73_ep @ wg_ep.T) * (x_73_ep @ wu_ep.T)
+    e_ep = (a_ep * a_ep).mean(dim=0)
+    m4_ep = (a_ep.pow(4)).mean(dim=0)
+    g_ep, u_ep, d_ep, info_ep = prune_swiglu_energy_gpu(
+        wg_ep, wu_ep, wd_ep, 4, ffn_act_energy=e_ep, ffn_act_m4=m4_ep, n_cal_tokens=64, r_bound=2.0,
+    )
+    y_ep_ref = a_ep @ wd_ep.T
+    y_ep_en = (silu_exact(x_73_ep @ g_ep.T) * (x_73_ep @ u_ep.T)) @ d_ep.T
+    mse_ep_en = float(((y_ep_ref - y_ep_en) ** 2).mean().item())
+    # Norm proxy picks the 4 dead negative-gate neurons [:4]!
+    y_ep_norm = (silu_exact(x_73_ep @ wg_ep[:4].T) * (x_73_ep @ wu_ep[:4].T)) @ wd_ep[:, :4].T
+    mse_ep_norm = float(((y_ep_ref - y_ep_norm) ** 2).mean().item())
+    assert mse_ep_norm > 100.0 * max(mse_ep_en, 1e-18), f"R73-2 energy_prune did not dominate norm proxy: {mse_ep_en:.3e} vs {mse_ep_norm:.3e}"
+    assert info_ep["dropped_energy_ratio_norm_over_energy"] > 100.0
+    xp_ep = torch.randn((64, 4), generator=gen_73, dtype=torch.float64)
+    xp_ep = xp_ep / xp_ep.norm(dim=1, keepdim=True).clamp(min=1e-12) * 2.0
+    err_ep_p = float((((silu_exact(xp_ep @ wg_ep.T) * (xp_ep @ wu_ep.T)) @ wd_ep.T) - ((silu_exact(xp_ep @ g_ep.T) * (xp_ep @ u_ep.T)) @ d_ep.T)).norm(dim=1).max().item())
+    assert err_ep_p <= info_ep["total_merge_cert_bound"], f"R73-2 energy_prune hybrid_cert violated: {err_ep_p} > {info_ep['total_merge_cert_bound']}"
+
+    # R73-3: Rank-#1 Group OBS: Exact Primal == Dual Woodbury parity, exact Lean obs_group_gap, & exact gauge invariance!
+    n_obs_s, m_obs_s, d_obs_s = 12, 20, 6  # n_obs_s < m_obs_s -> tests Dual Woodbury vs Primal!
+    a_obs_t = torch.randn((n_obs_s, m_obs_s), generator=gen_73, dtype=torch.float64)
+    g_obs_t = a_obs_t.T @ a_obs_t
+    lam_obs_t = 0.25
+    kd_primal, used_d_p = _obs_inverse_diag_gpu(g_obs_t, is_dual=False, lam=lam_obs_t)
+    kd_dual, used_d_d = _obs_inverse_diag_gpu(a_obs_t, is_dual=True, lam=lam_obs_t)
+    assert (not used_d_p) and used_d_d
+    assert float((kd_primal - kd_dual).abs().max().item()) < 1e-11, "R73-3 primal vs dual Woodbury K_diag mismatch"
+    keep_obs = torch.arange(0, 14, dtype=torch.long)
+    drop_obs = torch.arange(14, 20, dtype=torch.long)
+    d_obs_drop = torch.randn((d_obs_s, 6), generator=gen_73, dtype=torch.float64)
+    g_mat_obs = torch.randn((d_obs_s, d_obs_s), generator=gen_73, dtype=torch.float64)
+    g_mat_obs = g_mat_obs.T @ g_mat_obs + 0.5 * torch.eye(d_obs_s, dtype=torch.float64)
+    g_sq_obs, _, _, _ = _spd_sqrt_and_inv_sqrt(g_mat_obs, ridge=0.0, exact=True, dtype=torch.float64)
+    dd_p, obj_p = _obs_compensate_pure_deletion_gpu(keep_obs, drop_obs, d_obs_drop, lam=lam_obs_t, g_tilde=g_obs_t, a_tilde=None, g_down_sqrt=g_sq_obs, return_group_obj=True)
+    dd_d, obj_d = _obs_compensate_pure_deletion_gpu(keep_obs, drop_obs, d_obs_drop, lam=lam_obs_t, g_tilde=None, a_tilde=a_obs_t, g_down_sqrt=g_sq_obs, return_group_obj=True)
+    assert float((dd_p - dd_d).abs().max().item()) < 1e-11, "R73-3 primal vs dual Woodbury Delta D mismatch"
+    assert abs(obj_p - obj_d) < 1e-11, f"R73-3 primal vs dual group OBS obj mismatch: {obj_p} vs {obj_d}"
+    # Verify exact Lean obs_group_gap: obj == tr((G^{1/2} D_P) K_{PP}^{-1} (G^{1/2} D_P)^T)!
+    k_full_obs = torch.linalg.inv(g_obs_t + lam_obs_t * torch.eye(m_obs_s, dtype=torch.float64))
+    k_pp_inv = torch.linalg.inv(k_full_obs[drop_obs][:, drop_obs])
+    dp_g_obs = g_sq_obs @ d_obs_drop
+    obj_exact_gap = float(torch.trace(dp_g_obs @ k_pp_inv @ dp_g_obs.T).item())
+    assert abs(obj_p - obj_exact_gap) < 1e-10, f"R73-3 Lean obs_group_gap mismatch: {obj_p} vs {obj_exact_gap}"
+    # Degenerate rank-deficient tiny-lam (1e-18) identical-row dual vs primal exact parity witness!
+    a_deg = torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0]], dtype=torch.float64)
+    g_deg = a_deg.T @ a_deg
+    lam_deg = 1e-18
+    kd_dp, _ = _obs_inverse_diag_gpu(g_deg, is_dual=False, lam=lam_deg)
+    kd_dd, _ = _obs_inverse_diag_gpu(a_deg, is_dual=True, lam=lam_deg)
+    assert float(((kd_dp - kd_dd).abs() / kd_dp.abs().clamp(min=1.0)).max().item()) < 1e-12, "R73-3 tiny-lam K_diag mismatch"
+    dd_deg_p, obj_deg_p = _obs_compensate_pure_deletion_gpu(
+        torch.tensor([0, 1, 2], dtype=torch.long), torch.tensor([3], dtype=torch.long),
+        torch.tensor([[1.0]], dtype=torch.float64), lam=lam_deg, g_tilde=g_deg, a_tilde=None, return_group_obj=True
+    )
+    dd_deg_d, obj_deg_d = _obs_compensate_pure_deletion_gpu(
+        torch.tensor([0, 1, 2], dtype=torch.long), torch.tensor([3], dtype=torch.long),
+        torch.tensor([[1.0]], dtype=torch.float64), lam=lam_deg, g_tilde=None, a_tilde=a_deg, return_group_obj=True
+    )
+    assert float((dd_deg_p - dd_deg_d).abs().max().item()) < 1e-13 and abs(float(dd_deg_d[0, 0].item()) - (1.0 / 6.0)) < 1e-13, (
+        f"R73-3 degenerate tiny-lam primal vs dual mismatch: p={dd_deg_p}, d={dd_deg_d}"
+    )
+    assert abs(obj_deg_p - obj_deg_d) < 1e-12, f"R73-3 degenerate tiny-lam obj mismatch: {obj_deg_p} vs {obj_deg_d}"
+
+    # Gauge invariance + dual-Woodbury + block-OBS + dead-neuron + hybrid_cert verification on compress_swiglu_obs_gpu
+    x_obs_gi = torch.randn((48, 8), generator=gen_73, dtype=torch.float64)
+    wg_gi = torch.randn((24, 8), generator=gen_73, dtype=torch.float64) * 0.5
+    wu_gi = torch.randn((24, 8), generator=gen_73, dtype=torch.float64) * 0.5
+    wd_gi = torch.randn((8, 24), generator=gen_73, dtype=torch.float64) * 0.5
+    # Inject 2 dead zero neurons and 4 correlated duplicate-activation neurons!
+    wu_gi[22:] = 0.0
+    wg_gi[18:22] = wg_gi[0:4]
+    wu_gi[18:22] = wu_gi[0:4] * 0.5
+    c_gauge = torch.exp(torch.linspace(-6.0, 6.0, 24, dtype=torch.float64))
+    go_1, uo_1, do_1, info_o1 = compress_swiglu_obs_gpu(
+        wg_gi, wu_gi, wd_gi, 16, x_samples_u=x_obs_gi, r_bound=2.0,
+        obs_damping_alpha=0.03, obs_damping_grid=(0.01, 0.03, 0.1), obs_block_rounds=2, obs_val_frac=0.2,
+    )
+    go_2, uo_2, do_2, info_o2 = compress_swiglu_obs_gpu(
+        wg_gi, wu_gi * c_gauge.unsqueeze(1), wd_gi / c_gauge.unsqueeze(0), 16, x_samples_u=x_obs_gi, r_bound=2.0,
+        obs_damping_alpha=0.03, obs_damping_grid=(0.01, 0.03, 0.1), obs_block_rounds=2, obs_val_frac=0.2,
+    )
+    y_gi_1 = (silu_exact(x_obs_gi @ go_1.T) * (x_obs_gi @ uo_1.T)) @ do_1.T
+    y_gi_2 = (silu_exact(x_obs_gi @ go_2.T) * (x_obs_gi @ uo_2.T)) @ do_2.T
+    assert float((y_gi_1 - y_gi_2).abs().max().item()) < 1e-10, "R73-3 obs_prune violated up/down gauge invariance!"
+    err_o1_p = float((((silu_exact(xp_73 @ wg_gi.T) * (xp_73 @ wu_gi.T)) @ wd_gi.T) - ((silu_exact(xp_73 @ go_1.T) * (xp_73 @ uo_1.T)) @ do_1.T)).norm(dim=1).max().item())
+    assert err_o1_p <= info_o1["total_merge_cert_bound"], f"R73-3 obs_prune hybrid_cert violated: {err_o1_p} > {info_o1['total_merge_cert_bound']}"
+    # Also verify Dual Woodbury end-to-end when n_tr < d_ff (10 samples, 24 neurons -> 16)
+    go_dw, uo_dw, do_dw, info_dw = compress_swiglu_obs_gpu(
+        wg_gi, wu_gi, wd_gi, 16, x_samples_u=x_obs_gi[:10], r_bound=2.0, obs_val_frac=0.0,
+    )
+    assert info_dw["used_dual_woodbury"] is True and math.isfinite(info_dw["total_merge_cert_bound"])
+
+    # R73-4: Rank-#1 obs_hybrid TWO-WAY separation (rejects Astra §2.3 catastrophic merge, accepts exact collinear pairs,
+    #        AND handles aggressive target_i < d_ff / 2 compression cleanly with gauge invariance & hybrid_cert!)
+    # 4a: Astra §2.3 anti-merge counterexample: g1=(10,0), g2=(0,-10) -> obs_hybrid rejects merge & beats compulsory merge >1000x!
+    x_sep = torch.tensor([[1.0, 0.0], [0.0, 1.0]] * 16, dtype=torch.float64)
+    wg_sep = torch.tensor([[10.0, 0.0], [0.0, -10.0]], dtype=torch.float64)
+    wu_sep = torch.tensor([[1.0, 1.0], [1.0, 1.0]], dtype=torch.float64)
+    wd_sep = torch.tensor([[1.0, 1.0], [0.0, 0.0]], dtype=torch.float64)
+    gh_a, uh_a, dh_a, info_ha = compress_swiglu_obs_gpu(
+        wg_sep, wu_sep, wd_sep, 1, x_samples_u=x_sep, r_bound=1.5, obs_val_frac=0.0, enable_hybrid_merge=True,
+    )
+    gm_a, um_a, dm_a, _ = merge_swiglu_neurons_gauge_invariant(
+        wg_sep, wu_sep, wd_sep, 1, r_bound=1.5, compute_device="cpu", gpu_fast_compile=True,
+    )
+    y_sep_ref = (silu_exact(x_sep @ wg_sep.T) * (x_sep @ wu_sep.T)) @ wd_sep.T
+    mse_hyb_a = float(((y_sep_ref - ((silu_exact(x_sep @ gh_a.T) * (x_sep @ uh_a.T)) @ dh_a.T)) ** 2).mean().item())
+    mse_mrg_a = float(((y_sep_ref - ((silu_exact(x_sep @ gm_a.T) * (x_sep @ um_a.T)) @ dm_a.T)) ** 2).mean().item())
+    assert info_ha["n_accepted_hybrid_merges"] == 0 and mse_mrg_a > 1000.0 * max(mse_hyb_a, 1e-20), (
+        f"R73-4a anti-merge separation failed: hyb={mse_hyb_a:.3e}, mrg={mse_mrg_a:.3e}"
+    )
+
+    # 4b: Pro-merge identical-gate orthogonal-up pairs + aggressive target_i = 5 < d_ff/2 = 7 (min(n_drop, target_i) stress!)
+    x_pm = torch.randn((256, 8), generator=gen_73, dtype=torch.float64)
+    g_base_pm = torch.randn((7, 8), generator=gen_73, dtype=torch.float64)
+    wg_pm = torch.cat([g_base_pm, g_base_pm], dim=0)  # 14 neurons = 7 identical-gate pairs!
+    u_orth_1 = torch.randn((7, 8), generator=gen_73, dtype=torch.float64)
+    u_orth_2 = torch.randn((7, 8), generator=gen_73, dtype=torch.float64)
+    wu_pm = torch.cat([u_orth_1, u_orth_2], dim=0)
+    d_base_pm = torch.randn((8, 7), generator=gen_73, dtype=torch.float64)
+    wd_pm = torch.cat([d_base_pm, d_base_pm], dim=1)  # identical down vectors -> EXACT rank-1 pair merge!
+    # Compress 14 -> 5 (< d_ff/2 = 7!): max 5 merges, remaining 4 dropped -> 0 crash, gauge-invariant, beats pure OBS!
+    gh_b, uh_b, dh_b, info_hb = compress_swiglu_obs_gpu(
+        wg_pm, wu_pm, wd_pm, 5, x_samples_u=x_pm, r_bound=2.0, obs_val_frac=0.2, enable_hybrid_merge=True,
+    )
+    gp_b, up_b, dp_b, _ = compress_swiglu_obs_gpu(
+        wg_pm, wu_pm, wd_pm, 5, x_samples_u=x_pm, r_bound=2.0, obs_val_frac=0.2, enable_hybrid_merge=False,
+    )
+    assert info_hb["n_accepted_hybrid_merges"] >= 1 and info_hb["n_accepted_hybrid_merges"] <= 5
+    y_pm_ref = (silu_exact(x_pm @ wg_pm.T) * (x_pm @ wu_pm.T)) @ wd_pm.T
+    mse_hb = float(((y_pm_ref - ((silu_exact(x_pm @ gh_b.T) * (x_pm @ uh_b.T)) @ dh_b.T)) ** 2).mean().item())
+    mse_pb = float(((y_pm_ref - ((silu_exact(x_pm @ gp_b.T) * (x_pm @ up_b.T)) @ dp_b.T)) ** 2).mean().item())
+    assert mse_hb < mse_pb, f"R73-4b obs_hybrid failed to beat pure obs_prune on exact collinear pairs: {mse_hb:.3e} vs {mse_pb:.3e}"
+    # Gauge invariance of obs_hybrid!
+    c_pm = torch.exp(torch.linspace(-4.0, 4.0, 14, dtype=torch.float64))
+    gh_b2, uh_b2, dh_b2, _ = compress_swiglu_obs_gpu(
+        wg_pm, wu_pm * c_pm.unsqueeze(1), wd_pm / c_pm.unsqueeze(0), 5,
+        x_samples_u=x_pm, r_bound=2.0, obs_val_frac=0.2, enable_hybrid_merge=True,
+    )
+    y_hb1 = (silu_exact(x_pm @ gh_b.T) * (x_pm @ uh_b.T)) @ dh_b.T
+    y_hb2 = (silu_exact(x_pm @ gh_b2.T) * (x_pm @ uh_b2.T)) @ dh_b2.T
+    assert float((y_hb1 - y_hb2).abs().max().item()) < 1e-8, "R73-4b obs_hybrid violated up/down gauge invariance!"
+    err_hb_p = float((((silu_exact(xp_73 @ wg_pm.T) * (xp_73 @ wu_pm.T)) @ wd_pm.T) - ((silu_exact(xp_73 @ gh_b.T) * (xp_73 @ uh_b.T)) @ dh_b.T)).norm(dim=1).max().item())
+    assert err_hb_p <= info_hb["total_merge_cert_bound"], f"R73-4b obs_hybrid hybrid_cert violated: {err_hb_p} > {info_hb['total_merge_cert_bound']}"
+    # Verify exact sequential-greedy equivalence of _greedy_disjoint_pairs_gpu under max_pairs truncation!
+    gp_idx, gp_pairs = _greedy_disjoint_pairs_gpu(
+        torch.tensor([0, 1, 2, 4]), torch.tensor([1, 2, 3, 5]),
+        torch.tensor([-100.0, -90.0, -80.0, -1.0], dtype=torch.float64),
+        n_verts=6, max_pairs=2,
+    )
+    assert gp_idx.tolist() == [0, 2] and gp_pairs.tolist() == [[0, 1], [2, 3]], (
+        f"R73-4b _greedy_disjoint_pairs_gpu violated sequential greedy order: {gp_idx.tolist()}, {gp_pairs.tolist()}"
+    )
+
+    # R73-5: Exact-budget Nonuniform FFN Width DP (nonconvex Bellman optimality vs brute-force + end-to-end compile!)
+    dist_nc = torch.tensor(
+        [
+            [5.0, 4.5, 0.1],  # nonconvex layer 0: desperately needs width 6!
+            [0.2, 0.1, 0.0],  # redundant layer 1: happy at width 2!
+            [3.0, 1.0, 0.0],
+            [0.3, 0.2, 0.0],
+        ],
+        dtype=torch.float64,
+    )
+    cands_nc = [2, 4, 6]
+    dp_w_nc, dp_info_nc = solve_nonuniform_ffn_widths_dp_gpu(dist_nc, cands_nc, total_budget=16, quantum=2)
+    assert sum(dp_w_nc) == 16 and dp_w_nc[0] == 6 and dp_w_nc[1] == 2
+    # Brute-force check over all 3^4 = 81 allocations with sum == 16
+    bf_best = float("inf")
+    for c0 in range(3):
+        for c1 in range(3):
+            for c2 in range(3):
+                for c3 in range(3):
+                    if cands_nc[c0] + cands_nc[c1] + cands_nc[c2] + cands_nc[c3] == 16:
+                        bf_best = min(bf_best, float((dist_nc[0, c0] + dist_nc[1, c1] + dist_nc[2, c2] + dist_nc[3, c3]).item()))
+    assert abs(dp_info_nc["dp_optimal_distortion"] - bf_best) < 1e-12, f"R73-5 DP {dp_info_nc['dp_optimal_distortion']} != brute force {bf_best}"
+    assert dp_info_nc["dp_optimal_distortion"] < dp_info_nc["uniform_distortion"]
+
+    # End-to-end S2 (max_ffn_x_samples>0) streaming vs legacy parity + full v7.3 compile (obs_hybrid + nonuniform DP)!
+    sk_73_s = collect_s2_sketch(t_noisy, cal_batches[:2], max_ffn_x_samples=64)
+    t_noisy._disable_macro_streaming = True  # type: ignore[attr-defined]
+    try:
+        sk_73_l = collect_s2_sketch(t_noisy, cal_batches[:2], max_ffn_x_samples=64)
+    finally:
+        delattr(t_noisy, "_disable_macro_streaming")
+    assert sk_73_s.ffn_x_doc_ids is not None and sk_73_l.ffn_x_doc_ids is not None
+    assert torch.equal(sk_73_s.ffn_x_doc_ids, sk_73_l.ffn_x_doc_ids), "R73-5 streaming vs legacy ffn_x_doc_ids mismatch"
+    for m_73 in range(len(sk_73_s.macro_sketches)):
+        ds_s, ds_l = sk_73_s.macro_sketches[m_73].delta_sketches[0], sk_73_l.macro_sketches[m_73].delta_sketches[0]
+        assert ds_s.ffn_x_samples is not None and ds_l.ffn_x_samples is not None
+        assert ds_s.ffn_act_m4 is not None and ds_l.ffn_act_m4 is not None
+        assert float((ds_s.ffn_x_samples - ds_l.ffn_x_samples).abs().max().item()) < 1e-12
+        assert float((ds_s.ffn_act_m4 - ds_l.ffn_act_m4).abs().max().item()) < 1e-12
+
+    s_cfg_73 = dc_replace(
+        s_cfg_noisy,
+        use_clos3=False,
+        hidden_size=int(t_noisy.cfg.hidden_size),
+        delta_head_k_dim=int(t_noisy.cfg.delta_head_k_dim),
+        delta_head_v_dim=int(t_noisy.cfg.delta_head_v_dim),
+        attn_head_dim=int(t_noisy.cfg.attn_head_dim),
+        partial_rotary_factor=float(t_noisy.cfg.partial_rotary_factor),
+        ffn_size=int(t_noisy.cfg.ffn_size) - 16,
+        tie_word_embeddings=bool(t_noisy.cfg.tie_word_embeddings),
+        absorbed_rms_gains=False,
+    )
+    res_73_obs = compile_atg_transport_v70(
+        t_noisy,
+        s_cfg_73,
+        sketch=sk_73_s,
+        transport_cfg=TransportConfig(
+            mode="s2_atg_full",
+            swiglu_compress_mode="obs_hybrid",
+            obs_damping_alpha=0.05,
+            enable_nonuniform_ffn_dp=True,
+            ffn_dp_quantum=8,
+            gpu_fast_compile=True,
+        ),
+        dtype=torch.float64,
+    )
+    pl_73 = res_73_obs.diagnostics["per_layer_ffn_sizes"]
+    assert sum(pl_73) == len(pl_73) * int(s_cfg_73.ffn_size), f"R73-5 DP budget drift: {pl_73}"
+    assert res_73_obs.diagnostics["ffn_width_dp_allocation"] is not None
+    cert_73_obs = certify_transport_v70(t_noisy, res_73_obs.student, probe_batches[:1], res_73_obs.uq, res_73_obs.lam_width)
+    assert cert_73_obs.all_certificates_valid and cert_73_obs.total_violations == 0
+
+    # R73-6: #666 Static AST + Live Runtime Zero-.cpu()/.tolist()/Fraction Trap across ALL 14 new v7.3 GPU functions!
+    for _v73_fn in (
+        _safe_pos_prod_upper_tensor_dev,
+        _safe_pos_prod_upper_tensor,
+        _tensor_subnormal_or_nonfinite_v73,
+        _compute_swiglu_hybrid_cert_f64,
+        _split_train_val_indices_gpu,
+        _cholesky_safe_f64,
+        _obs_inverse_diag_gpu,
+        _obs_compensate_pure_deletion_gpu,
+        _eval_swiglu_val_mse_gpu,
+        _spearman_corr_gpu,
+        prune_swiglu_energy_gpu,
+        _greedy_disjoint_pairs_gpu,
+        _eval_hybrid_candidate_pairs_gpu,
+        compress_swiglu_obs_gpu,
+        solve_nonuniform_ffn_widths_dp_gpu,
+        _build_layer_dp_distortion_row_gpu,
+    ):
+        _v73_ast = _ast666.parse(_textwrap666.dedent(_inspect666.getsource(_v73_fn)))
+        for _nd73 in _ast666.walk(_v73_ast):
+            if isinstance(_nd73, _ast666.Attribute) and _nd73.attr in ("cpu", "tolist", "nonzero"):
+                raise AssertionError(f"R73-6 AST violation: .{_nd73.attr}() found in {_v73_fn.__name__}")
+            if isinstance(_nd73, _ast666.Name) and _nd73.id == "Fraction":
+                raise AssertionError(f"R73-6 AST violation: Fraction found in {_v73_fn.__name__}")
+
+    r73_trap_hits: List[str] = []
+
+    def _trap_cpu_73(self_t: torch.Tensor, *a: Any, **kw: Any) -> torch.Tensor:
+        r73_trap_hits.append(f"cpu:{tuple(self_t.shape)}")
+        return _orig_t_cpu(self_t, *a, **kw)
+
+    def _trap_tolist_73(self_t: torch.Tensor) -> Any:
+        r73_trap_hits.append(f"tolist:{tuple(self_t.shape)}")
+        return orig_tolist_r666(self_t)
+
+    def _trap_frac_73(*f_args: Any, **f_kwargs: Any) -> Any:
+        r73_trap_hits.append("Fraction")
+        return orig_frac_r666(*f_args, **f_kwargs)
+
+    torch.Tensor.cpu = _trap_cpu_73  # type: ignore[method-assign]
+    torch.Tensor.tolist = _trap_tolist_73  # type: ignore[method-assign]
+    globals()["Fraction"] = _trap_frac_73
+    try:
+        merge_swiglu_neurons_gauge_invariant(wg_73_wc, wu_73_wc, wd_73_wc, 2, gpu_fast_compile=True, ward_exact=True, x_samples_u=x_73_wc)
+        prune_swiglu_energy_gpu(wg_ep, wu_ep, wd_ep, 4, ffn_act_energy=e_ep, ffn_act_m4=m4_ep, n_cal_tokens=64)
+        compress_swiglu_obs_gpu(wg_gi, wu_gi, wd_gi, 16, x_samples_u=x_obs_gi, obs_val_frac=0.2)
+        compress_swiglu_obs_gpu(wg_gi, wu_gi, wd_gi, 16, x_samples_u=x_obs_gi[:10], obs_val_frac=0.0)
+        compress_swiglu_obs_gpu(wg_pm, wu_pm, wd_pm, 5, x_samples_u=x_pm, obs_val_frac=0.2, enable_hybrid_merge=True)
+        solve_nonuniform_ffn_widths_dp_gpu(dist_nc, cands_nc, total_budget=16, quantum=2)
+    finally:
+        torch.Tensor.cpu = _orig_t_cpu  # type: ignore[method-assign]
+        torch.Tensor.tolist = orig_tolist_r666  # type: ignore[method-assign]
+        globals()["Fraction"] = orig_frac_r666
+    assert not r73_trap_hits, f"R73-6 runtime trap caught forbidden CPU ops in v7.3 SwiGLU GPU engine: {r73_trap_hits}"
+
+    # R73-7: Fail-closed invalid v7.3 configs, missing sketch stats, indefinite act_gram, & bad quantum rejections!
+    _assert_raises(
+        ValueError,
+        lambda: compile_atg_transport_v70(t_v20k, s_v20k_tied_cfg, transport_cfg=TransportConfig(swiglu_compress_mode="invalid_mode")),
+        "R73-7 invalid swiglu_compress_mode",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: compile_atg_transport_v70(t_v20k, s_v20k_tied_cfg, transport_cfg=TransportConfig(swiglu_compress_mode="energy_prune")),
+        "R73-7 energy_prune without S2 sketch",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: compile_atg_transport_v70(t_v20k, s_v20k_tied_cfg, sketch=sk_v20k, transport_cfg=TransportConfig(swiglu_compress_mode="obs_prune")),
+        "R73-7 obs_prune without ffn_x_samples / ffn_act_gram",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: compile_atg_transport_v70(t_v20k, s_v20k_tied_cfg, sketch=sk_v20k, transport_cfg=TransportConfig(enable_nonuniform_ffn_dp=True, ffn_dp_quantum=128)),
+        "R73-7 ffn_dp_quantum > d_ff_t",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: compress_swiglu_obs_gpu(wg_gi, wu_gi, wd_gi, 16, act_gram=-torch.eye(24, dtype=torch.float64)),
+        "R73-7 indefinite act_gram rejection",
+    )
+
+    # R73-8: Round-2 Astra 6.3 closure regressions (B1-B9)
+    # R73-8-B2: Exact frexp/ldexp product upper bound (2.8e-308, canceling 1e+-200, underflow 1e-400, overflow 1e400)
+    p_b2_norm, inf_b2_n = _safe_pos_prod_upper_tensor(
+        torch.tensor([2.8e-308, 1e200, 1e-200, 0.0], dtype=torch.float64),
+        torch.tensor([1.0, 1e-200, 1e-200, 1e300], dtype=torch.float64),
+        torch.tensor([1.0, 1e200, 1.0, 1.0], dtype=torch.float64),
+        torch.tensor([1.0, 1e-200, 1.0, 1.0], dtype=torch.float64),
+    )
+    assert (not inf_b2_n) and float(p_b2_norm[0].item()) >= 2.8e-308 and float(p_b2_norm[1].item()) >= 1.0
+    assert float(p_b2_norm[2].item()) >= _dtype_tiny(torch.float64) and float(p_b2_norm[3].item()) == 0.0
+    p_b2_ovf, inf_b2_o = _safe_pos_prod_upper_tensor(
+        torch.tensor([1e200], dtype=torch.float64), torch.tensor([1e200], dtype=torch.float64)
+    )
+    assert inf_b2_o and math.isinf(float(p_b2_ovf[0].item()))
+
+    # R73-8-B1: Post-cast BF16 & FP32 deployed FFN certificates across ALL modes (including target_ffn == d_ff_t!)
+    for _dt_b1 in (torch.bfloat16, torch.float32):
+        for _md_b1, _ffn_b1 in (
+            ("energy_prune", int(t_noisy.cfg.ffn_size) - 16),
+            ("obs_prune", int(t_noisy.cfg.ffn_size) - 16),
+            ("obs_hybrid", int(t_noisy.cfg.ffn_size) - 16),
+            ("ward_exact", int(t_noisy.cfg.ffn_size) - 16),
+            ("ward_legacy", int(t_noisy.cfg.ffn_size) - 16),
+            ("energy_prune", int(t_noisy.cfg.ffn_size)),
+        ):
+            s_cfg_b1 = dc_replace(s_cfg_73, ffn_size=_ffn_b1)
+            res_b1 = compile_atg_transport_v70(
+                t_noisy,
+                s_cfg_b1,
+                sketch=sk_73_s,
+                transport_cfg=TransportConfig(mode="s2_atg_full", swiglu_compress_mode=_md_b1, gpu_fast_compile=True),
+                dtype=_dt_b1,
+            )
+            mb0_w = mb_mod.extract_qwen35_or_38_macroblocks(t_noisy.state_dict(), t_noisy.cfg).macro_blocks[0].deltas[0]
+            mlp0_s = res_b1.student.macro_blocks[0].deltas[0].mlp
+            gp0 = _to_f64(mb0_w.post_attn_norm_gain)
+            wg0_t = (_to_f64(mb0_w.gate_proj) * gp0.unsqueeze(0)) @ res_b1.uq
+            wu0_t = (_to_f64(mb0_w.up_proj) * gp0.unsqueeze(0)) @ res_b1.uq
+            wd0_t = res_b1.lam_width * (res_b1.uq.T @ _to_f64(mb0_w.down_proj))
+            d_in_b1 = int(wg0_t.shape[1])
+            x_b1 = torch.randn((32, d_in_b1), generator=gen_73, dtype=torch.float64)
+            x_b1 = x_b1 / x_b1.norm(dim=1, keepdim=True).clamp(min=1e-12) * math.sqrt(float(d_in_b1))
+            y_b1_t = (silu_exact(x_b1 @ wg0_t.T) * (x_b1 @ wu0_t.T)) @ wd0_t.T
+            y_b1_s = (
+                silu_exact(x_b1 @ mlp0_s.gate_proj.weight.detach().to(torch.float64).T)
+                * (x_b1 @ mlp0_s.up_proj.weight.detach().to(torch.float64).T)
+            ) @ mlp0_s.down_proj.weight.detach().to(torch.float64).T
+            act_b1_err = float((y_b1_t - y_b1_s).norm(dim=1).max().item())
+            cert_b1_0 = float(res_b1.diagnostics["swiglu_layer_diagnostics"][0]["total_merge_cert_bound"])
+            assert act_b1_err <= cert_b1_0, (
+                f"R73-8-B1 {_dt_b1} {_md_b1} (ffn={_ffn_b1}) post-cast cert violated: actual={act_b1_err:.4e} > cert={cert_b1_0:.4e}"
+            )
+    # R73-8-B1b: Deleting a zero-down-column neuron (4 -> 3) at scale 8192 MUST still enclose GEMM-width rounding!
+    wg_b1z = torch.randn((4, 8), generator=gen_73, dtype=torch.float64) * 8192.0
+    wu_b1z = torch.randn((4, 8), generator=gen_73, dtype=torch.float64)
+    wd_b1z = torch.randn((8, 4), generator=gen_73, dtype=torch.float64)
+    wd_b1z[:, 3] = 0.0
+    x_b1z = torch.randn((32, 8), generator=gen_73, dtype=torch.float64)
+    x_b1z = x_b1z / x_b1z.norm(dim=1, keepdim=True).clamp(min=1e-12) * math.sqrt(8.0)
+    for _dt_z in (torch.float64, torch.float32, torch.bfloat16):
+        _gz, _uz, _dz, _iz = prune_swiglu_energy_gpu(
+            wg_b1z, wu_b1z, wd_b1z, 3, ffn_act_energy=torch.tensor([1., 1., 1., 0.], dtype=torch.float64), deployed_dtype=_dt_z
+        )
+        _ytz = (silu_exact(x_b1z @ wg_b1z.T) * (x_b1z @ wu_b1z.T)) @ wd_b1z.T
+        _ysz = (silu_exact(x_b1z @ _gz.to(_dt_z).to(torch.float64).T) * (x_b1z @ _uz.to(_dt_z).to(torch.float64).T)) @ _dz.to(_dt_z).to(torch.float64).T
+        _ez = float((_ytz - _ysz).norm(dim=1).max().item())
+        assert _iz["total_merge_cert_bound"] > 0.0 and _ez <= _iz["total_merge_cert_bound"], (
+            f"R73-8-B1b zero-down deletion {_dt_z}: err={_ez} > cert={_iz['total_merge_cert_bound']}"
+        )
+
+    # R73-8-B3: Reversible rails exact parameter & FLOP conservation under nonuniform DP!
+    s_cfg_rev_base = dc_replace(s_cfg_73, use_reversible_rails=True, ffn_stages_per_rail=2)
+    res_b3_rev = compile_atg_transport_v70(
+        t_noisy,
+        s_cfg_rev_base,
+        sketch=sk_73_s,
+        transport_cfg=TransportConfig(
+            mode="s2_atg_full",
+            swiglu_compress_mode="energy_prune",
+            enable_nonuniform_ffn_dp=True,
+            ffn_dp_quantum=8,
+            gpu_fast_compile=True,
+        ),
+        dtype=torch.float64,
+    )
+    assert res_b3_rev.student.cfg.parameter_summary()["total_params"] == s_cfg_rev_base.parameter_summary()["total_params"], (
+        "R73-8-B3 reversible-rails DP failed exact total_params conservation!"
+    )
+    assert res_b3_rev.student.cfg.parameter_summary()["ffn_params"] == s_cfg_rev_base.parameter_summary()["ffn_params"], (
+        "R73-8-B3 reversible-rails DP failed exact ffn_params conservation!"
+    )
+    assert abs(res_b3_rev.student.cfg.forward_flops()["total_flops_per_tok"] - s_cfg_rev_base.forward_flops()["total_flops_per_tok"]) < 1e-6, (
+        "R73-8-B3 reversible-rails DP failed exact FLOP conservation!"
+    )
+
+    # R73-8-B4: Tiny-lam (1e-18) near-singular & 5 identical columns exact primal/dual parity!
+    a_ns_b4 = torch.tensor([[1.0, 1.0], [1.0, 1.0 + 2e-7]], dtype=torch.float64)
+    g_ns_b4 = a_ns_b4.T @ a_ns_b4
+    dd_ns_p, _ = _obs_compensate_pure_deletion_gpu(
+        torch.tensor([0, 1]), torch.tensor([0]), torch.tensor([[1.0]], dtype=torch.float64),
+        lam=1e-18, g_tilde=g_ns_b4, a_tilde=None,
+    )
+    # Build 3-col system where kept=[0,1], drop=[2] has a_drop=[0, 1] -> exact solution [ -5e6, 5e6 ]
+    a_ns3 = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0 + 2e-7, 1.0]], dtype=torch.float64)
+    g_ns3 = a_ns3.T @ a_ns3
+    dd_ns3_p, _ = _obs_compensate_pure_deletion_gpu(
+        torch.tensor([0, 1]), torch.tensor([2]), torch.tensor([[1.0]], dtype=torch.float64),
+        lam=1e-18, g_tilde=g_ns3, a_tilde=None,
+    )
+    dd_ns3_d, _ = _obs_compensate_pure_deletion_gpu(
+        torch.tensor([0, 1]), torch.tensor([2]), torch.tensor([[1.0]], dtype=torch.float64),
+        lam=1e-18, g_tilde=None, a_tilde=a_ns3,
+    )
+    exact_g_ns3 = torch.linalg.solve(
+        g_ns3[:2, :2] + 1e-18 * torch.eye(2, dtype=torch.float64), g_ns3[:2, 2:3]
+    ).transpose(0, 1)
+    assert abs(float(dd_ns3_d[0, 0].item()) + 4999500.05) < 1.0, f"R73-8-B4 dual near-singular wrong: {dd_ns3_d}"
+    assert float(((dd_ns3_p - exact_g_ns3).abs() / exact_g_ns3.abs().clamp(min=1.0)).max().item()) < 1e-3, (
+        f"R73-8-B4 primal near-singular diverged from exact G solve: p={dd_ns3_p}, ref={exact_g_ns3}"
+    )
+    assert float(((dd_ns3_p - dd_ns3_d).abs() / dd_ns3_d.abs().clamp(min=1.0)).max().item()) < 0.05, (
+        f"R73-8-B4 primal vs dual near-singular mismatch: p={dd_ns3_p}, d={dd_ns3_d}"
+    )
+    v_id5 = torch.randn((10, 1), generator=gen_73, dtype=torch.float64)
+    a_id5 = v_id5.repeat(1, 5)
+    g_id5 = a_id5.T @ a_id5
+    kd_id5_p, _ = _obs_inverse_diag_gpu(g_id5, is_dual=False, lam=1e-18)
+    kd_id5_d, _ = _obs_inverse_diag_gpu(a_id5, is_dual=True, lam=1e-18)
+    assert float((1e-18 * kd_id5_p - 0.8).abs().max().item()) < 1e-11 and float((1e-18 * kd_id5_d - 0.8).abs().max().item()) < 1e-11, (
+        f"R73-8-B4 5-identical-cols lam*K_ii != 0.8: p={1e-18 * kd_id5_p}, d={1e-18 * kd_id5_d}"
+    )
+    # Also verify rank-1/rank-2 duplicate-col ([[1,1,1],[3,2,3]], [[2,3,2],[2,3,2]], [[1,2,3],[2,4,6]]), nullspace, & genuine tiny-sv (1e-16) at lam=1e-18!
+    for _nm_b4, _as_b4, _ap_b4, _ref_b4 in (
+        ("111_323", torch.tensor([[1., 1., 1.], [3., 2., 3.]], dtype=torch.float64), torch.tensor([[1.], [0.]], dtype=torch.float64), [-1., 3., -1.]),
+        ("232", torch.tensor([[2., 3., 2.], [2., 3., 2.]], dtype=torch.float64), torch.tensor([[1.], [0.]], dtype=torch.float64), [2. / 34., 3. / 34., 2. / 34.]),
+        ("123_null", torch.tensor([[1., 2., 3.], [2., 4., 6.]], dtype=torch.float64), torch.tensor([[2.], [-1.]], dtype=torch.float64), [0., 0., 0.]),
+        ("tiny_sv", torch.tensor([[1., 0., 0.], [0., 1e-16, 0.]], dtype=torch.float64), torch.tensor([[0.], [1.]], dtype=torch.float64), [0., 100., 0.]),
+    ):
+        _a_c = torch.cat([_as_b4, _ap_b4], dim=1)
+        _dd_c_d, _ = _obs_compensate_pure_deletion_gpu(torch.tensor([0, 1, 2]), torch.tensor([3]), torch.ones((1, 1), dtype=torch.float64), lam=1e-18, g_tilde=None, a_tilde=_a_c)
+        _dd_c_p, _ = _obs_compensate_pure_deletion_gpu(torch.tensor([0, 1, 2]), torch.tensor([3]), torch.ones((1, 1), dtype=torch.float64), lam=1e-18, g_tilde=_a_c.T @ _a_c, a_tilde=None)
+        _dd_c_b, _ = _obs_compensate_pure_deletion_gpu(torch.tensor([0, 1, 2]), torch.tensor([3]), torch.ones((1, 1), dtype=torch.float64), lam=1e-18, g_tilde=_a_c.T @ _a_c, a_tilde=_a_c)
+        _ref_t = torch.tensor([_ref_b4], dtype=torch.float64)
+        assert (
+            float((_dd_c_d - _ref_t).abs().max().item()) < 1e-8
+            and float((_dd_c_p - _ref_t).abs().max().item()) < 1e-8
+            and float((_dd_c_b - _ref_t).abs().max().item()) < 1e-8
+        ), f"R73-8-B4 {_nm_b4} mismatch: d={_dd_c_d}, p={_dd_c_p}, b={_dd_c_b}, ref={_ref_t}"
+
+    # R73-8-B5: Fail-closed non-finite inf/inf val guard AND BF16 post-cast val guard!
+    x_ovf_b5 = torch.cat(
+        [torch.randn((12, 4), generator=gen_73, dtype=torch.float64), torch.full((4, 4), 1e160, dtype=torch.float64)],
+        dim=0,
+    )
+    wg_b5 = torch.eye(4, dtype=torch.float64)
+    wu_b5 = torch.eye(4, dtype=torch.float64)
+    wd_b5 = torch.eye(4, dtype=torch.float64)
+    _, _, _, info_b5_inf = compress_swiglu_obs_gpu(
+        wg_b5, wu_b5, wd_b5, 3, x_samples_u=x_ovf_b5, obs_val_frac=0.25, deployed_dtype=torch.bfloat16,
+    )
+    assert info_b5_inf["compensation_accepted"] is False, f"R73-8-B5 inf/inf accepted compensation: {info_b5_inf}"
+
+    # R73-8-B6: Zero doc leakage on single doc & [1, 11] split, plus strict obs_rare_neff_min!
+    tr_1doc, va_1doc = _split_train_val_indices_gpu(12, torch.zeros(12, dtype=torch.long), 0.25, torch.device("cpu"))
+    assert int(va_1doc.numel()) == 0 and int(tr_1doc.numel()) == 12
+    doc_1_11 = torch.tensor([0] + [1] * 11, dtype=torch.long)
+    tr_111, va_111 = _split_train_val_indices_gpu(12, doc_1_11, 0.25, torch.device("cpu"))
+    assert int(va_111.numel()) == 1 and int(tr_111.numel()) == 11
+    assert set(doc_1_11[tr_111].tolist()).isdisjoint(set(doc_1_11[va_111].tolist())), "R73-8-B6 [1, 11] doc leak!"
+    # Spike neuron with n_eff == 1 on 28 train tokens MUST NOT merge under obs_rare_neff_min=8.0!
+    x_sp_b6 = torch.zeros((28, 4), dtype=torch.float64)
+    x_sp_b6[0, 0] = 5.0
+    x_sp_b6[1:, 1:] = torch.randn((27, 3), generator=gen_73, dtype=torch.float64) * 0.5
+    wg_sp6 = torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=torch.float64)
+    wu_sp6 = wg_sp6.clone()
+    wd_sp6 = torch.eye(4, dtype=torch.float64)
+    _, _, _, info_sp6 = compress_swiglu_obs_gpu(
+        wg_sp6, wu_sp6, wd_sp6, 3, x_samples_u=x_sp_b6, obs_val_frac=0.0, enable_hybrid_merge=True, obs_rare_neff_min=8.0,
+    )
+    assert info_sp6["n_accepted_hybrid_merges"] == 0, f"R73-8-B6 n_eff=1 merged despite obs_rare_neff_min=8.0: {info_sp6}"
+
+    # R73-8-B7: ward_exact zero empirical target -> exact zero down_proj; d_out==1 obs_hybrid; 1e-12 gauge invariance!
+    x_z7 = torch.zeros((16, 4), dtype=torch.float64)
+    x_z7[:, 0] = 1.0
+    wg_z7 = torch.tensor([[0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=torch.float64)
+    wu_z7 = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]], dtype=torch.float64)
+    wd_z7 = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=torch.float64)
+    _, _, dm_z7, _ = merge_swiglu_neurons_gauge_invariant(
+        wg_z7, wu_z7, wd_z7, 1, gpu_fast_compile=True, ward_exact=True, x_samples_u=x_z7,
+    )
+    assert float(dm_z7.abs().max().item()) == 0.0, f"R73-8-B7 ward_exact zero-target returned nonzero down_proj: {dm_z7}"
+    # d_out == 1 obs_hybrid
+    gh_1d, uh_1d, dh_1d, info_1d = compress_swiglu_obs_gpu(
+        wg_pm, wu_pm, wd_pm[:1, :], 5, x_samples_u=x_pm, r_bound=2.0, obs_val_frac=0.2, enable_hybrid_merge=True,
+    )
+    assert tuple(dh_1d.shape) == (1, 5) and math.isfinite(info_1d["total_merge_cert_bound"])
+    # Reciprocal 1e-12 gauge invariance in obs_prune!
+    c_e12 = torch.ones(24, dtype=torch.float64)
+    c_e12[0] = 1e-12
+    c_e12[1] = 1e12
+    go_e12, uo_e12, do_e12, _ = compress_swiglu_obs_gpu(
+        wg_gi, wu_gi * c_e12.unsqueeze(1), wd_gi / c_e12.unsqueeze(0), 16, x_samples_u=x_obs_gi, r_bound=2.0,
+        obs_damping_alpha=0.03, obs_damping_grid=(0.01, 0.03, 0.1), obs_block_rounds=2, obs_val_frac=0.2,
+    )
+    y_e12 = (silu_exact(x_obs_gi @ go_e12.T) * (x_obs_gi @ uo_e12.T)) @ do_e12.T
+    assert float((y_gi_1 - y_e12).abs().max().item()) < 1e-9, "R73-8-B7 1e+-12 gauge invariance violated!"
+    # R73-8-B7b: Gram-only (no x_samples) 1e+-12 gauge invariance on a low-output correlated neuron!
+    wg_g7 = wg_gi[:12].clone()
+    wu_g7 = wu_gi[:12].clone()
+    wd_g7 = wd_gi[:, :12].clone()
+    wg_g7[11] = wg_g7[0]
+    wu_g7[11] = wu_g7[0]
+    wd_g7[:, 11] *= 1e-14
+    a_g7 = silu_exact(x_obs_gi @ wg_g7.T) * (x_obs_gi @ wu_g7.T)
+    gram_g7 = a_g7.T @ a_g7
+    c_g7 = torch.ones(12, dtype=torch.float64)
+    c_g7[11] = 1e-12
+    c_g7[0] = 1e12
+    g_go1, u_go1, d_go1, _ = compress_swiglu_obs_gpu(wg_g7, wu_g7, wd_g7, 8, act_gram=gram_g7, obs_damping_alpha=0.03)
+    g_go2, u_go2, d_go2, _ = compress_swiglu_obs_gpu(
+        wg_g7, wu_g7 * c_g7.unsqueeze(1), wd_g7 / c_g7.unsqueeze(0), 8,
+        act_gram=(gram_g7 * c_g7.unsqueeze(1)) * c_g7.unsqueeze(0), obs_damping_alpha=0.03,
+    )
+    y_go1 = (silu_exact(x_obs_gi @ g_go1.T) * (x_obs_gi @ u_go1.T)) @ d_go1.T
+    y_go2 = (silu_exact(x_obs_gi @ g_go2.T) * (x_obs_gi @ u_go2.T)) @ d_go2.T
+    assert float((y_go1 - y_go2).abs().max().item()) < 1e-10, "R73-8-B7b Gram-only 1e+-12 gauge invariance violated!"
+
+    # R73-8-B8: Strict validation (bool sketch tensor, mismatched ffn_x_doc_ids, non-bool DP flag, duplicate/OOB cands)
+    sk_bad_bool = dc_replace(sk_73_s, sigma_global=torch.ones_like(sk_73_s.sigma_global, dtype=torch.bool))
+    _assert_raises(ValueError, lambda: _validate_sketch_for_teacher(sk_bad_bool, t_noisy.cfg), "R73-8-B8 bool sketch tensor")
+    sk_bad_doc = dc_replace(sk_73_s, ffn_x_doc_ids=torch.zeros(3, dtype=torch.long))
+    _assert_raises(ValueError, lambda: _validate_sketch_for_teacher(sk_bad_doc, t_noisy.cfg), "R73-8-B8 mismatched ffn_x_doc_ids")
+    _assert_raises(
+        TypeError,
+        lambda: compile_atg_transport_v70(t_v20k, s_v20k_tied_cfg, transport_cfg=TransportConfig(enable_nonuniform_ffn_dp="False")),  # type: ignore[arg-type]
+        "R73-8-B8 string enable_nonuniform_ffn_dp",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: compile_atg_transport_v70(t_v20k, s_v20k_tied_cfg, transport_cfg=TransportConfig(enable_nonuniform_ffn_dp=False, ffn_dp_quantum=8, ffn_dp_candidate_widths=(8, 8))),
+        "R73-8-B8 duplicate ffn_dp_candidate_widths",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: solve_nonuniform_ffn_widths_dp_gpu(dist_nc[:, :2], [4, 4], total_budget=16, quantum=2),
+        "R73-8-B8 duplicate candidate_widths in DP",
+    )
+
+    # R73-8-B9: _greedy_disjoint_pairs_gpu exits in 1 round on 256-edge path when max_pairs=1!
+    p256_u = torch.arange(256, dtype=torch.long)
+    p256_v = p256_u + 1
+    p256_s = torch.arange(256, dtype=torch.float64)
+    _orig_sr = torch.Tensor.scatter_reduce_
+    _sr_calls = [0]
+
+    def _cnt_sr(self_t: torch.Tensor, *a: Any, **kw: Any) -> torch.Tensor:
+        _sr_calls[0] += 1
+        return _orig_sr(self_t, *a, **kw)
+
+    torch.Tensor.scatter_reduce_ = _cnt_sr  # type: ignore[method-assign]
+    try:
+        g1_idx, g1_pairs = _greedy_disjoint_pairs_gpu(p256_u, p256_v, p256_s, n_verts=257, max_pairs=1)
+    finally:
+        torch.Tensor.scatter_reduce_ = _orig_sr  # type: ignore[method-assign]
+    assert g1_idx.tolist() == [0] and g1_pairs.tolist() == [[0, 1]] and _sr_calls[0] == 2, (
+        f"R73-8-B9 max_pairs=1 path took {_sr_calls[0] // 2} rounds (expected 1): {g1_idx}, {g1_pairs}"
+    )
+    # R73-8-B9b: DP backtracking has ZERO L-scaling aten._local_scalar_dense syncs and ZERO aten.nonzero!
+    from torch.utils._python_dispatch import TorchDispatchMode as _TDM_B9
+    _dp_ops_b9: Dict[str, int] = {}
+
+    class _DpSpyB9(_TDM_B9):
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            _nm_op = str(func)
+            _dp_ops_b9[_nm_op] = _dp_ops_b9.get(_nm_op, 0) + 1
+            return func(*args, **(kwargs or {}))
+
+    _dist_b9 = torch.rand((24, 5), generator=gen_73, dtype=torch.float64)
+    with _DpSpyB9():
+        _w_b9, _ = solve_nonuniform_ffn_widths_dp_gpu(_dist_b9, [8, 12, 16, 20, 24], 24 * 16, quantum=4)
+    assert sum(_w_b9) == 24 * 16
+    assert _dp_ops_b9.get("aten._local_scalar_dense.default", 0) <= 8 and _dp_ops_b9.get("aten.nonzero.default", 0) == 0, (
+        f"R73-8-B9b DP sync regression: {_dp_ops_b9}"
+    )
+
     return {
         "stage1a_dense_max_logit_err": cert_dense.oscillation_certs["logit_linf_max"],
         "stage1a_exact_max_logit_err": cert_exact.oscillation_certs["logit_linf_max"],
@@ -16036,6 +19822,7 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
             + cert_b4_ok.total_violations
             + cert_v20k_tied.total_violations
             + cert_v20k_untied.total_violations
+            + cert_73_obs.total_violations
         ),
     }
 
