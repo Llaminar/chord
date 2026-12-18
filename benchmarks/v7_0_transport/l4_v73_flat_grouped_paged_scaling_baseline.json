@@ -1,0 +1,337 @@
+{
+  "attn_sublayer_scaling_bf16_b1": {
+    "scaling_exponents": {
+      "anchor_exact": {
+        "alpha_1024_to_4096": 1.901,
+        "alpha_2048_to_8192": null,
+        "alpha_4096_to_16384": null,
+        "alpha_8192_to_16384": null,
+        "alpha_ols_ge_1024": 1.901
+      },
+      "exact": {
+        "alpha_1024_to_4096": 1.916,
+        "alpha_2048_to_8192": null,
+        "alpha_4096_to_16384": null,
+        "alpha_8192_to_16384": null,
+        "alpha_ols_ge_1024": 1.916
+      },
+      "flat_gp_S4_W16_P4_K1": {
+        "alpha_1024_to_4096": 0.718,
+        "alpha_2048_to_8192": 1.16,
+        "alpha_4096_to_16384": 1.934,
+        "alpha_8192_to_16384": 2.219,
+        "alpha_ols_ge_1024": 1.292
+      },
+      "flat_gp_S4_W32_P16_K1": {
+        "alpha_1024_to_4096": 0.745,
+        "alpha_2048_to_8192": 0.815,
+        "alpha_4096_to_16384": 1.003,
+        "alpha_8192_to_16384": 1.085,
+        "alpha_ols_ge_1024": 0.862
+      }
+    },
+    "seq_lens": [
+      256,
+      512,
+      1024,
+      2048,
+      4096,
+      8192,
+      16384
+    ],
+    "timings": {
+      "anchor_exact": {
+        "1024": {
+          "ms": 41.028,
+          "oom": false,
+          "peak_gb": 0.611
+        },
+        "16384": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        },
+        "2048": {
+          "ms": 148.766,
+          "oom": false,
+          "peak_gb": 2.085
+        },
+        "256": {
+          "ms": 9.441,
+          "oom": false,
+          "peak_gb": 0.109
+        },
+        "4096": {
+          "ms": 571.934,
+          "oom": false,
+          "peak_gb": 7.763
+        },
+        "512": {
+          "ms": 13.962,
+          "oom": false,
+          "peak_gb": 0.223
+        },
+        "8192": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        }
+      },
+      "exact": {
+        "1024": {
+          "ms": 39.335,
+          "oom": false,
+          "peak_gb": 0.571
+        },
+        "16384": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        },
+        "2048": {
+          "ms": 144.455,
+          "oom": false,
+          "peak_gb": 1.924
+        },
+        "256": {
+          "ms": 8.904,
+          "oom": false,
+          "peak_gb": 0.107
+        },
+        "4096": {
+          "ms": 560.152,
+          "oom": false,
+          "peak_gb": 7.122
+        },
+        "512": {
+          "ms": 13.686,
+          "oom": false,
+          "peak_gb": 0.213
+        },
+        "8192": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        }
+      },
+      "flat_gp_S4_W16_P4_K1": {
+        "1024": {
+          "ms": 21.728,
+          "oom": false,
+          "peak_gb": 0.153
+        },
+        "16384": {
+          "ms": 857.616,
+          "oom": false,
+          "peak_gb": 1.735
+        },
+        "2048": {
+          "ms": 36.901,
+          "oom": false,
+          "peak_gb": 0.253
+        },
+        "256": {
+          "ms": 11.322,
+          "oom": false,
+          "peak_gb": 0.077
+        },
+        "4096": {
+          "ms": 58.753,
+          "oom": false,
+          "peak_gb": 0.454
+        },
+        "512": {
+          "ms": 11.99,
+          "oom": false,
+          "peak_gb": 0.132
+        },
+        "8192": {
+          "ms": 184.17,
+          "oom": false,
+          "peak_gb": 0.87
+        }
+      },
+      "flat_gp_S4_W32_P16_K1": {
+        "1024": {
+          "ms": 20.936,
+          "oom": false,
+          "peak_gb": 0.134
+        },
+        "16384": {
+          "ms": 236.185,
+          "oom": false,
+          "peak_gb": 1.426
+        },
+        "2048": {
+          "ms": 35.979,
+          "oom": false,
+          "peak_gb": 0.215
+        },
+        "256": {
+          "ms": 11.441,
+          "oom": false,
+          "peak_gb": 0.072
+        },
+        "4096": {
+          "ms": 58.807,
+          "oom": false,
+          "peak_gb": 0.385
+        },
+        "512": {
+          "ms": 11.685,
+          "oom": false,
+          "peak_gb": 0.113
+        },
+        "8192": {
+          "ms": 111.307,
+          "oom": false,
+          "peak_gb": 0.727
+        }
+      }
+    }
+  },
+  "cuda_version": "13.0",
+  "cudagraph_verification": {
+    "all_finite": true,
+    "fb_capture_ok": true,
+    "fb_dbeta_max_diff": 0.0,
+    "fb_dbias_max_diff": 0.0,
+    "fb_dx_max_diff": 0.0,
+    "fb_out_max_diff": 0.0,
+    "fwd_capture_ok": true,
+    "fwd_replay_max_abs_diffs": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "fwd_replay_max_diff": 0.0
+  },
+  "gpu_name": "NVIDIA L4",
+  "schema_version": "chord_v73_l4_flat_grouped_paged_scaling_baseline_v1",
+  "total_wall_s": 173.17,
+  "track_b_sha256_expected": "1059499101c6ac42257cb57ce7d35e8161c1b401583a1415f35ef4a0759f37cc",
+  "unbroken_long_doc_frozen_a8_kl": {
+    "arms": {
+      "A8_dense_anchor_exact": {
+        "1024": {
+          "kl": 0.0699,
+          "ppl": 18.71,
+          "top1_pct": 87.55
+        },
+        "2048": {
+          "kl": 0.0779,
+          "ppl": 16.67,
+          "top1_pct": 86.79
+        },
+        "4096": {
+          "kl": 0.07484,
+          "ppl": 15.7,
+          "top1_pct": 86.7
+        },
+        "calib": null
+      },
+      "A8_flat_gp_S4_W16_P4_K1_cal": {
+        "1024": {
+          "kl": 0.16495,
+          "ppl": 20.23,
+          "top1_pct": 83.35
+        },
+        "2048": {
+          "kl": 0.18968,
+          "ppl": 18.31,
+          "top1_pct": 82.12
+        },
+        "4096": {
+          "kl": 0.19667,
+          "ppl": 17.49,
+          "top1_pct": 81.1
+        },
+        "calib": {
+          "beta_mean": 1.0281,
+          "bias_mean": 0.3689
+        }
+      },
+      "A8_flat_gp_S4_W16_P4_K1_uncal": {
+        "1024": {
+          "kl": 0.18212,
+          "ppl": 20.66,
+          "top1_pct": 82.67
+        },
+        "2048": {
+          "kl": 0.20734,
+          "ppl": 18.61,
+          "top1_pct": 80.99
+        },
+        "4096": {
+          "kl": 0.21483,
+          "ppl": 17.71,
+          "top1_pct": 80.11
+        },
+        "calib": null
+      },
+      "A8_flat_gp_S4_W32_P16_K1_cal": {
+        "1024": {
+          "kl": 0.27552,
+          "ppl": 22.24,
+          "top1_pct": 80.13
+        },
+        "2048": {
+          "kl": 0.33038,
+          "ppl": 20.66,
+          "top1_pct": 77.91
+        },
+        "4096": {
+          "kl": 0.37192,
+          "ppl": 20.37,
+          "top1_pct": 76.21
+        },
+        "calib": {
+          "beta_mean": 1.014,
+          "bias_mean": 1.1631
+        }
+      },
+      "A8_flat_gp_S4_W32_P16_K1_uncal": {
+        "1024": {
+          "kl": 0.27947,
+          "ppl": 22.55,
+          "top1_pct": 79.42
+        },
+        "2048": {
+          "kl": 0.33842,
+          "ppl": 20.96,
+          "top1_pct": 77.31
+        },
+        "4096": {
+          "kl": 0.39058,
+          "ppl": 20.9,
+          "top1_pct": 75.19
+        },
+        "calib": null
+      },
+      "A8_old_paged_secant_W4P4": {
+        "1024": {
+          "kl": 0.80351,
+          "ppl": 37.26,
+          "top1_pct": 61.62
+        },
+        "2048": {
+          "kl": 0.83669,
+          "ppl": 34.5,
+          "top1_pct": 61.3
+        },
+        "4096": {
+          "kl": 0.8734,
+          "ppl": 34.34,
+          "top1_pct": 60.58
+        },
+        "calib": null
+      }
+    },
+    "eval_lens": [
+      1024,
+      2048,
+      4096
+    ],
+    "n_unbroken_docs": 4
+  }
+}

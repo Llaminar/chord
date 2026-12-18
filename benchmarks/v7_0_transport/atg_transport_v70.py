@@ -11055,11 +11055,23 @@ def _instantiate_student_on_device(
     student = student.to_empty(device=device)
     if tie_emb:
         student.lm_head.weight = student.embed_tokens.weight
-    # Zero-initialize every tensor natively on target device and restore exact deterministic defaults
-    # for non-unit-offset RMSNorm (1.0) and SegConjConv4SiLU.m2 (1.0).
+    # Zero-initialize every parameter natively on target device and restore exact deterministic defaults
+    # for non-unit-offset RMSNorm (1.0), SegConjConv4SiLU.m2 (1.0), and ALL registered buffers
+    # (grouped_page_beta=1.0, grouped_page_bias=0.0; fail closed on any unknown buffer after to_empty!).
     with torch.no_grad():
         for p in student.parameters():
             p.zero_()
+        for bname, buf in student.named_buffers():
+            leaf = bname.rsplit(".", 1)[-1]
+            if leaf == "grouped_page_beta":
+                buf.fill_(1.0)
+            elif leaf == "grouped_page_bias":
+                buf.zero_()
+            else:
+                raise RuntimeError(
+                    f"_instantiate_student_on_device encountered unexpected buffer {bname!r}; "
+                    "add explicit deterministic initialization after to_empty() to avoid uninitialized memory"
+                )
         for mod in student.modules():
             if hasattr(mod, "unit_offset") and getattr(mod, "weight", None) is not None:
                 if not bool(getattr(mod, "unit_offset", False)):
@@ -19790,6 +19802,108 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
     assert _dp_ops_b9.get("aten._local_scalar_dense.default", 0) <= 8 and _dp_ops_b9.get("aten.nonzero.default", 0) == 0, (
         f"R73-8-B9b DP sync regression: {_dp_ops_b9}"
     )
+
+    # R73-8-B10 (#812): _instantiate_student_on_device & compile_atg_transport_v70 MUST deterministically
+    # initialize ALL named_buffers() after meta->to_empty() bit-for-bit identical to fresh ChordV70Model!
+    for dt_b10 in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        for tie_b10 in (False, True):
+            for osc_b10 in (False, True):
+                cfg_b10 = mb_mod.ChordV70Config(
+                    vocab_size=64,
+                    hidden_size=16,
+                    n_macro_blocks=1,
+                    delta_per_macro=1,
+                    ffn_size=32,
+                    delta_num_k_heads=2,
+                    delta_num_v_heads=2,
+                    delta_head_k_dim=8,
+                    delta_head_v_dim=8,
+                    attn_num_q_heads=4,
+                    attn_num_kv_heads=2,
+                    attn_head_dim=8,
+                    partial_rotary_factor=0.25,
+                    attn_mode="grouped_paged",
+                    window_size=4,
+                    page_size=4,
+                    sink_tokens=4,
+                    page_outliers=1,
+                    use_clos3=True,
+                    clos_b=4,
+                    use_reversible_rails=True,
+                    use_oscillatory_rope=osc_b10,
+                    tie_word_embeddings=tie_b10,
+                )
+                ref_b10 = mb_mod.ChordV70Model(cfg_b10).to(dtype=dt_b10)
+                got_b10 = _instantiate_student_on_device(mb_mod, cfg_b10, torch.device("cpu"), dt_b10)
+                ref_bufs = dict(ref_b10.named_buffers())
+                got_bufs = dict(got_b10.named_buffers())
+                assert set(ref_bufs.keys()) == set(got_bufs.keys()) and len(ref_bufs) == 2
+                for bn_k, rb_t in ref_bufs.items():
+                    gb_t = got_bufs[bn_k]
+                    assert gb_t.dtype == rb_t.dtype and torch.equal(gb_t, rb_t), (
+                        f"R73-8-B10 buffer mismatch ({dt_b10}, tie={tie_b10}, osc={osc_b10}) on {bn_k}: "
+                        f"got ({gb_t.dtype}) {gb_t.tolist()} vs ref ({rb_t.dtype}) {rb_t.tolist()}"
+                    )
+    # Full compile_atg_transport_v70 end-to-end check with attn_mode="grouped_paged" in BF16 & FP32
+    t_gp_cfg = mb_mod.QwenHybridTeacherConfig(
+        vocab_size=64,
+        hidden_size=32,
+        n_macro_blocks=1,
+        delta_per_macro=1,
+        ffn_size=64,
+        delta_num_k_heads=2,
+        delta_num_v_heads=2,
+        delta_head_k_dim=8,
+        delta_head_v_dim=8,
+        attn_num_q_heads=4,
+        attn_num_kv_heads=2,
+        attn_head_dim=8,
+        partial_rotary_factor=0.25,
+        tie_word_embeddings=False,
+    )
+    t_gp_mod = mb_mod.QwenHybridTeacher(t_gp_cfg).float()
+    for dt_gp in (torch.bfloat16, torch.float32):
+        cfg_gp_c = mb_mod.ChordV70Config(
+            vocab_size=64,
+            hidden_size=16,
+            n_macro_blocks=1,
+            delta_per_macro=1,
+            ffn_size=32,
+            delta_num_k_heads=2,
+            delta_num_v_heads=2,
+            delta_head_k_dim=8,
+            delta_head_v_dim=8,
+            attn_num_q_heads=4,
+            attn_num_kv_heads=2,
+            attn_head_dim=8,
+            partial_rotary_factor=0.25,
+            attn_mode="grouped_paged",
+            window_size=4,
+            page_size=4,
+            sink_tokens=4,
+            page_outliers=1,
+            tie_word_embeddings=False,
+        )
+        ref_gp_c = mb_mod.ChordV70Model(cfg_gp_c).to(dtype=dt_gp)
+        res_gp_c = compile_atg_transport_v70(
+            t_gp_mod,
+            cfg_gp_c,
+            transport_cfg=TransportConfig(mode="weight_only_pca"),
+            dtype=dt_gp,
+            use_megakernel=False,
+        )
+        for bn_k, rb_t in ref_gp_c.named_buffers():
+            gb_t = dict(res_gp_c.student.named_buffers())[bn_k]
+            assert gb_t.dtype == rb_t.dtype and torch.equal(gb_t, rb_t), (
+                f"R73-8-B10 compile_atg_transport_v70({dt_gp}) buffer mismatch on {bn_k}: {gb_t.tolist()}"
+            )
+        tok_gp = torch.randint(0, int(cfg_gp_c.vocab_size), (1, 20), generator=gen_73, dtype=torch.long)
+        with torch.no_grad():
+            logits_gp, tr_gp = res_gp_c.student(tok_gp, return_trace=True)
+        assert bool(torch.isfinite(logits_gp).all().item()), f"R73-8-B10 nonfinite grouped_paged logits ({dt_gp})!"
+        assert bool(tr_gp["macro_traces"][0]["attn_trace"]["cert"]["all_certified"]), (
+            f"R73-8-B10 uncertified grouped_paged trace ({dt_gp})!"
+        )
 
     return {
         "stage1a_dense_max_logit_err": cert_dense.oscillation_certs["logit_linf_max"],

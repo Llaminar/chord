@@ -37,6 +37,7 @@ import hashlib
 import inspect
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -46,7 +47,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterable, Iterator, Sequence
+import types
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 import weakref
 
 import numpy as np
@@ -500,7 +502,7 @@ def _check_cuda_healing_fallback_vram(
     # 2. Phase A: Forward + streamed LM-head KL+CE backward peak
     is_fp16_amp = (amp_dtype == torch.float16)
     d_s = int(s_cfg.hidden_size)
-    ffn_s = int(s_cfg.ffn_size)
+    ffn_s = max(s_cfg.resolved_per_layer_ffn_sizes())
     n_macros = int(s_cfg.n_macro_blocks)
     d_per_m = int(s_cfg.delta_per_macro)
     n_layers = n_macros * (d_per_m + 1)
@@ -752,14 +754,22 @@ def estimate_chord_v70_forward_flops_per_tok(
         delta_conv_macs = qkv_dim * (3 * k_conv if is_student else k_conv)
         rec_macs = 3 * hv * int(rk) * int(rv)
         delta_out_macs = _proj_macs(d, v_dim)
-        ffn_macs = 3 * ffn * d
-        core_macs += d_per_m * (delta_in_macs + delta_conv_macs + rec_macs + delta_out_macs + ffn_macs)
+        delta_ffn_macs_sum = (
+            sum(3 * cfg.ffn_size_for_layer(m_i, j_i) * d for j_i in range(d_per_m))
+            if is_student
+            else d_per_m * (3 * ffn * d)
+        )
+        core_macs += d_per_m * (delta_in_macs + delta_conv_macs + rec_macs + delta_out_macs) + delta_ffn_macs_sum
         delta_rec_macs += d_per_m * rec_macs
 
         # Per-Attn-layer MACs: q_proj (q + gate = 2*q_dim) + k_proj + v_proj + o_proj + SwiGLU FFN
         attn_qkv_macs = (2 * q_dim + 2 * kv_dim) * d
         attn_o_macs = _proj_macs(d, q_dim)
-        core_macs += attn_qkv_macs + attn_o_macs + ffn_macs
+        attn_ffn_w = cfg.ffn_size_for_layer(m_i, d_per_m) if is_student else ffn
+        attn_ffn_macs = 3 * attn_ffn_w * d
+        if is_student and bool(cfg.use_reversible_rails):
+            attn_ffn_macs += int(cfg.ffn_stages_per_rail) * 3 * attn_ffn_w * d
+        core_macs += attn_qkv_macs + attn_o_macs + attn_ffn_macs
 
     lm_macs = v_size * d
     core_flops = 2 * core_macs
@@ -868,10 +878,16 @@ def _forward_hidden_and_macro_outs(
     doc_ids: torch.Tensor | None = None,
     attn_mode: str | None = None,
     need_macro_outs: bool = True,
+    certified_attn_trace: bool = False,
 ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor]:
     """Lightweight forward stopping right before `lm_head`, returning
     `(h_final_post, macro_outs, h_embed, h_final_pre)` with ZERO `[B, T, V]` logit allocation
-    and ZERO `S_states` memory retention (B1, B2-pilot!)."""
+    and ZERO `S_states` memory retention (B1, B2-pilot!).
+
+    When `certified_attn_trace=True` on a `ChordV70Model`, Delta banks still run with
+    `return_trace=False` (0 `S_states` retention) while attention executes its certified
+    FP64-accumulated path (`return_trace=True`, discarding trace tensors immediately).
+    """
     h = model.embed_tokens(input_ids)
     h_embed = h
     # Align mixed FP16-vocab + FP32-core hidden dtype when autocast is disabled (e.g. validation eval!)
@@ -885,7 +901,13 @@ def _forward_hidden_and_macro_outs(
     is_student = isinstance(model, mb70.ChordV70Model)
     for blk in model.macro_blocks:
         if is_student:
-            h = blk(h, doc_ids=doc_ids, attn_mode=attn_mode, return_trace=False)
+            if certified_attn_trace:
+                for d_layer in blk.deltas:
+                    h = d_layer(h, doc_ids=doc_ids, return_trace=False)
+                h, a_tr = blk.attn(h, doc_ids=doc_ids, attn_mode=attn_mode, return_trace=True)
+                del a_tr
+            else:
+                h = blk(h, doc_ids=doc_ids, attn_mode=attn_mode, return_trace=False)
         else:
             h = blk(h, doc_ids=doc_ids, return_trace=False)
         if need_macro_outs:
@@ -1733,7 +1755,18 @@ def build_smoke_planted_teacher_and_data(
     device: torch.device = torch.device("cpu"),
     dtype: torch.dtype = torch.float32,
     use_clos3: bool = True,
+    attn_mode: str = "anchor_exact",
+    window_size: int = 4,
+    page_size: int = 4,
+    sink_tokens: int = 4,
+    page_outliers: int = 1,
+    secant_rank: int = 2,
     page_open_tol: float | None = None,
+    per_layer_ffn_sizes: tuple[int, ...] | None = None,
+    tie_word_embeddings: bool | None = None,
+    n_calib: int = 8,
+    n_heal: int = 12,
+    n_val: int = 4,
 ) -> tuple[
     mb70.QwenHybridTeacher,
     mb70.ChordV70Config,
@@ -1744,6 +1777,11 @@ def build_smoke_planted_teacher_and_data(
 ]:
     """Construct a tiny, fast (`< 20s` CPU) planted-subspace hybrid teacher (`d_T=32 -> d_S=16`)
     with structured multi-document token streams for deterministic `--smoke` testing."""
+    if tie_word_embeddings is True:
+        raise ValueError(
+            "--tie-word-embeddings is incompatible with --smoke (smoke planted teacher has "
+            "tie_word_embeddings=False and d_S=16 != d_T=32)"
+        )
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
 
@@ -1805,13 +1843,16 @@ def build_smoke_planted_teacher_and_data(
         clos_b=clos_b,
         use_clos3=bool(use_clos3),
         strict_clos3=bool(use_clos3),
-        attn_mode="anchor_exact",
-        window_size=4,
-        page_size=4,
-        secant_rank=2,
+        attn_mode=str(attn_mode),
+        window_size=int(window_size),
+        page_size=int(page_size),
+        secant_rank=int(secant_rank),
         page_open_tol=page_open_tol,
+        sink_tokens=int(sink_tokens),
+        page_outliers=int(page_outliers),
         tie_word_embeddings=False,
         absorbed_rms_gains=True,
+        per_layer_ffn_sizes=per_layer_ffn_sizes,
     )
 
     teacher = mb70.QwenHybridTeacher(t_cfg).double()
@@ -1925,15 +1966,27 @@ def build_smoke_planted_teacher_and_data(
     unigram_p = ranks.pow(-1.05)
     unigram_p = unigram_p / unigram_p.sum()
 
+    # Ensure BOTH Doc 0 AND held-out Doc 1 span genuine remote compressed pages under grouped_paged
+    # (`>= W + (p_sinks + 1) * P + 1` tokens per doc) while keeping non-grouped_paged smoke sequences
+    # bit-identical (`seq_len=16, split_base=9`)!
+    if str(attn_mode) == "grouped_paged":
+        p_sinks = (int(sink_tokens) + int(page_size) - 1) // max(1, int(page_size)) if int(sink_tokens) > 0 else 0
+        doc_min = max(13, int(window_size) + (p_sinks + 1) * int(page_size) + 1)
+        smoke_seq_len = max(27, 2 * doc_min + 1)
+        split_base = doc_min
+    else:
+        smoke_seq_len = max(16, int(window_size) + int(page_size) + 8)
+        split_base = max(9, int(window_size) + int(page_size) + 1)
+
     @torch.no_grad()
-    def _sample_teacher_batches(n_batches: int, bsz: int = 2, seq_len: int = 16) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    def _sample_teacher_batches(n_batches: int, bsz: int = 2, seq_len: int = smoke_seq_len) -> list[tuple[torch.Tensor, torch.Tensor]]:
         out: list[tuple[torch.Tensor, torch.Tensor]] = []
         for _ in range(n_batches):
             toks = torch.zeros((bsz, seq_len), dtype=torch.long)
             docs = torch.zeros((bsz, seq_len), dtype=torch.long)
             for b_i in range(bsz):
-                # Keep first doc length >= 9 so paged_secant (window=4, page=4) has genuine remote pages!
-                split_pt = 9 + (b_i % 2)
+                # Keep first doc long enough for genuine remote & compressed pages!
+                split_pt = min(seq_len - 2, split_base + (b_i % 2))
                 docs[b_i, split_pt:] = 1
                 toks[b_i, 0] = int(torch.multinomial(unigram_p, 1, generator=gen).item())
             for t in range(1, seq_len):
@@ -1941,7 +1994,7 @@ def build_smoke_planted_teacher_and_data(
                 logits_active = logits_t[:, :active_vocab] / 0.85
                 probs_t = F.softmax(logits_active, dim=-1)
                 for b_i in range(bsz):
-                    split_pt = 9 + (b_i % 2)
+                    split_pt = min(seq_len - 2, split_base + (b_i % 2))
                     if t == split_pt:
                         toks[b_i, t] = int(torch.multinomial(unigram_p, 1, generator=gen).item())
                     else:
@@ -1949,9 +2002,9 @@ def build_smoke_planted_teacher_and_data(
             out.append((toks, docs))
         return out
 
-    calib_batches = _sample_teacher_batches(8, bsz=2, seq_len=16)
-    heal_batches = _sample_teacher_batches(12, bsz=2, seq_len=16)
-    val_batches = _sample_teacher_batches(4, bsz=2, seq_len=16)
+    calib_batches = _sample_teacher_batches(int(n_calib), bsz=2, seq_len=smoke_seq_len)
+    heal_batches = _sample_teacher_batches(int(n_heal), bsz=2, seq_len=smoke_seq_len)
+    val_batches = _sample_teacher_batches(int(n_val), bsz=2, seq_len=smoke_seq_len)
     meta = {
         "dataset": "synthetic_planted_teacher_sampled_smoke",
         "calib_tokens": sum(int(x.numel()) for x, _ in calib_batches),
@@ -4367,6 +4420,992 @@ def _chunked_finite_and_subnormal_check(
     return bool(fin_ok), bool(sub_any)
 
 
+def _validate_pilot_retrieval_cert_dict(
+    cert_d: Any,
+    *,
+    expected_mode: str | None,
+    page_open_tol: float | None,
+    expected_grid_shape: tuple[int, int, int] | None = None,
+    expected_device: torch.device | None = None,
+) -> tuple[bool, float, dict[str, Any] | None]:
+    """Strict wrapper around `tr70._validate_retrieval_cert_dict` adding fail-closed
+    mode, device/FP64-grid, `opened_pages == 0`, `total_remote_pages >= 0`, and dual-certificate
+    (`eps_r_closed_pages` / `eps_r_ratio_cert`) verification for `attn_mode == "grouped_paged"`
+    with ZERO `.cpu()` / `nonzero` / bool-mask indexing."""
+    ok_base, eps_val = tr70._validate_retrieval_cert_dict(
+        cert_d,
+        expected_mode=expected_mode,
+        page_open_tol=page_open_tol,
+        expected_grid_shape=expected_grid_shape,
+    )
+    if not ok_base or (not isinstance(cert_d, dict)):
+        return False, float("inf"), None
+    if expected_mode != "grouped_paged":
+        return True, float(eps_val), None
+
+    if cert_d.get("mode") != "grouped_paged":
+        return False, float("inf"), None
+    if "tol_satisfied" not in cert_d or (not isinstance(cert_d["tol_satisfied"], (bool, np.bool_))) or (not bool(cert_d["tol_satisfied"])):
+        return False, float("inf"), None
+    op_raw = cert_d.get("opened_pages", None)
+    if isinstance(op_raw, (bool, np.bool_)) or (not isinstance(op_raw, (int, np.integer))) or int(op_raw) != 0:
+        return False, float("inf"), None
+    rem_raw = cert_d.get("total_remote_pages", None)
+    if isinstance(rem_raw, (bool, np.bool_)) or (not isinstance(rem_raw, (int, np.integer))) or int(rem_raw) < 0:
+        return False, float("inf"), None
+    eps_grid = cert_d.get("eps_r", None)
+    closed_grid = cert_d.get("eps_r_closed_pages", None)
+    ratio_grid = cert_d.get("eps_r_ratio_cert", None)
+    if not (
+        isinstance(eps_grid, torch.Tensor)
+        and isinstance(closed_grid, torch.Tensor)
+        and isinstance(ratio_grid, torch.Tensor)
+        and eps_grid.dtype == torch.float64
+        and closed_grid.dtype == torch.float64
+        and ratio_grid.dtype == torch.float64
+    ):
+        return False, float("inf"), None
+    if expected_device is not None and (
+        eps_grid.device != expected_device
+        or closed_grid.device != expected_device
+        or ratio_grid.device != expected_device
+    ):
+        return False, float("inf"), None
+    if tuple(closed_grid.shape) != tuple(eps_grid.shape) or tuple(ratio_grid.shape) != tuple(eps_grid.shape):
+        return False, float("inf"), None
+    if expected_grid_shape is not None and tuple(eps_grid.shape) != expected_grid_shape:
+        return False, float("inf"), None
+    with torch.no_grad():
+        eps_64 = eps_grid.detach()
+        cl_64 = closed_grid.detach()
+        rc_64 = ratio_grid.detach()
+        if eps_64.numel() == 0:
+            return True, float(eps_val), {
+                "eps_r_closed_pages_max": 0.0,
+                "eps_r_ratio_cert_max_finite": 0.0,
+                "ratio_cert_finite_count": 0,
+                "ratio_cert_total_count": 0,
+                "total_remote_pages": int(rem_raw),
+            }
+        # Strictly verify non-NaN, nonnegative, and exact eps_r == min(closedPages, ratioCert) on-device
+        # with a single batched host readout (4 -> 1 sync per macro block)!
+        bad_dual = (
+            torch.isnan(eps_64).any()
+            | torch.isnan(cl_64).any()
+            | torch.isnan(rc_64).any()
+            | (eps_64 < 0.0).any()
+            | (cl_64 < 0.0).any()
+            | (rc_64 < 0.0).any()
+            | (eps_64 != torch.minimum(cl_64, rc_64)).any()
+        )
+        zero_0 = torch.zeros((), device=eps_64.device, dtype=torch.float64)
+        cl_max_t = cl_64.amax()
+        rc_fin_mask = torch.isfinite(rc_64)
+        rc_fin_cnt_t = rc_fin_mask.to(dtype=torch.float64).sum()
+        rc_max_fin_t = torch.where(rc_fin_mask, rc_64, zero_0).amax()
+        bad_f, cl_max, rc_fin_f, rc_max_raw = torch.stack(
+            [bad_dual.to(dtype=torch.float64), cl_max_t, rc_fin_cnt_t, rc_max_fin_t]
+        ).tolist()
+        if bad_f != 0.0:
+            return False, float("inf"), None
+        rc_fin_cnt = int(round(rc_fin_f))
+        rc_tot_cnt = int(rc_64.numel())
+        rc_max_fin: float | None = float(rc_max_raw) if rc_fin_cnt > 0 else None
+    return True, float(eps_val), {
+        "eps_r_closed_pages_max": (float(cl_max) if math.isfinite(float(cl_max)) else None),
+        "eps_r_ratio_cert_max_finite": (rc_max_fin if (rc_max_fin is not None and math.isfinite(rc_max_fin)) else None),
+        "ratio_cert_finite_count": int(rc_fin_cnt),
+        "ratio_cert_total_count": int(rc_tot_cnt),
+        "total_remote_pages": int(rem_raw),
+    }
+
+
+@torch.no_grad()
+def _assert_default_grouped_paged_calib_buffers(student: mb70.ChordV70Model) -> None:
+    """Fail-closed verification that freshly compiled `ChordV70Model` calibration buffers are
+    deterministically initialized to exact `(1.0, 0.0)` with shape `(attn_num_q_heads,)` and
+    precision `>= FP32` (catches any uninitialized `to_empty()` buffer regressions, `#812`/`#813`)."""
+    exp_shape = (int(student.cfg.attn_num_q_heads),)
+    for m_idx, blk in enumerate(student.macro_blocks):
+        mixer = blk.attn.mixer
+        beta_t = getattr(mixer, "grouped_page_beta", None)
+        bias_t = getattr(mixer, "grouped_page_bias", None)
+        if not (isinstance(beta_t, torch.Tensor) and isinstance(bias_t, torch.Tensor)):
+            raise RuntimeError(f"macro_blocks[{m_idx}] missing grouped_page_beta/grouped_page_bias buffers")
+        if tuple(beta_t.shape) != exp_shape or tuple(bias_t.shape) != exp_shape:
+            raise RuntimeError(
+                f"macro_blocks[{m_idx}] grouped_page buffer shape mismatch: "
+                f"beta={tuple(beta_t.shape)}, bias={tuple(bias_t.shape)}, expected={exp_shape}"
+            )
+        if (not beta_t.is_floating_point()) or beta_t.element_size() < 4 or (not bias_t.is_floating_point()) or bias_t.element_size() < 4:
+            raise RuntimeError(
+                f"macro_blocks[{m_idx}] grouped_page buffers must be >= FP32 floating tensors, "
+                f"got beta={beta_t.dtype}, bias={bias_t.dtype}"
+            )
+        ok_def = (
+            torch.isfinite(beta_t).all()
+            & torch.isfinite(bias_t).all()
+            & beta_t.eq(1.0).all()
+            & bias_t.eq(0.0).all()
+        )
+        if not bool(ok_def.item()):
+            raise RuntimeError(
+                f"macro_blocks[{m_idx}] compiled student has non-default grouped_page calibration buffers "
+                f"(possible uninitialized to_empty() memory): beta={beta_t.detach().cpu().tolist()}, "
+                f"bias={bias_t.detach().cpu().tolist()}"
+            )
+
+
+@torch.no_grad()
+def _extract_grouped_paged_calib_stats(student: mb70.ChordV70Model) -> dict[str, Any]:
+    """Summarize calibrated `grouped_page_beta` / `grouped_page_bias` buffers across macro blocks
+    in strict RFC-8259 JSON format (verifying exact shape `(attn_num_q_heads,)`, `>= FP32` precision,
+    and finiteness)."""
+    exp_shape = (int(student.cfg.attn_num_q_heads),)
+    per_macro: list[dict[str, Any]] = []
+    all_beta_vals: list[float] = []
+    all_bias_vals: list[float] = []
+    all_ge_fp32 = True
+    all_finite = True
+    all_shape_ok = True
+    for m_idx, blk in enumerate(student.macro_blocks):
+        mixer = blk.attn.mixer
+        beta_t = getattr(mixer, "grouped_page_beta", None)
+        bias_t = getattr(mixer, "grouped_page_bias", None)
+        if not (isinstance(beta_t, torch.Tensor) and isinstance(bias_t, torch.Tensor)):
+            all_ge_fp32 = False
+            all_finite = False
+            all_shape_ok = False
+            per_macro.append({"macro_idx": int(m_idx), "present": False})
+            continue
+        shape_ok_m = bool(tuple(beta_t.shape) == exp_shape and tuple(bias_t.shape) == exp_shape)
+        all_shape_ok = all_shape_ok and shape_ok_m
+        ge_fp32_m = bool(beta_t.is_floating_point() and beta_t.element_size() >= 4 and bias_t.is_floating_point() and bias_t.element_size() >= 4)
+        all_ge_fp32 = all_ge_fp32 and ge_fp32_m
+        b64 = beta_t.detach().to(dtype=torch.float64)
+        o64 = bias_t.detach().to(dtype=torch.float64)
+        fin_m = bool(torch.isfinite(b64).all().item() and torch.isfinite(o64).all().item())
+        all_finite = all_finite and fin_m
+        if fin_m and b64.numel() > 0:
+            b_list = [float(x) for x in b64.reshape(-1).tolist()]
+            o_list = [float(x) for x in o64.reshape(-1).tolist()]
+            all_beta_vals.extend(b_list)
+            all_bias_vals.extend(o_list)
+            per_macro.append({
+                "macro_idx": int(m_idx),
+                "beta_dtype": str(beta_t.dtype),
+                "bias_dtype": str(bias_t.dtype),
+                "beta_shape": list(beta_t.shape),
+                "bias_shape": list(bias_t.shape),
+                "shape_ok": bool(shape_ok_m),
+                "beta_min": float(min(b_list)),
+                "beta_max": float(max(b_list)),
+                "beta_mean": float(sum(b_list) / float(len(b_list))),
+                "bias_min": float(min(o_list)),
+                "bias_max": float(max(o_list)),
+                "bias_mean": float(sum(o_list) / float(len(o_list))),
+                "beta_per_head": b_list,
+                "bias_per_head": o_list,
+            })
+        else:
+            per_macro.append({
+                "macro_idx": int(m_idx),
+                "beta_dtype": str(beta_t.dtype),
+                "bias_dtype": str(bias_t.dtype),
+                "beta_shape": list(beta_t.shape),
+                "bias_shape": list(bias_t.shape),
+                "shape_ok": bool(shape_ok_m),
+                "finite": False,
+            })
+    summary: dict[str, Any] = {
+        "sink_tokens": int(student.cfg.sink_tokens),
+        "page_outliers": int(student.cfg.page_outliers),
+        "window_size": int(student.cfg.window_size),
+        "page_size": int(student.cfg.page_size),
+        "expected_head_shape": list(exp_shape),
+        "all_shape_ok": bool(all_shape_ok),
+        "all_ge_fp32": bool(all_ge_fp32),
+        "all_finite": bool(all_finite),
+        "per_macro": per_macro,
+    }
+    if all_finite and all_beta_vals and all_bias_vals:
+        summary.update({
+            "beta_min": float(min(all_beta_vals)),
+            "beta_max": float(max(all_beta_vals)),
+            "beta_mean": float(sum(all_beta_vals) / float(len(all_beta_vals))),
+            "bias_min": float(min(all_bias_vals)),
+            "bias_max": float(max(all_bias_vals)),
+            "bias_mean": float(sum(all_bias_vals) / float(len(all_bias_vals))),
+        })
+    return summary
+
+
+def _assert_compatible_student_configs(
+    cfg_primary: mb70.ChordV70Config,
+    cfg_companion: mb70.ChordV70Config,
+    *,
+    context: str,
+    exc_cls: type[Exception] = RuntimeError,
+) -> None:
+    """Fail-closed structural architecture compatibility check between two `ChordV70Config`
+    objects (e.g. primary checkpoint vs `--resume-transport-ckpt` companion, B9c)."""
+    p_delta = [cfg_primary.macro_delta_dims(m_i) for m_i in range(int(cfg_primary.n_macro_blocks))]
+    c_delta = [cfg_companion.macro_delta_dims(m_i) for m_i in range(int(cfg_companion.n_macro_blocks))]
+    checks: list[tuple[str, Any, Any]] = [
+        ("vocab_size", int(cfg_primary.vocab_size), int(cfg_companion.vocab_size)),
+        ("hidden_size", int(cfg_primary.hidden_size), int(cfg_companion.hidden_size)),
+        ("n_macro_blocks", int(cfg_primary.n_macro_blocks), int(cfg_companion.n_macro_blocks)),
+        ("delta_per_macro", int(cfg_primary.delta_per_macro), int(cfg_companion.delta_per_macro)),
+        ("per_layer_ffn_sizes", cfg_primary.resolved_per_layer_ffn_sizes(), cfg_companion.resolved_per_layer_ffn_sizes()),
+        ("delta_num_k_heads", int(cfg_primary.delta_num_k_heads), int(cfg_companion.delta_num_k_heads)),
+        ("delta_num_v_heads", int(cfg_primary.delta_num_v_heads), int(cfg_companion.delta_num_v_heads)),
+        ("macro_delta_dims", p_delta, c_delta),
+        ("conv_kernel_size", int(cfg_primary.conv_kernel_size), int(cfg_companion.conv_kernel_size)),
+        ("attn_num_q_heads", int(cfg_primary.attn_num_q_heads), int(cfg_companion.attn_num_q_heads)),
+        ("attn_num_kv_heads", int(cfg_primary.attn_num_kv_heads), int(cfg_companion.attn_num_kv_heads)),
+        ("attn_head_dim", int(cfg_primary.attn_head_dim), int(cfg_companion.attn_head_dim)),
+        ("rotary_dim", int(cfg_primary.rotary_dim), int(cfg_companion.rotary_dim)),
+        ("rope_theta", float(cfg_primary.rope_theta), float(cfg_companion.rope_theta)),
+        ("rms_norm_eps", float(cfg_primary.rms_norm_eps), float(cfg_companion.rms_norm_eps)),
+        ("use_clos3", bool(cfg_primary.use_clos3), bool(cfg_companion.use_clos3)),
+        ("strict_clos3", bool(cfg_primary.strict_clos3), bool(cfg_companion.strict_clos3)),
+        ("clos_b", cfg_primary.clos_b, cfg_companion.clos_b),
+        ("clos_a_mid", cfg_primary.clos_a_mid, cfg_companion.clos_a_mid),
+        ("tie_word_embeddings", bool(cfg_primary.tie_word_embeddings), bool(cfg_companion.tie_word_embeddings)),
+        ("absorbed_rms_gains", bool(cfg_primary.absorbed_rms_gains), bool(cfg_companion.absorbed_rms_gains)),
+        ("use_reversible_rails", bool(cfg_primary.use_reversible_rails), bool(cfg_companion.use_reversible_rails)),
+        ("ffn_stages_per_rail", int(cfg_primary.ffn_stages_per_rail), int(cfg_companion.ffn_stages_per_rail)),
+    ]
+    mismatches = [f"{k}: primary={v1!r} vs companion={v2!r}" for k, v1, v2 in checks if v1 != v2]
+    if mismatches:
+        raise exc_cls(
+            f"Incompatible student configurations ({context}): {'; '.join(mismatches[:6])}"
+        )
+
+
+def save_student_checkpoint_atomic(
+    path: Path | str,
+    student: mb70.ChordV70Model,
+    *,
+    uq: torch.Tensor | None = None,
+    lam_width: float | None = None,
+    ngram_residual: Any | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> str:
+    """Atomically save a `ChordV70Model` checkpoint with full `ChordV70Config.to_dict()`,
+    exact `(attn_num_q_heads,)` `>= FP32` `grouped_page_beta`/`grouped_page_bias` buffers,
+    optional `ngram_residual` state, and zero-window `mkstemp` + parent-directory `fsync`
+    (strictly compatible with `torch.load(..., weights_only=True)`)."""
+    ckpt_path = Path(path).resolve()
+    calib_stats = _extract_grouped_paged_calib_stats(student)
+    if (not calib_stats["all_shape_ok"]) or (not calib_stats["all_ge_fp32"]) or (not calib_stats["all_finite"]):
+        raise RuntimeError(
+            f"Refusing to save student checkpoint with invalid grouped_paged buffers: {calib_stats}"
+        )
+    if not _all_params_finite(student):
+        raise RuntimeError("Refusing to save student checkpoint containing non-finite parameters")
+    if bool(student.cfg.tie_word_embeddings) and (
+        (student.lm_head.weight is not student.embed_tokens.weight)
+        and (not bool(torch.equal(student.lm_head.weight.detach(), student.embed_tokens.weight.detach())))
+    ):
+        raise RuntimeError("Refusing to save tied-embedding student checkpoint with diverged embed_tokens/lm_head weights")
+
+    sd_cpu = {k: v.detach().to(device="cpu").clone() for k, v in student.state_dict().items()}
+    # B3a/B3b: Validate the ACTUAL serialized state_dict against the canonical `ChordV70Model(student.cfg)`
+    # keyset, exact tensor shapes (including tied aliases), dtypes, and finiteness BEFORE any filesystem touch!
+    with torch.device("meta"):
+        ref_student = mb70.ChordV70Model(student.cfg)
+    ref_sd = ref_student.state_dict()
+    ref_param_names = {pname for pname, _ in ref_student.named_parameters()}
+    exp_cal_shape = (int(student.cfg.attn_num_q_heads),)
+    expected_cal_keys = {
+        f"macro_blocks.{m_i}.attn.mixer.{cal_n}"
+        for m_i in range(int(student.cfg.n_macro_blocks))
+        for cal_n in ("grouped_page_beta", "grouped_page_bias")
+    }
+    missing_sd_cal = sorted(expected_cal_keys - set(sd_cpu.keys()))
+    if missing_sd_cal:
+        raise RuntimeError(
+            f"Refusing to save student checkpoint: serialized state_dict missing required grouped_paged "
+            f"calibration buffer(s) (non-persistent buffer?): {missing_sd_cal[:6]}"
+        )
+    missing_sd_keys = sorted(set(ref_sd.keys()) - set(sd_cpu.keys()))
+    if missing_sd_keys:
+        raise RuntimeError(
+            f"Refusing to save student checkpoint: serialized state_dict missing canonical key(s): {missing_sd_keys[:6]}"
+        )
+    extra_sd_keys = sorted(set(sd_cpu.keys()) - set(ref_sd.keys()))
+    if extra_sd_keys:
+        raise RuntimeError(
+            f"Refusing to save student checkpoint: serialized state_dict contains unexpected key(s): {extra_sd_keys[:6]}"
+        )
+    for k_ref, v_ref in ref_sd.items():
+        v_sd = sd_cpu[k_ref]
+        if (not isinstance(v_sd, torch.Tensor)) or tuple(v_sd.shape) != tuple(v_ref.shape):
+            raise RuntimeError(
+                f"Refusing to save student checkpoint: serialized tensor {k_ref!r} shape mismatch "
+                f"(got {getattr(v_sd, 'shape', None)} vs canonical {tuple(v_ref.shape)})"
+            )
+        if k_ref in expected_cal_keys:
+            if (
+                (not v_sd.is_floating_point())
+                or v_sd.element_size() < 4
+                or tuple(v_sd.shape) != exp_cal_shape
+                or (not bool(torch.isfinite(v_sd).all().item()))
+            ):
+                raise RuntimeError(
+                    f"Refusing to save student checkpoint: serialized calibration buffer {k_ref!r} is invalid "
+                    f"(dtype={v_sd.dtype}, shape={tuple(v_sd.shape)}, expected={exp_cal_shape})"
+                )
+        elif (k_ref in ref_param_names) or v_ref.is_floating_point():
+            if (not v_sd.is_floating_point()) or (not bool(torch.isfinite(v_sd).all().item())):
+                raise RuntimeError(
+                    f"Refusing to save student checkpoint: serialized tensor {k_ref!r} must be finite floating-point"
+                )
+    del ref_sd, ref_student
+    if bool(student.cfg.tie_word_embeddings):
+        emb_sd = sd_cpu.get("embed_tokens.weight")
+        lm_sd = sd_cpu.get("lm_head.weight")
+        if (not isinstance(emb_sd, torch.Tensor)) or (not isinstance(lm_sd, torch.Tensor)) or (not bool(torch.equal(emb_sd, lm_sd))):
+            raise RuntimeError("Refusing to save tied-embedding student checkpoint with missing/diverged serialized vocab weights")
+
+    payload: dict[str, Any] = {
+        "schema_version": "chord_v73_student_ckpt_v1",
+        "student_config": student.cfg.to_dict(),
+        "model_state_dict": sd_cpu,
+        "grouped_paged_calib_stats": calib_stats,
+    }
+    if uq is not None:
+        if (not isinstance(uq, torch.Tensor)) or (not uq.is_floating_point()) or uq.ndim != 2:
+            raise ValueError(
+                f"Refusing to save invalid uq tensor in student checkpoint: expected 2D floating tensor, got {type(uq).__name__}/{getattr(uq, 'dtype', None)}"
+            )
+        if int(uq.shape[1]) != int(student.cfg.hidden_size) or int(uq.shape[0]) < int(student.cfg.hidden_size):
+            raise ValueError(
+                f"Refusing to save uq with shape {tuple(uq.shape)} incompatible with student hidden_size={student.cfg.hidden_size}"
+            )
+        uq_cpu = uq.detach().to(device="cpu").clone()
+        tr70._validate_orthonormal_frame(uq_cpu, (int(uq_cpu.shape[0]), int(student.cfg.hidden_size)), "save_checkpoint.uq")
+        payload["uq"] = uq_cpu
+    if lam_width is not None:
+        if isinstance(lam_width, bool) or (not math.isfinite(float(lam_width))) or float(lam_width) <= 0.0:
+            raise ValueError(f"lam_width must be finite > 0, got {lam_width!r}")
+        payload["lam_width"] = float(lam_width)
+    if ngram_residual is not None:
+        # B3c: Pre-validate N-gram config, hidden_size match, and snapshot buffers against the frozen engine's
+        # exact restoration checks BEFORE creating any parent directory or temp file!
+        he = _import_healing_engine()
+        try:
+            ng_probe = he.LowRankHashedNGramResidual(
+                hidden_size=ngram_residual.hidden_size,
+                rank=ngram_residual.requested_rank,
+                num_buckets=ngram_residual.num_buckets,
+                order=ngram_residual.order,
+                shrinkage=ngram_residual.shrinkage,
+                dropout=ngram_residual.dropout,
+                max_scale=ngram_residual.max_scale,
+                vocab_chunk_size=ngram_residual.vocab_chunk_size,
+                device=torch.device("meta"),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Refusing to save student checkpoint with invalid ngram_residual config: {exc}") from exc
+        if int(ng_probe.hidden_size) != int(student.cfg.hidden_size):
+            raise RuntimeError(
+                f"Refusing to save student checkpoint: ngram_residual.hidden_size ({int(ng_probe.hidden_size)}) "
+                f"!= student.cfg.hidden_size ({int(student.cfg.hidden_size)})"
+            )
+        ng_bufs = ngram_residual.snapshot_cpu()
+        if not isinstance(ng_bufs, Mapping):
+            raise RuntimeError(
+                f"Refusing to save student checkpoint: ngram_residual.snapshot_cpu() must return Mapping, "
+                f"got {type(ng_bufs).__name__}"
+            )
+        req_ng_keys = ("basis_u", "table", "total_counts", "h_ub")
+        extra_ng_keys = sorted(set(ng_bufs.keys()) - set(req_ng_keys))
+        if extra_ng_keys:
+            raise RuntimeError(
+                f"Refusing to save student checkpoint: ngram_buffers contains unexpected keys {extra_ng_keys[:5]}"
+            )
+        for ng_k in req_ng_keys:
+            if ng_k not in ng_bufs:
+                raise RuntimeError(f"Refusing to save student checkpoint: ngram_buffers missing key {ng_k!r}")
+            ng_src = ng_bufs[ng_k]
+            ng_ref = getattr(ng_probe, ng_k)
+            if (not isinstance(ng_src, torch.Tensor)) or (not ng_src.is_floating_point()):
+                raise RuntimeError(
+                    f"Refusing to save student checkpoint: ngram_buffers[{ng_k!r}] must be floating Tensor, "
+                    f"got {type(ng_src).__name__}/{getattr(ng_src, 'dtype', None)}"
+                )
+            if tuple(ng_src.shape) != tuple(ng_ref.shape):
+                raise RuntimeError(
+                    f"Refusing to save student checkpoint: ngram_buffers[{ng_k!r}] shape mismatch "
+                    f"(got {tuple(ng_src.shape)} vs expected {tuple(ng_ref.shape)})"
+                )
+            if not bool(torch.isfinite(ng_src).all().item()):
+                raise RuntimeError(
+                    f"Refusing to save student checkpoint: ngram_buffers[{ng_k!r}] contains non-finite values"
+                )
+            ng_cast = ng_src.detach().to(dtype=ng_ref.dtype)
+            if not bool(torch.isfinite(ng_cast).all().item()):
+                raise RuntimeError(
+                    f"Refusing to save student checkpoint: ngram_buffers[{ng_k!r}] overflows {ng_ref.dtype}"
+                )
+        del ng_probe
+        payload["ngram_config"] = {
+            "hidden_size": int(ngram_residual.hidden_size),
+            "rank": int(ngram_residual.requested_rank),
+            "num_buckets": int(ngram_residual.num_buckets),
+            "order": int(ngram_residual.order),
+            "shrinkage": float(ngram_residual.shrinkage),
+            "dropout": float(ngram_residual.dropout),
+            "max_scale": float(ngram_residual.max_scale),
+            "vocab_chunk_size": int(ngram_residual.vocab_chunk_size),
+        }
+        payload["ngram_buffers"] = ng_bufs
+    meta_dict = dict(_to_jsonable(extra_meta)) if extra_meta is not None else {}
+    meta_dict["ngram_residual_included"] = bool(ngram_residual is not None)
+    payload["meta"] = meta_dict
+
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+
+    mkstemp_res: list[Any] = []
+    dir_fds: list[int] = []
+    replaced = False
+    try:
+        try:
+            mkstemp_res.extend(
+                tempfile.mkstemp(prefix=f".{ckpt_path.name}.", suffix=".tmp", dir=str(ckpt_path.parent))
+            )
+            with os.fdopen(mkstemp_res[0], "wb", closefd=False) as fh:
+                torch.save(payload, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(mkstemp_res[1], ckpt_path)
+            replaced = True
+            if hasattr(os, "O_DIRECTORY"):
+                dir_fds.append(os.open(str(ckpt_path.parent), os.O_RDONLY | os.O_DIRECTORY))
+                os.fsync(dir_fds[0])
+        finally:
+            _drain_atomic_cleanup(dir_fds, mkstemp_res, replaced)
+    finally:
+        if dir_fds or mkstemp_res:
+            _drain_atomic_cleanup(dir_fds, mkstemp_res, replaced)
+    return str(ckpt_path)
+
+
+def _peek_student_checkpoint_meta(path: Path | str) -> dict[str, Any] | None:
+    """Strictly inspect lightweight metadata (`student_config`, checkpoint format, `uq`/`lam_width`/
+    `ngram_buffers` presence) via `weights_only=True` without loading tensor data into RAM."""
+    ckpt_path = Path(path).resolve()
+    if not ckpt_path.is_file():
+        return None
+    try:
+        payload = torch.load(ckpt_path, map_location="meta", weights_only=True)
+    except Exception:
+        try:
+            payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        except Exception:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    cfg_valid: dict[str, Any] | None = None
+    if isinstance(payload.get("student_config"), dict):
+        try:
+            cfg_valid = mb70.ChordV70Config.from_dict(dict(payload["student_config"])).to_dict()
+        except Exception:
+            cfg_valid = None
+    fmt = (
+        "model_state_dict"
+        if "model_state_dict" in payload
+        else (
+            "state_dict"
+            if "state_dict" in payload
+            else ("student_params_legacy" if "student_params" in payload else "unknown")
+        )
+    )
+    has_ng_buf = isinstance(payload.get("ngram_buffers"), dict)
+    has_ng_cfg = isinstance(payload.get("ngram_config"), dict)
+    return {
+        "student_config": cfg_valid,
+        "checkpoint_format": fmt,
+        "schema_version": str(payload.get("schema_version", "unknown")),
+        "has_uq": isinstance(payload.get("uq"), torch.Tensor),
+        "has_lam_width": payload.get("lam_width") is not None,
+        "has_ngram_buffers": bool(has_ng_buf),
+        "has_ngram_config": bool(has_ng_cfg),
+        "has_ngram_residual": bool(has_ng_buf and has_ng_cfg),
+    }
+
+
+def _restore_ngram_residual_from_payload(
+    payload: dict[str, Any],
+    *,
+    expected_hidden_size: int,
+    device: torch.device,
+    companion_payload: dict[str, Any] | None = None,
+    is_v73_schema: bool = False,
+) -> tuple[Any | None, dict[str, Any] | None]:
+    """Restore a `LowRankHashedNGramResidual` persisted in a v7.3 or frozen legacy
+    `healing_engine_v70` checkpoint payload, validating `meta.ngram_residual_included`
+    consistency (`B5`) and inheriting verified companion `ngram_config` for legacy
+    `student_params + ngram_buffers` checkpoints (`B9a`)."""
+    meta_d = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    meta_inc = meta_d.get("ngram_residual_included", None)
+    if meta_inc is not None and (not isinstance(meta_inc, (bool, np.bool_))):
+        raise RuntimeError(
+            f"Malformed checkpoint meta.ngram_residual_included: expected bool, got {type(meta_inc).__name__}"
+        )
+    has_buf = ("ngram_buffers" in payload) and (payload["ngram_buffers"] is not None)
+    has_primary_cfg = ("ngram_config" in payload) and (payload["ngram_config"] is not None)
+    has_comp_cfg = (
+        companion_payload is not None
+        and ("ngram_config" in companion_payload)
+        and (companion_payload["ngram_config"] is not None)
+    )
+
+    if meta_inc is True and (not has_buf):
+        raise RuntimeError(
+            "Damaged checkpoint: meta.ngram_residual_included=True but 'ngram_buffers' is missing"
+        )
+    if meta_inc is False and (has_buf or has_primary_cfg):
+        raise RuntimeError(
+            "Damaged checkpoint: meta.ngram_residual_included=False contradicts present N-gram keys"
+        )
+    if (not has_buf) and (not has_primary_cfg):
+        return None, None
+    if has_primary_cfg and (not has_buf):
+        raise RuntimeError(
+            "Damaged checkpoint: 'ngram_config' is present without 'ngram_buffers'"
+        )
+    if has_primary_cfg:
+        ng_cfg = payload["ngram_config"]
+    elif (not is_v73_schema) and has_comp_cfg:
+        assert companion_payload is not None
+        ng_cfg = companion_payload["ngram_config"]
+    else:
+        raise RuntimeError(
+            "Damaged or incomplete checkpoint: 'ngram_buffers' is present without 'ngram_config' "
+            "(for frozen healing_engine_v70 checkpoints, supply --resume-transport-ckpt carrying 'ngram_config')"
+        )
+    if not isinstance(ng_cfg, dict):
+        raise RuntimeError(f"Malformed checkpoint 'ngram_config': expected dict, got {type(ng_cfg).__name__}")
+    if int(ng_cfg.get("hidden_size", -1)) != int(expected_hidden_size):
+        raise RuntimeError(
+            f"Checkpoint ngram_config.hidden_size ({ng_cfg.get('hidden_size')}) != student hidden_size ({expected_hidden_size})"
+        )
+    he = _import_healing_engine()
+    try:
+        ng = he.LowRankHashedNGramResidual(
+            hidden_size=int(ng_cfg["hidden_size"]),
+            rank=int(ng_cfg["rank"]),
+            num_buckets=int(ng_cfg["num_buckets"]),
+            order=int(ng_cfg["order"]),
+            shrinkage=float(ng_cfg["shrinkage"]),
+            dropout=float(ng_cfg["dropout"]),
+            max_scale=float(ng_cfg["max_scale"]),
+            vocab_chunk_size=int(ng_cfg.get("vocab_chunk_size", 16384)),
+            device=device,
+        )
+        ng.restore_from_cpu(payload["ngram_buffers"])
+    except Exception as exc:
+        raise RuntimeError(f"Failed to restore checkpoint N-gram residual: {exc}") from exc
+    return ng, _to_jsonable(ng_cfg)
+
+
+def load_student_checkpoint(
+    path: Path | str,
+    *,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+    fallback_cfg: mb70.ChordV70Config | None = None,
+    transport_ckpt_path: Path | str | None = None,
+    attn_mode_override: str | None = None,
+    window_size_override: int | None = None,
+    page_size_override: int | None = None,
+    sink_tokens_override: int | None = None,
+    page_outliers_override: int | None = None,
+    secant_rank_override: int | None = None,
+    page_open_tol_override: float | None = None,
+    return_ngram: bool = False,
+) -> tuple[Any, ...]:
+    """Load a saved `ChordV70Model` checkpoint (v7.3 `model_state_dict`, legacy pre-v7.3 `state_dict`,
+    OR legacy `healing_engine_v70` `student_params` with optional companion `transport_ckpt_path`),
+    strictly enforcing `weights_only=True`, `ChordV70Config.from_dict`, companion structural
+    compatibility (`B9c`), floating-point weights and orthonormal `uq` (`B9c`), complete/exact-shape
+    `(attn_num_q_heads,)` `>= FP32` finite calibration buffers (`B3`/`B9b`), FP64 precision
+    preservation (`N6`), finite parameters, and tied-embedding alias integrity."""
+    ckpt_path = Path(path).resolve()
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Student checkpoint not found: {ckpt_path}")
+    # Fail closed: NEVER retry torch.load without weights_only=True (N5)!
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"Malformed student checkpoint at {ckpt_path}: expected dict, got {type(payload).__name__}")
+
+    tr_payload: dict[str, Any] | None = None
+    tr_path_str: str | None = None
+    tr_cfg_obj: mb70.ChordV70Config | None = None
+    if transport_ckpt_path is not None:
+        tr_p = Path(transport_ckpt_path).resolve()
+        if not tr_p.is_file():
+            raise FileNotFoundError(f"Companion transport checkpoint not found: {tr_p}")
+        loaded_tr = torch.load(tr_p, map_location="cpu", weights_only=True)
+        if not isinstance(loaded_tr, dict):
+            raise RuntimeError(f"Malformed companion transport checkpoint at {tr_p}: expected dict")
+        tr_payload = loaded_tr
+        tr_path_str = str(tr_p)
+        if "student_config" in tr_payload and tr_payload["student_config"] is not None:
+            if not isinstance(tr_payload["student_config"], dict):
+                raise RuntimeError(f"Malformed companion transport checkpoint 'student_config' at {tr_p}: expected dict")
+            try:
+                tr_cfg_obj = mb70.ChordV70Config.from_dict(dict(tr_payload["student_config"]))
+            except Exception as exc:
+                raise RuntimeError(f"Invalid companion transport checkpoint 'student_config' at {tr_p}: {exc}") from exc
+
+    primary_cfg_obj: mb70.ChordV70Config | None = None
+    if "student_config" in payload and payload["student_config"] is not None:
+        if not isinstance(payload["student_config"], dict):
+            raise RuntimeError(f"Malformed checkpoint 'student_config' at {ckpt_path}: expected dict")
+        try:
+            primary_cfg_obj = mb70.ChordV70Config.from_dict(dict(payload["student_config"]))
+        except Exception as exc:
+            raise RuntimeError(f"Invalid checkpoint 'student_config' at {ckpt_path}: {exc}") from exc
+
+    # B9c: Always validate companion structural compatibility BEFORE selecting any companion field!
+    if primary_cfg_obj is not None and tr_cfg_obj is not None:
+        _assert_compatible_student_configs(
+            primary_cfg_obj,
+            tr_cfg_obj,
+            context=f"{ckpt_path.name} vs {Path(tr_path_str).name if tr_path_str else 'companion'}",
+            exc_cls=RuntimeError,
+        )
+
+    if primary_cfg_obj is not None:
+        cfg_dict = primary_cfg_obj.to_dict()
+    elif tr_cfg_obj is not None:
+        cfg_dict = tr_cfg_obj.to_dict()
+    elif fallback_cfg is not None:
+        cfg_dict = fallback_cfg.to_dict()
+    else:
+        raise RuntimeError(
+            f"Checkpoint {ckpt_path} does not contain 'student_config' and no companion transport checkpoint "
+            f"or fallback_cfg was provided"
+        )
+
+    if attn_mode_override is not None:
+        cfg_dict["attn_mode"] = str(attn_mode_override)
+    if window_size_override is not None:
+        cfg_dict["window_size"] = int(window_size_override)
+    if page_size_override is not None:
+        cfg_dict["page_size"] = int(page_size_override)
+    if sink_tokens_override is not None:
+        cfg_dict["sink_tokens"] = int(sink_tokens_override)
+    if page_outliers_override is not None:
+        cfg_dict["page_outliers"] = int(page_outliers_override)
+    if secant_rank_override is not None:
+        cfg_dict["secant_rank"] = int(secant_rank_override)
+    if page_open_tol_override is not None:
+        cfg_dict["page_open_tol"] = float(page_open_tol_override)
+
+    cfg = mb70.ChordV70Config.from_dict(cfg_dict)
+    # N6: Cast destination model to requested `dtype` BEFORE loading so `dtype=torch.float64`
+    # preserves full FP64 parameter and calibration buffer precision (zero FP32 rounding!).
+    student = mb70.ChordV70Model(cfg).to(dtype=dtype)
+    exp_cal_shape = (int(cfg.attn_num_q_heads),)
+    expected_cal_keys = {
+        f"macro_blocks.{m_i}.attn.mixer.{cal_n}"
+        for m_i in range(int(cfg.n_macro_blocks))
+        for cal_n in ("grouped_page_beta", "grouped_page_bias")
+    }
+    schema_v = str(payload.get("schema_version", ""))
+    is_v73_schema = schema_v.startswith("chord_v73_")
+
+    # B9: Apply modern v7.3 schema, state_dict, and calibration-keyset validation to the companion
+    # transport checkpoint BEFORE extracting ANY field from it (preventing silent default_reset!).
+    tr_sd: dict[str, Any] | None = None
+    tr_cal_present: set[str] = set()
+    if tr_payload is not None:
+        tr_schema_v = str(tr_payload.get("schema_version", ""))
+        tr_is_v73_schema = tr_schema_v.startswith("chord_v73_")
+        if tr_is_v73_schema and tr_cfg_obj is None:
+            raise RuntimeError(
+                f"Damaged modern v7.3 companion transport checkpoint {tr_path_str} ({tr_schema_v!r}) "
+                f"missing required 'student_config'"
+            )
+        tr_sd_key = (
+            "model_state_dict"
+            if "model_state_dict" in tr_payload
+            else ("state_dict" if "state_dict" in tr_payload else None)
+        )
+        if tr_is_v73_schema and tr_sd_key is None:
+            raise RuntimeError(
+                f"Damaged modern v7.3 companion transport checkpoint {tr_path_str} ({tr_schema_v!r}) "
+                f"missing required 'model_state_dict'/'state_dict'"
+            )
+        if tr_sd_key is not None:
+            cand_tr_sd = tr_payload[tr_sd_key]
+            if not isinstance(cand_tr_sd, dict):
+                raise RuntimeError(f"Companion transport checkpoint key {tr_sd_key!r} must be dict")
+            tr_sd = cand_tr_sd
+            for pname, p in student.named_parameters():
+                tr_v = tr_sd.get(pname)
+                if (
+                    (not isinstance(tr_v, torch.Tensor))
+                    or (not tr_v.is_floating_point())
+                    or tuple(tr_v.shape) != tuple(p.shape)
+                ):
+                    raise RuntimeError(
+                        f"Companion transport checkpoint parameter {pname!r} incompatible with student "
+                        f"(dtype={getattr(tr_v, 'dtype', None)}, shape={getattr(tr_v, 'shape', None)} vs {tuple(p.shape)})"
+                    )
+            tr_cal_present = expected_cal_keys & set(tr_sd.keys())
+            tr_cal_missing = sorted(expected_cal_keys - tr_cal_present)
+            if tr_is_v73_schema and tr_cal_missing:
+                raise RuntimeError(
+                    f"Damaged modern v7.3 companion transport checkpoint {tr_path_str} ({tr_schema_v!r}) "
+                    f"missing required grouped_paged calibration buffers: {tr_cal_missing[:6]}"
+                )
+            if (not tr_is_v73_schema) and (0 < len(tr_cal_present) < len(expected_cal_keys)):
+                raise RuntimeError(
+                    f"Damaged companion transport checkpoint {tr_path_str} has partial grouped_paged "
+                    f"calibration buffers ({len(tr_cal_present)}/{len(expected_cal_keys)}; missing {tr_cal_missing[:6]})"
+                )
+            for k_c in sorted(tr_cal_present):
+                v_c = tr_sd[k_c]
+                if (
+                    (not isinstance(v_c, torch.Tensor))
+                    or (not v_c.is_floating_point())
+                    or v_c.element_size() < 4
+                    or tuple(v_c.shape) != exp_cal_shape
+                    or (not bool(torch.isfinite(v_c.detach()).all().item()))
+                ):
+                    raise RuntimeError(
+                        f"Companion calibration buffer {k_c!r} must be finite >= FP32 tensor with shape {exp_cal_shape}"
+                    )
+
+    sd_key = "model_state_dict" if "model_state_dict" in payload else ("state_dict" if "state_dict" in payload else None)
+    # B3b: Modern v7.3 schemas MUST contain a full state_dict (never slip into legacy student_params fallback!).
+    if is_v73_schema and sd_key is None:
+        raise RuntimeError(
+            f"Damaged modern v7.3 checkpoint {ckpt_path} ({schema_v!r}) missing required 'model_state_dict'/'state_dict'"
+        )
+    calib_source = "checkpoint_state_dict"
+    if sd_key is not None:
+        raw_sd = payload[sd_key]
+        if not isinstance(raw_sd, dict):
+            raise RuntimeError(f"Checkpoint {ckpt_path} key {sd_key!r} must be dict, got {type(raw_sd).__name__}")
+        # B3: Enforce complete calibration buffer keyset on v7.3 checkpoints, reject partial sets everywhere,
+        # and validate exact shape (attn_num_q_heads,), >= FP32 floating dtype, and finiteness!
+        present_cal_keys = expected_cal_keys & set(raw_sd.keys())
+        missing_cal_keys = sorted(expected_cal_keys - present_cal_keys)
+        if is_v73_schema and missing_cal_keys:
+            raise RuntimeError(
+                f"Damaged v7.3 checkpoint {ckpt_path} ({schema_v!r}) missing required grouped_paged "
+                f"calibration buffers: {missing_cal_keys[:6]}"
+            )
+        if (not is_v73_schema) and (0 < len(present_cal_keys) < len(expected_cal_keys)):
+            raise RuntimeError(
+                f"Damaged checkpoint {ckpt_path} has partial grouped_paged calibration buffers "
+                f"({len(present_cal_keys)}/{len(expected_cal_keys)}; missing {missing_cal_keys[:6]})"
+            )
+        for k_sd in sorted(present_cal_keys):
+            v_sd = raw_sd[k_sd]
+            if (
+                (not isinstance(v_sd, torch.Tensor))
+                or (not v_sd.is_floating_point())
+                or v_sd.element_size() < 4
+                or tuple(v_sd.shape) != exp_cal_shape
+            ):
+                raise RuntimeError(
+                    f"Checkpoint {ckpt_path} calibration buffer {k_sd!r} must be >= FP32 tensor with "
+                    f"shape {exp_cal_shape}, got {type(v_sd).__name__} / {getattr(v_sd, 'dtype', None)} / {getattr(v_sd, 'shape', None)}"
+                )
+            if not bool(torch.isfinite(v_sd.detach()).all().item()):
+                raise RuntimeError(f"Checkpoint {ckpt_path} calibration buffer {k_sd!r} contains NaN/Inf")
+        if not present_cal_keys:
+            calib_source = "default_reset"
+        # B9c: Require floating-point tensors for EVERY model parameter (reject integer embeddings/weights)!
+        for pname, p in student.named_parameters():
+            v_p = raw_sd.get(pname)
+            if (not isinstance(v_p, torch.Tensor)) or (not v_p.is_floating_point()):
+                raise RuntimeError(
+                    f"Checkpoint {ckpt_path} parameter {pname!r} must be a floating-point tensor, "
+                    f"got {type(v_p).__name__} / {getattr(v_p, 'dtype', None)}"
+                )
+            if tuple(v_p.shape) != tuple(p.shape):
+                raise RuntimeError(
+                    f"Checkpoint {ckpt_path} parameter {pname!r} shape mismatch: {tuple(v_p.shape)} vs {tuple(p.shape)}"
+                )
+        # N6: Reject diverged tied embeddings before load!
+        if bool(cfg.tie_word_embeddings) and ("embed_tokens.weight" in raw_sd) and ("lm_head.weight" in raw_sd):
+            emb_w = raw_sd["embed_tokens.weight"]
+            lm_w = raw_sd["lm_head.weight"]
+            if (not isinstance(emb_w, torch.Tensor)) or (not isinstance(lm_w, torch.Tensor)) or (not bool(torch.equal(emb_w, lm_w))):
+                raise RuntimeError(
+                    f"Checkpoint {ckpt_path} has tie_word_embeddings=True but diverged embed_tokens.weight vs lm_head.weight"
+                )
+        student.load_state_dict(raw_sd, strict=True)
+        ckpt_format = sd_key
+    elif (not is_v73_schema) and ("student_params" in payload) and isinstance(payload["student_params"], dict):
+        # Legacy healing_engine_v70.py checkpoint saving unique parameters only; restore floating-point
+        # params strictly and inherit verified companion grouped_paged calibration buffers when present (B9b)!
+        p_map = payload["student_params"]
+        named_p = dict(student.named_parameters())
+        seen_ids: set[int] = set()
+        expected_names: list[str] = []
+        for pname, p in named_p.items():
+            if id(p) not in seen_ids:
+                seen_ids.add(id(p))
+                expected_names.append(pname)
+        missing_p = [n for n in expected_names if n not in p_map]
+        if missing_p:
+            raise RuntimeError(f"Legacy student_params checkpoint missing parameters: {missing_p[:8]}")
+        extra_p = sorted(set(p_map.keys()) - set(expected_names))
+        if extra_p:
+            raise RuntimeError(f"Legacy student_params checkpoint contains unexpected parameters: {extra_p[:8]}")
+        with torch.no_grad():
+            for pname in expected_names:
+                p = named_p[pname]
+                src = p_map[pname]
+                if (
+                    (not isinstance(src, torch.Tensor))
+                    or (not src.is_floating_point())
+                    or tuple(src.shape) != tuple(p.shape)
+                ):
+                    raise RuntimeError(
+                        f"Invalid parameter {pname!r} in legacy checkpoint: expected floating tensor of shape "
+                        f"{tuple(p.shape)}, got {type(src).__name__}/{getattr(src, 'dtype', None)}/{getattr(src, 'shape', None)}"
+                    )
+                _checked_copy_(p, src.to(device=p.device, dtype=p.dtype), f"resume.{pname}")
+            # B9b: Inherit complete, pre-validated >= FP32 calibration buffers from companion when available;
+            # default_reset is reachable ONLY for genuine legacy companions/checkpoints without calibration!
+            if tr_sd is not None and tr_cal_present:
+                for m_i, blk in enumerate(student.macro_blocks):
+                    for cal_n in ("grouped_page_beta", "grouped_page_bias"):
+                        k_c = f"macro_blocks.{m_i}.attn.mixer.{cal_n}"
+                        v_c = tr_sd[k_c]
+                        dst_b = getattr(blk.attn.mixer, cal_n)
+                        _checked_copy_(dst_b, v_c.detach().to(device=dst_b.device, dtype=dst_b.dtype), f"companion.{k_c}")
+                calib_source = "companion_transport_checkpoint"
+            else:
+                for blk in student.macro_blocks:
+                    blk.attn.mixer.grouped_page_beta.fill_(1.0)
+                    blk.attn.mixer.grouped_page_bias.zero_()
+                calib_source = "default_reset"
+        ckpt_format = "student_params_legacy"
+    else:
+        raise RuntimeError(
+            f"Unsupported checkpoint format at {ckpt_path}: expected 'model_state_dict', 'state_dict', or 'student_params'"
+        )
+
+    student = student.to(device=device)
+    student.eval()
+    if not _all_params_finite(student):
+        raise RuntimeError(f"Restored student checkpoint {ckpt_path} contains non-finite parameters")
+    if bool(cfg.tie_word_embeddings) and (
+        (student.lm_head.weight is not student.embed_tokens.weight)
+        or (not bool(torch.equal(student.lm_head.weight.detach(), student.embed_tokens.weight.detach())))
+    ):
+        raise RuntimeError(f"Restored student checkpoint {ckpt_path} violated tie_word_embeddings alias invariant")
+    calib_stats = _extract_grouped_paged_calib_stats(student)
+    if (not calib_stats["all_shape_ok"]) or (not calib_stats["all_ge_fp32"]) or (not calib_stats["all_finite"]):
+        raise RuntimeError(f"Restored student checkpoint failed shape / >= FP32 / finiteness calibration guard: {calib_stats}")
+
+    # B9c: Strictly validate floating-point dtype, 2D shape, finiteness, AND column orthonormality on `uq`!
+    if ("uq" in payload) and (payload["uq"] is not None):
+        uq_src: Any = payload["uq"]
+        uq_lbl = f"{ckpt_path.name}.uq"
+    elif tr_payload is not None and ("uq" in tr_payload) and (tr_payload["uq"] is not None):
+        uq_src = tr_payload["uq"]
+        uq_lbl = f"{Path(tr_path_str).name}.uq" if tr_path_str else "companion.uq"
+    else:
+        uq_src = None
+        uq_lbl = "uq"
+    uq_out: torch.Tensor | None = None
+    if uq_src is not None:
+        if (not isinstance(uq_src, torch.Tensor)) or (not uq_src.is_floating_point()):
+            raise RuntimeError(
+                f"Invalid {uq_lbl}: expected floating-point 2D tensor, got {type(uq_src).__name__}/{getattr(uq_src, 'dtype', None)}"
+            )
+        if uq_src.ndim != 2 or int(uq_src.shape[1]) != int(cfg.hidden_size) or int(uq_src.shape[0]) < int(cfg.hidden_size):
+            raise RuntimeError(
+                f"Invalid {uq_lbl} shape {tuple(uq_src.shape)}: expected (d_T >= {int(cfg.hidden_size)}, {int(cfg.hidden_size)})"
+            )
+        uq_out = uq_src.detach().to(device=device, dtype=torch.float64)
+        try:
+            tr70._validate_orthonormal_frame(uq_out, (int(uq_out.shape[0]), int(cfg.hidden_size)), uq_lbl)
+        except Exception as exc:
+            raise RuntimeError(f"Invalid {uq_lbl} orthonormal frame: {exc}") from exc
+
+    if ("lam_width" in payload) and (payload["lam_width"] is not None):
+        lam_raw: Any = payload["lam_width"]
+    elif tr_payload is not None and ("lam_width" in tr_payload) and (tr_payload["lam_width"] is not None):
+        lam_raw = tr_payload["lam_width"]
+    else:
+        lam_raw = None
+    lam_out: float | None = None
+    if lam_raw is not None:
+        if isinstance(lam_raw, bool):
+            raise RuntimeError(f"Invalid bool lam_width in checkpoint {ckpt_path}: {lam_raw!r}")
+        lam_out = float(lam_raw)
+        if (not math.isfinite(lam_out)) or lam_out <= 0.0:
+            raise RuntimeError(f"Invalid lam_width in checkpoint {ckpt_path}: {lam_out!r}")
+
+    restored_ngram, resolved_ngram_cfg = _restore_ngram_residual_from_payload(
+        payload,
+        expected_hidden_size=int(cfg.hidden_size),
+        device=device,
+        companion_payload=tr_payload,
+        is_v73_schema=is_v73_schema,
+    )
+    meta_out: dict[str, Any] = {
+        "checkpoint_path": str(ckpt_path),
+        "companion_transport_checkpoint_path": tr_path_str,
+        "checkpoint_format": ckpt_format,
+        "schema_version": str(payload.get("schema_version", "unknown")),
+        "grouped_paged_calib_source": calib_source,
+        "grouped_paged_calib_stats": calib_stats,
+        "ngram_residual_included": bool(restored_ngram is not None),
+        "ngram_config": resolved_ngram_cfg,
+    }
+    if return_ngram:
+        return student, uq_out, lam_out, meta_out, restored_ngram
+    return student, uq_out, lam_out, meta_out
+
+
+def _resolve_attn_eval_path(
+    attn_mode: str,
+    *,
+    src_dtype: torch.dtype,
+    page_open_tol: float | None = None,
+    certified_attn_trace: bool = False,
+) -> tuple[str, str]:
+    """Resolve `(eval_path, retrieval_accum_dtype)` from the exact Track B dispatch rules
+    in `chord_v70_macroblock.py` (`_compute_grouped_paged`, `_compute_paged_secant`,
+    `_compute_anchor_exact`, and `exact` forward) so reported labels match actual arithmetic."""
+    mode = str(attn_mode)
+    is_f64 = src_dtype == torch.float64
+    if mode == "grouped_paged":
+        if (not certified_attn_trace) and (not is_f64):
+            return "deployed_fast_fp32", "float32"
+        return ("certified_fp64_trace" if certified_attn_trace else "deployed_fp64"), "float64"
+    if mode == "paged_secant":
+        if (not certified_attn_trace) and (page_open_tol is None) and (not is_f64):
+            return "deployed_fast_fp32", "float32"
+        if certified_attn_trace:
+            return "certified_fp64_trace", "float64"
+        return ("deployed_fp64_tol" if page_open_tol is not None else "deployed_fp64"), "float64"
+    if mode == "anchor_exact":
+        if is_f64:
+            return ("anchor_exact_fp64_trace" if certified_attn_trace else "anchor_exact_fp64"), "float64"
+        return ("anchor_exact_fp32_trace" if certified_attn_trace else "anchor_exact_fp32"), "float32"
+    if mode == "exact":
+        if is_f64:
+            return ("exact_fp64_trace" if certified_attn_trace else "exact_fp64"), "float64"
+        return ("exact_fp32_trace" if certified_attn_trace else "exact_fp32"), "float32"
+    return ("certified_trace" if certified_attn_trace else "deployed"), ("float64" if is_f64 else "float32")
+
+
 @torch.no_grad()
 def certify_transport_v70_streamed(
     teacher: mb70.QwenHybridTeacher,
@@ -4537,6 +5576,11 @@ def certify_transport_v70_streamed(
     macro_obs_err_max = [0.0 for _ in range(n_macros)]
     macro_ret_eps_r = [0.0 for _ in range(n_macros)]
     macro_ret_out_bounds = [0.0 for _ in range(n_macros)]
+    macro_gp_closed_max: list[float | None] = [0.0 for _ in range(n_macros)]
+    macro_gp_ratio_max: list[float | None] = [None for _ in range(n_macros)]
+    gp_ratio_fin_total = 0
+    gp_ratio_elem_total = 0
+    gp_total_remote_pages = 0
     actual_h_depth_err_max = 0.0
     actual_h_norm_err_max = 0.0
     eps_r_max = 0.0
@@ -4688,19 +5732,39 @@ def certify_transport_v70_streamed(
                         local_b_vec = (raw_local_b + eta_proj_out + sub_local_b) * (1.0 + g_ds_norm) + float(d_s + 4) * tiny64
                     macro_local_b_max[m_idx] = tr70._nan_safe_max(macro_local_b_max[m_idx], float(local_b_vec.max().item()))
 
-                # Strict retrieval cert validation on BOTH end-to-end AND local runs (verbatim `tr70`, B1.3/B9!)
-                ok_ord, eps_ord = tr70._validate_retrieval_cert_dict(
+                # Strict retrieval cert validation on BOTH end-to-end AND local runs (verbatim `tr70` + grouped_paged dual cert!)
+                ok_ord, eps_ord, gp_ord = _validate_pilot_retrieval_cert_dict(
                     s_info["macro_records"][m_idx]["attn_cert"],
                     expected_mode=eff_mode,
                     page_open_tol=s_cfg.page_open_tol,
                     expected_grid_shape=grid_shape,
+                    expected_device=s_device,
                 )
-                ok_loc, eps_loc = tr70._validate_retrieval_cert_dict(
+                ok_loc, eps_loc, gp_loc = _validate_pilot_retrieval_cert_dict(
                     loc_cert,
                     expected_mode=eff_mode,
                     page_open_tol=s_cfg.page_open_tol,
                     expected_grid_shape=grid_shape,
+                    expected_device=s_device,
                 )
+                if eff_mode == "grouped_paged":
+                    for gp_i, gp_d in enumerate((gp_ord, gp_loc)):
+                        if isinstance(gp_d, dict):
+                            cl_v = gp_d.get("eps_r_closed_pages_max")
+                            rc_v = gp_d.get("eps_r_ratio_cert_max_finite")
+                            if cl_v is None or macro_gp_closed_max[m_idx] is None:
+                                macro_gp_closed_max[m_idx] = None
+                            else:
+                                macro_gp_closed_max[m_idx] = max(float(macro_gp_closed_max[m_idx]), float(cl_v))
+                            if rc_v is not None:
+                                cur_rc = macro_gp_ratio_max[m_idx]
+                                macro_gp_ratio_max[m_idx] = float(rc_v) if cur_rc is None else max(float(cur_rc), float(rc_v))
+                            gp_ratio_fin_total += int(gp_d.get("ratio_cert_finite_count", 0))
+                            gp_ratio_elem_total += int(gp_d.get("ratio_cert_total_count", 0))
+                            if gp_i == 0:
+                                gp_total_remote_pages += int(gp_d.get("total_remote_pages", 0))
+                        else:
+                            macro_gp_closed_max[m_idx] = None
                 eps_r_val = tr70._nan_safe_max(eps_ord, eps_loc) if (ok_ord and ok_loc) else float("inf")
                 out_pert = (
                     attn_o_proj_norms[m_idx] * math.sqrt(float(n_q_h)) * eps_r_val
@@ -4739,15 +5803,18 @@ def certify_transport_v70_streamed(
                 ht_post_actual = tr70._to_f64(t_h_post).to(device=work_dev).reshape(-1, d_t)
                 hs_post_actual = tr70._to_f64(s_info["h_final_post_norm"]).to(device=work_dev).reshape(-1, d_s)
 
+                batch_fin_dev = (
+                    torch.isfinite(ht_pre).all()
+                    & torch.isfinite(ht_norm).all()
+                    & torch.isfinite(ht_post_actual).all()
+                    & torch.isfinite(hs_post_actual).all()
+                )
                 batch_finite = bool(
                     (not raw_bad)
                     and zt_fin
                     and zs_fin
-                    and torch.isfinite(ht_pre).all().item()
-                    and torch.isfinite(ht_norm).all().item()
-                    and torch.isfinite(ht_post_actual).all().item()
-                    and torch.isfinite(hs_post_actual).all().item()
                     and math.isfinite(g_decomp_f64)
+                    and bool(batch_fin_dev.item())
                 )
                 if not batch_finite:
                     any_nonfinite_logits = True
@@ -4784,13 +5851,12 @@ def certify_transport_v70_streamed(
                 norm_ht_in = tr70._safe_vec_norm(ht_norm_in, dim=1)
                 norm_ht_perp = tr70._safe_vec_norm(ht_norm_perp, dim=1)
                 norm_delta_t_post = tr70._safe_vec_norm(delta_t_post, dim=1)
-                actual_h_norm_err_max = tr70._nan_safe_max(actual_h_norm_err_max, float(err_h_norm.max().item()))
 
                 # IEEE float-to-FP64 conversion is strictly order-preserving on finite tensors (stays on `work_dev`)
                 v_stars = torch.argmax(zs_raw_2d, dim=1).to(device=work_dev)
                 v_teachers = torch.argmax(zt_raw_2d, dim=1).to(device=work_dev)
                 n_tok_total += n_tok_b
-                n_top1_match += int((v_stars == v_teachers).sum().item())
+                n_top1_match_t = (v_stars == v_teachers).sum(dtype=torch.int64)
 
                 # Exact top-1 anchor logits & rows on `work_dev` (`N_tok` scalars / rows -> negligible memory!)
                 vs_idx = v_stars.to(dtype=torch.long)
@@ -4818,18 +5884,18 @@ def certify_transport_v70_streamed(
                 w_t_rem_vs = w_t_abs_vs - (1.0 / scale_in) * (w_t_proj_vs @ uq64.transpose(0, 1))
                 m_in_vs = w_t_proj_vs + scale_in * (w_t_rem_vs @ uq64)
 
-                err_fp_t_vs_mat = tr70._lm_head_fp_enclosure(ht_post_actual, w_t_vs, b_t_vs, t_dtype, d_t)
-                err_fp_s_vs_mat = tr70._lm_head_fp_enclosure(hs_post_actual, w_s_vs, b_s_vs, s_out_dtype, d_s)
-                if err_fp_t_vs_mat is None or err_fp_s_vs_mat is None:
-                    eps_logit_max = float("inf")
-                    single_violations_total += n_tok_b
-                    pair_violations_total += n_tok_b
-                    total_violations += n_tok_b
-                    del t_logits, t_macro_outs, t_macro_ins, t_h_embed, t_h_pre, t_h_post, s_info
-                    continue
+                # Zero-sync FP enclosure (`return_inf_on_invalid=True`, #666 B8!)
+                err_fp_t_vs_mat = tr70._lm_head_fp_enclosure(
+                    ht_post_actual, w_t_vs, b_t_vs, t_dtype, d_t, return_inf_on_invalid=True
+                )
+                err_fp_s_vs_mat = tr70._lm_head_fp_enclosure(
+                    hs_post_actual, w_s_vs, b_s_vs, s_out_dtype, d_s, return_inf_on_invalid=True
+                )
+                assert err_fp_t_vs_mat is not None and err_fp_s_vs_mat is not None
                 diag_ar = torch.arange(n_tok_b, device=work_dev)
                 err_fp_t_vs = err_fp_t_vs_mat[diag_ar, diag_ar]
                 err_fp_s_vs = err_fp_s_vs_mat[diag_ar, diag_ar]
+                vs_fp_bad = (~torch.isfinite(err_fp_t_vs)) | (~torch.isfinite(err_fp_s_vs))
                 err_decomp_vs = g_decomp_f64 * (
                     (ht_norm.abs() * w_t_abs_vs.abs()).sum(dim=1)
                     + (ht_norm_in.abs() * (m_in_vs.abs() + w_s_vs.abs())).sum(dim=1)
@@ -4837,10 +5903,14 @@ def certify_transport_v70_streamed(
                     + (hs_post_actual.abs() * w_s_vs.abs()).sum(dim=1)
                 )
 
-                tok_top1_cert_ok = torch.ones((n_tok_b,), dtype=torch.bool, device=work_dev)
-                tok_pair_bad = torch.zeros((n_tok_b,), dtype=torch.int64, device=work_dev)
-                single_violations_t = torch.zeros((), dtype=torch.int64, device=work_dev)
-                eps_logit_max_t = torch.zeros((), dtype=torch.float64, device=work_dev)
+                tok_top1_cert_ok = ~vs_fp_bad
+                tok_pair_bad = vs_fp_bad.to(dtype=torch.int64)
+                single_violations_t = vs_fp_bad.sum(dtype=torch.int64)
+                eps_logit_max_t = torch.where(
+                    vs_fp_bad.any(),
+                    torch.full((), float("inf"), dtype=torch.float64, device=work_dev),
+                    torch.zeros((), dtype=torch.float64, device=work_dev),
+                )
                 nan_scalar_f64 = torch.full((), float("nan"), dtype=torch.float64, device=work_dev)
 
                 # Stream LM-head vocab rows AND sliced FP64 logits on `work_dev` (`#666`/`#674`, 0 `.cpu()`, 0 per-chunk `.item()`!)
@@ -4867,16 +5937,14 @@ def certify_transport_v70_streamed(
                     w_t_rem_c = w_t_abs_c - (1.0 / scale_in) * (w_t_proj_c @ uq64.transpose(0, 1))
                     m_in_c = w_t_proj_c + scale_in * (w_t_rem_c @ uq64)
 
-                    err_fp_t_c = tr70._lm_head_fp_enclosure(ht_post_actual, w_t_c, b_t_c, t_dtype, d_t)
-                    err_fp_s_c = tr70._lm_head_fp_enclosure(hs_post_actual, w_s_c, b_s_c, s_out_dtype, d_s)
-                    if err_fp_t_c is None or err_fp_s_c is None:
-                        eps_logit_max = float("inf")
-                        single_violations_total += n_tok_b
-                        pair_violations_total += n_tok_b
-                        total_violations += n_tok_b
-                        tok_top1_cert_ok.fill_(False)
-                        del zt_c, zs_c, w_t_c, w_s_c, b_t_c, b_s_c, b_diff_c, w_t_abs_c, w_t_proj_c, w_t_rem_c, m_in_c, err_fp_t_c, err_fp_s_c
-                        continue
+                    # Zero per-chunk host syncs: `return_inf_on_invalid=True` propagates +inf strictly on-device (`#666` B8!)
+                    err_fp_t_c = tr70._lm_head_fp_enclosure(
+                        ht_post_actual, w_t_c, b_t_c, t_dtype, d_t, return_inf_on_invalid=True
+                    )
+                    err_fp_s_c = tr70._lm_head_fp_enclosure(
+                        hs_post_actual, w_s_c, b_s_c, s_out_dtype, d_s, return_inf_on_invalid=True
+                    )
+                    assert err_fp_t_c is not None and err_fp_s_c is not None
 
                     err_decomp_c = g_decomp_f64 * (
                         ht_norm.abs() @ w_t_abs_c.abs().transpose(0, 1)
@@ -4944,19 +6012,24 @@ def certify_transport_v70_streamed(
 
                     del zt_c, zs_c, w_t_c, w_s_c, b_diff_c, w_t_rem_c, m_in_c, err_fp_t_c, err_fp_s_c, err_decomp_c, chunk_ids
 
-                # Single batch-level readout of aggregated GPU certification counters!
-                n_s_batch = int(single_violations_t.item())
-                single_violations_total += n_s_batch
-                total_violations += n_s_batch
-                eps_logit_max = tr70._nan_safe_max(eps_logit_max, float(eps_logit_max_t.item()))
-                pair_v_batch = int(tok_pair_bad.sum(dtype=torch.int64).item())
-                pair_violations_total += pair_v_batch
-                total_violations += pair_v_batch
+                # Batched end-of-batch readout of aggregated GPU certification counters (`#666` B8!)
                 cert_mask = tok_top1_cert_ok & tok_pair_bad.eq(0)
-                n_top1_cert += int(cert_mask.sum(dtype=torch.int64).item())
-                top1_v_batch = int((cert_mask & (v_teachers != v_stars)).sum(dtype=torch.int64).item())
-                top1_violations_total += top1_v_batch
-                total_violations += top1_v_batch
+                n_s_batch, pair_v_batch, n_t1_cert_b, top1_v_batch, n_t1_match_b = torch.stack([
+                    single_violations_t,
+                    tok_pair_bad.sum(dtype=torch.int64),
+                    cert_mask.sum(dtype=torch.int64),
+                    (cert_mask & (v_teachers != v_stars)).sum(dtype=torch.int64),
+                    n_top1_match_t,
+                ]).tolist()
+                eps_logit_b, err_h_norm_b = torch.stack([eps_logit_max_t, err_h_norm.max()]).tolist()
+                single_violations_total += int(n_s_batch)
+                pair_violations_total += int(pair_v_batch)
+                n_top1_cert += int(n_t1_cert_b)
+                top1_violations_total += int(top1_v_batch)
+                n_top1_match += int(n_t1_match_b)
+                total_violations += int(n_s_batch) + int(pair_v_batch) + int(top1_v_batch)
+                eps_logit_max = tr70._nan_safe_max(eps_logit_max, float(eps_logit_b))
+                actual_h_norm_err_max = tr70._nan_safe_max(actual_h_norm_err_max, float(err_h_norm_b))
 
             del t_logits, t_macro_outs, t_macro_ins, t_h_embed, t_h_pre, t_h_post, s_info
     finally:
@@ -5064,7 +6137,7 @@ def certify_transport_v70_streamed(
         and local_diag_ok
         and retrieval_ok
     )
-    return tr70.MasterTransportCertificate(
+    cert_out = tr70.MasterTransportCertificate(
         e0_embed=e0_max,
         macro_defects=macro_local_b_max,
         macro_observed_errors=macro_obs_err_max,
@@ -5086,6 +6159,46 @@ def certify_transport_v70_streamed(
         discharged_obligations=discharged,
         unverified_obligations=unverified,
     )
+    eff_cert_src_dtype = (
+        student.macro_blocks[0].attn.mixer.q_proj.weight.dtype if len(student.macro_blocks) > 0 else s_dtype
+    )
+    eff_cert_tol = (
+        student.macro_blocks[0].attn.mixer.page_open_tol if len(student.macro_blocks) > 0 else student.cfg.page_open_tol
+    )
+    cert_eval_path, cert_accum_dtype = _resolve_attn_eval_path(
+        str(eff_mode),
+        src_dtype=eff_cert_src_dtype,
+        page_open_tol=eff_cert_tol,
+        certified_attn_trace=True,
+    )
+    setattr(cert_out, "_certified_attn_mode", str(eff_mode))
+    setattr(cert_out, "_certified_eval_path", cert_eval_path)
+    setattr(cert_out, "_certified_retrieval_accum_dtype", cert_accum_dtype)
+    if eff_mode == "grouped_paged":
+        cl_fin_vals = [float(v) for v in macro_gp_closed_max if v is not None and math.isfinite(float(v))]
+        rc_fin_vals = [float(v) for v in macro_gp_ratio_max if v is not None and math.isfinite(float(v))]
+        gp_closed_all_fin = all(v is not None and math.isfinite(float(v)) for v in macro_gp_closed_max)
+        setattr(
+            cert_out,
+            "_grouped_paged_details",
+            {
+                "eps_r_closed_pages_max": (max(cl_fin_vals) if (gp_closed_all_fin and cl_fin_vals) else None),
+                "eps_r_ratio_cert_max_finite": (max(rc_fin_vals) if rc_fin_vals else None),
+                "ratio_cert_all_finite": bool(gp_ratio_elem_total > 0 and gp_ratio_fin_total == gp_ratio_elem_total),
+                "ratio_cert_finite_fraction": (
+                    float(gp_ratio_fin_total) / float(gp_ratio_elem_total) if gp_ratio_elem_total > 0 else 1.0
+                ),
+                "macro_eps_r_closed_pages_max": [
+                    (None if (v is None or not math.isfinite(float(v))) else float(v)) for v in macro_gp_closed_max
+                ],
+                "macro_eps_r_ratio_cert_max_finite": [
+                    (None if (v is None or not math.isfinite(float(v))) else float(v)) for v in macro_gp_ratio_max
+                ],
+                "total_remote_pages": int(gp_total_remote_pages),
+                "calib_stats": _extract_grouped_paged_calib_stats(student),
+            },
+        )
+    return cert_out
 
 
 # ============================================================================
@@ -5164,14 +6277,22 @@ def evaluate_model_vs_teacher(
     val_scored_utf8_bytes: int | None = None,
     logit_scale: float | None = None,
     logit_bias: torch.Tensor | None = None,
+    certified_attn_trace: bool = False,
+    ngram_residual: Any | None = None,
 ) -> dict[str, Any]:
-    """Zero-`S_states` evaluation of teacher or student vs live teacher with same-doc CE (B1, B4, B5).
+    """Zero-`S_states`, single-host-sync evaluation of teacher or student vs live teacher with
+    same-doc CE (B1, B4, B5, `#666` B8).
 
-    Supports optional streamed affine logit calibration `z_eff = logit_scale * z_S + logit_bias`
-    applied per `[kl_chunk_tokens, V]` slice with ZERO `[B, T, V]` tensor allocation.
+    Supports:
+      - Optional streamed affine logit calibration `z_eff = logit_scale * z_S + logit_bias`
+        applied per `[kl_chunk_tokens, V]` slice with ZERO `[B, T, V]` tensor allocation,
+      - Optional `certified_attn_trace=True` executing the exact certified FP64-trace attention
+        path while keeping `return_trace=False` on all Delta banks (0 `S_states`),
+      - Optional `ngram_residual` (`LowRankHashedNGramResidual`) adding deployed residual
+        `delta_h` before `lm_head` identically to `healing_engine_v70.py`.
     """
-    if student is None and (logit_scale is not None or logit_bias is not None):
-        raise ValueError("logit_scale and logit_bias require a non-None student")
+    if student is None and (logit_scale is not None or logit_bias is not None or ngram_residual is not None):
+        raise ValueError("logit_scale, logit_bias, and ngram_residual require a non-None student")
     scale_f: float | None = None
     if logit_scale is not None:
         if isinstance(logit_scale, bool) or (not math.isfinite(float(logit_scale))) or float(logit_scale) < 0.0:
@@ -5185,32 +6306,39 @@ def evaluate_model_vs_teacher(
         student.eval()
     else:
         s_device = t_device
+    acc_dev = t_device if student is None else s_device
 
     bias_dev: torch.Tensor | None = None
+    all_bias_fin_t = torch.ones((), dtype=torch.bool, device=acc_dev)
     if logit_bias is not None:
         assert student is not None
         if logit_bias.ndim != 1 or int(logit_bias.size(0)) != int(student.cfg.vocab_size):
             raise ValueError(
                 f"logit_bias must have shape ({int(student.cfg.vocab_size)},), got {tuple(logit_bias.shape)}"
             )
-        if not bool(torch.isfinite(logit_bias).all().item()):
-            raise ValueError("logit_bias contains non-finite values")
-        bias_dev = logit_bias.detach().to(device=s_device, dtype=torch.float32)
+        bias_src_dev = logit_bias.detach().to(device=s_device)
+        bias_dev = bias_src_dev.to(dtype=torch.float32)
+        # B8: Fold bias finiteness on-device (0 pilot `.item()` syncs even on Tier-1 prior eval!).
+        all_bias_fin_t = torch.isfinite(bias_src_dev).all() & torch.isfinite(bias_dev).all()
+        del bias_src_dev
 
     uq_dev = uq.to(device=s_device, dtype=torch.float32) if (uq is not None and lam_width is not None) else None
     n_macros = int(teacher.cfg.n_macro_blocks)
     need_macros = (student is not None) and (uq_dev is not None)
 
-    n_ce_tok = 0
+    # Pure on-device scalar accumulators -> ZERO per-chunk / per-batch `.item()` host syncs (`#666` B8!)
     n_all_tok = 0
-    ce_sum = 0.0
-    kl_sum = 0.0
-    sq_logit_err_sum = 0.0
     n_logit_elems = 0
-    top1_hits = 0
-
-    macro_mse_num = [0.0 for _ in range(n_macros)]
-    macro_mse_den = [0.0 for _ in range(n_macros)]
+    n_ce_tok_t = torch.zeros((), dtype=torch.int64, device=acc_dev)
+    top1_hits_t = torch.zeros((), dtype=torch.int64, device=acc_dev)
+    ce_sum_t = torch.zeros((), dtype=torch.float64, device=acc_dev)
+    kl_sum_t = torch.zeros((), dtype=torch.float64, device=acc_dev)
+    sq_err_t = torch.zeros((), dtype=torch.float64, device=acc_dev)
+    all_t_fin_t = torch.ones((), dtype=torch.bool, device=acc_dev)
+    all_s_fin_t = torch.ones((), dtype=torch.bool, device=acc_dev)
+    all_aff_fin_t = torch.ones((), dtype=torch.bool, device=acc_dev)
+    macro_mse_num_t = torch.zeros((n_macros,), dtype=torch.float64, device=acc_dev)
+    macro_mse_den_t = torch.zeros((n_macros,), dtype=torch.float64, device=acc_dev)
 
     chunk_sz = max(1, int(kl_chunk_tokens))
     for input_ids, doc_ids in val_batches:
@@ -5226,13 +6354,12 @@ def evaluate_model_vs_teacher(
         t_h_flat = t_h_post.reshape(-1, t_h_post.size(-1))
 
         # Aligned same-doc next-token target tensor `[B*T]` with `-100` at sequence/doc boundaries (B4!)
-        ce_dev = t_device if student is None else s_device
-        targets_full = torch.full((bsz, seq_len), -100, dtype=torch.long, device=ce_dev)
+        targets_full = torch.full((bsz, seq_len), -100, dtype=torch.long, device=acc_dev)
         if seq_len > 1:
             in_ce = t_in if student is None else input_ids.to(device=s_device)
             doc_ce = t_doc if student is None else doc_ids.to(device=s_device)
             same_doc = doc_ce[:, 1:].eq(doc_ce[:, :-1])
-            n_ce_tok += int(same_doc.sum().item())
+            n_ce_tok_t = n_ce_tok_t + same_doc.sum(dtype=torch.int64)
             targets_full[:, :-1] = in_ce[:, 1:].masked_fill(~same_doc, -100)
         targets_flat = targets_full.reshape(-1)
 
@@ -5241,13 +6368,11 @@ def evaluate_model_vs_teacher(
                 for st_i in range(0, n_tok_batch, chunk_sz):
                     en_i = min(n_tok_batch, st_i + chunk_sz)
                     zt_c = teacher.lm_head(t_h_flat[st_i:en_i])
-                    if not bool(torch.isfinite(zt_c).all().item()):
-                        raise RuntimeError("Teacher produced non-finite logits during evaluation")
+                    all_t_fin_t = all_t_fin_t & torch.isfinite(zt_c).all()
                     tgt_c = targets_flat[st_i:en_i]
-                    if bool((tgt_c != -100).any().item()):
-                        ce_sum += float(
-                            F.cross_entropy(zt_c.to(dtype=torch.float32), tgt_c, ignore_index=-100, reduction="sum").item()
-                        )
+                    ce_sum_t = ce_sum_t + F.cross_entropy(
+                        zt_c.to(dtype=torch.float32), tgt_c, ignore_index=-100, reduction="sum"
+                    ).to(dtype=torch.float64)
                     del zt_c
             del t_h_post, t_h_flat, t_macros, _t_e, _t_p, targets_full, targets_flat
             continue
@@ -5255,23 +6380,36 @@ def evaluate_model_vs_teacher(
         s_in = input_ids.to(device=s_device)
         s_doc = doc_ids.to(device=s_device)
         s_h_post, s_macros, _s_e, _s_p = _forward_hidden_and_macro_outs(
-            student, s_in, doc_ids=s_doc, attn_mode=attn_mode, need_macro_outs=need_macros
+            student,
+            s_in,
+            doc_ids=s_doc,
+            attn_mode=attn_mode,
+            need_macro_outs=need_macros,
+            certified_attn_trace=certified_attn_trace,
         )
-        s_h_flat = s_h_post.reshape(-1, s_h_post.size(-1))
+        if ngram_residual is not None:
+            delta_h, _ng_bkt, _ng_act = ngram_residual.compute_residual(
+                s_in,
+                s_doc,
+                training=False,
+                dtype=s_h_post.dtype,
+            )
+            s_h_eff = s_h_post + delta_h
+        else:
+            s_h_eff = s_h_post
+        s_h_flat = s_h_eff.reshape(-1, s_h_eff.size(-1))
 
-        # Stream LM-head logits in `[chunk_sz, V]` slices -> ZERO `[B, T, V]` peak allocation (B2-pilot!)
+        # Stream LM-head logits in `[chunk_sz, V]` slices -> ZERO `[B, T, V]` peak allocation & ZERO per-chunk syncs!
         with torch.amp.autocast(device_type=s_device.type, enabled=False):
             for st_i in range(0, n_tok_batch, chunk_sz):
                 en_i = min(n_tok_batch, st_i + chunk_sz)
                 zt_c = teacher.lm_head(t_h_flat[st_i:en_i]).to(device=s_device)
-                if not bool(torch.isfinite(zt_c).all().item()):
-                    raise RuntimeError("Teacher produced non-finite logits during evaluation")
+                all_t_fin_t = all_t_fin_t & torch.isfinite(zt_c).all()
                 s_h_slice = s_h_flat[st_i:en_i]
                 if s_h_slice.dtype != student.lm_head.weight.dtype:
                     s_h_slice = s_h_slice.to(dtype=student.lm_head.weight.dtype)
                 zs_c = student.lm_head(s_h_slice)
-                if not bool(torch.isfinite(zs_c).all().item()):
-                    raise RuntimeError("Student produced non-finite logits during evaluation")
+                all_s_fin_t = all_s_fin_t & torch.isfinite(zs_c).all()
 
                 zt_f = zt_c.to(dtype=torch.float32)
                 zs_f = zs_c.to(dtype=torch.float32)
@@ -5279,20 +6417,21 @@ def evaluate_model_vs_teacher(
                     zs_f = zs_f * scale_f
                 if bias_dev is not None:
                     zs_f = zs_f + bias_dev.unsqueeze(0)
-                if (scale_f is not None or bias_dev is not None) and (not bool(torch.isfinite(zs_f).all().item())):
-                    raise RuntimeError("Student produced non-finite affine-calibrated logits during evaluation")
+                if scale_f is not None or bias_dev is not None:
+                    all_aff_fin_t = all_aff_fin_t & torch.isfinite(zs_f).all()
                 log_pt = F.log_softmax(zt_f, dim=-1)
                 log_ps = F.log_softmax(zs_f, dim=-1)
                 pt = log_pt.exp()
-                kl_sum += float((pt * (log_pt - log_ps)).sum(dim=-1).clamp_min(0.0).sum().item())
+                kl_sum_t = kl_sum_t + (pt * (log_pt - log_ps)).sum(dim=-1).clamp_min(0.0).sum(dtype=torch.float64)
 
                 tgt_c = targets_flat[st_i:en_i]
-                if bool((tgt_c != -100).any().item()):
-                    ce_sum += float(F.cross_entropy(zs_f, tgt_c, ignore_index=-100, reduction="sum").item())
+                ce_sum_t = ce_sum_t + F.cross_entropy(
+                    zs_f, tgt_c, ignore_index=-100, reduction="sum"
+                ).to(dtype=torch.float64)
 
-                top1_hits += int((zt_f.argmax(dim=-1) == zs_f.argmax(dim=-1)).sum().item())
+                top1_hits_t = top1_hits_t + (zt_f.argmax(dim=-1) == zs_f.argmax(dim=-1)).sum(dtype=torch.int64)
                 diff = zs_f - zt_f
-                sq_logit_err_sum += float((diff * diff).sum().item())
+                sq_err_t = sq_err_t + (diff * diff).sum(dtype=torch.float64)
                 n_logit_elems += int(diff.numel())
                 del zt_c, zs_c, zt_f, zs_f, log_pt, log_ps, pt, diff
 
@@ -5302,12 +6441,48 @@ def evaluate_model_vs_teacher(
                     hs_m = s_macros[m_idx].to(dtype=torch.float32)
                     tgt_m = float(lam_width) * (ht_m @ uq_dev)
                     diff_m = hs_m - tgt_m
-                    macro_mse_num[m_idx] += float((diff_m * diff_m).sum().item())
-                    macro_mse_den[m_idx] += float((tgt_m * tgt_m).sum().item())
+                    macro_mse_num_t[m_idx] = macro_mse_num_t[m_idx] + (diff_m * diff_m).sum(dtype=torch.float64)
+                    macro_mse_den_t[m_idx] = macro_mse_den_t[m_idx] + (tgt_m * tgt_m).sum(dtype=torch.float64)
 
-        del t_h_post, t_h_flat, t_macros, s_h_post, s_h_flat, s_macros, _t_e, _t_p, _s_e, _s_p, targets_full, targets_flat
+        del t_h_post, t_h_flat, t_macros, s_h_post, s_h_eff, s_h_flat, s_macros, _t_e, _t_p, _s_e, _s_p, targets_full, targets_flat
+
+    # Single batched host readout at reporting boundary (`#666` B8: 1 sync total per call!)
+    packed_f64 = torch.cat([
+        torch.stack([
+            ce_sum_t,
+            kl_sum_t,
+            sq_err_t,
+            n_ce_tok_t.to(dtype=torch.float64),
+            top1_hits_t.to(dtype=torch.float64),
+            all_t_fin_t.to(dtype=torch.float64),
+            all_s_fin_t.to(dtype=torch.float64),
+            all_aff_fin_t.to(dtype=torch.float64),
+            all_bias_fin_t.to(dtype=torch.float64),
+        ]),
+        macro_mse_num_t,
+        macro_mse_den_t,
+    ]).tolist()
+    ce_sum = float(packed_f64[0])
+    kl_sum = float(packed_f64[1])
+    sq_logit_err_sum = float(packed_f64[2])
+    n_ce_tok = int(round(packed_f64[3]))
+    top1_hits = int(round(packed_f64[4]))
+    all_t_fin = bool(packed_f64[5] != 0.0)
+    all_s_fin = bool(packed_f64[6] != 0.0)
+    all_aff_fin = bool(packed_f64[7] != 0.0)
+    all_bias_fin = bool(packed_f64[8] != 0.0)
+    macro_mse_num = [float(x) for x in packed_f64[9 : 9 + n_macros]]
+    macro_mse_den = [float(x) for x in packed_f64[9 + n_macros : 9 + 2 * n_macros]]
 
     del bias_dev, uq_dev
+    if not all_bias_fin:
+        raise ValueError("logit_bias contains non-finite values")
+    if not all_t_fin:
+        raise RuntimeError("Teacher produced non-finite logits during evaluation")
+    if not all_s_fin:
+        raise RuntimeError("Student produced non-finite logits during evaluation")
+    if not all_aff_fin:
+        raise RuntimeError("Student produced non-finite affine-calibrated logits during evaluation")
     if n_ce_tok == 0:
         raise RuntimeError("Validation batches yielded zero same-document CE target transitions")
 
@@ -5327,6 +6502,26 @@ def evaluate_model_vs_teacher(
         out["val_scored_utf8_bytes"] = int(val_scored_utf8_bytes)
 
     if student is not None:
+        eff_eval_mode = str(student.cfg.attn_mode if attn_mode is None else attn_mode)
+        eff_eval_src_dtype = (
+            student.macro_blocks[0].attn.mixer.q_proj.weight.dtype
+            if len(student.macro_blocks) > 0
+            else next(student.parameters()).dtype
+        )
+        eff_eval_tol = (
+            student.macro_blocks[0].attn.mixer.page_open_tol
+            if len(student.macro_blocks) > 0
+            else student.cfg.page_open_tol
+        )
+        ev_path, ev_accum_dtype = _resolve_attn_eval_path(
+            eff_eval_mode,
+            src_dtype=eff_eval_src_dtype,
+            page_open_tol=eff_eval_tol,
+            certified_attn_trace=bool(certified_attn_trace),
+        )
+        out["eval_path"] = ev_path
+        out["retrieval_accum_dtype"] = ev_accum_dtype
+        out["attn_mode"] = eff_eval_mode
         out["teacher_student_kl_mean"] = float(kl_sum / max(1, n_all_tok))
         out["top1_agreement"] = float(top1_hits) / max(1, n_all_tok)
         out["logit_rmse"] = math.sqrt(sq_logit_err_sum / max(1, n_logit_elems))
@@ -5437,6 +6632,272 @@ def run_strict_paged_secant_audit(
 
 
 @torch.no_grad()
+def run_strict_grouped_paged_audit(
+    teacher: mb70.QwenHybridTeacher,
+    student: mb70.ChordV70Model,
+    probe_batches: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    uq: torch.Tensor,
+    lam_width: float,
+    *,
+    kl_chunk_tokens: int = 64,
+) -> dict[str, Any]:
+    """Strict Chord v7.3 `grouped_paged` retrieval audit verifying:
+      - `closedPages` + `ratioCert` dual-certificate enclosures (`opened_pages == 0`, `total_remote_pages > 0`),
+      - Exact empirical verification against FP64 dense causal reference that certified retrieval satisfies
+        `||y_cert - y_exact||_2 <= eps_r` at 100% of positions (`B2`),
+      - Explicit fast-FP32 vs certified-FP64 discrepancy enclosure (`eps_r_fast_enclosure_max`) plus
+        clearly separated certified-path (`eval`) and deployed-fast-path (`eval_deployed_fast_path`) metrics,
+      - Full end-to-end `certify_transport_v70_streamed(..., attn_mode='grouped_paged')` (`0` `S_states`).
+    """
+    s_device = next(student.parameters()).device
+    n_q_h = int(student.cfg.attn_num_q_heads)
+    total_opened = 0
+    total_remote = 0
+    max_eps_r = 0.0
+    all_strict_ok = True
+
+    cert_vs_exact_max_t = torch.zeros((), dtype=torch.float64, device=s_device)
+    fast_vs_cert_max_t = torch.zeros((), dtype=torch.float64, device=s_device)
+    fast_vs_exact_max_t = torch.zeros((), dtype=torch.float64, device=s_device)
+    eps_r_fast_max_t = torch.zeros((), dtype=torch.float64, device=s_device)
+    cert_encl_bad_t = torch.zeros((), dtype=torch.bool, device=s_device)
+    fast_encl_bad_t = torch.zeros((), dtype=torch.bool, device=s_device)
+    deployed_cert_all_ok = True
+
+    def _dense_causal_ref64(
+        mx_mod: Any,
+        q_in: torch.Tensor,
+        k_in: torch.Tensor,
+        v_in: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        rep_k = int(mx_mod.num_q_heads) // int(k_in.size(2))
+        rep_v = int(mx_mod.num_q_heads) // int(v_in.size(2))
+        k_full = k_in.repeat_interleave(rep_k, dim=2) if rep_k > 1 else k_in
+        v_full = v_in.repeat_interleave(rep_v, dim=2) if rep_v > 1 else v_in
+        with tr70._no_autocast_ctx():
+            qh64 = q_in.detach().permute(0, 2, 1, 3).to(dtype=torch.float64)
+            kh64 = k_full.detach().permute(0, 2, 1, 3).to(dtype=torch.float64)
+            vh64 = v_full.detach().permute(0, 2, 1, 3).to(dtype=torch.float64)
+            sc64 = torch.matmul(qh64, kh64.transpose(-1, -2)) * (1.0 / math.sqrt(float(mx_mod.head_dim)))
+            sc64 = sc64.masked_fill(~valid_mask, float("-inf"))
+            return torch.matmul(torch.softmax(sc64, dim=-1), vh64).permute(0, 2, 1, 3)
+
+    for input_ids, doc_ids in probe_batches:
+        bsz, seqlen = int(input_ids.shape[0]), int(input_ids.shape[1])
+        grid_shape = (bsz, seqlen, n_q_h)
+        s_in = input_ids.to(device=s_device)
+        s_doc = doc_ids.to(device=s_device)
+        seg_ids = mb70._compute_doc_segment_ids(s_doc, (bsz, seqlen))
+        causal_m = torch.tril(torch.ones((seqlen, seqlen), device=s_device, dtype=torch.bool))
+        valid_m_base = causal_m.unsqueeze(0).unsqueeze(0).expand(bsz, n_q_h, seqlen, seqlen)
+        if seg_ids is not None:
+            valid_m_base = valid_m_base & (seg_ids.unsqueeze(2) == seg_ids.unsqueeze(1)).unsqueeze(1)
+
+        # B2: Maintain TWO separate hidden-state trajectories across macro blocks:
+        #   - `h_cert`: certified FP64-trace trajectory (matching `certify_transport_v70_streamed`),
+        #   - `h_fast`: actual deployed fast-FP32 trajectory (advancing via `return_trace=False`!).
+        h_cert = student.embed_tokens(s_in)
+        h_fast = h_cert
+        for m_i, blk in enumerate(student.macro_blocks):
+            for d_layer in blk.deltas:
+                h_cert = d_layer(h_cert, doc_ids=s_doc, return_trace=False)
+            if m_i == 0:
+                h_fast_pre = h_cert
+            else:
+                for d_layer in blk.deltas:
+                    h_fast = d_layer(h_fast, doc_ids=s_doc, return_trace=False)
+                h_fast_pre = h_fast
+
+            h_cert_out, a_tr_c = blk.attn(h_cert, doc_ids=s_doc, attn_mode="grouped_paged", return_trace=True)
+            cert_c = a_tr_c.get("cert", None) if isinstance(a_tr_c, dict) else None
+            y_cert_c = a_tr_c["attn_out"]
+            q_c = a_tr_c["q"]
+            k_c = a_tr_c["k_rope"]
+            v_c = a_tr_c["v"]
+            del a_tr_c
+
+            ok_c, eps_c, det_c = _validate_pilot_retrieval_cert_dict(
+                cert_c,
+                expected_mode="grouped_paged",
+                page_open_tol=student.cfg.page_open_tol,
+                expected_grid_shape=grid_shape,
+                expected_device=s_device,
+            )
+            mx = blk.attn.mixer
+            y_exact_c64: torch.Tensor | None = None
+            if ok_c and isinstance(cert_c, dict) and isinstance(det_c, dict):
+                total_opened += int(cert_c.get("opened_pages", 0))
+                total_remote += int(det_c["total_remote_pages"])
+                if eps_c > max_eps_r:
+                    max_eps_r = eps_c
+                y_exact_c64 = _dense_causal_ref64(mx, q_c, k_c, v_c, valid_m_base)
+                with tr70._no_autocast_ctx():
+                    y_cert_c64 = y_cert_c.detach().to(dtype=torch.float64)
+                    eps_grid_c64 = cert_c["eps_r"].detach()
+                    err_cert_c64 = torch.linalg.vector_norm(y_cert_c64 - y_exact_c64, dim=-1)
+                    cert_vs_exact_max_t = torch.maximum(cert_vs_exact_max_t, err_cert_c64.amax())
+                    # Zero additive fudge: Track B's FP64 eps_r already encloses output-cast rounding!
+                    cert_encl_bad_t = cert_encl_bad_t | (err_cert_c64 > eps_grid_c64).any()
+                    del y_cert_c64, err_cert_c64
+            else:
+                all_strict_ok = False
+                max_eps_r = float("inf")
+
+            # B2 deployed trajectory: extract actual deployed (q_f, k_f, v_f) on `h_fast_pre`,
+            # evaluate BOTH certified reference + `eps_r` AND fast FP32 + FP64 dense reference on
+            # those exact deployed inputs, then advance `h_fast` via its own fast output!
+            if m_i == 0:
+                q_f, k_f, v_f = q_c, k_c, v_c
+                y_cert_f, cert_f, ok_f = y_cert_c, cert_c, ok_c
+                y_exact_f64 = y_exact_c64
+            else:
+                _h_f_unused, a_tr_f = blk.attn(h_fast_pre, doc_ids=s_doc, attn_mode="grouped_paged", return_trace=True)
+                del _h_f_unused
+                cert_f = a_tr_f.get("cert", None) if isinstance(a_tr_f, dict) else None
+                y_cert_f = a_tr_f["attn_out"]
+                q_f = a_tr_f["q"]
+                k_f = a_tr_f["k_rope"]
+                v_f = a_tr_f["v"]
+                del a_tr_f
+                ok_f, _eps_f, _det_f = _validate_pilot_retrieval_cert_dict(
+                    cert_f,
+                    expected_mode="grouped_paged",
+                    page_open_tol=student.cfg.page_open_tol,
+                    expected_grid_shape=grid_shape,
+                    expected_device=s_device,
+                )
+                y_exact_f64 = None
+
+            if ok_f and isinstance(cert_f, dict):
+                y_fast_f, _ = mx._compute_grouped_paged(q_f, k_f, v_f, seg_ids, need_cert=False)
+                if y_exact_f64 is None:
+                    y_exact_f64 = _dense_causal_ref64(mx, q_f, k_f, v_f, valid_m_base)
+                with tr70._no_autocast_ctx():
+                    y_cert_f64 = y_cert_f.detach().to(dtype=torch.float64)
+                    y_fast_f64 = y_fast_f.detach().to(dtype=torch.float64)
+                    eps_grid_f64 = cert_f["eps_r"].detach()
+                    err_cert_f64 = torch.linalg.vector_norm(y_cert_f64 - y_exact_f64, dim=-1)
+                    fast_vs_cert_f64 = torch.linalg.vector_norm(y_fast_f64 - y_cert_f64, dim=-1)
+                    err_fast_f64 = torch.linalg.vector_norm(y_fast_f64 - y_exact_f64, dim=-1)
+                    eps_fast_f64 = eps_grid_f64 + fast_vs_cert_f64
+                    cert_vs_exact_max_t = torch.maximum(cert_vs_exact_max_t, err_cert_f64.amax())
+                    fast_vs_cert_max_t = torch.maximum(fast_vs_cert_max_t, fast_vs_cert_f64.amax())
+                    fast_vs_exact_max_t = torch.maximum(fast_vs_exact_max_t, err_fast_f64.amax())
+                    eps_r_fast_max_t = torch.maximum(eps_r_fast_max_t, eps_fast_f64.amax())
+                    # Zero additive fudge on both certified and deployed-trajectory fast enclosures!
+                    cert_encl_bad_t = cert_encl_bad_t | (err_cert_f64 > eps_grid_f64).any()
+                    fast_encl_bad_t = fast_encl_bad_t | (err_fast_f64 > eps_fast_f64).any()
+                    del y_cert_f64, y_fast_f64, err_cert_f64, fast_vs_cert_f64, err_fast_f64, eps_fast_f64
+                del y_fast_f
+            else:
+                deployed_cert_all_ok = False
+
+            # Advance deployed fast trajectory using its own fast output (independent of h_cert!).
+            h_fast = blk.attn(h_fast_pre, doc_ids=s_doc, attn_mode="grouped_paged", return_trace=False)
+            h_cert = h_cert_out
+            del y_exact_c64, y_exact_f64, y_cert_c, q_c, k_c, v_c, y_cert_f, q_f, k_f, v_f, h_fast_pre
+        del h_cert, h_fast, seg_ids, causal_m, valid_m_base
+
+    cert_vs_ex_max, fast_vs_cert_max, fast_vs_ex_max, eps_r_fast_max, cert_bad_f, fast_bad_f = torch.stack([
+        cert_vs_exact_max_t,
+        fast_vs_cert_max_t,
+        fast_vs_exact_max_t,
+        eps_r_fast_max_t,
+        cert_encl_bad_t.to(dtype=torch.float64),
+        fast_encl_bad_t.to(dtype=torch.float64),
+    ]).tolist()
+
+    if (not all_strict_ok) or (not deployed_cert_all_ok) or (not math.isfinite(max_eps_r)):
+        raise AssertionError(
+            f"Strict grouped_paged retrieval certificate FAILED "
+            f"(page_open_tol={student.cfg.page_open_tol}, eps_r_max={max_eps_r}, "
+            f"certified_ok={all_strict_ok}, deployed_ok={deployed_cert_all_ok}, "
+            f"opened_pages={total_opened}, total_remote_pages={total_remote})"
+        )
+    if cert_bad_f != 0.0:
+        raise AssertionError(
+            f"Certified grouped_paged retrieval exceeded reported eps_r bound "
+            f"(certified_vs_exact_max_l2={cert_vs_ex_max:.3e}, eps_r_max={max_eps_r:.3e})"
+        )
+    if fast_bad_f != 0.0:
+        raise AssertionError(
+            f"Fast FP32 grouped_paged retrieval exceeded fast-path enclosure "
+            f"(fast_vs_exact_max_l2={fast_vs_ex_max:.3e}, eps_r_fast_enclosure_max={eps_r_fast_max:.3e})"
+        )
+    if total_opened != 0:
+        raise AssertionError(f"grouped_paged audit expected opened_pages == 0, got {total_opened}")
+    if total_remote <= 0:
+        raise AssertionError(
+            f"grouped_paged audit exercised 0 remote pages (window_size={student.cfg.window_size}, "
+            f"page_size={student.cfg.page_size}, sink_tokens={student.cfg.sink_tokens}); "
+            f"probe sequences must span > window_size + page_size same-doc tokens"
+        )
+
+    # B2: Evaluate BOTH certified FP64-trace path (matching reported eps_r!) AND deployed fast FP32 path!
+    gp_eval_certified = evaluate_model_vs_teacher(
+        teacher,
+        student,
+        probe_batches,
+        uq=uq,
+        lam_width=lam_width,
+        attn_mode="grouped_paged",
+        kl_chunk_tokens=kl_chunk_tokens,
+        certified_attn_trace=True,
+    )
+    gp_eval_fast = evaluate_model_vs_teacher(
+        teacher,
+        student,
+        probe_batches,
+        uq=uq,
+        lam_width=lam_width,
+        attn_mode="grouped_paged",
+        kl_chunk_tokens=kl_chunk_tokens,
+        certified_attn_trace=False,
+    )
+    gp_cert = certify_transport_v70_streamed(
+        teacher,
+        student,
+        probe_batches,
+        uq,
+        lam_width,
+        attn_mode="grouped_paged",
+    )
+    if not gp_cert.all_certificates_valid:
+        raise AssertionError(
+            f"End-to-end grouped_paged master certificate FAILED with {gp_cert.total_violations} violations"
+        )
+    gp_details = getattr(gp_cert, "_grouped_paged_details", None)
+    return {
+        "mode": "grouped_paged",
+        "strict_retrieval_validator_passed": True,
+        "all_certificates_valid": bool(gp_cert.all_certificates_valid),
+        "total_violations": int(gp_cert.total_violations),
+        "sink_tokens": int(student.cfg.sink_tokens),
+        "page_outliers": int(student.cfg.page_outliers),
+        "window_size": int(student.cfg.window_size),
+        "page_size": int(student.cfg.page_size),
+        "page_open_tol": student.cfg.page_open_tol,
+        "opened_pages": int(total_opened),
+        "total_remote_pages": int(total_remote),
+        "eps_r_max": float(gp_cert.eps_r_max),
+        "eps_r_encloses_certified_path": True,
+        "certified_path_vs_exact_max_l2": float(cert_vs_ex_max),
+        "fast_vs_certified_max_l2": float(fast_vs_cert_max),
+        "fast_path_vs_exact_max_l2": float(fast_vs_ex_max),
+        "eps_r_fast_enclosure_max": float(eps_r_fast_max),
+        "eps_r_fast_enclosure_valid": True,
+        "deployed_trajectory_tracked": True,
+        "macro_retrieval_eps_r": [float(x) for x in gp_cert.macro_retrieval_eps_r],
+        "macro_retrieval_out_bounds": [float(x) for x in gp_cert.macro_retrieval_out_bounds],
+        "eps_logit_max": float(gp_cert.eps_logit_max),
+        "grouped_paged_cert": _to_jsonable(gp_details),
+        "eval": gp_eval_certified,
+        "eval_deployed_fast_path": gp_eval_fast,
+    }
+
+
+@torch.no_grad()
 def run_o6_primal_dual_healing_diagnostic(
     teacher: mb70.QwenHybridTeacher,
     student: mb70.ChordV70Model,
@@ -5493,7 +6954,18 @@ def run_o6_primal_dual_healing_diagnostic(
     down_in_raw = captured_down_in[0]
     exec_dtype = down_mod.weight.dtype
     d_s = int(student.cfg.hidden_size)
-    d_ff_s = int(student.cfg.ffn_size)
+    d_ff_s = int(
+        student.cfg.ffn_size_for_layer(
+            int(student.cfg.n_macro_blocks) - 1,
+            int(student.cfg.delta_per_macro),
+        )
+    )
+    if int(down_mod.weight.size(1)) != d_ff_s:
+        raise AssertionError(
+            f"O6 diagnostic final-layer down_proj in_features ({int(down_mod.weight.size(1))}) != "
+            f"cfg.ffn_size_for_layer({int(student.cfg.n_macro_blocks) - 1}, "
+            f"{int(student.cfg.delta_per_macro)}) ({d_ff_s})"
+        )
     d_t = int(teacher.cfg.hidden_size)
     n_tok_all = int(s_macros[-1].numel()) // d_s
     n_tok = min(int(max_probe_tokens), n_tok_all)
@@ -7164,28 +8636,63 @@ def run_ssd_ngram_tier_benchmark(
 # ============================================================================
 
 
+def _finite_float_or_none(val: Any) -> float | None:
+    """Convert numeric scalar to finite JSON float, or `None` if non-finite (RFC-8259 safe, N3)."""
+    if val is None or isinstance(val, bool):
+        return None
+    fv = float(val)
+    return fv if math.isfinite(fv) else None
+
+
+def _sanitize_json_nonfinite(obj: Any) -> Any:
+    """Recursively replace non-finite floats with `None` for fail-closed RFC-8259 cert serialization (N3)."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        return fv if math.isfinite(fv) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_nonfinite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_nonfinite(x) for x in obj]
+    return _to_jsonable(obj)
+
+
 def _certificate_to_json(cert: tr70.MasterTransportCertificate) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "all_certificates_valid": bool(cert.all_certificates_valid),
         "total_violations": int(cert.total_violations),
-        "e0_embed": float(cert.e0_embed),
-        "macro_defects": [float(x) for x in cert.macro_defects],
-        "macro_observed_errors": [float(x) for x in cert.macro_observed_errors],
+        "certified_eval_path": str(getattr(cert, "_certified_eval_path", "certified_fp64_trace")),
+        "e0_embed": _finite_float_or_none(cert.e0_embed),
+        "macro_defects": [_finite_float_or_none(x) for x in cert.macro_defects],
+        "macro_observed_errors": [_finite_float_or_none(x) for x in cert.macro_observed_errors],
         "compositional_budget_verified": bool(cert.compositional_budget_verified),
-        "eps_h_unrolled": None if cert.eps_h_unrolled is None else float(cert.eps_h_unrolled),
-        "actual_h_err_max": float(cert.actual_h_err_max),
-        "actual_h_norm_err_max": float(cert.actual_h_norm_err_max),
-        "eps_r_max": float(cert.eps_r_max),
+        "eps_h_unrolled": _finite_float_or_none(cert.eps_h_unrolled),
+        "actual_h_err_max": _finite_float_or_none(cert.actual_h_err_max),
+        "actual_h_norm_err_max": _finite_float_or_none(cert.actual_h_norm_err_max),
+        "eps_r_max": _finite_float_or_none(cert.eps_r_max),
         "retrieval_all_certified": bool(cert.retrieval_all_certified),
-        "macro_retrieval_eps_r": [float(x) for x in cert.macro_retrieval_eps_r],
-        "macro_retrieval_out_bounds": [float(x) for x in cert.macro_retrieval_out_bounds],
-        "eps_logit_max": float(cert.eps_logit_max),
-        "top1_agreement": float(cert.top1_agreement),
-        "top1_certified_fraction": float(cert.top1_certified_fraction),
-        "oscillation_certs": _to_jsonable(cert.oscillation_certs),
+        "macro_retrieval_eps_r": [_finite_float_or_none(x) for x in cert.macro_retrieval_eps_r],
+        "macro_retrieval_out_bounds": [_finite_float_or_none(x) for x in cert.macro_retrieval_out_bounds],
+        "eps_logit_max": _finite_float_or_none(cert.eps_logit_max),
+        "top1_agreement": _finite_float_or_none(cert.top1_agreement),
+        "top1_certified_fraction": _finite_float_or_none(cert.top1_certified_fraction),
+        "oscillation_certs": _sanitize_json_nonfinite(cert.oscillation_certs),
         "discharged_obligations": list(cert.discharged_obligations),
         "unverified_obligations": list(cert.unverified_obligations),
     }
+    cert_attn_mode = getattr(cert, "_certified_attn_mode", None)
+    if cert_attn_mode is not None:
+        out["attn_mode"] = str(cert_attn_mode)
+    cert_accum_dtype = getattr(cert, "_certified_retrieval_accum_dtype", None)
+    if cert_accum_dtype is not None:
+        out["retrieval_accum_dtype"] = str(cert_accum_dtype)
+    gp_details = getattr(cert, "_grouped_paged_details", None)
+    if gp_details is not None:
+        out["grouped_paged_cert"] = _sanitize_json_nonfinite(gp_details)
+    return out
 
 
 def build_t4_student_config(
@@ -7206,7 +8713,9 @@ def build_t4_student_config(
         )
     s_partial_rotary = float(t_rot_dim) / float(attn_hd)
     clos_b = int(args.clos_b)
-    use_clos3 = not bool(args.no_clos3)
+    is_v73 = bool(getattr(args, "chord_v73", False))
+    no_clos3_raw = getattr(args, "no_clos3", None)
+    use_clos3 = not (is_v73 if no_clos3_raw is None else bool(no_clos3_raw))
     if use_clos3:
         if d_s % clos_b != 0:
             raise ValueError(f"--student-hidden-size ({d_s}) must be divisible by --clos-b ({clos_b})")
@@ -7220,6 +8729,22 @@ def build_t4_student_config(
             raise ValueError(
                 f"strict_clos3=True requires attn_q_dim ({attn_q_dim}) divisible by --clos-b ({clos_b})"
             )
+
+    per_layer_ffn = _parse_csv_ints(getattr(args, "per_layer_ffn_sizes", None), "--per-layer-ffn-sizes", min_val=1)
+    tie_opt = getattr(args, "tie_word_embeddings", None)
+    if tie_opt is None:
+        tie_emb = bool(is_v73 and d_s == int(teacher_cfg.hidden_size) and bool(teacher_cfg.tie_word_embeddings))
+    else:
+        tie_emb = bool(tie_opt)
+        if tie_emb:
+            if d_s != int(teacher_cfg.hidden_size):
+                raise ValueError(
+                    f"--tie-word-embeddings requires --student-hidden-size ({d_s}) == teacher hidden_size ({teacher_cfg.hidden_size})"
+                )
+            if not bool(teacher_cfg.tie_word_embeddings):
+                raise ValueError("--tie-word-embeddings requested, but teacher has tie_word_embeddings=False")
+    absorbed_gains = not tie_emb
+    eff_attn_mode = str(args.attn_mode) if getattr(args, "attn_mode", None) is not None else ("paged_secant" if is_v73 else "anchor_exact")
 
     return mb70.ChordV70Config(
         vocab_size=int(teacher_cfg.vocab_size),
@@ -7241,13 +8766,16 @@ def build_t4_student_config(
         clos_b=(clos_b if use_clos3 else None),
         use_clos3=use_clos3,
         strict_clos3=use_clos3,
-        attn_mode=str(args.attn_mode),
+        attn_mode=eff_attn_mode,
         window_size=int(args.window_size),
         page_size=int(args.page_size),
         secant_rank=int(args.secant_rank),
         page_open_tol=args.page_open_tol,
-        tie_word_embeddings=False,
-        absorbed_rms_gains=True,
+        sink_tokens=int(getattr(args, "sink_tokens", 4)),
+        page_outliers=int(getattr(args, "page_outliers", 1)),
+        tie_word_embeddings=tie_emb,
+        absorbed_rms_gains=absorbed_gains,
+        per_layer_ffn_sizes=per_layer_ffn,
     )
 
 
@@ -7291,6 +8819,7 @@ def _compile_identity_transplant_low_ram(
         or int(id_cfg.n_macro_blocks) != int(t_cfg.n_macro_blocks)
         or int(id_cfg.delta_per_macro) != int(t_cfg.delta_per_macro)
         or int(id_cfg.ffn_size) != int(t_cfg.ffn_size)
+        or any(w != int(t_cfg.ffn_size) for w in id_cfg.resolved_per_layer_ffn_sizes())
         or int(id_cfg.delta_num_k_heads) != int(t_cfg.delta_num_k_heads)
         or int(id_cfg.delta_num_v_heads) != int(t_cfg.delta_num_v_heads)
         or int(id_cfg.conv_kernel_size) != int(t_cfg.conv_kernel_size)
@@ -7712,6 +9241,465 @@ def _resolve_compile_and_megakernel_options(
     return compile_device, compile_solver_dtype, use_megakernel
 
 
+_VALID_SWIGLU_COMPRESS_MODES: tuple[str, ...] = (
+    "ward_legacy",
+    "ward_exact",
+    "energy_prune",
+    "obs_prune",
+    "obs_hybrid",
+)
+
+_V73_SKETCH_DEFAULTS: dict[str, Any] = {
+    "max_ffn_x_samples": 0,
+}
+
+_V73_TRANSPORT_DEFAULTS: dict[str, Any] = {
+    "swiglu_compress_mode": "ward_legacy",
+    "obs_damping_alpha": 0.03,
+    "obs_damping_grid": None,
+    "obs_block_rounds": 1,
+    "obs_val_frac": 0.15,
+    "obs_merge_cos_thresh": 0.98,
+    "obs_merge_max_rms_ratio": 1.5,
+    "obs_merge_topk": 8,
+    "obs_rare_neff_min": 8.0,
+    "enable_nonuniform_ffn_dp": False,
+    "ffn_dp_quantum": 128,
+    "ffn_dp_min_width": None,
+    "ffn_dp_max_width": None,
+    "ffn_dp_candidate_widths": None,
+}
+
+_V73_TIER1_DEFAULTS: dict[str, Any] = {
+    "adaptive_drift_eta": False,
+    "fit_terminal_norm_gamma": False,
+    "terminal_gamma_ridge": 1e-2,
+    "terminal_gamma_newton_iters": 3,
+    "terminal_gamma_cg_iters": 4,
+    "terminal_gamma_max_rel_step": 0.25,
+    "enable_varproj_gate_lm": False,
+    "varproj_top_q": 256,
+    "varproj_subspace_r": 16,
+    "varproj_pcg_iters": 6,
+    "varproj_lm_damping_grid": (0.1, 0.5),
+    "varproj_gate_rms_trust": 0.08,
+    "fit_grouped_paged_calib": False,
+    "grouped_paged_calib_ridge": 1e-2,
+    "grouped_paged_calib_beta_bounds": (0.25, 4.0),
+    "grouped_paged_calib_bias_max": 8.0,
+    "fit_attn_v_proj_ridge": False,
+    "attn_v_proj_ridge_grid": None,
+}
+
+
+def _parse_csv_floats(
+    raw: Any,
+    flag_name: str,
+    *,
+    min_val: float | None = None,
+    strict_min: bool = False,
+    max_val: float | None = None,
+) -> tuple[float, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parts = [tok.strip() for tok in raw.split(",")]
+        if not parts or any(tok == "" for tok in parts):
+            raise ValueError(f"{flag_name} must be a non-empty comma-separated list of floats, got {raw!r}")
+        seq_raw: list[Any] = parts
+    elif isinstance(raw, (tuple, list)):
+        if len(raw) == 0:
+            raise ValueError(f"{flag_name} cannot be empty")
+        seq_raw = list(raw)
+    else:
+        raise ValueError(f"{flag_name} must be a comma-separated string or sequence of floats, got {raw!r}")
+    out: list[float] = []
+    for item in seq_raw:
+        if isinstance(item, (bool, np.bool_)):
+            raise ValueError(f"{flag_name} contains invalid bool value {item!r}")
+        try:
+            fval = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{flag_name} contains non-numeric entry {item!r}") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"{flag_name} must contain finite values, got {fval!r}")
+        if min_val is not None:
+            if strict_min and not (fval > min_val):
+                raise ValueError(f"{flag_name} entries must be > {min_val}, got {fval!r}")
+            if (not strict_min) and not (fval >= min_val):
+                raise ValueError(f"{flag_name} entries must be >= {min_val}, got {fval!r}")
+        if max_val is not None and not (fval <= max_val):
+            raise ValueError(f"{flag_name} entries must be <= {max_val}, got {fval!r}")
+        out.append(fval)
+    return tuple(out)
+
+
+def _parse_csv_ints(
+    raw: Any,
+    flag_name: str,
+    *,
+    min_val: int = 1,
+) -> tuple[int, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parts = [tok.strip() for tok in raw.split(",")]
+        if not parts or any(tok == "" for tok in parts):
+            raise ValueError(f"{flag_name} must be a non-empty comma-separated list of ints, got {raw!r}")
+        seq_raw: list[Any] = parts
+    elif isinstance(raw, (tuple, list)):
+        if len(raw) == 0:
+            raise ValueError(f"{flag_name} cannot be empty")
+        seq_raw = list(raw)
+    else:
+        raise ValueError(f"{flag_name} must be a comma-separated string or sequence of ints, got {raw!r}")
+    out: list[int] = []
+    for item in seq_raw:
+        if isinstance(item, (bool, np.bool_)):
+            raise ValueError(f"{flag_name} contains invalid bool value {item!r}")
+        if isinstance(item, str):
+            if not re.fullmatch(r"[+-]?\d+", item):
+                raise ValueError(f"{flag_name} requires integer entries, got {item!r}")
+            ival = int(item)
+        elif isinstance(item, numbers.Integral):
+            ival = int(item)
+        elif isinstance(item, numbers.Real):
+            f_item = float(item)
+            if (not math.isfinite(f_item)) or (not f_item.is_integer()):
+                raise ValueError(f"{flag_name} requires integer entries, got {item!r}")
+            ival = int(f_item)
+        else:
+            raise ValueError(f"{flag_name} contains non-integer entry {item!r}")
+        if ival < min_val:
+            raise ValueError(f"{flag_name} entries must be >= {min_val}, got {ival!r}")
+        out.append(ival)
+    return tuple(out)
+
+
+def _apply_chord_v73_preset(args: argparse.Namespace, device: torch.device) -> argparse.Namespace:
+    """Return a resolved copy of `args` applying `--chord-v73` preset defaults without overwriting
+    explicit user overrides (100% backwards-compatible when `--chord-v73` is False, `#718`/`#722`)."""
+    eff = argparse.Namespace(**vars(args))
+    is_v73 = bool(getattr(eff, "chord_v73", False))
+    is_pareto = bool(getattr(eff, "pareto_sweep", False))
+    bf16_ok = (device.type == "cpu") or (device.type == "cuda" and _device_supports_bf16_ns(device))
+
+    # Normalize optional sentinel flags so downstream code always sees clean concrete values
+    if getattr(eff, "attn_mode", None) is None:
+        eff.attn_mode = "paged_secant" if is_v73 else "anchor_exact"
+    if getattr(eff, "no_clos3", None) is None:
+        eff.no_clos3 = bool(is_v73)
+    if getattr(eff, "healing_engine", None) is None:
+        eff.healing_engine = bool(is_v73 and (not is_pareto))
+    if getattr(eff, "enable_ngram_residual", None) is None:
+        eff.enable_ngram_residual = bool(is_v73 and bool(eff.healing_engine))
+    if getattr(eff, "freeze_vocab_in_healing", None) is None:
+        eff.freeze_vocab_in_healing = bool(is_v73 and bool(eff.healing_engine))
+
+    # B3: Respect explicit --o6-fp32-ns / --o6-bf16-ns overrides mutually exclusively!
+    o6_bf16_raw = getattr(eff, "o6_bf16_ns", None)
+    o6_fp32_raw = getattr(eff, "o6_fp32_ns", None)
+    if o6_bf16_raw is None:
+        eff.o6_bf16_ns = bool(is_v73 and (not is_pareto) and bf16_ok and (o6_fp32_raw is not True))
+    if o6_fp32_raw is None:
+        eff.o6_fp32_ns = bool(
+            is_v73 and (not is_pareto) and (not bf16_ok) and device.type == "cuda" and (o6_bf16_raw is not True)
+        )
+
+    # B4: Resolve AMP first and gate BF16 healing defaults on non-conflicting effective overrides!
+    amp_raw = "auto" if getattr(eff, "amp_dtype", None) is None else str(eff.amp_dtype).strip().lower()
+    if is_v73 and amp_raw == "auto" and bool(eff.healing_engine) and bf16_ok:
+        eff.amp_dtype = "bf16"
+        amp_raw = "bf16"
+    eff_amp_is_bf16 = (amp_raw in ("bf16", "bfloat16")) and bf16_ok
+    fp16_vocab_explicit_true = getattr(eff, "fp16_vocab_weights", None) is True
+    if getattr(eff, "bf16_lm_head_kl", None) is None:
+        eff.bf16_lm_head_kl = bool(
+            is_v73
+            and bool(eff.healing_engine)
+            and eff_amp_is_bf16
+            and bool(eff.freeze_vocab_in_healing)
+            and (not fp16_vocab_explicit_true)
+        )
+    if getattr(eff, "bf16_teacher_train", None) is None:
+        eff.bf16_teacher_train = bool(is_v73 and bool(eff.healing_engine) and eff_amp_is_bf16)
+    return eff
+
+
+def _resolve_v73_compile_and_tier1_options(
+    args: argparse.Namespace,
+    *,
+    is_smoke: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed validation and resolution of all Track 3 (`#721`) and Track 4 (`#720`)
+    Chord v7.3 compile-optimality & Tier-1 CLI options."""
+    is_v73 = bool(getattr(args, "chord_v73", False))
+
+    mode_raw = getattr(args, "swiglu_compress_mode", None)
+    swiglu_mode = ("obs_hybrid" if is_v73 else "ward_legacy") if mode_raw is None else str(mode_raw).strip()
+    if swiglu_mode not in _VALID_SWIGLU_COMPRESS_MODES:
+        raise ValueError(
+            f"--swiglu-compress-mode must be one of {_VALID_SWIGLU_COMPRESS_MODES}, got {swiglu_mode!r}"
+        )
+
+    per_layer_ffn = _parse_csv_ints(getattr(args, "per_layer_ffn_sizes", None), "--per-layer-ffn-sizes", min_val=1)
+    dp_raw = getattr(args, "enable_nonuniform_ffn_dp", None)
+    if per_layer_ffn is not None:
+        if dp_raw is True:
+            raise ValueError(
+                "--per-layer-ffn-sizes cannot be combined with explicit --enable-nonuniform-ffn-dp"
+            )
+        enable_dp = False
+    else:
+        enable_dp = bool(is_v73) if dp_raw is None else bool(dp_raw)
+
+    needs_ffn_x = bool(swiglu_mode in ("ward_exact", "obs_prune", "obs_hybrid") or enable_dp)
+    mfx_raw = getattr(args, "max_ffn_x_samples", None)
+    if mfx_raw is None:
+        max_ffn_x_samples = 4096 if (is_v73 or needs_ffn_x) else 0
+    else:
+        if isinstance(mfx_raw, (bool, np.bool_)) or (not isinstance(mfx_raw, int)) or mfx_raw < 0:
+            raise ValueError(f"--max-ffn-x-samples must be int >= 0, got {mfx_raw!r}")
+        max_ffn_x_samples = int(mfx_raw)
+    if needs_ffn_x and max_ffn_x_samples <= 0:
+        raise ValueError(
+            f"--max-ffn-x-samples must be > 0 when --swiglu-compress-mode={swiglu_mode!r} or "
+            f"--enable-nonuniform-ffn-dp={enable_dp}, got {max_ffn_x_samples}"
+        )
+
+    def _req_int_ge(name: str, default_val: int, min_v: int) -> int:
+        raw_v = getattr(args, name, default_val)
+        if isinstance(raw_v, (bool, np.bool_)) or (not isinstance(raw_v, int)) or raw_v < min_v:
+            raise ValueError(f"--{name.replace('_', '-')} must be int >= {min_v}, got {raw_v!r}")
+        return int(raw_v)
+
+    def _req_float(name: str, default_val: float) -> float:
+        raw_v = getattr(args, name, default_val)
+        if isinstance(raw_v, (bool, np.bool_)):
+            raise ValueError(f"--{name.replace('_', '-')} must be a real float, got {raw_v!r}")
+        return float(raw_v)
+
+    obs_alpha = _req_float("obs_damping_alpha", 0.03)
+    if (not math.isfinite(obs_alpha)) or obs_alpha <= 0.0:
+        raise ValueError(f"--obs-damping-alpha must be finite > 0, got {obs_alpha!r}")
+    obs_grid = _parse_csv_floats(getattr(args, "obs_damping_grid", None), "--obs-damping-grid", min_val=0.0, strict_min=True)
+    obs_rounds = _req_int_ge("obs_block_rounds", 1, 1)
+    obs_val_frac = _req_float("obs_val_frac", 0.15)
+    if (not math.isfinite(obs_val_frac)) or not (0.0 <= obs_val_frac <= 0.5):
+        raise ValueError(f"--obs-val-frac must be finite in [0, 0.5], got {obs_val_frac!r}")
+    obs_cos = _req_float("obs_merge_cos_thresh", 0.98)
+    if (not math.isfinite(obs_cos)) or not (0.0 < obs_cos <= 1.0):
+        raise ValueError(f"--obs-merge-cos-thresh must be finite in (0, 1], got {obs_cos!r}")
+    obs_rms = _req_float("obs_merge_max_rms_ratio", 1.5)
+    if (not math.isfinite(obs_rms)) or obs_rms < 1.0:
+        raise ValueError(f"--obs-merge-max-rms-ratio must be finite >= 1.0, got {obs_rms!r}")
+    obs_topk = _req_int_ge("obs_merge_topk", 8, 1)
+    obs_rare = _req_float("obs_rare_neff_min", 8.0)
+    if (not math.isfinite(obs_rare)) or obs_rare < 0.0:
+        raise ValueError(f"--obs-rare-neff-min must be finite >= 0, got {obs_rare!r}")
+
+    dp_q_raw = getattr(args, "ffn_dp_quantum", None)
+    if dp_q_raw is None:
+        dp_quantum = 8 if (is_smoke and enable_dp) else 128
+    else:
+        if isinstance(dp_q_raw, (bool, np.bool_)) or (not isinstance(dp_q_raw, int)) or dp_q_raw < 1:
+            raise ValueError(f"--ffn-dp-quantum must be int >= 1, got {dp_q_raw!r}")
+        dp_quantum = int(dp_q_raw)
+    dp_min = getattr(args, "ffn_dp_min_width", None)
+    if dp_min is not None:
+        if isinstance(dp_min, (bool, np.bool_)) or (not isinstance(dp_min, int)) or dp_min < 1:
+            raise ValueError(f"--ffn-dp-min-width must be int >= 1, got {dp_min!r}")
+        dp_min = int(dp_min)
+    dp_max = getattr(args, "ffn_dp_max_width", None)
+    if dp_max is not None:
+        if isinstance(dp_max, (bool, np.bool_)) or (not isinstance(dp_max, int)) or dp_max < 1:
+            raise ValueError(f"--ffn-dp-max-width must be int >= 1, got {dp_max!r}")
+        dp_max = int(dp_max)
+    if dp_min is not None and dp_max is not None and dp_min > dp_max:
+        raise ValueError(f"--ffn-dp-min-width ({dp_min}) must be <= --ffn-dp-max-width ({dp_max})")
+    dp_cands = _parse_csv_ints(getattr(args, "ffn_dp_candidate_widths", None), "--ffn-dp-candidate-widths", min_val=1)
+    if dp_cands is not None:
+        if dp_min is not None and any(w < dp_min for w in dp_cands):
+            raise ValueError(
+                f"--ffn-dp-candidate-widths ({dp_cands}) contains width < --ffn-dp-min-width ({dp_min})"
+            )
+        if dp_max is not None and any(w > dp_max for w in dp_cands):
+            raise ValueError(
+                f"--ffn-dp-candidate-widths ({dp_cands}) contains width > --ffn-dp-max-width ({dp_max})"
+            )
+    if enable_dp or (dp_q_raw is not None):
+        if dp_min is not None and (dp_min % dp_quantum != 0):
+            raise ValueError(
+                f"--ffn-dp-min-width ({dp_min}) must be a multiple of --ffn-dp-quantum ({dp_quantum})"
+            )
+        if dp_max is not None and (dp_max % dp_quantum != 0):
+            raise ValueError(
+                f"--ffn-dp-max-width ({dp_max}) must be a multiple of --ffn-dp-quantum ({dp_quantum})"
+            )
+        if dp_cands is not None:
+            for wc in dp_cands:
+                if wc % dp_quantum != 0:
+                    raise ValueError(
+                        f"--ffn-dp-candidate-widths entry {wc} is not divisible by --ffn-dp-quantum ({dp_quantum})"
+                    )
+
+    # Track 4 Tier-1 options (`#720`)
+    t1_eta_raw = getattr(args, "tier1_adaptive_drift_eta", None)
+    t1_adaptive_eta = bool(is_v73) if t1_eta_raw is None else bool(t1_eta_raw)
+    t1_gam_raw = getattr(args, "tier1_fit_terminal_norm_gamma", None)
+    t1_fit_gamma = bool(is_v73) if t1_gam_raw is None else bool(t1_gam_raw)
+    t1_gam_ridge = _req_float("tier1_terminal_gamma_ridge", 1e-2)
+    if (not math.isfinite(t1_gam_ridge)) or t1_gam_ridge <= 0.0:
+        raise ValueError(f"--tier1-terminal-gamma-ridge must be finite > 0, got {t1_gam_ridge!r}")
+    t1_gam_ni = _req_int_ge("tier1_terminal_gamma_newton_iters", 3, 1)
+    t1_gam_ci = _req_int_ge("tier1_terminal_gamma_cg_iters", 4, 1)
+    t1_gam_step = _req_float("tier1_terminal_gamma_max_rel_step", 0.25)
+    if (not math.isfinite(t1_gam_step)) or t1_gam_step <= 0.0:
+        raise ValueError(f"--tier1-terminal-gamma-max-rel-step must be finite > 0, got {t1_gam_step!r}")
+
+    t1_vp_raw = getattr(args, "tier1_enable_varproj_gate_lm", None)
+    t1_varproj = bool(is_v73) if t1_vp_raw is None else bool(t1_vp_raw)
+    t1_vp_q = _req_int_ge("tier1_varproj_top_q", 256, 1)
+    t1_vp_r = _req_int_ge("tier1_varproj_subspace_r", 16, 1)
+    t1_vp_pcg = _req_int_ge("tier1_varproj_pcg_iters", 6, 1)
+    t1_vp_grid_raw = getattr(args, "tier1_varproj_lm_damping_grid", None)
+    t1_vp_grid = (
+        (0.1, 0.5)
+        if t1_vp_grid_raw is None
+        else _parse_csv_floats(t1_vp_grid_raw, "--tier1-varproj-lm-damping-grid", min_val=0.0, strict_min=True)
+    )
+    assert t1_vp_grid is not None
+    t1_vp_trust = _req_float("tier1_varproj_gate_rms_trust", 0.08)
+    if (not math.isfinite(t1_vp_trust)) or t1_vp_trust <= 0.0:
+        raise ValueError(f"--tier1-varproj-gate-rms-trust must be finite > 0, got {t1_vp_trust!r}")
+
+    # Track C Tier-1 grouped_paged options (`#788`, `#801`, `#806`):
+    # `--chord-v73` auto-enables both `fit_grouped_paged_calib` and `fit_attn_v_proj_ridge`
+    # whenever effective `attn_mode == "grouped_paged"` (100% backwards-compatible on other modes!).
+    eff_attn_mode_raw = getattr(args, "attn_mode", None)
+    eff_attn_mode = str(eff_attn_mode_raw) if eff_attn_mode_raw is not None else ("paged_secant" if is_v73 else "anchor_exact")
+    auto_gp_t1 = bool(is_v73 and eff_attn_mode == "grouped_paged")
+
+    t1_gp_cal_raw = getattr(args, "fit_grouped_paged_calib", None)
+    t1_fit_gp_calib = auto_gp_t1 if t1_gp_cal_raw is None else bool(t1_gp_cal_raw)
+    t1_gp_ridge = _req_float("grouped_paged_calib_ridge", 1e-2)
+    if (not math.isfinite(t1_gp_ridge)) or t1_gp_ridge <= 0.0:
+        raise ValueError(f"--grouped-paged-calib-ridge must be finite > 0, got {t1_gp_ridge!r}")
+    t1_gp_bounds_raw = getattr(args, "grouped_paged_calib_beta_bounds", None)
+    if t1_gp_bounds_raw is None:
+        t1_gp_bounds: tuple[float, float] = (0.25, 4.0)
+    else:
+        parsed_b = _parse_csv_floats(
+            t1_gp_bounds_raw,
+            "--grouped-paged-calib-beta-bounds",
+            min_val=0.0,
+            strict_min=True,
+        )
+        if parsed_b is None or len(parsed_b) != 2:
+            raise ValueError(
+                f"--grouped-paged-calib-beta-bounds must contain exactly 2 positive finite floats 'min,max', got {t1_gp_bounds_raw!r}"
+            )
+        b_lo, b_hi = float(parsed_b[0]), float(parsed_b[1])
+        if not (0.0 < b_lo <= 1.0 <= b_hi):
+            raise ValueError(
+                f"--grouped-paged-calib-beta-bounds must satisfy 0 < min <= 1.0 <= max, got ({b_lo}, {b_hi})"
+            )
+        t1_gp_bounds = (b_lo, b_hi)
+    t1_gp_bias_max = _req_float("grouped_paged_calib_bias_max", 8.0)
+    if (not math.isfinite(t1_gp_bias_max)) or t1_gp_bias_max < 0.0:
+        raise ValueError(f"--grouped-paged-calib-bias-max must be finite >= 0, got {t1_gp_bias_max!r}")
+
+    t1_wv_raw = getattr(args, "fit_attn_v_proj_ridge", None)
+    t1_fit_wv_ridge = auto_gp_t1 if t1_wv_raw is None else bool(t1_wv_raw)
+    t1_wv_grid = _parse_csv_floats(
+        getattr(args, "attn_v_proj_ridge_grid", None),
+        "--attn-v-proj-ridge-grid",
+        min_val=0.0,
+        strict_min=True,
+    )
+
+    sketch_kwargs = {"max_ffn_x_samples": int(max_ffn_x_samples)}
+    transport_kwargs = {
+        "swiglu_compress_mode": str(swiglu_mode),
+        "obs_damping_alpha": float(obs_alpha),
+        "obs_damping_grid": obs_grid,
+        "obs_block_rounds": int(obs_rounds),
+        "obs_val_frac": float(obs_val_frac),
+        "obs_merge_cos_thresh": float(obs_cos),
+        "obs_merge_max_rms_ratio": float(obs_rms),
+        "obs_merge_topk": int(obs_topk),
+        "obs_rare_neff_min": float(obs_rare),
+        "enable_nonuniform_ffn_dp": bool(enable_dp),
+        "ffn_dp_quantum": int(dp_quantum),
+        "ffn_dp_min_width": dp_min,
+        "ffn_dp_max_width": dp_max,
+        "ffn_dp_candidate_widths": dp_cands,
+    }
+    tier1_kwargs = {
+        "adaptive_drift_eta": bool(t1_adaptive_eta),
+        "fit_terminal_norm_gamma": bool(t1_fit_gamma),
+        "terminal_gamma_ridge": float(t1_gam_ridge),
+        "terminal_gamma_newton_iters": int(t1_gam_ni),
+        "terminal_gamma_cg_iters": int(t1_gam_ci),
+        "terminal_gamma_max_rel_step": float(t1_gam_step),
+        "enable_varproj_gate_lm": bool(t1_varproj),
+        "varproj_top_q": int(t1_vp_q),
+        "varproj_subspace_r": int(t1_vp_r),
+        "varproj_pcg_iters": int(t1_vp_pcg),
+        "varproj_lm_damping_grid": tuple(t1_vp_grid),
+        "varproj_gate_rms_trust": float(t1_vp_trust),
+        "fit_grouped_paged_calib": bool(t1_fit_gp_calib),
+        "grouped_paged_calib_ridge": float(t1_gp_ridge),
+        "grouped_paged_calib_beta_bounds": tuple(t1_gp_bounds),
+        "grouped_paged_calib_bias_max": float(t1_gp_bias_max),
+        "fit_attn_v_proj_ridge": bool(t1_fit_wv_ridge),
+        "attn_v_proj_ridge_grid": t1_wv_grid,
+    }
+    return {
+        "chord_v73": bool(is_v73),
+        "sketch_kwargs": sketch_kwargs,
+        "transport_kwargs": transport_kwargs,
+        "tier1_kwargs": tier1_kwargs,
+        "per_layer_ffn_sizes": per_layer_ffn,
+    }
+
+
+def _filter_supported_v73_kwargs(
+    target: Any,
+    kwargs: dict[str, Any],
+    defaults: dict[str, Any],
+    *,
+    context: str,
+) -> dict[str, Any]:
+    """Pass all supported v7.3 kwargs to `target` (function or dataclass); fail closed with
+    `ValueError` if any non-default v7.3 option is requested but unsupported by `target`."""
+    accepts_var_kw = False
+    try:
+        sig_params = tuple(inspect.signature(target).parameters.values())
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params)
+        supported = {
+            p.name
+            for p in sig_params
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+    except (TypeError, ValueError):
+        supported = {f.name for f in dc_fields(target)}
+    if accepts_var_kw:
+        return dict(kwargs)
+    filtered: dict[str, Any] = {}
+    missing_active: list[str] = []
+    for k, v in kwargs.items():
+        if k in supported:
+            filtered[k] = v
+        elif v != defaults.get(k):
+            missing_active.append(f"{k}={v!r}")
+    if missing_active:
+        raise ValueError(
+            f"{context} does not expose requested Chord v7.3 field(s): {', '.join(missing_active)}"
+        )
+    return filtered
+
+
 def _validate_cli_args(
     args: argparse.Namespace,
 ) -> tuple[str, torch.device, torch.dtype, torch.dtype, torch.dtype | None, torch.device, torch.dtype, bool]:
@@ -7737,6 +9725,169 @@ def _validate_cli_args(
         device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("--device cuda requested but CUDA is not available")
+
+    # Capture raw pre-preset CLI flags before `_apply_chord_v73_preset` mutates defaults (B4, N8!)
+    orig_attn_mode_raw = getattr(args, "attn_mode", None)
+    orig_no_clos3_raw = getattr(args, "no_clos3", None)
+    orig_tie_emb_raw = getattr(args, "tie_word_embeddings", None)
+    orig_per_layer_ffn_raw = getattr(args, "per_layer_ffn_sizes", None)
+    orig_delta_budget_raw = getattr(args, "delta_state_budget", None)
+    orig_fit_gp_raw = getattr(args, "fit_grouped_paged_calib", None)
+    orig_fit_wv_raw = getattr(args, "fit_attn_v_proj_ridge", None)
+    explicit_cli_args = set(getattr(args, "_explicit_cli_args", ()))
+
+    # B7 / B9: Validate checkpoint path collisions & companion transport checkpoint BEFORE any work!
+    is_pareto_raw = bool(getattr(args, "pareto_sweep", False))
+    out_resolved = Path(str(args.out)).resolve()
+    save_ckpt_raw = getattr(args, "save_student_ckpt", None)
+    resume_ckpt_raw = getattr(args, "resume_student_ckpt", None)
+    resume_tr_raw = getattr(args, "resume_transport_ckpt", None)
+    if save_ckpt_raw is not None:
+        if is_pareto_raw:
+            raise ValueError("--save-student-ckpt cannot be combined with --pareto-sweep (zero-shot multi-point sweep)")
+        if Path(str(save_ckpt_raw)).resolve() == out_resolved:
+            raise ValueError(
+                f"--save-student-ckpt ({save_ckpt_raw!r}) collides with --out ({args.out!r}); "
+                "use distinct paths so Stage 0 JSON does not overwrite the binary checkpoint"
+            )
+    if resume_tr_raw is not None:
+        if resume_ckpt_raw is None:
+            raise ValueError("--resume-transport-ckpt requires --resume-student-ckpt")
+        if not Path(str(resume_tr_raw)).is_file():
+            raise FileNotFoundError(f"--resume-transport-ckpt file not found: {resume_tr_raw!r}")
+        if Path(str(resume_tr_raw)).resolve() == out_resolved:
+            raise ValueError(
+                f"--resume-transport-ckpt ({resume_tr_raw!r}) collides with --out ({args.out!r})"
+            )
+    ckpt_peek_meta: dict[str, Any] | None = None
+    tr_peek_meta: dict[str, Any] | None = None
+    ckpt_cfg_peek: dict[str, Any] | None = None
+    if resume_ckpt_raw is not None:
+        if not Path(str(resume_ckpt_raw)).is_file():
+            raise FileNotFoundError(f"--resume-student-ckpt file not found: {resume_ckpt_raw!r}")
+        if is_pareto_raw:
+            raise ValueError("--resume-student-ckpt cannot be combined with --pareto-sweep")
+        if Path(str(resume_ckpt_raw)).resolve() == out_resolved:
+            raise ValueError(
+                f"--resume-student-ckpt ({resume_ckpt_raw!r}) collides with --out ({args.out!r}); "
+                "refusing to overwrite binary checkpoint with JSON report"
+            )
+        ckpt_peek_meta = _peek_student_checkpoint_meta(resume_ckpt_raw)
+        if resume_tr_raw is not None:
+            tr_peek_meta = _peek_student_checkpoint_meta(resume_tr_raw)
+        if ckpt_peek_meta is not None and ckpt_peek_meta.get("student_config") is not None:
+            ckpt_cfg_peek = dict(ckpt_peek_meta["student_config"])
+        elif tr_peek_meta is not None and tr_peek_meta.get("student_config") is not None:
+            ckpt_cfg_peek = dict(tr_peek_meta["student_config"])
+        # Propagate checkpoint attn_mode into pre-preset args when --attn-mode was not explicitly passed
+        if orig_attn_mode_raw is None and ckpt_cfg_peek is not None and isinstance(ckpt_cfg_peek.get("attn_mode"), str):
+            args = argparse.Namespace(**vars(args))
+            args.attn_mode = str(ckpt_cfg_peek["attn_mode"])
+
+    args = _apply_chord_v73_preset(args, device)
+    _ = _resolve_v73_compile_and_tier1_options(args, is_smoke=(run_mode == "smoke"))
+
+    # N8: Reject contradictory explicit Track C flags!
+    if orig_fit_gp_raw is True and str(args.attn_mode) != "grouped_paged":
+        raise ValueError(
+            f"--fit-grouped-paged-calib requires effective attn_mode='grouped_paged', got {args.attn_mode!r}"
+        )
+    if orig_fit_wv_raw is True and str(args.attn_mode) not in ("grouped_paged", "paged_secant"):
+        raise ValueError(
+            f"--fit-attn-v-proj-ridge requires effective attn_mode in ('grouped_paged', 'paged_secant'), got {args.attn_mode!r}"
+        )
+    if (not bool(getattr(args, "enable_tier1", True))) and (orig_fit_gp_raw is True or orig_fit_wv_raw is True):
+        raise ValueError(
+            "Explicit --fit-grouped-paged-calib / --fit-attn-v-proj-ridge cannot be combined with --no-tier1"
+        )
+
+    # B4 / B9c: Reject conflicting explicit structural flags against restored checkpoint architecture
+    # (handling per-macro tuple Delta dims cleanly!) and conflicting companion configs!
+    if resume_ckpt_raw is not None:
+        if orig_delta_budget_raw is not None:
+            raise ValueError("--delta-state-budget cannot be combined with --resume-student-ckpt")
+        if (
+            ckpt_peek_meta is not None
+            and tr_peek_meta is not None
+            and ckpt_peek_meta.get("student_config") is not None
+            and tr_peek_meta.get("student_config") is not None
+        ):
+            _assert_compatible_student_configs(
+                mb70.ChordV70Config.from_dict(dict(ckpt_peek_meta["student_config"])),
+                mb70.ChordV70Config.from_dict(dict(tr_peek_meta["student_config"])),
+                context="--resume-student-ckpt vs --resume-transport-ckpt",
+                exc_cls=ValueError,
+            )
+        if ckpt_cfg_peek is not None:
+            ckpt_cfg_obj = mb70.ChordV70Config.from_dict(ckpt_cfg_peek)
+            for cli_attr, cfg_attr in (
+                ("student_hidden_size", "hidden_size"),
+                ("student_ffn_size", "ffn_size"),
+                ("student_attn_head_dim", "attn_head_dim"),
+            ):
+                if cli_attr in explicit_cli_args and int(getattr(args, cli_attr)) != int(getattr(ckpt_cfg_obj, cfg_attr)):
+                    raise ValueError(
+                        f"Conflicting structural flag --{cli_attr.replace('_', '-')}={getattr(args, cli_attr)} "
+                        f"vs checkpoint {cfg_attr}={getattr(ckpt_cfg_obj, cfg_attr)}"
+                    )
+            saved_delta_dims = [ckpt_cfg_obj.macro_delta_dims(m_i) for m_i in range(int(ckpt_cfg_obj.n_macro_blocks))]
+            saved_rk_tuple = tuple(int(rk_m) for rk_m, _ in saved_delta_dims)
+            saved_rv_tuple = tuple(int(rv_m) for _, rv_m in saved_delta_dims)
+            if "student_delta_k_dim" in explicit_cli_args:
+                req_rk = int(args.student_delta_k_dim)
+                if any(rk_m != req_rk for rk_m in saved_rk_tuple):
+                    raise ValueError(
+                        f"Conflicting structural flag --student-delta-k-dim={req_rk} "
+                        f"vs checkpoint per-macro delta_head_k_dim={saved_rk_tuple}"
+                    )
+            if "student_delta_v_dim" in explicit_cli_args:
+                req_rv = int(args.student_delta_v_dim)
+                if any(rv_m != req_rv for rv_m in saved_rv_tuple):
+                    raise ValueError(
+                        f"Conflicting structural flag --student-delta-v-dim={req_rv} "
+                        f"vs checkpoint per-macro delta_head_v_dim={saved_rv_tuple}"
+                    )
+            if "clos_b" in explicit_cli_args and ckpt_cfg_obj.clos_b is not None and int(args.clos_b) != int(ckpt_cfg_obj.clos_b):
+                raise ValueError(
+                    f"Conflicting structural flag --clos-b={args.clos_b} vs checkpoint clos_b={ckpt_cfg_obj.clos_b}"
+                )
+            if orig_no_clos3_raw is not None and (bool(orig_no_clos3_raw) == bool(ckpt_cfg_obj.use_clos3)):
+                raise ValueError(
+                    f"Conflicting structural flag --{'no-clos3' if orig_no_clos3_raw else 'use-clos3'} "
+                    f"vs checkpoint use_clos3={ckpt_cfg_obj.use_clos3}"
+                )
+            if orig_tie_emb_raw is not None and (bool(orig_tie_emb_raw) != bool(ckpt_cfg_obj.tie_word_embeddings)):
+                raise ValueError(
+                    f"Conflicting structural flag --{'tie-word-embeddings' if orig_tie_emb_raw else 'no-tie-word-embeddings'} "
+                    f"vs checkpoint tie_word_embeddings={ckpt_cfg_obj.tie_word_embeddings}"
+                )
+            if orig_per_layer_ffn_raw is not None:
+                req_ffn = _parse_csv_ints(orig_per_layer_ffn_raw, "--per-layer-ffn-sizes", min_val=1)
+                if req_ffn != ckpt_cfg_obj.resolved_per_layer_ffn_sizes():
+                    raise ValueError(
+                        f"Conflicting structural flag --per-layer-ffn-sizes={req_ffn} vs checkpoint "
+                        f"per_layer_ffn_sizes={ckpt_cfg_obj.resolved_per_layer_ffn_sizes()}"
+                    )
+        # B9: Preflight actionable error for legacy student_params-only compressed checkpoints missing uq!
+        if ckpt_peek_meta is not None and ckpt_peek_meta.get("checkpoint_format") == "student_params_legacy":
+            has_uq_any = bool(ckpt_peek_meta.get("has_uq", False)) or bool(
+                tr_peek_meta is not None and tr_peek_meta.get("has_uq", False)
+            )
+            if not has_uq_any:
+                if run_mode == "smoke":
+                    d_s_eff = int(ckpt_cfg_peek["hidden_size"]) if ckpt_cfg_peek is not None else 16
+                    d_t_eff = 32
+                elif str(args.model_id).strip().lower() == "qwen/qwen3.5-0.8b":
+                    d_s_eff = int(ckpt_cfg_peek["hidden_size"]) if ckpt_cfg_peek is not None else int(args.student_hidden_size)
+                    d_t_eff = int(mb70.qwen35_0p8b_config().hidden_size)
+                else:
+                    d_s_eff, d_t_eff = 0, 0
+                if d_s_eff != d_t_eff:
+                    raise ValueError(
+                        f"Legacy student_params-only checkpoint {resume_ckpt_raw!r} has compressed hidden width "
+                        f"(d_S={d_s_eff} != d_T={d_t_eff}) and no 'uq' projection matrix; supply "
+                        f"--resume-transport-ckpt <transport_ckpt.pt> (saved by --save-student-ckpt) to resume cleanly"
+                    )
 
     compile_device, compile_solver_dtype, use_megakernel = _resolve_compile_and_megakernel_options(args, device)
 
@@ -7780,7 +9931,7 @@ def _validate_cli_args(
     else:
         raise ValueError(f"Unsupported --amp-dtype={args.amp_dtype!r}; expected 'auto', 'none', 'fp16', or 'bf16'")
 
-    _ = _resolve_fp16_vocab_weights(args, device, amp_dtype)
+    eff_fp16_vocab = _resolve_fp16_vocab_weights(args, device, amp_dtype)
     fp16_sc_raw = getattr(args, "fp16_init_scale", 512.0)
     fp16_sc_max = 32768.0 if use_he_flag else _FP16_SCALER_MAX_SCALE
     if isinstance(fp16_sc_raw, bool):
@@ -7800,10 +9951,27 @@ def _validate_cli_args(
     o6_iters_raw = getattr(args, "o6_ns_iters", 7)
     if isinstance(o6_iters_raw, bool) or (not isinstance(o6_iters_raw, int)) or o6_iters_raw < 1:
         raise ValueError(f"--o6-ns-iters must be int >= 1, got {o6_iters_raw!r}")
-    if bool(getattr(args, "bf16_lm_head_kl", False)) and (not use_he_flag):
-        raise ValueError("--bf16-lm-head-kl requires --healing-engine")
-    if bool(getattr(args, "bf16_teacher_train", False)) and (not use_he_flag):
-        raise ValueError("--bf16-teacher-train requires --healing-engine")
+    if bool(getattr(args, "o6_bf16_ns", False)) and bool(getattr(args, "o6_fp32_ns", False)):
+        raise ValueError("--o6-bf16-ns and --o6-fp32-ns are mutually exclusive")
+    eff_freeze_vocab = bool(getattr(args, "freeze_vocab_in_healing", False))
+    if bool(getattr(args, "bf16_lm_head_kl", False)):
+        if not use_he_flag:
+            raise ValueError("--bf16-lm-head-kl requires --healing-engine")
+        if amp_dtype != torch.bfloat16:
+            raise ValueError(
+                f"--bf16-lm-head-kl requires --amp-dtype bf16, got resolved amp_dtype={amp_dtype!r}"
+            )
+        if not eff_freeze_vocab:
+            raise ValueError("--bf16-lm-head-kl requires --freeze-vocab-in-healing")
+        if eff_fp16_vocab:
+            raise ValueError("--bf16-lm-head-kl conflicts with --fp16-vocab-weights")
+    if bool(getattr(args, "bf16_teacher_train", False)):
+        if not use_he_flag:
+            raise ValueError("--bf16-teacher-train requires --healing-engine")
+        if amp_dtype != torch.bfloat16:
+            raise ValueError(
+                f"--bf16-teacher-train requires --amp-dtype bf16, got resolved amp_dtype={amp_dtype!r}"
+            )
     if int(args.seq_len) < 2:
         raise ValueError(f"--seq-len must be >= 2, got {args.seq_len}")
     for flag in (
@@ -7817,6 +9985,12 @@ def _validate_cli_args(
             raise ValueError(f"--{flag.replace('_', '-')} must be > 0, got {val}")
     if int(args.secant_rank) < 0:
         raise ValueError(f"--secant-rank must be >= 0, got {args.secant_rank}")
+    for flag_ge0 in ("sink_tokens", "page_outliers"):
+        raw_ge0 = getattr(args, flag_ge0, 0)
+        if isinstance(raw_ge0, (bool, np.bool_)) or (not isinstance(raw_ge0, int)) or raw_ge0 < 0:
+            raise ValueError(f"--{flag_ge0.replace('_', '-')} must be int >= 0, got {raw_ge0!r}")
+    if str(args.attn_mode) not in ("anchor_exact", "exact", "paged_secant", "grouped_paged"):
+        raise ValueError(f"Unsupported --attn-mode={args.attn_mode!r}")
 
     # Optional compiler & budget args
     if args.delta_state_budget is not None and int(args.delta_state_budget) <= 0:
@@ -7833,9 +10007,19 @@ def _validate_cli_args(
     # Healing & loss checks (B6, B13! Skipped in --pareto-sweep zero-shot mode)
     is_pareto = bool(getattr(args, "pareto_sweep", False))
     use_healing_engine = bool(getattr(args, "healing_engine", False))
+    if run_mode == "smoke" and getattr(args, "tie_word_embeddings", None) is True:
+        raise ValueError(
+            "--tie-word-embeddings is incompatible with --smoke (smoke planted teacher has "
+            "tie_word_embeddings=False and d_S=16 != d_T=32)"
+        )
     if is_pareto and args.delta_state_budget is not None:
         raise ValueError(
             "--delta-state-budget cannot be combined with --pareto-sweep "
+            "(each Pareto operating point specifies its exact architecture)"
+        )
+    if is_pareto and getattr(args, "per_layer_ffn_sizes", None) is not None:
+        raise ValueError(
+            "--per-layer-ffn-sizes cannot be combined with --pareto-sweep "
             "(each Pareto operating point specifies its exact architecture)"
         )
     if is_pareto and use_healing_engine:
@@ -7843,6 +10027,18 @@ def _validate_cli_args(
     eff_heal_steps = 0 if is_pareto else (int(args.heal_steps) if args.heal_steps is not None else (6 if run_mode == "smoke" else 400))
     if eff_heal_steps < 0:
         raise ValueError(f"--heal-steps must be >= 0, got {eff_heal_steps}")
+    if (
+        resume_ckpt_raw is not None
+        and eff_heal_steps > 0
+        and ckpt_peek_meta is not None
+        and (bool(ckpt_peek_meta.get("has_ngram_residual", False)) or bool(ckpt_peek_meta.get("has_ngram_buffers", False)))
+        and (not bool(getattr(args, "reset_resumed_ngram_on_heal", False)))
+    ):
+        raise ValueError(
+            f"Resumed checkpoint {resume_ckpt_raw!r} includes a deployed N-gram residual that cannot be continued "
+            f"in-place during Stage 6 healing (--heal-steps={eff_heal_steps} > 0); pass --heal-steps 0 to preserve "
+            f"and re-export it, or pass --reset-resumed-ngram-on-heal to explicitly discard/reinitialize it"
+        )
     if args.eval_every is not None and int(args.eval_every) <= 0:
         raise ValueError(f"--eval-every must be > 0, got {args.eval_every}")
     for flag in ("heal_lr", "heal_wd", "rms_floor", "kl_weight", "hidden_mse_weight", "ce_weight"):
@@ -7911,11 +10107,19 @@ def _validate_cli_args(
     if int(args.ssd_queries) <= 0:
         raise ValueError(f"--ssd-queries must be > 0, got {args.ssd_queries}")
 
-    # Preflight architecture & Stage-2 S2 VRAM check for default Qwen3.5-0.8B if in t4_pilot (B7, B1)
-    if run_mode == "t4_pilot" and str(args.model_id).strip().lower() == "qwen/qwen3.5-0.8b":
+    # Preflight architecture & Stage-2 S2 VRAM check for default Qwen3.5-0.8B if in t4_pilot (B7, B1, B4, N4!)
+    # Skip unused CLI-default student config build AND Stage-2 S2 VRAM guard when resuming a student checkpoint!
+    if (
+        run_mode == "t4_pilot"
+        and str(args.model_id).strip().lower() == "qwen/qwen3.5-0.8b"
+        and resume_ckpt_raw is None
+    ):
         q_cfg = mb70.qwen35_0p8b_config()
         if not is_pareto:
             _ = build_t4_student_config(q_cfg, args)
+        else:
+            for pt in _pareto_operating_points(q_cfg, is_smoke=False):
+                _ = _build_pareto_student_config(q_cfg, pt, args)
         total_vram_b = _cuda_total_vram_bytes(device)
         if total_vram_b is not None:
             s_per_tok = (
@@ -7958,6 +10162,7 @@ def _apply_and_evaluate_tier1_alignment(
     val_scored_utf8_bytes: int | None,
     device: torch.device,
     label: str,
+    tier1_v73_kwargs: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], tr70.MasterTransportCertificate, dict[str, Any]]:
     """Run Tier-1 zero-backprop alignment in-place on `student` (preserving pilot-owned
     megakernel hooks), verify strict zero-backprop on teacher & student, evaluate BOTH
@@ -7976,9 +10181,20 @@ def _apply_and_evaluate_tier1_alignment(
         use_megakernel=False,
     )
 
+    t1_extra = (
+        _filter_supported_v73_kwargs(
+            t1.Tier1AlignmentConfig,
+            tier1_v73_kwargs,
+            _V73_TIER1_DEFAULTS,
+            context="Tier1AlignmentConfig",
+        )
+        if tier1_v73_kwargs
+        else {}
+    )
     t1_cfg = t1.Tier1AlignmentConfig(
         vocab_chunk_size=int(vocab_row_chunk),
         val_split_frac=0.15,
+        **t1_extra,
     )
     t0_t1 = time.perf_counter()
     # Pilot owns teacher/student megakernel hooks; pass use_megakernel=False so hooks remain intact.
@@ -8081,6 +10297,13 @@ def _apply_and_evaluate_tier1_alignment(
         "prior_logit_scale": float(prior_logit_scale),
         "has_logit_bias": bool(has_logit_bias),
         "calib_split": _to_jsonable(t1_diag.get("calib_split")),
+        "grouped_paged_calib": _to_jsonable(t1_diag.get("grouped_paged_calib")),
+        "attn_v_proj_ridge": _to_jsonable(t1_diag.get("attn_v_proj_ridge")),
+        "grouped_paged_calib_buffers": (
+            _extract_grouped_paged_calib_stats(student)
+            if str(student.cfg.attn_mode) == "grouped_paged"
+            else None
+        ),
         "sequential_ridge": _to_jsonable(t1_diag.get("sequential_ridge")),
         "lm_head_lift": _to_jsonable(t1_diag.get("lm_head_lift")),
         "logit_calibration": _to_jsonable(t1_diag.get("logit_calibration")),
@@ -8272,8 +10495,34 @@ def _build_pareto_student_config(
     if attn_hd < t_rot_dim:
         raise ValueError(f"Pareto point {pt['name']!r}: attn_head_dim ({attn_hd}) < teacher rotary_dim ({t_rot_dim})")
     s_partial_rotary = float(t_rot_dim) / float(attn_hd)
-    tie_emb = bool(teacher_cfg.tie_word_embeddings) if is_identity else False
-    absorbed_gains = (not tie_emb) if is_identity else True
+    is_v73 = bool(getattr(args, "chord_v73", False))
+    tie_opt = getattr(args, "tie_word_embeddings", None)
+    if is_identity:
+        if tie_opt is False and bool(teacher_cfg.tie_word_embeddings):
+            raise ValueError(
+                f"Pareto point {pt['name']!r}: --no-tie-word-embeddings conflicts with tied teacher identity control"
+            )
+        if tie_opt is True and (not bool(teacher_cfg.tie_word_embeddings)):
+            raise ValueError(
+                f"Pareto point {pt['name']!r}: --tie-word-embeddings requested, but teacher has tie_word_embeddings=False"
+            )
+        tie_emb = bool(teacher_cfg.tie_word_embeddings)
+    elif tie_opt is None:
+        tie_emb = bool(is_v73 and d_s == int(teacher_cfg.hidden_size) and bool(teacher_cfg.tie_word_embeddings))
+    else:
+        tie_emb = bool(tie_opt)
+        if tie_emb:
+            if d_s != int(teacher_cfg.hidden_size):
+                raise ValueError(
+                    f"Pareto point {pt['name']!r}: --tie-word-embeddings requires point hidden_size ({d_s}) == "
+                    f"teacher hidden_size ({teacher_cfg.hidden_size})"
+                )
+            if not bool(teacher_cfg.tie_word_embeddings):
+                raise ValueError(
+                    f"Pareto point {pt['name']!r}: --tie-word-embeddings requested, but teacher has tie_word_embeddings=False"
+                )
+    absorbed_gains = not tie_emb
+    eff_attn_mode = str(args.attn_mode) if getattr(args, "attn_mode", None) is not None else ("paged_secant" if is_v73 else "anchor_exact")
     return mb70.ChordV70Config(
         vocab_size=int(teacher_cfg.vocab_size),
         hidden_size=d_s,
@@ -8295,11 +10544,13 @@ def _build_pareto_student_config(
         use_clos3=use_clos3,
         strict_clos3=use_clos3,
         # Force exact anchor attention on A_identity control regardless of --attn-mode (B3!)
-        attn_mode=("anchor_exact" if is_identity else str(args.attn_mode)),
+        attn_mode=("anchor_exact" if is_identity else eff_attn_mode),
         window_size=int(args.window_size),
         page_size=int(args.page_size),
         secant_rank=int(args.secant_rank),
         page_open_tol=args.page_open_tol,
+        sink_tokens=int(getattr(args, "sink_tokens", 4)),
+        page_outliers=int(getattr(args, "page_outliers", 1)),
         tie_word_embeddings=tie_emb,
         absorbed_rms_gains=absorbed_gains,
     )
@@ -8316,6 +10567,24 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
         compile_solver_dtype,
         use_megakernel,
     ) = _validate_cli_args(args)
+    orig_attn_mode_arg = getattr(args, "attn_mode", None)
+    explicit_cli_args = set(getattr(args, "_explicit_cli_args", ()))
+    resume_ckpt_path = getattr(args, "resume_student_ckpt", None)
+    resume_tr_path = getattr(args, "resume_transport_ckpt", None)
+    save_ckpt_path = getattr(args, "save_student_ckpt", None)
+    ckpt_peek_meta = _peek_student_checkpoint_meta(resume_ckpt_path) if resume_ckpt_path is not None else None
+    tr_peek_meta = _peek_student_checkpoint_meta(resume_tr_path) if resume_tr_path is not None else None
+    ckpt_cfg_peek: dict[str, Any] | None = None
+    if ckpt_peek_meta is not None and ckpt_peek_meta.get("student_config") is not None:
+        ckpt_cfg_peek = dict(ckpt_peek_meta["student_config"])
+    elif tr_peek_meta is not None and tr_peek_meta.get("student_config") is not None:
+        ckpt_cfg_peek = dict(tr_peek_meta["student_config"])
+    if ckpt_cfg_peek is not None and orig_attn_mode_arg is None and isinstance(ckpt_cfg_peek.get("attn_mode"), str):
+        args = argparse.Namespace(**vars(args))
+        args.attn_mode = str(ckpt_cfg_peek["attn_mode"])
+    args = _apply_chord_v73_preset(args, device)
+    is_smoke = (run_mode == "smoke")
+    v73_opts = _resolve_v73_compile_and_tier1_options(args, is_smoke=is_smoke)
     use_megakernel_explicit = bool(getattr(args, "use_megakernel", None) is True)
     use_model_megakernel = bool(use_megakernel and device.type == "cuda")
     use_compile_megakernel = bool(use_megakernel and compile_device.type == "cuda")
@@ -8330,7 +10599,6 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
     o6_ns_iters = int(getattr(args, "o6_ns_iters", 7))
     bf16_lm_head_kl = bool(getattr(args, "bf16_lm_head_kl", False))
     bf16_teacher_train = bool(getattr(args, "bf16_teacher_train", False))
-    is_smoke = (run_mode == "smoke")
     _seed_everything(int(args.seed))
     out_path = Path(args.out).resolve()
 
@@ -8346,7 +10614,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
         "teacher_dtype": str(teacher_dtype),
         "student_dtype": str(student_dtype),
         "amp_dtype": "none" if amp_dtype is None else str(amp_dtype),
-        "cli_args": _to_jsonable(vars(args)),
+        "cli_args": _to_jsonable({k: v for k, v in vars(args).items() if not k.startswith("_")}),
         "environment": _environment_metadata(device),
         "megakernel_status": {
             "requested": bool(use_megakernel),
@@ -8363,13 +10631,58 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
     # --- Stage 0: Load Teacher & Datasets ---
     _reset_gpu_peak_vram(device)
     if is_smoke:
+        smoke_win = (
+            int(args.window_size)
+            if "window_size" in explicit_cli_args
+            else (int(ckpt_cfg_peek["window_size"]) if (ckpt_cfg_peek is not None and "window_size" in ckpt_cfg_peek) else 4)
+        )
+        smoke_pg = (
+            int(args.page_size)
+            if "page_size" in explicit_cli_args
+            else (int(ckpt_cfg_peek["page_size"]) if (ckpt_cfg_peek is not None and "page_size" in ckpt_cfg_peek) else 4)
+        )
+        smoke_sink = (
+            int(args.sink_tokens)
+            if "sink_tokens" in explicit_cli_args
+            else (
+                int(ckpt_cfg_peek["sink_tokens"])
+                if (ckpt_cfg_peek is not None and "sink_tokens" in ckpt_cfg_peek)
+                else int(getattr(args, "sink_tokens", 4))
+            )
+        )
+        smoke_out = (
+            int(args.page_outliers)
+            if "page_outliers" in explicit_cli_args
+            else (
+                int(ckpt_cfg_peek["page_outliers"])
+                if (ckpt_cfg_peek is not None and "page_outliers" in ckpt_cfg_peek)
+                else int(getattr(args, "page_outliers", 1))
+            )
+        )
+        smoke_secant_rank = (
+            int(args.secant_rank)
+            if "secant_rank" in explicit_cli_args
+            else (
+                int(ckpt_cfg_peek["secant_rank"])
+                if (ckpt_cfg_peek is not None and "secant_rank" in ckpt_cfg_peek)
+                else 2
+            )
+        )
         teacher, base_student_cfg, calib_batches, heal_batches, val_batches, data_meta = (
             build_smoke_planted_teacher_and_data(
                 seed=int(args.seed),
                 device=device,
                 dtype=teacher_dtype,
                 use_clos3=not bool(args.no_clos3),
+                attn_mode=str(args.attn_mode),
+                window_size=smoke_win,
+                page_size=smoke_pg,
+                sink_tokens=smoke_sink,
+                page_outliers=smoke_out,
+                secant_rank=smoke_secant_rank,
                 page_open_tol=args.page_open_tol,
+                per_layer_ffn_sizes=v73_opts["per_layer_ffn_sizes"],
+                tie_word_embeddings=getattr(args, "tie_word_embeddings", None),
             )
         )
         teacher_meta: dict[str, Any] = {
@@ -8380,7 +10693,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             "teacher_config": asdict(teacher.cfg),
         }
         val_scored_utf8_bytes = None
-        do_identity_check = True if args.identity_check is None else bool(args.identity_check)
+        do_identity_check = (resume_ckpt_path is None) if args.identity_check is None else bool(args.identity_check)
         heal_steps = int(args.heal_steps) if args.heal_steps is not None else 6
         eval_every = int(args.eval_every) if args.eval_every is not None else 3
         gauge_outer = int(args.clos_gauge_outer_iters) if args.clos_gauge_outer_iters is not None else 3
@@ -8413,7 +10726,10 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             "forward_flops": estimate_chord_v70_forward_flops_per_tok(teacher.cfg),
             "teacher_config": asdict(teacher.cfg),
         }
-        base_student_cfg = build_t4_student_config(teacher.cfg, args)
+        if resume_ckpt_path is not None and ckpt_cfg_peek is not None:
+            base_student_cfg = mb70.ChordV70Config.from_dict(ckpt_cfg_peek)
+        else:
+            base_student_cfg = build_t4_student_config(teacher.cfg, args)
         calib_batches, heal_batches, val_batches, data_meta = load_wikitext2_batches(
             tokenizer,
             seq_len=int(args.seq_len),
@@ -8431,8 +10747,16 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
         gauge_outer = int(args.clos_gauge_outer_iters) if args.clos_gauge_outer_iters is not None else 4
         clos_als = int(args.clos_als_iters) if args.clos_als_iters is not None else 10
         clos_restarts = int(args.clos_random_restarts) if args.clos_random_restarts is not None else 1
-        # Keep probe seq >= window_size + page_size so paged_secant always exercises genuine remote pages (B9)!
-        probe_len = min(int(val_batches[0][0].size(1)), max(32, int(base_student_cfg.window_size) + 2 * int(base_student_cfg.page_size)))
+        # Keep probe seq >= window_size + 2 * page_size + sink_tokens so paged_secant & grouped_paged always exercise genuine remote pages (B9)!
+        probe_len = min(
+            int(val_batches[0][0].size(1)),
+            max(
+                32,
+                int(base_student_cfg.window_size)
+                + 2 * int(base_student_cfg.page_size)
+                + int(base_student_cfg.sink_tokens),
+            ),
+        )
         cert_probe_batches = [(val_batches[0][0][:1, :probe_len], val_batches[0][1][:1, :probe_len])]
         run_ssd = bool(args.ssd_ngram_bench)
         ssd_table_n = int(args.ssd_table_entries)
@@ -8469,6 +10793,19 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
         "clos_random_restarts": int(clos_restarts),
         "identity_check": bool(do_identity_check),
         "run_ssd_ngram_bench": bool(run_ssd),
+        "attn_mode": str(args.attn_mode),
+        "window_size": int(base_student_cfg.window_size),
+        "page_size": int(base_student_cfg.page_size),
+        "sink_tokens": int(base_student_cfg.sink_tokens),
+        "page_outliers": int(base_student_cfg.page_outliers),
+        "secant_rank": int(base_student_cfg.secant_rank),
+        "page_open_tol": base_student_cfg.page_open_tol,
+        "save_student_ckpt": (None if save_ckpt_path is None else str(Path(save_ckpt_path).resolve())),
+        "resume_student_ckpt": (None if resume_ckpt_path is None else str(Path(resume_ckpt_path).resolve())),
+        "resume_transport_ckpt": (None if resume_tr_path is None else str(Path(resume_tr_path).resolve())),
+        "reset_resumed_ngram_on_heal": bool(getattr(args, "reset_resumed_ngram_on_heal", False)),
+        "chord_v73_preset": bool(v73_opts["chord_v73"]),
+        "chord_v73_options": _to_jsonable(v73_opts),
     }
     data_meta = dict(data_meta)
     data_meta["token_fingerprints_sha256"] = {
@@ -8485,6 +10822,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
     teacher_mk_active_runtime = False
     s2_atg_result: tr70.TransportResult | None = None
     rand_student: mb70.ChordV70Model | None = None
+    active_ngram_residual: Any | None = None
 
     try:
         if mk70_mod is not None:
@@ -8542,165 +10880,444 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             save_json_atomic(out_path, report)
 
         # --- Stage 2: Forward-Only S2 Calibration Sketch (0 Teacher Backprop!) ---
-        s2_calib_batches, s2_vram_guard = _prepare_s2_calib_batches_for_cuda_vram(teacher, calib_batches, device)
-        _reset_gpu_peak_vram(device)
-        t0_s2 = time.perf_counter()
-        sketch = tr70.collect_s2_sketch(teacher, s2_calib_batches, device=device)
-        s2_time_s = time.perf_counter() - t0_s2
-        if (not sketch.zero_backprop_verified) or any(p.grad is not None for p in teacher.parameters()):
-            raise AssertionError("collect_s2_sketch failed zero-teacher-backprop invariant!")
-
-        # Resolve dynamic `--delta-state-budget` ONCE right here so ALL 4 arms share an identical architecture (B7!)
+        # N4: Skip S2 trace VRAM guard when resuming a checkpoint (resume never builds S2 traces!).
         student_cfg = base_student_cfg
         pre_alloc_info: dict[str, Any] | None = None
-        if args.delta_state_budget is not None:
-            student_cfg, pre_alloc_info = tr70.allocate_student_delta_config(
-                teacher.cfg,
-                sketch,
-                int(args.delta_state_budget),
-                base_student_cfg=base_student_cfg,
+        sketch: tr70.S2CalibrationSketch | None = None
+        if resume_ckpt_path is None:
+            s2_calib_batches, s2_vram_guard = _prepare_s2_calib_batches_for_cuda_vram(teacher, calib_batches, device)
+            s2_sketch_v73_kw = _filter_supported_v73_kwargs(
+                tr70.collect_s2_sketch,
+                v73_opts["sketch_kwargs"],
+                _V73_SKETCH_DEFAULTS,
+                context="collect_s2_sketch",
             )
-            # Re-check strict_clos3 divisibility on dynamically allocated per-macro r_v!
-            if student_cfg.use_clos3 and student_cfg.strict_clos3:
-                assert student_cfg.clos_b is not None
-                for m_i in range(int(student_cfg.n_macro_blocks)):
-                    _, rv_m = student_cfg.macro_delta_dims(m_i)
-                    v_dim_m = int(student_cfg.delta_num_v_heads) * int(rv_m)
-                    if v_dim_m % int(student_cfg.clos_b) != 0:
-                        raise ValueError(
-                            f"Allocated macro[{m_i}] delta_value_dim={v_dim_m} not divisible by clos_b={student_cfg.clos_b}"
-                        )
+            _reset_gpu_peak_vram(device)
+            t0_s2 = time.perf_counter()
+            sketch = tr70.collect_s2_sketch(teacher, s2_calib_batches, device=device, **s2_sketch_v73_kw)
+            s2_time_s = time.perf_counter() - t0_s2
+            if (not sketch.zero_backprop_verified) or any(p.grad is not None for p in teacher.parameters()):
+                raise AssertionError("collect_s2_sketch failed zero-teacher-backprop invariant!")
 
-        report["student_config"] = asdict(student_cfg)
-        report["delta_rank_allocation_resolved"] = _to_jsonable(pre_alloc_info)
-        report["s2_calibration_sketch"] = {
-            "wall_time_s": float(s2_time_s),
-            "peak_vram_mb": _gpu_peak_vram_mb(device),
-            "zero_backprop_verified": bool(sketch.zero_backprop_verified),
-            "total_tokens": int(sketch.n_tokens),
-            "vram_guard": s2_vram_guard,
-            "calibration_metadata": _to_jsonable(sketch.calibration_metadata),
-        }
-        report["stage_peak_vram_mb"]["stage2"] = _gpu_peak_vram_mb(device)
-        report["stages_completed"].append("stage2_s2_sketch")
-        save_json_atomic(out_path, report)
+            # Resolve dynamic `--delta-state-budget` ONCE right here so ALL 4 arms share an identical architecture (B7!)
+            if args.delta_state_budget is not None:
+                student_cfg, pre_alloc_info = tr70.allocate_student_delta_config(
+                    teacher.cfg,
+                    sketch,
+                    int(args.delta_state_budget),
+                    base_student_cfg=base_student_cfg,
+                )
+                # Re-check strict_clos3 divisibility on dynamically allocated per-macro r_v!
+                if student_cfg.use_clos3 and student_cfg.strict_clos3:
+                    assert student_cfg.clos_b is not None
+                    for m_i in range(int(student_cfg.n_macro_blocks)):
+                        _, rv_m = student_cfg.macro_delta_dims(m_i)
+                        v_dim_m = int(student_cfg.delta_num_v_heads) * int(rv_m)
+                        if v_dim_m % int(student_cfg.clos_b) != 0:
+                            raise ValueError(
+                                f"Allocated macro[{m_i}] delta_value_dim={v_dim_m} not divisible by clos_b={student_cfg.clos_b}"
+                            )
 
-        # --- Stage 3: 4-Arm Zero-Shot Compilation & Streamed Master Certificates (Matched Architecture, B7!) ---
+            report["student_config"] = asdict(student_cfg)
+            report["delta_rank_allocation_resolved"] = _to_jsonable(pre_alloc_info)
+            report["s2_calibration_sketch"] = {
+                "wall_time_s": float(s2_time_s),
+                "peak_vram_mb": _gpu_peak_vram_mb(device),
+                "zero_backprop_verified": bool(sketch.zero_backprop_verified),
+                "total_tokens": int(sketch.n_tokens),
+                "vram_guard": s2_vram_guard,
+                "calibration_metadata": _to_jsonable(sketch.calibration_metadata),
+            }
+            report["stage_peak_vram_mb"]["stage2"] = _gpu_peak_vram_mb(device)
+            report["stages_completed"].append("stage2_s2_sketch")
+            save_json_atomic(out_path, report)
+        else:
+            s2_calib_batches = calib_batches
+            s2_vram_guard = {"skipped_for_resume": True}
+
+        # --- Stage 3: 4-Arm Zero-Shot Compilation (or Student Checkpoint Resume) & Streamed Master Certificates ---
         teacher_param_counts = count_core_and_total_parameters(teacher)
         teacher_params = int(teacher_param_counts["total_params"])
         teacher_core_params = int(teacher_param_counts["core_params"])
         teacher_delta_state = _delta_state_elements(teacher.cfg)
-        student_flops = estimate_chord_v70_forward_flops_per_tok(student_cfg)
-        expected_student_cfg_dict = asdict(student_cfg)
-        expected_student_delta_state = _delta_state_elements(student_cfg)
 
         zero_shot_arms: dict[str, dict[str, Any]] = {}
         stage3_vram_dev = device if device.type == "cuda" else compile_device
         stage3_peak_vram_mb = 0.0
-
-        # Arm (a): Matched random-init control (timing excludes validation, A5!)
-        _reset_gpu_peak_vram(stage3_vram_dev)
-        _seed_everything(int(args.seed) + 101)
-        t0_r = time.perf_counter()
-        with torch.device(device):
-            rand_student = mb70.ChordV70Model(student_cfg)
-        if student_dtype != torch.float32:
-            rand_student = rand_student.to(dtype=student_dtype)
-        rand_student.eval()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        rand_init_s = time.perf_counter() - t0_r
-        rand_params = mb70.count_parameters(rand_student)
         stage3_students_mk_active_all = bool(use_model_megakernel)
-        stage3_compile_mk_active_all = bool(use_compile_megakernel)
-        rand_mk_info: dict[str, Any] | None = None
-        if mk70_mod is not None:
-            rand_mk_info = mk70_mod.enable_chord_v70_megakernel(rand_student, fast_train=True)
-        try:
+        stage3_compile_mk_active_all = bool(use_compile_megakernel and (resume_ckpt_path is None))
+        rand_params = 0
+        expected_student_cfg_dict: dict[str, Any] = {}
+        expected_student_delta_state = 0
+        compiled_specs: list[tuple[str, tr70.S2CalibrationSketch | None, tr70.TransportConfig]] = []
+
+        if resume_ckpt_path is not None:
+            _reset_gpu_peak_vram(stage3_vram_dev)
+            t0_res = time.perf_counter()
+            resumed_student, resumed_uq, resumed_lam, resume_meta, resumed_ngram = load_student_checkpoint(
+                resume_ckpt_path,
+                device=device,
+                dtype=student_dtype,
+                fallback_cfg=base_student_cfg,
+                transport_ckpt_path=resume_tr_path,
+                attn_mode_override=(str(orig_attn_mode_arg) if orig_attn_mode_arg is not None else None),
+                window_size_override=(int(args.window_size) if "window_size" in explicit_cli_args else None),
+                page_size_override=(int(args.page_size) if "page_size" in explicit_cli_args else None),
+                sink_tokens_override=(int(args.sink_tokens) if "sink_tokens" in explicit_cli_args else None),
+                page_outliers_override=(int(args.page_outliers) if "page_outliers" in explicit_cli_args else None),
+                secant_rank_override=(int(args.secant_rank) if "secant_rank" in explicit_cli_args else None),
+                page_open_tol_override=(float(args.page_open_tol) if args.page_open_tol is not None else None),
+                return_ngram=True,
+            )
+            student_cfg = resumed_student.cfg
+            if (
+                int(student_cfg.vocab_size) != int(teacher.cfg.vocab_size)
+                or int(student_cfg.n_macro_blocks) != int(teacher.cfg.n_macro_blocks)
+                or int(student_cfg.delta_per_macro) != int(teacher.cfg.delta_per_macro)
+            ):
+                raise ValueError(
+                    f"Resumed student checkpoint {resume_ckpt_path!r} is incompatible with teacher: "
+                    f"student(V={student_cfg.vocab_size}, M={student_cfg.n_macro_blocks}, D={student_cfg.delta_per_macro}) vs "
+                    f"teacher(V={teacher.cfg.vocab_size}, M={teacher.cfg.n_macro_blocks}, D={teacher.cfg.delta_per_macro})"
+                )
+            if resumed_uq is None:
+                if int(student_cfg.hidden_size) == int(teacher.cfg.hidden_size):
+                    resumed_uq = torch.eye(int(teacher.cfg.hidden_size), dtype=torch.float64, device=device)
+                else:
+                    raise ValueError(
+                        f"Resumed student checkpoint {resume_ckpt_path!r} has compressed hidden width "
+                        f"(d_S={student_cfg.hidden_size} != d_T={teacher.cfg.hidden_size}) and does not contain "
+                        f"'uq'; pass --resume-transport-ckpt <transport_ckpt.pt> to supply transport metadata (B9)"
+                    )
+            if resumed_uq.ndim != 2 or tuple(resumed_uq.shape) != (
+                int(teacher.cfg.hidden_size),
+                int(student_cfg.hidden_size),
+            ):
+                raise ValueError(
+                    f"Resumed checkpoint 'uq' has shape {tuple(resumed_uq.shape)}, expected "
+                    f"({int(teacher.cfg.hidden_size)}, {int(student_cfg.hidden_size)})"
+                )
+            tr70._validate_orthonormal_frame(
+                resumed_uq,
+                (int(teacher.cfg.hidden_size), int(student_cfg.hidden_size)),
+                "resumed_checkpoint.uq",
+            )
+            if resumed_lam is None:
+                resumed_lam = float(
+                    tr70.retained_width_lambda(
+                        int(student_cfg.hidden_size),
+                        float(student_cfg.rms_norm_eps),
+                        int(teacher.cfg.hidden_size),
+                        float(teacher.cfg.rms_norm_eps),
+                    )
+                )
+            # B4: Refresh resolved_runtime_config geometry & mode from actual restored student_cfg!
+            report["resolved_runtime_config"]["attn_mode"] = str(student_cfg.attn_mode)
+            report["resolved_runtime_config"]["window_size"] = int(student_cfg.window_size)
+            report["resolved_runtime_config"]["page_size"] = int(student_cfg.page_size)
+            report["resolved_runtime_config"]["sink_tokens"] = int(student_cfg.sink_tokens)
+            report["resolved_runtime_config"]["page_outliers"] = int(student_cfg.page_outliers)
+            report["resolved_runtime_config"]["secant_rank"] = int(student_cfg.secant_rank)
+            report["resolved_runtime_config"]["page_open_tol"] = student_cfg.page_open_tol
+            if not is_smoke:
+                probe_len = min(
+                    int(val_batches[0][0].size(1)),
+                    max(
+                        32,
+                        int(student_cfg.window_size)
+                        + 2 * int(student_cfg.page_size)
+                        + int(student_cfg.sink_tokens),
+                    ),
+                )
+                cert_probe_batches = [(val_batches[0][0][:1, :probe_len], val_batches[0][1][:1, :probe_len])]
+            if stage3_vram_dev.type == "cuda":
+                torch.cuda.synchronize(stage3_vram_dev)
+            resume_load_s = time.perf_counter() - t0_res
+
+            # Bind `s2_atg_result` BEFORE attaching megakernel AND drop local `resumed_student` reference
+            # immediately so Stage 6 weakref GC release verification always succeeds (`B1`)!
+            s2_atg_result = types.SimpleNamespace(
+                student=resumed_student,
+                uq=resumed_uq,
+                lam_width=float(resumed_lam),
+                mode="resumed_checkpoint",
+                diagnostics={"resumed_checkpoint": resume_meta},
+            )
+            del resumed_student, resumed_uq
+            res_mk_info: dict[str, Any] | None = None
+            res_mk_active = False
             if mk70_mod is not None:
-                rand_mk_active = _verify_megakernel_enable_result(
-                    rand_mk_info,
-                    model=rand_student,
+                res_mk_info = mk70_mod.enable_chord_v70_megakernel(s2_atg_result.student, fast_train=True)
+                res_mk_active = _verify_megakernel_enable_result(
+                    res_mk_info,
+                    model=s2_atg_result.student,
                     explicit=use_megakernel_explicit,
                     expect_model_hooks=True,
                     expect_optimizer=False,
-                    context="Stage 3 random_init student",
+                    context="Stage 3 resumed student checkpoint",
                 )
-                stage3_students_mk_active_all = stage3_students_mk_active_all and rand_mk_active
-            rand_eval = evaluate_model_vs_teacher(
+                stage3_students_mk_active_all = stage3_students_mk_active_all and res_mk_active
+
+            ev_pre = evaluate_model_vs_teacher(
                 teacher,
-                rand_student,
+                s2_atg_result.student,
                 val_batches,
+                uq=s2_atg_result.uq,
+                lam_width=s2_atg_result.lam_width,
                 kl_chunk_tokens=int(args.kl_chunk_tokens),
                 val_scored_utf8_bytes=val_scored_utf8_bytes,
             )
-        finally:
-            if mk70_mod is not None:
-                mk70_mod.disable_chord_v70_megakernel(rand_student)
-        rand_eval["val_nll_gap_vs_teacher"] = abs(float(rand_eval["val_nll"]) - float(teacher_eval["val_nll"]))
-        rand_peak_mb = _gpu_peak_vram_mb(stage3_vram_dev)
-        stage3_peak_vram_mb = max(stage3_peak_vram_mb, rand_peak_mb)
-        rand_param_counts = count_core_and_total_parameters(rand_student)
-        zero_shot_arms["random_init"] = {
-            "compile_time_s": float(rand_init_s),
-            "peak_vram_mb": float(rand_peak_mb),
-            "param_count": int(rand_params),
-            "param_counts": rand_param_counts,
-            "forward_flops": student_flops,
-            "delta_state_elements": int(_delta_state_elements(rand_student.cfg)),
-            "compression_ratio_vs_teacher": float(teacher_params) / max(1.0, float(rand_params)),
-            "core_compression_ratio_vs_teacher": float(teacher_core_params) / max(1.0, float(rand_param_counts["core_params"])),
-            "delta_state_ratio_vs_teacher": float(_delta_state_elements(rand_student.cfg)) / max(1.0, float(teacher_delta_state)),
-            "eval": rand_eval,
-        }
-        if device.type == "cuda":
-            rand_student.to(device="cpu")
-            torch.cuda.empty_cache()
+            ev_pre["val_nll_gap_vs_teacher"] = abs(float(ev_pre["val_nll"]) - float(teacher_eval["val_nll"]))
+            ev_pre_with_ngram: dict[str, Any] | None = None
+            if resumed_ngram is not None:
+                ev_pre_with_ngram = evaluate_model_vs_teacher(
+                    teacher,
+                    s2_atg_result.student,
+                    val_batches,
+                    uq=s2_atg_result.uq,
+                    lam_width=s2_atg_result.lam_width,
+                    kl_chunk_tokens=int(args.kl_chunk_tokens),
+                    val_scored_utf8_bytes=val_scored_utf8_bytes,
+                    ngram_residual=resumed_ngram,
+                )
+                ev_pre_with_ngram["val_nll_gap_vs_teacher"] = abs(
+                    float(ev_pre_with_ngram["val_nll"]) - float(teacher_eval["val_nll"])
+                )
+                # B5: Retain restored N-gram residual through Stage 3 checkpoint save (do NOT silently drop it!).
+                active_ngram_residual = resumed_ngram
+                del resumed_ngram
+            else:
+                active_ngram_residual = None
+            cert_pre = certify_transport_v70_streamed(
+                teacher,
+                s2_atg_result.student,
+                cert_probe_batches,
+                s2_atg_result.uq,
+                s2_atg_result.lam_width,
+            )
+            if not cert_pre.all_certificates_valid:
+                raise AssertionError(
+                    f"Resumed student checkpoint failed transport certification with {cert_pre.total_violations} violations!"
+                )
+            ev_deployed = ev_pre
+            ev_with_ngram: dict[str, Any] | None = ev_pre_with_ngram
+            cert_deployed = cert_pre
+            eval_tier1_prior: dict[str, Any] | None = None
+            tier1_summary: dict[str, Any] | None = None
+            if enable_tier1:
+                ev_deployed, eval_tier1_prior, cert_deployed, tier1_summary = _apply_and_evaluate_tier1_alignment(
+                    teacher=teacher,
+                    student=s2_atg_result.student,
+                    uq=s2_atg_result.uq,
+                    lam_width=s2_atg_result.lam_width,
+                    calib_batches=s2_calib_batches,
+                    val_batches=val_batches,
+                    cert_probe_batches=cert_probe_batches,
+                    teacher_eval=teacher_eval,
+                    eval_pre_tier1=ev_pre,
+                    kl_chunk_tokens=int(args.kl_chunk_tokens),
+                    vocab_row_chunk=int(args.vocab_row_chunk),
+                    val_scored_utf8_bytes=val_scored_utf8_bytes,
+                    device=device,
+                    label="Stage 3 resumed_checkpoint",
+                    tier1_v73_kwargs=v73_opts["tier1_kwargs"],
+                )
+                # R3-1: Re-evaluate post-Tier-1 student + preserved N-gram residual so eval_with_ngram_residual
+                # matches the exported checkpoint exactly (while keeping eval_pre_tier1_with_ngram_residual)!
+                if active_ngram_residual is not None:
+                    ev_with_ngram = evaluate_model_vs_teacher(
+                        teacher,
+                        s2_atg_result.student,
+                        val_batches,
+                        uq=s2_atg_result.uq,
+                        lam_width=s2_atg_result.lam_width,
+                        kl_chunk_tokens=int(args.kl_chunk_tokens),
+                        val_scored_utf8_bytes=val_scored_utf8_bytes,
+                        ngram_residual=active_ngram_residual,
+                    )
+                    ev_with_ngram["val_nll_gap_vs_teacher"] = abs(
+                        float(ev_with_ngram["val_nll"]) - float(teacher_eval["val_nll"])
+                    )
+            else:
+                tier1_summary = {"enabled": False}
 
-        compiled_specs: list[tuple[str, tr70.S2CalibrationSketch | None, tr70.TransportConfig]] = [
-            (
-                "weight_only_pca",
-                None,
-                tr70.TransportConfig(
-                    mode="weight_only_pca",
-                    optimize_clos_gauge=False,
-                    clos_als_iters=clos_als,
-                    compute_device=compile_device,
-                    solver_dtype=compile_solver_dtype,
-                    use_megakernel=use_compile_megakernel,
-                    seed=int(args.seed),
+            s_param_counts = count_core_and_total_parameters(s2_atg_result.student)
+            s_params = int(s_param_counts["total_params"])
+            s_delta_elems = _delta_state_elements(student_cfg)
+            arm_flops = estimate_chord_v70_forward_flops_per_tok(student_cfg)
+            arm_peak_mb = _gpu_peak_vram_mb(stage3_vram_dev)
+            stage3_peak_vram_mb = max(stage3_peak_vram_mb, arm_peak_mb)
+            arm_rec: dict[str, Any] = {
+                "compile_time_s": float(resume_load_s),
+                "peak_vram_mb": float(arm_peak_mb),
+                "param_count": int(s_params),
+                "param_counts": s_param_counts,
+                "forward_flops": arm_flops,
+                "per_layer_ffn_sizes": _to_jsonable(student_cfg.per_layer_ffn_sizes),
+                "delta_state_elements": int(s_delta_elems),
+                "compression_ratio_vs_teacher": float(teacher_params) / max(1.0, float(s_params)),
+                "core_compression_ratio_vs_teacher": float(teacher_core_params) / max(1.0, float(s_param_counts["core_params"])),
+                "delta_state_ratio_vs_teacher": float(s_delta_elems) / max(1.0, float(teacher_delta_state)),
+                "lam_width": float(s2_atg_result.lam_width),
+                "eval": ev_deployed,
+                "certificate": _certificate_to_json(cert_deployed),
+                "eval_pre_tier1": ev_pre,
+                "certificate_pre_tier1": _certificate_to_json(cert_pre),
+                "tier1_alignment": tier1_summary,
+                "paged_secant_audit": run_strict_paged_secant_audit(
+                    teacher,
+                    s2_atg_result.student,
+                    cert_probe_batches,
+                    s2_atg_result.uq,
+                    s2_atg_result.lam_width,
+                    kl_chunk_tokens=int(args.kl_chunk_tokens),
                 ),
-            ),
-            (
-                "s2_pca",
-                sketch,
-                tr70.TransportConfig(
-                    mode="s2_pca",
-                    optimize_clos_gauge=False,
-                    clos_als_iters=clos_als,
-                    compute_device=compile_device,
-                    solver_dtype=compile_solver_dtype,
-                    use_megakernel=use_compile_megakernel,
-                    seed=int(args.seed),
+                "compiler_diagnostics": {
+                    "mode": "resumed_checkpoint",
+                    "resumed_checkpoint": resume_meta,
+                    "student_megakernel": _to_jsonable(res_mk_info),
+                    "student_megakernel_active_runtime": bool(res_mk_active),
+                },
+            }
+            if ev_with_ngram is not None:
+                arm_rec["eval_with_ngram_residual"] = ev_with_ngram
+            if ev_pre_with_ngram is not None:
+                arm_rec["eval_pre_tier1_with_ngram_residual"] = ev_pre_with_ngram
+            if eval_tier1_prior is not None:
+                arm_rec["eval_tier1_prior"] = eval_tier1_prior
+            if str(student_cfg.attn_mode) == "grouped_paged":
+                arm_rec["grouped_paged_audit"] = run_strict_grouped_paged_audit(
+                    teacher,
+                    s2_atg_result.student,
+                    cert_probe_batches,
+                    s2_atg_result.uq,
+                    s2_atg_result.lam_width,
+                    kl_chunk_tokens=int(args.kl_chunk_tokens),
+                )
+                arm_rec["grouped_paged_calib_buffers"] = _extract_grouped_paged_calib_stats(s2_atg_result.student)
+            zero_shot_arms["s2_atg_full"] = arm_rec
+            report["resumed_student_checkpoint"] = resume_meta
+
+            if heal_steps > 0 and (not bool(getattr(args, "healing_engine", False))):
+                _seed_everything(int(args.seed) + 101)
+                with torch.device("cpu"):
+                    rand_student = mb70.ChordV70Model(student_cfg)
+                if student_dtype != torch.float32:
+                    rand_student = rand_student.to(dtype=student_dtype)
+                rand_student.eval()
+        else:
+            student_flops = estimate_chord_v70_forward_flops_per_tok(student_cfg)
+            expected_student_cfg_dict = asdict(student_cfg)
+            expected_student_delta_state = _delta_state_elements(student_cfg)
+
+            # Arm (a): Matched random-init control (timing excludes validation, A5!)
+            _reset_gpu_peak_vram(stage3_vram_dev)
+            _seed_everything(int(args.seed) + 101)
+            t0_r = time.perf_counter()
+            with torch.device(device):
+                rand_student = mb70.ChordV70Model(student_cfg)
+            if student_dtype != torch.float32:
+                rand_student = rand_student.to(dtype=student_dtype)
+            rand_student.eval()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            rand_init_s = time.perf_counter() - t0_r
+            rand_params = mb70.count_parameters(rand_student)
+            rand_mk_info: dict[str, Any] | None = None
+            if mk70_mod is not None:
+                rand_mk_info = mk70_mod.enable_chord_v70_megakernel(rand_student, fast_train=True)
+            try:
+                if mk70_mod is not None:
+                    rand_mk_active = _verify_megakernel_enable_result(
+                        rand_mk_info,
+                        model=rand_student,
+                        explicit=use_megakernel_explicit,
+                        expect_model_hooks=True,
+                        expect_optimizer=False,
+                        context="Stage 3 random_init student",
+                    )
+                    stage3_students_mk_active_all = stage3_students_mk_active_all and rand_mk_active
+                rand_eval = evaluate_model_vs_teacher(
+                    teacher,
+                    rand_student,
+                    val_batches,
+                    kl_chunk_tokens=int(args.kl_chunk_tokens),
+                    val_scored_utf8_bytes=val_scored_utf8_bytes,
+                )
+            finally:
+                if mk70_mod is not None:
+                    mk70_mod.disable_chord_v70_megakernel(rand_student)
+            rand_eval["val_nll_gap_vs_teacher"] = abs(float(rand_eval["val_nll"]) - float(teacher_eval["val_nll"]))
+            rand_peak_mb = _gpu_peak_vram_mb(stage3_vram_dev)
+            stage3_peak_vram_mb = max(stage3_peak_vram_mb, rand_peak_mb)
+            rand_param_counts = count_core_and_total_parameters(rand_student)
+            zero_shot_arms["random_init"] = {
+                "compile_time_s": float(rand_init_s),
+                "peak_vram_mb": float(rand_peak_mb),
+                "param_count": int(rand_params),
+                "param_counts": rand_param_counts,
+                "forward_flops": student_flops,
+                "delta_state_elements": int(_delta_state_elements(rand_student.cfg)),
+                "compression_ratio_vs_teacher": float(teacher_params) / max(1.0, float(rand_params)),
+                "core_compression_ratio_vs_teacher": float(teacher_core_params) / max(1.0, float(rand_param_counts["core_params"])),
+                "delta_state_ratio_vs_teacher": float(_delta_state_elements(rand_student.cfg)) / max(1.0, float(teacher_delta_state)),
+                "eval": rand_eval,
+            }
+            if device.type == "cuda":
+                rand_student.to(device="cpu")
+                torch.cuda.empty_cache()
+
+            s2_transport_v73_kw = _filter_supported_v73_kwargs(
+                tr70.TransportConfig,
+                v73_opts["transport_kwargs"],
+                _V73_TRANSPORT_DEFAULTS,
+                context="TransportConfig",
+            )
+            compiled_specs = [
+                (
+                    "weight_only_pca",
+                    None,
+                    tr70.TransportConfig(
+                        mode="weight_only_pca",
+                        optimize_clos_gauge=False,
+                        clos_als_iters=clos_als,
+                        compute_device=compile_device,
+                        solver_dtype=compile_solver_dtype,
+                        use_megakernel=use_compile_megakernel,
+                        seed=int(args.seed),
+                    ),
                 ),
-            ),
-            (
-                "s2_atg_full",
-                sketch,
-                tr70.TransportConfig(
-                    mode="s2_atg_full",
-                    optimize_clos_gauge=True,
-                    clos_gauge_outer_iters=gauge_outer,
-                    clos_als_iters=clos_als,
-                    clos_random_restarts=clos_restarts,
-                    delta_state_budget=None,  # Already resolved uniformly into `student_cfg` (B7!)
-                    compute_device=compile_device,
-                    solver_dtype=compile_solver_dtype,
-                    use_megakernel=use_compile_megakernel,
-                    seed=int(args.seed),
+                (
+                    "s2_pca",
+                    sketch,
+                    tr70.TransportConfig(
+                        mode="s2_pca",
+                        optimize_clos_gauge=False,
+                        clos_als_iters=clos_als,
+                        compute_device=compile_device,
+                        solver_dtype=compile_solver_dtype,
+                        use_megakernel=use_compile_megakernel,
+                        seed=int(args.seed),
+                    ),
                 ),
-            ),
-        ]
+                (
+                    "s2_atg_full",
+                    sketch,
+                    tr70.TransportConfig(
+                        mode="s2_atg_full",
+                        optimize_clos_gauge=bool(student_cfg.use_clos3 and (not student_cfg.tie_word_embeddings)),
+                        clos_gauge_outer_iters=gauge_outer,
+                        clos_als_iters=clos_als,
+                        clos_random_restarts=clos_restarts,
+                        delta_state_budget=None,  # Already resolved uniformly into `student_cfg` (B7!)
+                        compute_device=compile_device,
+                        solver_dtype=compile_solver_dtype,
+                        use_megakernel=use_compile_megakernel,
+                        seed=int(args.seed),
+                        **s2_transport_v73_kw,
+                    ),
+                ),
+            ]
 
         for arm_key, arm_sketch, arm_tcfg in compiled_specs:
             _reset_gpu_peak_vram(stage3_vram_dev)
@@ -8717,6 +11334,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                 solver_dtype=compile_solver_dtype,
                 use_megakernel=use_compile_megakernel,
             )
+            _assert_default_grouped_paged_calib_buffers(res.student)
             if stage3_vram_dev.type == "cuda":
                 torch.cuda.empty_cache()
             res.student.to(device=device)
@@ -8754,14 +11372,29 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                         context=f"Stage 3 arm {arm_key!r} student",
                     )
                     stage3_students_mk_active_all = stage3_students_mk_active_all and arm_mk_active
-                # Verify bit-identical matched architecture across ALL arms (B7!)
+                # Verify bit-identical matched architecture across ALL arms (B7; allows exact-budget DP per-layer widths on s2_atg_full!)
                 s_params = mb70.count_parameters(res.student)
                 s_delta_elems = _delta_state_elements(res.student.cfg)
-                if asdict(res.student.cfg) != expected_student_cfg_dict or s_params != rand_params or s_delta_elems != expected_student_delta_state:
+                arm_cfg_dict = asdict(res.student.cfg)
+                dp_nonunif_active = bool(
+                    arm_key == "s2_atg_full" and v73_opts["transport_kwargs"]["enable_nonuniform_ffn_dp"]
+                )
+                if dp_nonunif_active:
+                    cfg_cmp_a = {k: v for k, v in arm_cfg_dict.items() if k != "per_layer_ffn_sizes"}
+                    cfg_cmp_b = {k: v for k, v in expected_student_cfg_dict.items() if k != "per_layer_ffn_sizes"}
+                    ffn_budget_ok = (
+                        sum(res.student.cfg.resolved_per_layer_ffn_sizes())
+                        == sum(student_cfg.resolved_per_layer_ffn_sizes())
+                    )
+                    cfg_match_ok = (cfg_cmp_a == cfg_cmp_b) and ffn_budget_ok
+                else:
+                    cfg_match_ok = (arm_cfg_dict == expected_student_cfg_dict)
+                if (not cfg_match_ok) or s_params != rand_params or s_delta_elems != expected_student_delta_state:
                     raise AssertionError(
                         f"Matched-architecture invariant violated on arm {arm_key!r}: "
                         f"params={s_params} vs {rand_params}, delta_state={s_delta_elems} vs {expected_student_delta_state}"
                     )
+                arm_flops = estimate_chord_v70_forward_flops_per_tok(res.student.cfg)
 
                 # Activate 3rd-order SegConjConv4SiLU branch (keeping m3=0) and verify ZERO output change (B8!)
                 probe_in0, probe_doc0 = cert_probe_batches[0]
@@ -8819,6 +11452,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                             val_scored_utf8_bytes=val_scored_utf8_bytes,
                             device=device,
                             label=f"Stage 3 {arm_key}",
+                            tier1_v73_kwargs=v73_opts["tier1_kwargs"],
                         )
                     else:
                         tier1_summary = {"enabled": False}
@@ -8830,7 +11464,8 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                     "peak_vram_mb": float(arm_peak_mb),
                     "param_count": int(s_params),
                     "param_counts": s_param_counts,
-                    "forward_flops": student_flops,
+                    "forward_flops": arm_flops,
+                    "per_layer_ffn_sizes": _to_jsonable(res.student.cfg.per_layer_ffn_sizes),
                     "delta_state_elements": int(s_delta_elems),
                     "segconj_third_branch_activated_modules": int(n_conv_act),
                     "compression_ratio_vs_teacher": float(teacher_params) / max(1.0, float(s_params)),
@@ -8866,10 +11501,20 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                         res.lam_width,
                         kl_chunk_tokens=int(args.kl_chunk_tokens),
                     )
-                    # Also evaluate a scale-matched random zero-shot control (A5!)
+                    if str(res.student.cfg.attn_mode) == "grouped_paged":
+                        arm_rec["grouped_paged_audit"] = run_strict_grouped_paged_audit(
+                            teacher,
+                            res.student,
+                            cert_probe_batches,
+                            res.uq,
+                            res.lam_width,
+                            kl_chunk_tokens=int(args.kl_chunk_tokens),
+                        )
+                        arm_rec["grouped_paged_calib_buffers"] = _extract_grouped_paged_calib_stats(res.student)
+                    # Also evaluate a scale-matched random zero-shot control (A5; B1: use compiled res.student.cfg for DP widths!)
                     t0_sm = time.perf_counter()
                     sm_ctrl = build_scale_matched_random_student(
-                        student_cfg,
+                        res.student.cfg,
                         res.student,
                         seed=int(args.seed) + 202,
                         device=device,
@@ -8881,7 +11526,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                     sm_params = mb70.count_parameters(sm_ctrl)
                     sm_delta_elems = _delta_state_elements(sm_ctrl.cfg)
                     if (
-                        asdict(sm_ctrl.cfg) != expected_student_cfg_dict
+                        asdict(sm_ctrl.cfg) != arm_cfg_dict
                         or sm_params != rand_params
                         or sm_delta_elems != expected_student_delta_state
                     ):
@@ -8921,7 +11566,8 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                         "compile_time_s": float(sm_init_s),
                         "param_count": int(sm_params),
                         "param_counts": sm_param_counts,
-                        "forward_flops": student_flops,
+                        "forward_flops": arm_flops,
+                        "per_layer_ffn_sizes": _to_jsonable(sm_ctrl.cfg.per_layer_ffn_sizes),
                         "delta_state_elements": int(sm_delta_elems),
                         "compression_ratio_vs_teacher": float(teacher_params) / max(1.0, float(sm_params)),
                         "core_compression_ratio_vs_teacher": float(teacher_core_params) / max(1.0, float(sm_param_counts["core_params"])),
@@ -8946,19 +11592,24 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
                     torch.cuda.empty_cache()
 
         assert s2_atg_result is not None
+        student_cfg = s2_atg_result.student.cfg
+        # B7: Reflect post-DP / resumed student config faithfully in top-level report metadata!
+        report["student_config"] = asdict(student_cfg)
         report["zero_shot_4arm"] = zero_shot_arms
         report["megakernel_status"]["stage3_students_active_runtime"] = bool(stage3_students_mk_active_all)
         report["megakernel_status"]["stage3_compile_active_runtime"] = bool(stage3_compile_mk_active_all)
         s03_mk_parts: list[bool] = []
         if use_model_megakernel:
             s03_mk_parts.extend([teacher_mk_active_runtime, stage3_students_mk_active_all])
-        if use_compile_megakernel:
+        if use_compile_megakernel and (resume_ckpt_path is None):
             s03_mk_parts.append(stage3_compile_mk_active_all)
         s03_mk_active = bool(s03_mk_parts) and all(s03_mk_parts)
         report["megakernel_status"]["megakernel_active_runtime"] = bool(s03_mk_active)
         cuda_dev_name = str(torch.cuda.get_device_name(device)) if device.type == "cuda" else ""
-        core_p_s = int(rand_param_counts["core_params"])
-        vocab_p_s = int(rand_param_counts["vocab_params"])
+        s2_param_counts = count_core_and_total_parameters(s2_atg_result.student)
+        s2_params = int(s2_param_counts["total_params"])
+        core_p_s = int(s2_param_counts["core_params"])
+        vocab_p_s = int(s2_param_counts["vocab_params"])
         vocab_wt_b_s = 2 if fp16_vocab_weights else 4
         vocab_grad_b_s = 0 if freeze_vocab_in_healing else (2 if fp16_vocab_weights else 4)
         vocab_mom_b_s = 0 if freeze_vocab_in_healing else 4
@@ -8967,7 +11618,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
         eff_o6_mom_bytes = core_p_s * 4 + vocab_p_s * vocab_mom_b_s
         report["memory_budget_summary"] = {
             "teacher_weights_fp32_mb": float(teacher_params * 4) / (1024.0 * 1024.0),
-            "student_weights_fp32_mb": float(rand_params * 4) / (1024.0 * 1024.0),
+            "student_weights_fp32_mb": float(s2_params * 4) / (1024.0 * 1024.0),
             "student_weights_resolved_mb": float(eff_student_wt_bytes) / (1024.0 * 1024.0),
             "student_grads_resolved_mb": float(eff_student_grad_bytes) / (1024.0 * 1024.0),
             "o6_momentum_resolved_mb": float(eff_o6_mom_bytes) / (1024.0 * 1024.0),
@@ -8979,9 +11630,9 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             "freeze_vocab_in_healing": bool(freeze_vocab_in_healing),
             "student_core_params": core_p_s,
             "student_vocab_params": vocab_p_s,
-            "student_total_params": int(rand_param_counts["total_params"]),
+            "student_total_params": int(s2_param_counts["total_params"]),
             "student_rect_matrix_chunk_limit": 2 if int(student_cfg.hidden_size) >= 640 else 8,
-            "student_forward_gflops_per_tok": float(student_flops["total_gflops_per_tok"]),
+            "student_forward_gflops_per_tok": float(zero_shot_arms["s2_atg_full"]["forward_flops"]["total_gflops_per_tok"]),
             "vocab_row_chunk": int(args.vocab_row_chunk),
             "est_vocab_chunk_scratch_mb": (
                 0.0
@@ -8997,8 +11648,51 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             "cuda_measured": bool(device.type == "cuda"),
             "live_t4_measured": bool(device.type == "cuda" and ("t4" in cuda_dev_name.lower())),
         }
+        # B5: Fail closed BEFORE touching save_ckpt_path if Stage 6 healing would discard a restored N-gram residual!
+        if heal_steps > 0 and active_ngram_residual is not None:
+            if not bool(getattr(args, "reset_resumed_ngram_on_heal", False)):
+                raise ValueError(
+                    f"Resumed checkpoint includes a deployed N-gram residual that cannot be continued in-place "
+                    f"during Stage 6 healing (--heal-steps={heal_steps} > 0); pass --heal-steps 0 to preserve "
+                    f"and re-export it, or pass --reset-resumed-ngram-on-heal to explicitly discard/reinitialize it"
+                )
+        if save_ckpt_path is not None:
+            saved_stage3_stage = "post_stage3_tier1" if enable_tier1 else "post_stage3_compile"
+            saved_p = save_student_checkpoint_atomic(
+                save_ckpt_path,
+                s2_atg_result.student,
+                uq=s2_atg_result.uq,
+                lam_width=s2_atg_result.lam_width,
+                ngram_residual=active_ngram_residual,
+                extra_meta={
+                    "stage": saved_stage3_stage,
+                    "mode": run_mode,
+                    "seed": int(args.seed),
+                    "attn_mode": str(student_cfg.attn_mode),
+                    "ngram_residual_included": bool(active_ngram_residual is not None),
+                },
+            )
+            report["saved_student_checkpoint"] = {
+                "path": saved_p,
+                "stage": saved_stage3_stage,
+                "attn_mode": str(student_cfg.attn_mode),
+                "ngram_residual_included": bool(active_ngram_residual is not None),
+                "grouped_paged_calib_buffers": (
+                    _extract_grouped_paged_calib_stats(s2_atg_result.student)
+                    if str(student_cfg.attn_mode) == "grouped_paged"
+                    else None
+                ),
+            }
+        # B5: If Stage 6 healing proceeds with explicit --reset-resumed-ngram-on-heal, release & record reset now!
+        if heal_steps > 0 and active_ngram_residual is not None:
+            active_ngram_residual = None
+            report["resumed_ngram_residual_reset_for_reheal"] = True
+        elif heal_steps == 0 and active_ngram_residual is not None:
+            active_ngram_residual = None
         report["stage_peak_vram_mb"]["stage3"] = float(stage3_peak_vram_mb)
-        report["stages_completed"].append("stage3_zero_shot_4arm")
+        report["stages_completed"].append(
+            "stage3_resumed_student_checkpoint" if resume_ckpt_path is not None else "stage3_zero_shot_4arm"
+        )
         save_json_atomic(out_path, report)
 
         # --- Stage 4: O6 Primal-Dual Local Healing Diagnostic (BEFORE Healing, Frozen Spec for B10!) ---
@@ -9187,6 +11881,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             he_json = he_res.to_json_dict()
             he_mk_active = bool(he_res.megakernel_active_runtime)
             he_peak_mb = float(he_res.peak_vram_mb)
+            he_ngram = he_res.ngram_residual
             # Release `he_res` (which holds `.student` reference!) BEFORE checking student GC release!
             del he_res
             try:
@@ -9202,6 +11897,34 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             finally:
                 if mk70_mod is not None:
                     mk70_mod.disable_chord_v70_megakernel(s2_atg_result.student)
+            if save_ckpt_path is not None:
+                saved_p = save_student_checkpoint_atomic(
+                    save_ckpt_path,
+                    s2_atg_result.student,
+                    uq=s2_atg_result.uq,
+                    lam_width=s2_atg_result.lam_width,
+                    ngram_residual=he_ngram,
+                    extra_meta={
+                        "stage": "post_stage6_healing",
+                        "mode": run_mode,
+                        "seed": int(args.seed),
+                        "attn_mode": str(s2_atg_result.student.cfg.attn_mode),
+                        "heal_steps": int(heal_steps),
+                        "ngram_residual_included": bool(he_ngram is not None),
+                    },
+                )
+                report["saved_student_checkpoint"] = {
+                    "path": saved_p,
+                    "stage": "post_stage6_healing",
+                    "attn_mode": str(s2_atg_result.student.cfg.attn_mode),
+                    "ngram_residual_included": bool(he_ngram is not None),
+                    "grouped_paged_calib_buffers": (
+                        _extract_grouped_paged_calib_stats(s2_atg_result.student)
+                        if str(s2_atg_result.student.cfg.attn_mode) == "grouped_paged"
+                        else None
+                    ),
+                }
+            he_ngram = None
             s2_student_ref = weakref.ref(s2_atg_result.student)
             s2_atg_result = None
             gc.collect()
@@ -9268,6 +11991,32 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             finally:
                 if mk70_mod is not None:
                     mk70_mod.disable_chord_v70_megakernel(s2_atg_result.student)
+            if save_ckpt_path is not None:
+                saved_p = save_student_checkpoint_atomic(
+                    save_ckpt_path,
+                    s2_atg_result.student,
+                    uq=s2_atg_result.uq,
+                    lam_width=s2_atg_result.lam_width,
+                    extra_meta={
+                        "stage": "post_stage6_healing",
+                        "mode": run_mode,
+                        "seed": int(args.seed),
+                        "attn_mode": str(s2_atg_result.student.cfg.attn_mode),
+                        "heal_steps": int(heal_steps),
+                        "ngram_residual_included": False,
+                    },
+                )
+                report["saved_student_checkpoint"] = {
+                    "path": saved_p,
+                    "stage": "post_stage6_healing",
+                    "attn_mode": str(s2_atg_result.student.cfg.attn_mode),
+                    "ngram_residual_included": False,
+                    "grouped_paged_calib_buffers": (
+                        _extract_grouped_paged_calib_stats(s2_atg_result.student)
+                        if str(s2_atg_result.student.cfg.attn_mode) == "grouped_paged"
+                        else None
+                    ),
+                }
             s2_uq_cpu = s2_atg_result.uq.detach().cpu()
             s2_lam = float(s2_atg_result.lam_width)
             s2_student_ref = weakref.ref(s2_atg_result.student)
@@ -9390,6 +12139,7 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
             report["stage_peak_vram_mb"]["stage6_rand"] = float(heal_rand["peak_vram_mb"])
             report["stages_completed"].append("stage6_guarded_o6_healing")
     finally:
+        active_ngram_residual = None
         if mk70_mod is not None:
             if s2_atg_result is not None:
                 mk70_mod.disable_chord_v70_megakernel(s2_atg_result.student)
@@ -9401,17 +12151,30 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
     # Smoke-mode end-to-end separation assertions
     if is_smoke:
         zs = report["zero_shot_4arm"]
-        kl_rand = float(zs["random_init"]["eval"]["teacher_student_kl_mean"])
-        kl_sm = float(zs["random_init_scale_matched"]["eval"]["teacher_student_kl_mean"])
-        kl_w = float(zs["weight_only_pca"]["eval"]["teacher_student_kl_mean"])
-        kl_s2 = float(zs["s2_pca"]["eval"]["teacher_student_kl_mean"])
-        kl_atg_pre = float(zs["s2_atg_full"]["eval_pre_tier1"]["teacher_student_kl_mean"])
-        kl_atg = float(zs["s2_atg_full"]["eval"]["teacher_student_kl_mean"])
-        if not (kl_atg_pre < kl_s2 < kl_w and kl_atg < kl_s2 and kl_atg < kl_rand and kl_atg < kl_sm):
-            raise AssertionError(
-                f"Smoke zero-shot KL separation failed: rand={kl_rand:.4f}, rand_sm={kl_sm:.4f}, "
-                f"weight_only={kl_w:.4f}, s2_pca={kl_s2:.4f}, s2_atg_pre={kl_atg_pre:.4f}, s2_atg_full={kl_atg:.4f}"
-            )
+        if resume_ckpt_path is None:
+            kl_rand = float(zs["random_init"]["eval"]["teacher_student_kl_mean"])
+            kl_sm = float(zs["random_init_scale_matched"]["eval"]["teacher_student_kl_mean"])
+            kl_w = float(zs["weight_only_pca"]["eval"]["teacher_student_kl_mean"])
+            kl_s2 = float(zs["s2_pca"]["eval"]["teacher_student_kl_mean"])
+            kl_atg_pre = float(zs["s2_atg_full"]["eval_pre_tier1"]["teacher_student_kl_mean"])
+            kl_atg = float(zs["s2_atg_full"]["eval"]["teacher_student_kl_mean"])
+            if not (kl_atg_pre < kl_s2 < kl_w and kl_atg < kl_s2 and kl_atg < kl_rand and kl_atg < kl_sm):
+                raise AssertionError(
+                    f"Smoke zero-shot KL separation failed: rand={kl_rand:.4f}, rand_sm={kl_sm:.4f}, "
+                    f"weight_only={kl_w:.4f}, s2_pca={kl_s2:.4f}, s2_atg_pre={kl_atg_pre:.4f}, s2_atg_full={kl_atg:.4f}"
+                )
+        else:
+            if not bool(zs["s2_atg_full"]["certificate"]["all_certificates_valid"]):
+                raise AssertionError("Smoke resumed checkpoint failed certificate validation!")
+        if str(report["student_config"]["attn_mode"]) == "grouped_paged":
+            gp_aud = zs["s2_atg_full"].get("grouped_paged_audit")
+            if (
+                (not isinstance(gp_aud, dict))
+                or (not bool(gp_aud.get("all_certificates_valid", False)))
+                or int(gp_aud.get("opened_pages", -1)) != 0
+                or int(gp_aud.get("total_remote_pages", 0)) <= 0
+            ):
+                raise AssertionError(f"Smoke grouped_paged audit failed: {gp_aud}")
         if heal_steps > 0:
             if "healing_engine" in report:
                 he_r = report["healing_engine"]
@@ -9451,6 +12214,9 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
         compile_solver_dtype,
         use_megakernel,
     ) = _validate_cli_args(args)
+    args = _apply_chord_v73_preset(args, device)
+    is_smoke = (run_mode == "smoke")
+    v73_opts = _resolve_v73_compile_and_tier1_options(args, is_smoke=is_smoke)
     use_megakernel_explicit = bool(getattr(args, "use_megakernel", None) is True)
     use_model_megakernel = bool(use_megakernel and device.type == "cuda")
     use_compile_megakernel = bool(use_megakernel and compile_device.type == "cuda")
@@ -9458,7 +12224,6 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
     fp16_init_scale = float(getattr(args, "fp16_init_scale", 512.0))
     freeze_vocab_in_healing = bool(getattr(args, "freeze_vocab_in_healing", False))
     enable_tier1 = bool(getattr(args, "enable_tier1", True))
-    is_smoke = (run_mode == "smoke")
     _seed_everything(int(args.seed))
     out_path = Path(args.out).resolve()
 
@@ -9476,7 +12241,7 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
         "teacher_dtype": str(teacher_dtype),
         "student_dtype": str(student_dtype),
         "amp_dtype": "none" if amp_dtype is None else str(amp_dtype),
-        "cli_args": _to_jsonable(vars(args)),
+        "cli_args": _to_jsonable({k: v for k, v in vars(args).items() if not k.startswith("_")}),
         "environment": _environment_metadata(device),
         "megakernel_status": {
             "requested": bool(use_megakernel),
@@ -9501,7 +12266,13 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 device=device,
                 dtype=teacher_dtype,
                 use_clos3=True,
+                attn_mode=str(args.attn_mode),
+                window_size=int(args.window_size),
+                page_size=int(args.page_size),
+                sink_tokens=int(getattr(args, "sink_tokens", 4)),
+                page_outliers=int(getattr(args, "page_outliers", 1)),
                 page_open_tol=args.page_open_tol,
+                tie_word_embeddings=getattr(args, "tie_word_embeddings", None),
             )
         )
         teacher_meta: dict[str, Any] = {
@@ -9545,7 +12316,15 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
         gauge_outer = int(args.clos_gauge_outer_iters) if args.clos_gauge_outer_iters is not None else 4
         clos_als = int(args.clos_als_iters) if args.clos_als_iters is not None else 10
         clos_restarts = int(args.clos_random_restarts) if args.clos_random_restarts is not None else 1
-        probe_len = min(int(val_batches[0][0].size(1)), max(32, int(args.window_size) + 2 * int(args.page_size)))
+        probe_len = min(
+            int(val_batches[0][0].size(1)),
+            max(
+                32,
+                int(args.window_size)
+                + 2 * int(args.page_size)
+                + int(getattr(args, "sink_tokens", 4)),
+            ),
+        )
         cert_probe_batches = [(val_batches[0][0][:1, :probe_len], val_batches[0][1][:1, :probe_len])]
 
     pareto_specs = _pareto_operating_points(teacher.cfg, is_smoke=is_smoke)
@@ -9567,6 +12346,15 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
         "clos_als_iters": int(clos_als),
         "clos_random_restarts": int(clos_restarts),
         "pareto_point_names": [str(pt["name"]) for pt in pareto_specs],
+        "attn_mode": str(args.attn_mode),
+        "window_size": int(args.window_size),
+        "page_size": int(args.page_size),
+        "sink_tokens": int(getattr(args, "sink_tokens", 4)),
+        "page_outliers": int(getattr(args, "page_outliers", 1)),
+        "secant_rank": int(args.secant_rank),
+        "page_open_tol": args.page_open_tol,
+        "chord_v73_preset": bool(v73_opts["chord_v73"]),
+        "chord_v73_options": _to_jsonable(v73_opts),
     }
     data_meta = dict(data_meta)
     data_meta["token_fingerprints_sha256"] = {
@@ -9629,9 +12417,21 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
 
         # --- Stage 2: Single Diverse Multi-Article S2 Calibration Sketch (0 Teacher Backprop!) ---
         s2_calib_batches, s2_vram_guard = _prepare_s2_calib_batches_for_cuda_vram(teacher, calib_batches, device)
+        s2_sketch_v73_kw = _filter_supported_v73_kwargs(
+            tr70.collect_s2_sketch,
+            v73_opts["sketch_kwargs"],
+            _V73_SKETCH_DEFAULTS,
+            context="collect_s2_sketch",
+        )
+        pt_transport_v73_kw = _filter_supported_v73_kwargs(
+            tr70.TransportConfig,
+            v73_opts["transport_kwargs"],
+            _V73_TRANSPORT_DEFAULTS,
+            context="TransportConfig",
+        )
         _reset_gpu_peak_vram(device)
         t0_s2 = time.perf_counter()
-        sketch = tr70.collect_s2_sketch(teacher, s2_calib_batches, device=device)
+        sketch = tr70.collect_s2_sketch(teacher, s2_calib_batches, device=device, **s2_sketch_v73_kw)
         s2_time_s = time.perf_counter() - t0_s2
         if (not sketch.zero_backprop_verified) or any(p.grad is not None for p in teacher.parameters()):
             raise AssertionError("collect_s2_sketch failed zero-teacher-backprop invariant!")
@@ -9675,7 +12475,7 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                 pt_solver_dtype = compile_solver_dtype
                 pt_tcfg = tr70.TransportConfig(
                     mode="s2_atg_full",
-                    optimize_clos_gauge=bool(pt_cfg.use_clos3),
+                    optimize_clos_gauge=bool(pt_cfg.use_clos3 and (not pt_cfg.tie_word_embeddings)),
                     clos_gauge_outer_iters=gauge_outer,
                     clos_als_iters=clos_als,
                     clos_random_restarts=clos_restarts,
@@ -9683,6 +12483,7 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                     solver_dtype=pt_solver_dtype,
                     use_megakernel=use_compile_megakernel,
                     seed=int(args.seed),
+                    **pt_transport_v73_kw,
                 )
                 res = tr70.compile_atg_transport_v70(
                     teacher,
@@ -9694,6 +12495,8 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                     solver_dtype=pt_solver_dtype,
                     use_megakernel=use_compile_megakernel,
                 )
+                _assert_default_grouped_paged_calib_buffers(res.student)
+                pt_flops = estimate_chord_v70_forward_flops_per_tok(res.student.cfg)
 
             if sweep_vram_dev.type == "cuda":
                 torch.cuda.empty_cache()
@@ -9798,6 +12601,7 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                         val_scored_utf8_bytes=val_scored_utf8_bytes,
                         device=device,
                         label=f"Pareto {pt_name}",
+                        tier1_v73_kwargs=v73_opts["tier1_kwargs"],
                     )
                     tier1_wall_s = float(tier1_summary["wall_time_s"])
                     # Re-assert A_identity control integrity AFTER Tier-1 (B3!)
@@ -9823,12 +12627,21 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                     tier1_summary = {"enabled": False}
                     tier1_wall_s = 0.0
 
+                if (not is_identity) and str(res.student.cfg.attn_mode) == "grouped_paged":
+                    gp_d_pt = getattr(cert_post, "_grouped_paged_details", None)
+                    if (not isinstance(gp_d_pt, dict)) or int(gp_d_pt.get("total_remote_pages", 0)) <= 0:
+                        raise AssertionError(
+                            f"Pareto point {pt_name!r} in grouped_paged mode exercised 0 remote pages "
+                            f"(window_size={res.student.cfg.window_size}, page_size={res.student.cfg.page_size}, "
+                            f"sink_tokens={res.student.cfg.sink_tokens}, details={gp_d_pt}) (B6)"
+                        )
                 pt_peak_mb = _gpu_peak_vram_mb(sweep_vram_dev)
                 pt_rec: dict[str, Any] = {
                     "name": pt_name,
                     "description": str(pt["description"]),
                     "is_identity": bool(is_identity),
-                    "student_config": asdict(pt_cfg),
+                    "student_config": asdict(res.student.cfg),
+                    "per_layer_ffn_sizes": _to_jsonable(res.student.cfg.per_layer_ffn_sizes),
                     "compile_time_s": float(compile_s),
                     "tier1_wall_time_s": float(tier1_wall_s),
                     "peak_vram_mb": float(pt_peak_mb),
@@ -9848,6 +12661,11 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
                     "certificate_pre_tier1": _certificate_to_json(cert_pre),
                     "certificate": _certificate_to_json(cert_post),
                     "tier1_alignment": tier1_summary,
+                    "grouped_paged_calib_buffers": (
+                        _extract_grouped_paged_calib_stats(res.student)
+                        if str(res.student.cfg.attn_mode) == "grouped_paged"
+                        else None
+                    ),
                     "compiler_diagnostics": {
                         "mode": str(res.mode),
                         "compute_device": str(res.diagnostics.get("compute_device", compile_device)),
@@ -9926,12 +12744,56 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+class _StoreAndMarkExplicit(argparse.Action):
+    """Store a CLI option while recording its dest in `namespace._explicit_cli_args` so
+    `--resume-student-ckpt` honors explicit CLI geometry overrides while preserving saved
+    checkpoint defaults when flags are omitted."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        cur = list(getattr(namespace, "_explicit_cli_args", []))
+        if self.dest not in cur:
+            cur.append(self.dest)
+        setattr(namespace, "_explicit_cli_args", cur)
+
+
+class _StrictBooleanOptionalAction(argparse.BooleanOptionalAction):
+    """`BooleanOptionalAction` that fails closed with `ValueError` when opposing positive and
+    negative spellings (e.g. `--fit-attn-v-proj-ridge --no-fit-attn-v-proj-ridge`) are both
+    passed on the same command line (`N8`)."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        super().__call__(parser, namespace, values, option_string)
+        new_val = getattr(namespace, self.dest, None)
+        seen = dict(getattr(namespace, "_strict_bool_seen", {}))
+        if self.dest in seen and seen[self.dest] != new_val:
+            raise ValueError(
+                f"Conflicting opposing boolean CLI flags for --{self.dest.replace('_', '-')} "
+                f"(saw both {seen[self.dest]} and {new_val} via {option_string!r})"
+            )
+        seen[self.dest] = new_val
+        setattr(namespace, "_strict_bool_seen", seen)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Chord v7.0 / v7.1 Live Qwen3.5-0.8B Weight-Transport + Guarded O6 Healing + SSD N-Gram Pilot"
     )
     p.add_argument("--mode", choices=("smoke", "t4_pilot"), default=None, help="Execution mode (default: t4_pilot unless --smoke)")
     p.add_argument("--smoke", action="store_true", help="Fast deterministic CPU smoke test (< 30s, 0 network)")
+    p.add_argument("--self-test", action="store_true", help="Run Chord v7.3 grouped_paged pilot CLI, checkpoint, cert & smoke self-test")
     p.add_argument("--out", type=str, default=str(V70_DIR / "t4_qwen35_0p8b_v70_pilot.json"), help="Output JSON path")
     p.add_argument("--seed", type=int, default=2026, help="Global RNG seed in [0, 2^32 - 300]")
     p.add_argument("--device", type=str, default="auto", help="Device: auto | cpu | cuda")
@@ -9986,23 +12848,70 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--freeze-vocab-in-healing",
+        dest="freeze_vocab_in_healing",
         action="store_true",
-        default=False,
+        default=None,
         help="Freeze embed_tokens and lm_head during Stage 6 healing (omits vocab grads & O6 momentum, saving ~2.5 GiB on T4 for Point B 896/3072, #549)",
     )
-    p.add_argument("--student-hidden-size", type=int, default=512, help="Compressed student hidden width d_S")
-    p.add_argument("--student-ffn-size", type=int, default=1792, help="Compressed student SwiGLU FFN width")
-    p.add_argument("--student-delta-k-dim", type=int, default=64, help="Compressed student Delta head key dim r_k")
-    p.add_argument("--student-delta-v-dim", type=int, default=96, help="Compressed student Delta head value dim r_v")
-    p.add_argument("--student-attn-head-dim", type=int, default=128, help="Compressed student attention head dim")
-    p.add_argument("--clos-b", type=int, default=16, help="Clos-3 block count b dividing student hidden/out dims")
-    p.add_argument("--no-clos3", action="store_true", help="Disable Clos-3 factorization (dense control)")
+    p.add_argument(
+        "--no-freeze-vocab-in-healing",
+        dest="freeze_vocab_in_healing",
+        action="store_false",
+        help="Keep embed_tokens and lm_head unfrozen during Stage 6 healing (overrides --chord-v73)",
+    )
+    p.add_argument("--student-hidden-size", type=int, default=512, action=_StoreAndMarkExplicit, help="Compressed student hidden width d_S")
+    p.add_argument("--student-ffn-size", type=int, default=1792, action=_StoreAndMarkExplicit, help="Compressed student SwiGLU FFN width")
+    p.add_argument(
+        "--per-layer-ffn-sizes",
+        type=str,
+        default=None,
+        help="Optional comma-separated explicit per-layer SwiGLU FFN widths of length n_macros*(delta_per_macro+1) (#718)",
+    )
+    p.add_argument(
+        "--tie-word-embeddings",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Tie student embed_tokens and lm_head with explicit final_norm.weight when d_S == d_T (default: True under --chord-v73 if d_S == d_T and teacher is tied, else False)",
+    )
+    p.add_argument("--student-delta-k-dim", type=int, default=64, action=_StoreAndMarkExplicit, help="Compressed student Delta head key dim r_k")
+    p.add_argument("--student-delta-v-dim", type=int, default=96, action=_StoreAndMarkExplicit, help="Compressed student Delta head value dim r_v")
+    p.add_argument("--student-attn-head-dim", type=int, default=128, action=_StoreAndMarkExplicit, help="Compressed student attention head dim")
+    p.add_argument("--clos-b", type=int, default=16, action=_StoreAndMarkExplicit, help="Clos-3 block count b dividing student hidden/out dims")
+    p.add_argument(
+        "--no-clos3",
+        dest="no_clos3",
+        action="store_true",
+        default=None,
+        help="Disable Clos-3 factorization (dense control; default under --chord-v73)",
+    )
+    p.add_argument(
+        "--use-clos3",
+        dest="no_clos3",
+        action="store_false",
+        help="Enable Clos-3 factorization (overrides --chord-v73)",
+    )
     p.add_argument("--delta-state-budget", type=int, default=None, help="Optional dynamic Hankel Delta state budget")
-    p.add_argument("--attn-mode", choices=("anchor_exact", "exact", "paged_secant"), default="anchor_exact")
-    p.add_argument("--window-size", type=int, default=16, help="Paged-secant local exact window size")
-    p.add_argument("--page-size", type=int, default=8, help="Paged-secant page size")
-    p.add_argument("--secant-rank", type=int, default=4, help="Paged-secant low-rank secant order")
+    p.add_argument(
+        "--attn-mode",
+        choices=("anchor_exact", "exact", "paged_secant", "grouped_paged"),
+        default=None,
+        help="Attention mode (default: paged_secant under --chord-v73, else anchor_exact; pass grouped_paged for Chord v7.3 unified grouped-paged estimator)",
+    )
+    p.add_argument("--window-size", type=int, default=16, action=_StoreAndMarkExplicit, help="Local exact window size W > 0 (paged_secant / grouped_paged)")
+    p.add_argument("--page-size", type=int, default=8, action=_StoreAndMarkExplicit, help="Remote page size P > 0 (paged_secant / grouped_paged)")
+    p.add_argument("--sink-tokens", type=int, default=4, action=_StoreAndMarkExplicit, help="Protected per-document remote sink prefix length S >= 0 for grouped_paged (default: 4)")
+    p.add_argument("--page-outliers", type=int, default=1, action=_StoreAndMarkExplicit, help="Static centered-key outliers per remote page K >= 0 for grouped_paged (default: 1)")
+    p.add_argument("--secant-rank", type=int, default=4, action=_StoreAndMarkExplicit, help="Paged-secant low-rank secant order")
     p.add_argument("--page-open-tol", type=float, default=None, help="Optional adaptive page-opening tolerance")
+    p.add_argument("--save-student-ckpt", type=str, default=None, help="Optional atomic output path to save compiled/calibrated ChordV70Model checkpoint (with ChordV70Config + >=FP32 grouped_paged buffers + optional ngram_residual)")
+    p.add_argument("--resume-student-ckpt", type=str, default=None, help="Optional existing student checkpoint path to load/resume (restores ChordV70Config via from_dict & >=FP32 grouped_page_beta/bias)")
+    p.add_argument("--resume-transport-ckpt", type=str, default=None, help="Optional companion v7.3 transport checkpoint supplying student_config/uq/lam_width/calib/ngram_config when resuming a legacy healing_engine_v70 student_params-only checkpoint")
+    p.add_argument(
+        "--reset-resumed-ngram-on-heal",
+        action="store_true",
+        default=False,
+        help="Explicitly allow Stage 6 healing (--heal-steps > 0) to discard/reinitialize a restored checkpoint's N-gram residual (required when re-healing a checkpoint containing an N-gram residual)",
+    )
 
     # Compiler & Data Budget (t4_pilot)
     p.add_argument("--seq-len", type=int, default=128, help="Sequence length for WikiText-2 packing")
@@ -10064,14 +12973,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--o6-fp32-ns",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Run strict-IEEE FP32 Newton-Schulz + zero-FP64-GEMM certified FP32 Cholesky spectral cap + exact O6 guard (default: False; ~4.5x faster on sm_89 L4, #619)",
+        default=None,
+        help="Run strict-IEEE FP32 Newton-Schulz + zero-FP64-GEMM certified FP32 Cholesky spectral cap + exact O6 guard (default: False; auto-enabled on SM < 8.0 under --chord-v73, #619)",
     )
     p.add_argument(
         "--o6-bf16-ns",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Run BF16 Tensor-Core Newton-Schulz (SM >= 8.0 / CPU; automatic FP32 fallback on pre-SM80) + strict-IEEE FP32 Higham Cholesky spectral cap + exact O6 guard (default: False, #634)",
+        default=None,
+        help="Run BF16 Tensor-Core Newton-Schulz (SM >= 8.0 / CPU; automatic FP32 fallback on pre-SM80) + strict-IEEE FP32 Higham Cholesky spectral cap + exact O6 guard (default: True on BF16 hw under --chord-v73, else False, #634)",
     )
     p.add_argument(
         "--o6-ns-iters",
@@ -10082,21 +12991,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--bf16-lm-head-kl",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable cached BF16 248K lm_head GEMMs + fused FP32 chunked KL in --healing-engine (default: False, #634)",
+        default=None,
+        help="Enable cached BF16 248K lm_head GEMMs + fused FP32 chunked KL in --healing-engine (default: True on BF16 hw under --chord-v73, else False, #634)",
     )
     p.add_argument(
         "--bf16-teacher-train",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Run training teacher backbone forward under BF16 autocast in --healing-engine while keeping validation strictly FP32 (default: False, #637)",
+        default=None,
+        help="Run training teacher backbone forward under BF16 autocast in --healing-engine while keeping validation strictly FP32 (default: True on BF16 hw under --chord-v73, else False, #637)",
     )
 
     # Standalone KL <= 0.05 Healing Engine (`healing_engine_v70.py`, #533!)
     p.add_argument(
         "--healing-engine",
+        dest="healing_engine",
         action="store_true",
+        default=None,
         help="Delegate Stage 6 healing to standalone KL<=0.05 `healing_engine_v70.py` (cosine LR, layerwise L_hid, diverse corpus, early-stop, optional N-gram residual)",
+    )
+    p.add_argument(
+        "--no-healing-engine",
+        dest="healing_engine",
+        action="store_false",
+        help="Disable standalone --healing-engine (overrides --chord-v73)",
     )
     p.add_argument(
         "--hidden-distill-weight",
@@ -10124,8 +13041,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--enable-ngram-residual",
+        dest="enable_ngram_residual",
         action="store_true",
+        default=None,
         help="Enable zero-optimizer-state low-rank hashed N-gram residual corrector in --healing-engine",
+    )
+    p.add_argument(
+        "--no-enable-ngram-residual",
+        dest="enable_ngram_residual",
+        action="store_false",
+        help="Disable low-rank hashed N-gram residual corrector (overrides --chord-v73)",
     )
     p.add_argument("--ngram-rank", type=int, default=64, help="Low-rank N-gram basis rank r")
     p.add_argument("--ngram-buckets", type=int, default=65536, help="Hashed N-gram bucket count")
@@ -10136,6 +13061,122 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--healing-checkpoint-dir", type=str, default=None, help="Atomic checkpoint directory for --healing-engine")
     p.add_argument("--healing-checkpoint-every", type=int, default=250, help="Periodic checkpoint interval for --healing-engine")
 
+    # Chord v7.3 Compile-Time SwiGLU Optimality & Tier-1 Alignment Preset + Opt-In Flags (`#718`, `#720`, `#721`, `#722`)
+    p.add_argument(
+        "--chord-v73",
+        action="store_true",
+        default=False,
+        help="Enable full Chord v7.3 preset (Group OBS + hybrid merges + nonuniform DP + adaptive eta* drift + terminal gamma Newton-CG + VarProj gate/up LM + native paged_secant + tied vocab + BF16 O6/KL + N-gram; any flag explicitly passed overrides the preset)",
+    )
+    p.add_argument(
+        "--max-ffn-x-samples",
+        type=int,
+        default=None,
+        help="Max FFN input activation samples stored per layer in collect_s2_sketch (default: 4096 when OBS/ward_exact/DP/--chord-v73 active, else 0)",
+    )
+    p.add_argument(
+        "--swiglu-compress-mode",
+        choices=_VALID_SWIGLU_COMPRESS_MODES,
+        default=None,
+        help="SwiGLU FFN compression algorithm: ward_legacy | ward_exact | energy_prune | obs_prune | obs_hybrid (default: obs_hybrid under --chord-v73, else ward_legacy)",
+    )
+    p.add_argument("--obs-damping-alpha", type=float, default=0.03, help="Group OBS Gram ridge damping alpha > 0")
+    p.add_argument("--obs-damping-grid", type=str, default=None, help="Optional comma-separated OBS damping grid floats")
+    p.add_argument("--obs-block-rounds", type=int, default=1, help="Iterative block-OBS rounds >= 1")
+    p.add_argument("--obs-val-frac", type=float, default=0.15, help="Held-out calibration fraction in [0, 0.5] for OBS/hybrid selection")
+    p.add_argument("--obs-merge-cos-thresh", type=float, default=0.98, help="Cosine gate similarity threshold in (0, 1] for obs_hybrid merges")
+    p.add_argument("--obs-merge-max-rms-ratio", type=float, default=1.5, help="Max gate RMS ratio >= 1.0 for obs_hybrid merges")
+    p.add_argument("--obs-merge-topk", type=int, default=8, help="Top-k candidate merge neighbors per neuron >= 1")
+    p.add_argument("--obs-rare-neff-min", type=float, default=8.0, help="Min effective activation count >= 0 protecting rare neurons")
+    p.add_argument(
+        "--enable-nonuniform-ffn-dp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable exact-budget GPU DP allocation of per_layer_ffn_sizes (default: True under --chord-v73, else False)",
+    )
+    p.add_argument(
+        "--ffn-dp-quantum",
+        type=int,
+        default=None,
+        help="Neuron width quantum >= 1 for nonuniform FFN DP (default: 128 in t4_pilot, 8 in smoke when DP enabled)",
+    )
+    p.add_argument("--ffn-dp-min-width", type=int, default=None, help="Optional minimum per-layer FFN width >= 1 for DP")
+    p.add_argument("--ffn-dp-max-width", type=int, default=None, help="Optional maximum per-layer FFN width >= 1 for DP")
+    p.add_argument(
+        "--ffn-dp-candidate-widths",
+        type=str,
+        default=None,
+        help="Optional comma-separated positive int candidate widths for nonuniform FFN DP",
+    )
+    p.add_argument(
+        "--tier1-adaptive-drift-eta",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable single-Cholesky 2-RHS adaptive drift eta* ridge in Tier-1 (default: True under --chord-v73, else False)",
+    )
+    p.add_argument(
+        "--tier1-fit-terminal-norm-gamma",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable convex Newton-CG optimization of explicit tied final_norm.weight vector gamma in Tier-1 (default: True under --chord-v73, else False)",
+    )
+    p.add_argument("--tier1-terminal-gamma-ridge", type=float, default=1e-2, help="Ridge regularization > 0 for terminal gamma Newton-CG")
+    p.add_argument("--tier1-terminal-gamma-newton-iters", type=int, default=3, help="Outer Newton iterations >= 1 for terminal gamma")
+    p.add_argument("--tier1-terminal-gamma-cg-iters", type=int, default=4, help="Inner CG iterations >= 1 for terminal gamma")
+    p.add_argument("--tier1-terminal-gamma-max-rel-step", type=float, default=0.25, help="Max relative step > 0 for terminal gamma")
+    p.add_argument(
+        "--tier1-enable-varproj-gate-lm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable restricted Variable-Projection gate/up Levenberg-Marquardt PCG in Tier-1 (default: True under --chord-v73, else False)",
+    )
+    p.add_argument("--tier1-varproj-top-q", type=int, default=256, help="Top-q active SwiGLU neurons >= 1 for VarProj gate/up LM")
+    p.add_argument("--tier1-varproj-subspace-r", type=int, default=16, help="Input subspace rank r >= 1 for VarProj gate/up LM")
+    p.add_argument("--tier1-varproj-pcg-iters", type=int, default=6, help="Fixed PCG iterations >= 1 for VarProj gate/up LM")
+    p.add_argument(
+        "--tier1-varproj-lm-damping-grid",
+        type=str,
+        default=None,
+        help="Comma-separated positive LM damping grid floats for VarProj gate/up LM (default: 0.1,0.5)",
+    )
+    p.add_argument("--tier1-varproj-gate-rms-trust", type=float, default=0.08, help="Gate RMS trust-region radius > 0 for VarProj LM")
+    p.add_argument(
+        "--fit-grouped-paged-calib",
+        action=_StrictBooleanOptionalAction,
+        default=None,
+        help="Enable closed-form 2x2 log-MGF grouped_paged (beta_h, bias_h) calibration in Tier-1 (default: True under --chord-v73 when attn_mode=grouped_paged, else False)",
+    )
+    p.add_argument(
+        "--grouped-paged-calib-ridge",
+        type=float,
+        default=1e-2,
+        help="Ridge regularization > 0 for grouped_paged 2x2 log-MGF calibration (default: 1e-2)",
+    )
+    p.add_argument(
+        "--grouped-paged-calib-beta-bounds",
+        type=str,
+        default="0.25,4.0",
+        help="Comma-separated 'min,max' bounds (0 < min <= 1.0 <= max) for grouped_paged beta_h (default: 0.25,4.0)",
+    )
+    p.add_argument(
+        "--grouped-paged-calib-bias-max",
+        type=float,
+        default=8.0,
+        help="Maximum absolute grouped_paged bias_h >= 0 (default: 8.0)",
+    )
+    p.add_argument(
+        "--fit-attn-v-proj-ridge",
+        action=_StrictBooleanOptionalAction,
+        default=None,
+        help="Enable shared-KV attention v_proj proximal ridge recompilation in Tier-1 (default: True under --chord-v73 when attn_mode=grouped_paged, else False)",
+    )
+    p.add_argument(
+        "--attn-v-proj-ridge-grid",
+        type=str,
+        default=None,
+        help="Optional comma-separated positive finite ridge grid floats for shared-KV attention v_proj proximal ridge",
+    )
+
     # Lean v7.1 §4 SSD-Backed N-Gram Tier Micro-Benchmark
     p.add_argument("--ssd-ngram-bench", action="store_true", help="Run real-disk 4 KiB SSD N-gram tier benchmark")
     p.add_argument("--ssd-table-entries", type=int, default=16384, help="Total N-gram table entries M on disk")
@@ -10145,9 +13186,1177 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def run_grouped_paged_pilot_self_test() -> dict[str, Any]:
+    """Comprehensive CPU self-test for Chord v7.3 `grouped_paged` pilot wiring:
+      1. CLI/preset resolution (`--chord-v73 --attn-mode grouped_paged`, backwards-compatibility on
+         `paged_secant`/`anchor_exact`, `--no-fit-*` overrides, Qwen3.5-0.8B `S=4, W=16, P=4, K=1`
+         and `S=4, W=32, P=16, K=1` student configs, fail-closed invalid CLI guards).
+      2. Atomic checkpoint save/load (`ChordV70Config.from_dict` with `sink_tokens`/`page_outliers`,
+         bit-exact `>= FP32` `grouped_page_beta`/`grouped_page_bias` round-trip, legacy
+         `student_params` fallback reset, fail-closed NaN & `< FP32` corruption checks).
+      3. End-to-end `--smoke --chord-v73 --attn-mode grouped_paged --enable-tier1 --save-student-ckpt`
+         plus `--resume-student-ckpt`, strict RFC-8259 JSON verification (`allow_nan=False`), AND
+         `#666` `TorchDispatchMode` purity check (`0` `aten::nonzero`, `0` bool-mask `aten::index.Tensor`,
+         `0` `svd`/`qr` in `evaluate_model_vs_teacher` and `0` `nonzero`/bool-mask/`qr` in
+         `certify_transport_v70_streamed`).
+    """
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    t0 = time.perf_counter()
+    parser = build_arg_parser()
+    cpu_dev = torch.device("cpu")
+
+    # 1. CLI & Preset Resolution
+    args_v73_gp = _apply_chord_v73_preset(
+        parser.parse_args(["--smoke", "--chord-v73", "--attn-mode", "grouped_paged"]),
+        cpu_dev,
+    )
+    opts_v73_gp = _resolve_v73_compile_and_tier1_options(args_v73_gp, is_smoke=True)
+    assert args_v73_gp.attn_mode == "grouped_paged"
+    assert int(args_v73_gp.sink_tokens) == 4 and int(args_v73_gp.page_outliers) == 1
+    assert opts_v73_gp["tier1_kwargs"]["fit_grouped_paged_calib"] is True
+    assert opts_v73_gp["tier1_kwargs"]["fit_attn_v_proj_ridge"] is True
+    assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_beta_bounds"] == (0.25, 4.0)
+    assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_ridge"] == 1e-2
+    assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_bias_max"] == 8.0
+
+    # Backwards compatibility: --chord-v73 on paged_secant (default) and anchor_exact keep Track C off
+    for legacy_argv, exp_mode in (
+        (["--smoke", "--chord-v73"], "paged_secant"),
+        (["--smoke", "--chord-v73", "--attn-mode", "anchor_exact"], "anchor_exact"),
+        (["--smoke"], "anchor_exact"),
+    ):
+        a_leg = _apply_chord_v73_preset(parser.parse_args(legacy_argv), cpu_dev)
+        o_leg = _resolve_v73_compile_and_tier1_options(a_leg, is_smoke=True)
+        assert a_leg.attn_mode == exp_mode
+        assert o_leg["tier1_kwargs"]["fit_grouped_paged_calib"] is False
+        assert o_leg["tier1_kwargs"]["fit_attn_v_proj_ridge"] is False
+
+    # Explicit overrides under --chord-v73 --attn-mode grouped_paged
+    a_ovr = _apply_chord_v73_preset(
+        parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--attn-mode",
+            "grouped_paged",
+            "--no-fit-grouped-paged-calib",
+            "--no-fit-attn-v-proj-ridge",
+            "--grouped-paged-calib-ridge",
+            "0.05",
+            "--grouped-paged-calib-beta-bounds",
+            "0.5,2.0",
+            "--grouped-paged-calib-bias-max",
+            "4.0",
+            "--attn-v-proj-ridge-grid",
+            "1e-4,1e-2,1.0",
+        ]),
+        cpu_dev,
+    )
+    o_ovr = _resolve_v73_compile_and_tier1_options(a_ovr, is_smoke=True)
+    assert o_ovr["tier1_kwargs"]["fit_grouped_paged_calib"] is False
+    assert o_ovr["tier1_kwargs"]["fit_attn_v_proj_ridge"] is False
+    assert math.isclose(o_ovr["tier1_kwargs"]["grouped_paged_calib_ridge"], 0.05)
+    assert o_ovr["tier1_kwargs"]["grouped_paged_calib_beta_bounds"] == (0.5, 2.0)
+    assert math.isclose(o_ovr["tier1_kwargs"]["grouped_paged_calib_bias_max"], 4.0)
+    assert o_ovr["tier1_kwargs"]["attn_v_proj_ridge_grid"] == (1e-4, 1e-2, 1.0)
+
+    # Qwen3.5-0.8B target grouped_paged operating points: (S=4, W=16, P=4, K=1) & (S=4, W=32, P=16, K=1)
+    qwen_t_cfg = mb70.qwen35_0p8b_config()
+    qwen_target_cfgs: list[dict[str, Any]] = []
+    for s_tok, win_sz, pg_sz, k_out in ((4, 16, 4, 1), (4, 32, 16, 1)):
+        a_q = _apply_chord_v73_preset(
+            parser.parse_args([
+                "--chord-v73",
+                "--attn-mode",
+                "grouped_paged",
+                "--sink-tokens",
+                str(s_tok),
+                "--window-size",
+                str(win_sz),
+                "--page-size",
+                str(pg_sz),
+                "--page-outliers",
+                str(k_out),
+            ]),
+            cpu_dev,
+        )
+        _validate_cli_args(a_q)
+        s_cfg_q = build_t4_student_config(qwen_t_cfg, a_q)
+        assert s_cfg_q.attn_mode == "grouped_paged"
+        assert s_cfg_q.sink_tokens == s_tok
+        assert s_cfg_q.window_size == win_sz
+        assert s_cfg_q.page_size == pg_sz
+        assert s_cfg_q.page_outliers == k_out
+        qwen_target_cfgs.append({
+            "sink_tokens": int(s_cfg_q.sink_tokens),
+            "window_size": int(s_cfg_q.window_size),
+            "page_size": int(s_cfg_q.page_size),
+            "page_outliers": int(s_cfg_q.page_outliers),
+            "attn_mode": str(s_cfg_q.attn_mode),
+        })
+
+    # Fail-closed CLI validation checks (including N8 contradictory Track C flags and B7 Pareto save rejection!)
+    for bad_argv in (
+        ["--smoke", "--sink-tokens", "-1"],
+        ["--smoke", "--page-outliers", "-1"],
+        ["--smoke", "--grouped-paged-calib-beta-bounds", "2.0,4.0"],
+        ["--smoke", "--grouped-paged-calib-ridge", "0.0"],
+        ["--smoke", "--grouped-paged-calib-bias-max", "-0.1"],
+        ["--smoke", "--attn-v-proj-ridge-grid", "1e-2,-1.0"],
+        ["--smoke", "--resume-student-ckpt", "/nonexistent_chord_v73_ckpt_404.pt"],
+        ["--smoke", "--resume-transport-ckpt", "/nonexistent_chord_v73_tr_404.pt"],
+        ["--smoke", "--pareto-sweep", "--save-student-ckpt", "/tmp/bad_pareto_save.pt"],
+        ["--smoke", "--attn-mode", "exact", "--fit-grouped-paged-calib"],
+        ["--smoke", "--attn-mode", "exact", "--fit-attn-v-proj-ridge"],
+        ["--smoke", "--attn-mode", "anchor_exact", "--fit-attn-v-proj-ridge"],
+        ["--smoke", "--attn-mode", "grouped_paged", "--no-tier1", "--fit-attn-v-proj-ridge"],
+        ["--smoke", "--attn-mode", "grouped_paged", "--fit-attn-v-proj-ridge", "--no-fit-attn-v-proj-ridge"],
+        ["--smoke", "--attn-mode", "grouped_paged", "--fit-grouped-paged-calib", "--no-fit-grouped-paged-calib"],
+        ["--smoke", "--save-student-ckpt", "/tmp/collide_out.pt", "--out", "/tmp/collide_out.pt"],
+    ):
+        raised = False
+        try:
+            a_bad = parser.parse_args(bad_argv)
+            _validate_cli_args(a_bad)
+            _resolve_v73_compile_and_tier1_options(_apply_chord_v73_preset(a_bad, cpu_dev), is_smoke=True)
+        except (ValueError, FileNotFoundError):
+            raised = True
+        assert raised, f"Expected ValueError/FileNotFoundError for invalid CLI args: {bad_argv!r}"
+
+    # 2. Checkpoint Save/Load Round-Trip, Legacy Student-Params Reset, & Corrupt Buffer Guards
+    with tempfile.TemporaryDirectory(prefix="chord_v73_gp_selftest_") as tmp_dir_s:
+        tmp_dir = Path(tmp_dir_s)
+        teacher_chk, s_cfg_chk, _cal_b, _hl_b, val_b_chk, _meta_chk = build_smoke_planted_teacher_and_data(
+            seed=2026,
+            device=cpu_dev,
+            dtype=torch.float32,
+            use_clos3=False,
+            attn_mode="grouped_paged",
+            window_size=4,
+            page_size=4,
+            sink_tokens=4,
+            page_outliers=1,
+        )
+        m_orig = mb70.ChordV70Model(s_cfg_chk).eval()
+        with torch.no_grad():
+            for m_i, blk in enumerate(m_orig.macro_blocks):
+                blk.attn.mixer.grouped_page_beta.copy_(
+                    torch.tensor([1.15 + 0.1 * m_i, 0.87 - 0.05 * m_i], dtype=torch.float32)
+                )
+                blk.attn.mixer.grouped_page_bias.copy_(
+                    torch.tensor([-0.23 - 0.04 * m_i, 0.41 + 0.07 * m_i], dtype=torch.float32)
+                )
+        uq_dummy = torch.zeros((teacher_chk.cfg.hidden_size, s_cfg_chk.hidden_size), dtype=torch.float64)
+        uq_dummy[: s_cfg_chk.hidden_size, :] = torch.eye(s_cfg_chk.hidden_size, dtype=torch.float64)
+        lam_dummy = math.sqrt(float(s_cfg_chk.hidden_size) / float(teacher_chk.cfg.hidden_size))
+        ckpt_unit = tmp_dir / "unit_student.pt"
+        save_student_checkpoint_atomic(ckpt_unit, m_orig, uq=uq_dummy, lam_width=lam_dummy)
+
+        m_loaded, uq_l, lam_l, meta_l = load_student_checkpoint(ckpt_unit, device=cpu_dev, dtype=torch.float32)
+        assert asdict(m_loaded.cfg) == asdict(m_orig.cfg)
+        assert uq_l is not None and torch.equal(uq_l, uq_dummy)
+        assert lam_l is not None and math.isclose(lam_l, lam_dummy)
+        assert meta_l["checkpoint_format"] == "model_state_dict"
+        for blk_a, blk_b in zip(m_orig.macro_blocks, m_loaded.macro_blocks):
+            assert blk_b.attn.mixer.grouped_page_beta.element_size() >= 4
+            assert blk_b.attn.mixer.grouped_page_bias.element_size() >= 4
+            assert torch.equal(blk_a.attn.mixer.grouped_page_beta, blk_b.attn.mixer.grouped_page_beta)
+            assert torch.equal(blk_a.attn.mixer.grouped_page_bias, blk_b.attn.mixer.grouped_page_bias)
+        with torch.no_grad():
+            z_a = m_orig(val_b_chk[0][0], doc_ids=val_b_chk[0][1])
+            z_b = m_loaded(val_b_chk[0][0], doc_ids=val_b_chk[0][1])
+            assert float((z_a - z_b).abs().max().item()) == 0.0
+
+        # Legacy student_params checkpoint resets grouped_page_beta/bias cleanly to 1.0/0.0 at >= FP32
+        legacy_ckpt = tmp_dir / "legacy_student_params.pt"
+        seen_p: set[int] = set()
+        leg_params: dict[str, torch.Tensor] = {}
+        for pname, p in m_orig.named_parameters():
+            if id(p) not in seen_p:
+                seen_p.add(id(p))
+                leg_params[pname] = p.detach().cpu().clone()
+        torch.save({"student_params": leg_params}, legacy_ckpt)
+        m_leg, _uq_leg, _lam_leg, meta_leg = load_student_checkpoint(
+            legacy_ckpt, device=cpu_dev, dtype=torch.float32, fallback_cfg=s_cfg_chk
+        )
+        assert meta_leg["checkpoint_format"] == "student_params_legacy"
+        for blk_l in m_leg.macro_blocks:
+            assert blk_l.attn.mixer.grouped_page_beta.element_size() >= 4
+            assert torch.all(blk_l.attn.mixer.grouped_page_beta == 1.0)
+            assert torch.all(blk_l.attn.mixer.grouped_page_bias == 0.0)
+
+        # Legacy v7.2 model_state_dict (without grouped_page_beta/bias) restores cleanly to 1.0/0.0 >= FP32
+        raw_payload = torch.load(ckpt_unit, map_location="cpu", weights_only=True)
+        v72_sd = {
+            k: v.clone()
+            for k, v in raw_payload["model_state_dict"].items()
+            if not (k.endswith(".grouped_page_beta") or k.endswith(".grouped_page_bias"))
+        }
+        v72_ckpt = tmp_dir / "legacy_v72_state_dict.pt"
+        torch.save({"student_config": raw_payload["student_config"], "model_state_dict": v72_sd}, v72_ckpt)
+        m_v72, _, _, meta_v72 = load_student_checkpoint(v72_ckpt, device=cpu_dev, dtype=torch.float32)
+        assert meta_v72["checkpoint_format"] == "model_state_dict"
+        for blk_v in m_v72.macro_blocks:
+            assert blk_v.attn.mixer.grouped_page_beta.element_size() >= 4
+            assert torch.all(blk_v.attn.mixer.grouped_page_beta == 1.0)
+            assert torch.all(blk_v.attn.mixer.grouped_page_bias == 0.0)
+
+        # B3: Reject damaged v7.3 checkpoints (missing 1 or all calibration keys), partial legacy sets,
+        # bad [H_q, 1] buffer shapes (on BOTH save and load!), NaN, and < FP32 bfloat16!
+        for corrupt_kind in ("nan", "bf16", "bad_shape", "v73_missing_one", "v73_missing_all", "legacy_partial"):
+            bad_sd = {k: v.clone() for k, v in raw_payload["model_state_dict"].items()}
+            bad_payload: dict[str, Any] = {
+                "student_config": raw_payload["student_config"],
+                "model_state_dict": bad_sd,
+            }
+            if corrupt_kind == "nan":
+                bad_sd["macro_blocks.0.attn.mixer.grouped_page_beta"][0] = float("nan")
+            elif corrupt_kind == "bf16":
+                bad_sd["macro_blocks.0.attn.mixer.grouped_page_bias"] = bad_sd[
+                    "macro_blocks.0.attn.mixer.grouped_page_bias"
+                ].to(dtype=torch.bfloat16)
+            elif corrupt_kind == "bad_shape":
+                bad_sd["macro_blocks.0.attn.mixer.grouped_page_beta"] = bad_sd[
+                    "macro_blocks.0.attn.mixer.grouped_page_beta"
+                ].unsqueeze(-1)
+            elif corrupt_kind == "v73_missing_one":
+                bad_payload["schema_version"] = "chord_v73_student_ckpt_v1"
+                del bad_sd["macro_blocks.0.attn.mixer.grouped_page_beta"]
+            elif corrupt_kind == "v73_missing_all":
+                bad_payload["schema_version"] = "chord_v73_student_ckpt_v1"
+                for k_del in list(bad_sd.keys()):
+                    if k_del.endswith(".grouped_page_beta") or k_del.endswith(".grouped_page_bias"):
+                        del bad_sd[k_del]
+            elif corrupt_kind == "legacy_partial":
+                del bad_sd["macro_blocks.0.attn.mixer.grouped_page_beta"]
+            bad_p = tmp_dir / f"corrupt_{corrupt_kind}.pt"
+            torch.save(bad_payload, bad_p)
+            bad_raised = False
+            try:
+                load_student_checkpoint(bad_p, device=cpu_dev, dtype=torch.float32)
+            except RuntimeError:
+                bad_raised = True
+            assert bad_raised, f"Expected RuntimeError for corrupt checkpoint ({corrupt_kind})"
+
+        # B3 save-side shape & non-persistent buffer rejections: fail closed BEFORE writing file!
+        m_bad_shape = mb70.ChordV70Model(s_cfg_chk).eval()
+        m_bad_shape.macro_blocks[0].attn.mixer._buffers["grouped_page_beta"] = torch.ones((2, 1), dtype=torch.float32)
+        bad_save_raised = False
+        try:
+            save_student_checkpoint_atomic(tmp_dir / "bad_shape_save.pt", m_bad_shape)
+        except RuntimeError:
+            bad_save_raised = True
+        assert bad_save_raised, "Expected save_student_checkpoint_atomic to reject [H_q, 1] calibration buffer shape"
+        del m_bad_shape
+
+        m_nonpers = mb70.ChordV70Model(s_cfg_chk).eval()
+        mx_np = m_nonpers.macro_blocks[0].attn.mixer
+        mx_np.register_buffer("grouped_page_beta", mx_np.grouped_page_beta.clone(), persistent=False)
+        nonpers_p = tmp_dir / "nonpers_save.pt"
+        nonpers_raised = False
+        try:
+            save_student_checkpoint_atomic(nonpers_p, m_nonpers)
+        except RuntimeError:
+            nonpers_raised = True
+        assert nonpers_raised and (not nonpers_p.exists()), "B3a: Expected save_student_checkpoint_atomic to reject non-persistent calibration buffer"
+        del m_nonpers
+
+        # B3b: Modern chord_v73 schema with student_params (no model_state_dict) MUST fail closed!
+        bad_v73_params_p = tmp_dir / "bad_v73_student_params.pt"
+        torch.save(
+            {"schema_version": "chord_v73_student_ckpt_v1", "student_config": raw_payload["student_config"], "student_params": leg_params},
+            bad_v73_params_p,
+        )
+        v73_params_raised = False
+        try:
+            load_student_checkpoint(bad_v73_params_p, device=cpu_dev, dtype=torch.float32)
+        except RuntimeError:
+            v73_params_raised = True
+        assert v73_params_raised, "B3b: Expected RuntimeError for modern v7.3 schema carrying only student_params"
+
+        # N6: FP64 checkpoint save & reload preserves exact FP64 calibration & weight precision (no FP32 rounding)!
+        m_fp64 = mb70.ChordV70Model(s_cfg_chk).to(dtype=torch.float64).eval()
+        fp64_val = 1.0000000001
+        with torch.no_grad():
+            m_fp64.macro_blocks[0].attn.mixer.grouped_page_beta.fill_(fp64_val)
+            m_fp64.embed_tokens.weight[0, 0] = fp64_val
+        fp64_ckpt_p = tmp_dir / "unit_fp64.pt"
+        save_student_checkpoint_atomic(fp64_ckpt_p, m_fp64, uq=uq_dummy, lam_width=lam_dummy)
+        m_fp64_l, _, _, _ = load_student_checkpoint(fp64_ckpt_p, device=cpu_dev, dtype=torch.float64)
+        assert float(m_fp64_l.macro_blocks[0].attn.mixer.grouped_page_beta[0].item()) == fp64_val, "N6: FP64 beta truncated!"
+        assert float(m_fp64_l.embed_tokens.weight[0, 0].item()) == fp64_val, "N6: FP64 weight truncated!"
+        del m_fp64, m_fp64_l
+
+        # B9c: Reject integer uq, all-zero uq, integer embedding snapshot, and conflicting companion FFN config!
+        bad_uq_int_p = tmp_dir / "bad_uq_int.pt"
+        p_int_uq = dict(raw_payload)
+        p_int_uq["uq"] = torch.ones((teacher_chk.cfg.hidden_size, s_cfg_chk.hidden_size), dtype=torch.int64)
+        torch.save(p_int_uq, bad_uq_int_p)
+        bad_uq_zero_p = tmp_dir / "bad_uq_zero.pt"
+        p_zero_uq = dict(raw_payload)
+        p_zero_uq["uq"] = torch.zeros((teacher_chk.cfg.hidden_size, s_cfg_chk.hidden_size), dtype=torch.float64)
+        torch.save(p_zero_uq, bad_uq_zero_p)
+        bad_emb_int_p = tmp_dir / "bad_emb_int.pt"
+        bad_sd_int = {k: v.clone() for k, v in raw_payload["model_state_dict"].items()}
+        bad_sd_int["embed_tokens.weight"] = bad_sd_int["embed_tokens.weight"].to(dtype=torch.int64)
+        torch.save({"schema_version": "chord_v73_student_ckpt_v1", "student_config": raw_payload["student_config"], "model_state_dict": bad_sd_int}, bad_emb_int_p)
+        bad_leg_int_p = tmp_dir / "bad_leg_emb_int.pt"
+        bad_leg_p = {k: v.clone() for k, v in leg_params.items()}
+        bad_leg_p["embed_tokens.weight"] = bad_leg_p["embed_tokens.weight"].to(dtype=torch.int64)
+        torch.save({"student_params": bad_leg_p}, bad_leg_int_p)
+        for bad_b9_p, b9_lbl in (
+            (bad_uq_int_p, "integer_uq"),
+            (bad_uq_zero_p, "zero_uq"),
+            (bad_emb_int_p, "integer_embed_sd"),
+            (bad_leg_int_p, "integer_embed_legacy"),
+        ):
+            b9c_raised = False
+            try:
+                load_student_checkpoint(bad_b9_p, device=cpu_dev, dtype=torch.float32, fallback_cfg=s_cfg_chk)
+            except RuntimeError:
+                b9c_raised = True
+            assert b9c_raised, f"B9c: Expected RuntimeError for {b9_lbl}"
+        bad_comp_cfg_d = dict(raw_payload["student_config"])
+        bad_comp_cfg_d["ffn_size"] = int(bad_comp_cfg_d["ffn_size"]) + 8
+        bad_comp_p = tmp_dir / "bad_companion_ffn.pt"
+        torch.save({"student_config": bad_comp_cfg_d, "uq": uq_dummy, "lam_width": lam_dummy}, bad_comp_p)
+        b9c_comp_raised = False
+        try:
+            load_student_checkpoint(ckpt_unit, device=cpu_dev, dtype=torch.float32, transport_ckpt_path=bad_comp_p)
+        except RuntimeError:
+            b9c_comp_raised = True
+        assert b9c_comp_raised, "B9c: Expected RuntimeError for companion transport ckpt with conflicting FFN config"
+
+        # B4: Per-macro tuple Delta dims accept matching scalar override and raise ValueError (never TypeError!) on conflict!
+        tuple_cfg_d = s_cfg_chk.to_dict()
+        tuple_cfg_d["delta_head_k_dim"] = [6, 6]
+        tuple_cfg_d["delta_head_v_dim"] = [8, 8]
+        tuple_cfg = mb70.ChordV70Config.from_dict(tuple_cfg_d)
+        m_tup = mb70.ChordV70Model(tuple_cfg).eval()
+        tup_ckpt_p = tmp_dir / "tuple_delta_ckpt.pt"
+        save_student_checkpoint_atomic(tup_ckpt_p, m_tup, uq=uq_dummy, lam_width=lam_dummy)
+        _validate_cli_args(parser.parse_args([
+            "--smoke", "--resume-student-ckpt", str(tup_ckpt_p),
+            "--student-delta-k-dim", "6", "--student-delta-v-dim", "8",
+            "--out", str(tmp_dir / "tup_ok.json"),
+        ]))
+        for bad_tup_flag in (["--student-delta-k-dim", "4"], ["--student-delta-v-dim", "7"]):
+            tup_conflict_ok = False
+            try:
+                _validate_cli_args(parser.parse_args([
+                    "--smoke", "--resume-student-ckpt", str(tup_ckpt_p), *bad_tup_flag,
+                    "--out", str(tmp_dir / "tup_bad.json"),
+                ]))
+            except ValueError:
+                tup_conflict_ok = True
+            assert tup_conflict_ok, f"B4: Expected ValueError (not TypeError) for tuple Delta conflict {bad_tup_flag!r}"
+        del m_tup
+
+        # B2: Exact multi-macro deployed trajectory enclosure regression (seed=2027, W=4, P=4, S=3, K=3)!
+        _t_b2, s_cfg_b2, _, _, _, _ = build_smoke_planted_teacher_and_data(
+            seed=2026,
+            device=cpu_dev,
+            dtype=torch.float32,
+            use_clos3=False,
+            attn_mode="grouped_paged",
+            window_size=4,
+            page_size=4,
+            sink_tokens=3,
+            page_outliers=3,
+            n_calib=1,
+            n_heal=0,
+            n_val=1,
+        )
+        torch.manual_seed(2027)
+        m_b2 = mb70.ChordV70Model(s_cfg_b2).eval()
+        b2_toks = torch.randint(0, int(s_cfg_b2.vocab_size), (2, 20), dtype=torch.long)
+        b2_docs = torch.zeros_like(b2_toks)
+        b2_aud = run_strict_grouped_paged_audit(
+            _t_b2, m_b2, [(b2_toks, b2_docs)], uq_dummy, lam_dummy, kl_chunk_tokens=16
+        )
+        assert b2_aud["deployed_trajectory_tracked"] is True
+        assert b2_aud["eps_r_encloses_certified_path"] is True
+        assert b2_aud["eps_r_fast_enclosure_valid"] is True
+        assert b2_aud["certified_path_vs_exact_max_l2"] <= b2_aud["eps_r_max"]
+        assert b2_aud["fast_path_vs_exact_max_l2"] <= b2_aud["eps_r_fast_enclosure_max"]
+        # Independently verify macro-1 actual deployed Q/K/V dense FP64 error <= pilot fast_path_vs_exact_max_l2!
+        with torch.no_grad():
+            h_dep = m_b2.embed_tokens(b2_toks)
+            for b2_m_i, b2_blk in enumerate(m_b2.macro_blocks):
+                for b2_dl in b2_blk.deltas:
+                    h_dep = b2_dl(h_dep, doc_ids=b2_docs, return_trace=False)
+                if b2_m_i == 1:
+                    _, tr_m1 = b2_blk.attn(h_dep, doc_ids=b2_docs, attn_mode="grouped_paged", return_trace=True)
+                    mx1 = b2_blk.attn.mixer
+                    seg1 = mb70._compute_doc_segment_ids(b2_docs, (2, 20))
+                    yf1, _ = mx1._compute_grouped_paged(tr_m1["q"], tr_m1["k_rope"], tr_m1["v"], seg1, need_cert=False)
+                    rep1 = mx1.num_q_heads // mx1.num_kv_heads
+                    kf1 = tr_m1["k_rope"].repeat_interleave(rep1, dim=2) if rep1 > 1 else tr_m1["k_rope"]
+                    vf1 = tr_m1["v"].repeat_interleave(rep1, dim=2) if rep1 > 1 else tr_m1["v"]
+                    cm1 = torch.tril(torch.ones((20, 20), dtype=torch.bool)).unsqueeze(0).unsqueeze(0)
+                    sc1 = torch.matmul(tr_m1["q"].permute(0, 2, 1, 3).double(), kf1.permute(0, 2, 1, 3).double().transpose(-1, -2)) / math.sqrt(float(mx1.head_dim))
+                    sc1 = sc1.masked_fill(~cm1, float("-inf"))
+                    yex1 = torch.matmul(torch.softmax(sc1, dim=-1), vf1.permute(0, 2, 1, 3).double()).permute(0, 2, 1, 3)
+                    m1_dep_err = float(torch.linalg.vector_norm(yf1.double() - yex1, dim=-1).amax().item())
+                    assert m1_dep_err <= b2_aud["fast_path_vs_exact_max_l2"] + 1.0e-15
+                    assert m1_dep_err <= b2_aud["eps_r_fast_enclosure_max"], (
+                        f"B2 macro-1 deployed error {m1_dep_err:.3e} exceeded enclosure {b2_aud['eps_r_fast_enclosure_max']:.3e}"
+                    )
+                h_dep = b2_blk.attn(h_dep, doc_ids=b2_docs, attn_mode="grouped_paged", return_trace=False)
+        del _t_b2, m_b2
+
+        # B6: Verify BOTH Doc 0 and held-out Doc 1 span >= S + W + P + 1 tokens even at default W=16, P=8!
+        _t_b6, _s_b6, _cal_b6, _hl_b6, val_b6, _ = build_smoke_planted_teacher_and_data(
+            seed=2026,
+            device=cpu_dev,
+            dtype=torch.float32,
+            use_clos3=False,
+            attn_mode="grouped_paged",
+            window_size=16,
+            page_size=8,
+            sink_tokens=4,
+            page_outliers=1,
+            n_calib=1,
+            n_heal=0,
+            n_val=1,
+        )
+        for _toks6, docs6 in val_b6[:1]:
+            for b_i6 in range(docs6.size(0)):
+                d0_len = int((docs6[b_i6] == 0).sum().item())
+                d1_len = int((docs6[b_i6] == 1).sum().item())
+                assert d0_len >= 16 + 8 + 4 + 1 and d1_len >= 16 + 8 + 4 + 1, f"B6 doc lengths too short: {d0_len}, {d1_len}"
+        del _t_b6, _s_b6, _cal_b6, _hl_b6, val_b6
+
+        # 3. End-to-End Smoke Run (Healing Engine + N-Gram Residual, B5!) + Save + Resume + B1/B2/B4/B7/B8/B9
+        out_smoke_1 = tmp_dir / "smoke_gp_v73.json"
+        ckpt_smoke = tmp_dir / "smoke_gp_v73_student.pt"
+        args_run1 = parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--attn-mode",
+            "grouped_paged",
+            "--sink-tokens",
+            "4",
+            "--page-outliers",
+            "1",
+            "--enable-tier1",
+            "--heal-steps",
+            "2",
+            "--eval-every",
+            "2",
+            "--no-identity-check",
+            "--save-student-ckpt",
+            str(ckpt_smoke),
+            "--out",
+            str(out_smoke_1),
+        ])
+        rep1 = run_pilot(args_run1)
+        assert rep1["all_gates_passed"] is True
+        json.dumps(rep1, allow_nan=False)
+        parsed_disk_1 = json.loads(out_smoke_1.read_text(encoding="utf-8"))
+        atg1 = parsed_disk_1["zero_shot_4arm"]["s2_atg_full"]
+        assert atg1["certificate"]["all_certificates_valid"] is True
+        gp_cert1 = atg1["certificate"]["grouped_paged_cert"]
+        assert isinstance(gp_cert1, dict)
+        assert gp_cert1["eps_r_closed_pages_max"] is not None
+        assert gp_cert1["calib_stats"]["all_shape_ok"] is True
+        assert gp_cert1["calib_stats"]["all_ge_fp32"] is True
+        assert gp_cert1["calib_stats"]["all_finite"] is True
+        gp_aud1 = atg1["grouped_paged_audit"]
+        assert gp_aud1["all_certificates_valid"] is True
+        assert int(gp_aud1["opened_pages"]) == 0
+        assert int(gp_aud1["total_remote_pages"]) > 0
+        # B2 assertions: certified path <= eps_r, fast path enclosed (zero fudge!), and clear path labels everywhere!
+        assert gp_aud1["deployed_trajectory_tracked"] is True
+        assert gp_aud1["eps_r_encloses_certified_path"] is True
+        assert gp_aud1["eps_r_fast_enclosure_valid"] is True
+        assert gp_aud1["certified_path_vs_exact_max_l2"] <= gp_aud1["eps_r_max"]
+        assert gp_aud1["fast_path_vs_exact_max_l2"] <= gp_aud1["eps_r_fast_enclosure_max"]
+        assert gp_aud1["eval"]["eval_path"] == "certified_fp64_trace"
+        assert gp_aud1["eval_deployed_fast_path"]["eval_path"] == "deployed_fast_fp32"
+        assert atg1["eval"]["eval_path"] == "deployed_fast_fp32"
+        assert atg1["certificate"]["certified_eval_path"] == "certified_fp64_trace"
+        t1_rep1 = atg1["tier1_alignment"]
+        assert t1_rep1["enabled"] is True and t1_rep1["zero_backprop_verified"] is True
+        assert isinstance(t1_rep1["grouped_paged_calib"], dict)
+        assert isinstance(t1_rep1["attn_v_proj_ridge"], dict)
+        assert parsed_disk_1["saved_student_checkpoint"]["stage"] == "post_stage6_healing"
+        assert parsed_disk_1["saved_student_checkpoint"]["ngram_residual_included"] is True
+
+        # B7: Verify --out == --resume-student-ckpt fails closed WITHOUT mutating binary checkpoint!
+        ckpt_sha_before = hashlib.sha256(ckpt_smoke.read_bytes()).hexdigest()
+        b7_raised = False
+        try:
+            run_pilot(parser.parse_args([
+                "--smoke", "--resume-student-ckpt", str(ckpt_smoke), "--out", str(ckpt_smoke)
+            ]))
+        except ValueError:
+            b7_raised = True
+        assert b7_raised, "B7: Expected ValueError when --out collides with --resume-student-ckpt"
+        assert hashlib.sha256(ckpt_smoke.read_bytes()).hexdigest() == ckpt_sha_before
+
+        # B4: Verify conflicting explicit structural flags fail closed on resume!
+        for conflict_argv in (
+            ["--smoke", "--resume-student-ckpt", str(ckpt_smoke), "--student-hidden-size", "8", "--out", str(tmp_dir / "c1.json")],
+            ["--smoke", "--resume-student-ckpt", str(ckpt_smoke), "--use-clos3", "--out", str(tmp_dir / "c2.json")],
+            ["--smoke", "--resume-student-ckpt", str(ckpt_smoke), "--tie-word-embeddings", "--out", str(tmp_dir / "c3.json")],
+            ["--smoke", "--resume-student-ckpt", str(ckpt_smoke), "--per-layer-ffn-sizes", "16,16,16,16,16,16", "--out", str(tmp_dir / "c4.json")],
+            ["--smoke", "--resume-student-ckpt", str(ckpt_smoke), "--delta-state-budget", "128", "--out", str(tmp_dir / "c5.json")],
+        ):
+            c_raised = False
+            try:
+                _validate_cli_args(parser.parse_args(conflict_argv))
+            except ValueError:
+                c_raised = True
+            assert c_raised, f"B4: Expected ValueError for conflicting structural flag on resume: {conflict_argv!r}"
+
+        # B5 Reproduction A + N4: In-place --resume-student-ckpt s.pt --save-student-ckpt s.pt --no-tier1 --heal-steps 0
+        # MUST preserve ngram_config + ngram_buffers bit-identically AND skip _prepare_s2_calib_batches_for_cuda_vram!
+        ckpt_inplace = tmp_dir / "smoke_inplace_b5.pt"
+        ckpt_inplace.write_bytes(ckpt_smoke.read_bytes())
+        orig_s2_guard_fn = globals()["_prepare_s2_calib_batches_for_cuda_vram"]
+        def _boom_s2_guard(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("N4: _prepare_s2_calib_batches_for_cuda_vram must NOT run on resume!")
+        globals()["_prepare_s2_calib_batches_for_cuda_vram"] = _boom_s2_guard
+        try:
+            rep_b5_inplace = run_pilot(parser.parse_args([
+                "--smoke",
+                "--chord-v73",
+                "--resume-student-ckpt",
+                str(ckpt_inplace),
+                "--save-student-ckpt",
+                str(ckpt_inplace),
+                "--no-tier1",
+                "--heal-steps",
+                "0",
+                "--out",
+                str(tmp_dir / "smoke_b5_inplace.json"),
+            ]))
+        finally:
+            globals()["_prepare_s2_calib_batches_for_cuda_vram"] = orig_s2_guard_fn
+        assert rep_b5_inplace["all_gates_passed"] is True
+        assert rep_b5_inplace["saved_student_checkpoint"]["ngram_residual_included"] is True
+        p_before_b5 = torch.load(ckpt_smoke, map_location="cpu", weights_only=True)
+        p_after_b5 = torch.load(ckpt_inplace, map_location="cpu", weights_only=True)
+        assert p_after_b5["ngram_config"] == p_before_b5["ngram_config"], "B5: ngram_config lost/changed on in-place save!"
+        for k_nb, v_nb in p_before_b5["ngram_buffers"].items():
+            assert torch.equal(p_after_b5["ngram_buffers"][k_nb], v_nb), f"B5: ngram_buffers[{k_nb!r}] changed on in-place save!"
+
+        # B5 metadata tamper check: stripping both ngram_config & ngram_buffers while keeping meta.ngram_residual_included=True MUST fail!
+        tampered_b5_p = tmp_dir / "tampered_b5_meta.pt"
+        p_tamp = dict(p_before_b5)
+        del p_tamp["ngram_config"]
+        del p_tamp["ngram_buffers"]
+        torch.save(p_tamp, tampered_b5_p)
+        tamp_raised = False
+        try:
+            load_student_checkpoint(tampered_b5_p, device=cpu_dev, dtype=torch.float32, return_ngram=True)
+        except RuntimeError:
+            tamp_raised = True
+        assert tamp_raised, "B5: Expected RuntimeError when meta.ngram_residual_included=True but N-gram fields stripped"
+
+        # B5 re-heal opt-in check: re-healing a checkpoint with N-gram residual WITHOUT --reset-resumed-ngram-on-heal fails closed!
+        b5_reheal_blocked = False
+        try:
+            run_pilot(parser.parse_args([
+                "--smoke",
+                "--chord-v73",
+                "--resume-student-ckpt",
+                str(ckpt_smoke),
+                "--no-tier1",
+                "--heal-steps",
+                "1",
+                "--eval-every",
+                "1",
+                "--out",
+                str(tmp_dir / "smoke_b5_blocked.json"),
+            ]))
+        except ValueError:
+            b5_reheal_blocked = True
+        assert b5_reheal_blocked, "B5: Expected ValueError re-healing checkpoint with N-gram residual without --reset-resumed-ngram-on-heal"
+        assert hashlib.sha256(ckpt_smoke.read_bytes()).hexdigest() == ckpt_sha_before
+
+        # B5 + B1 (healing_engine): Resume saved checkpoint with --heal-steps 1 & --reset-resumed-ngram-on-heal!
+        out_smoke_2 = tmp_dir / "smoke_gp_v73_resumed_he.json"
+        args_run2 = parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--resume-student-ckpt",
+            str(ckpt_smoke),
+            "--reset-resumed-ngram-on-heal",
+            "--no-tier1",
+            "--heal-steps",
+            "1",
+            "--eval-every",
+            "1",
+            "--out",
+            str(out_smoke_2),
+        ])
+        rep2 = run_pilot(args_run2)
+        assert rep2["all_gates_passed"] is True
+        assert rep2["resumed_ngram_residual_reset_for_reheal"] is True
+        assert rep2["healing_engine"]["student_gc_released"] is True
+        json.dumps(rep2, allow_nan=False)
+        assert rep2["student_config"]["attn_mode"] == "grouped_paged"
+        assert int(rep2["student_config"]["sink_tokens"]) == 4
+        assert int(rep2["student_config"]["page_outliers"]) == 1
+        atg2 = rep2["zero_shot_4arm"]["s2_atg_full"]
+        assert atg2["certificate"]["all_certificates_valid"] is True
+        assert atg2["grouped_paged_audit"]["opened_pages"] == 0
+        assert atg2["grouped_paged_audit"]["total_remote_pages"] > 0
+        # B5: Exact parity between healing_engine final_eval and resumed eval_with_ngram_residual!
+        assert "eval_with_ngram_residual" in atg2
+        he_kl_saved = float(rep1["healing_engine"]["final_eval"]["teacher_student_kl_mean"])
+        resumed_ng_kl = float(atg2["eval_with_ngram_residual"]["teacher_student_kl_mean"])
+        assert abs(resumed_ng_kl - he_kl_saved) < 1.0e-5, (
+            f"B5 N-gram residual parity mismatch: saved={he_kl_saved:.6f} vs resumed={resumed_ng_kl:.6f}"
+        )
+
+        # B1 (legacy guarded O6) + B4 (explicit geometry override reflected in resolved_runtime_config!):
+        out_smoke_3 = tmp_dir / "smoke_gp_v73_resumed_ovr.json"
+        args_run3 = parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--resume-student-ckpt",
+            str(ckpt_smoke),
+            "--reset-resumed-ngram-on-heal",
+            "--attn-mode",
+            "grouped_paged",
+            "--window-size",
+            "6",
+            "--page-size",
+            "3",
+            "--sink-tokens",
+            "2",
+            "--page-outliers",
+            "1",
+            "--no-tier1",
+            "--no-healing-engine",
+            "--heal-steps",
+            "1",
+            "--eval-every",
+            "1",
+            "--out",
+            str(out_smoke_3),
+        ])
+        rep3 = run_pilot(args_run3)
+        assert rep3["all_gates_passed"] is True
+        assert rep3["guarded_o6_healing"]["comparison"]["s2_student_gc_released"] is True
+        json.dumps(rep3, allow_nan=False)
+        for k_g, v_g in (("window_size", 6), ("page_size", 3), ("sink_tokens", 2), ("page_outliers", 1)):
+            assert int(rep3["student_config"][k_g]) == v_g
+            assert int(rep3["resolved_runtime_config"][k_g]) == v_g
+        assert rep3["zero_shot_4arm"]["s2_atg_full"]["grouped_paged_audit"]["all_certificates_valid"] is True
+
+        # B9a + B9b: End-to-end resume of REAL frozen healing_engine_v70 format (`student_params + meta + ngram_buffers`,
+        # NO `ngram_config`!) with verified companion carrying non-default calibration buffers + `ngram_config`!
+        resumed_s_for_leg, uq_for_leg, lam_for_leg, _, ng_for_leg = load_student_checkpoint(
+            ckpt_smoke, device=cpu_dev, dtype=torch.float32, return_ngram=True
+        )
+        assert uq_for_leg is not None and lam_for_leg is not None and ng_for_leg is not None
+        # Build companion with distinct non-default calibration buffers (0.91 / 0.04) + ngram_config!
+        comp_cal_ckpt = tmp_dir / "companion_cal_b9.pt"
+        with torch.no_grad():
+            for blk_c in resumed_s_for_leg.macro_blocks:
+                blk_c.attn.mixer.grouped_page_beta.fill_(0.91)
+                blk_c.attn.mixer.grouped_page_bias.fill_(0.04)
+        save_student_checkpoint_atomic(
+            comp_cal_ckpt, resumed_s_for_leg, uq=uq_for_leg, lam_width=lam_for_leg, ngram_residual=ng_for_leg
+        )
+        seen_leg2: set[int] = set()
+        leg_p_map2: dict[str, torch.Tensor] = {}
+        for pn, pv in resumed_s_for_leg.named_parameters():
+            if id(pv) not in seen_leg2:
+                seen_leg2.add(id(pv))
+                leg_p_map2[pn] = pv.detach().cpu().clone()
+        leg_smoke_ckpt = tmp_dir / "legacy_he_smoke.pt"
+        torch.save(
+            {
+                "student_params": leg_p_map2,
+                "meta": {"step": 2, "tokens_processed": 128},
+                "ngram_buffers": ng_for_leg.snapshot_cpu(),
+            },
+            leg_smoke_ckpt,
+        )
+        b9_missing_raised = False
+        try:
+            _validate_cli_args(parser.parse_args([
+                "--smoke", "--resume-student-ckpt", str(leg_smoke_ckpt), "--heal-steps", "0", "--out", str(tmp_dir / "b9_fail.json")
+            ]))
+        except ValueError:
+            b9_missing_raised = True
+        assert b9_missing_raised, "B9: Expected ValueError resuming compressed student_params-only ckpt without --resume-transport-ckpt"
+        # Companion without ngram_config MUST fail closed when primary has ngram_buffers!
+        comp_no_ng_ckpt = tmp_dir / "companion_no_ng_b9.pt"
+        save_student_checkpoint_atomic(comp_no_ng_ckpt, resumed_s_for_leg, uq=uq_for_leg, lam_width=lam_for_leg)
+        b9a_missing_ngcfg_raised = False
+        try:
+            load_student_checkpoint(
+                leg_smoke_ckpt, device=cpu_dev, dtype=torch.float32, transport_ckpt_path=comp_no_ng_ckpt, return_ngram=True
+            )
+        except RuntimeError:
+            b9a_missing_ngcfg_raised = True
+        assert b9a_missing_ngcfg_raised, "B9a: Expected RuntimeError when frozen ngram_buffers lacks ngram_config in both payloads"
+
+        out_smoke_b9 = tmp_dir / "smoke_gp_v73_resumed_legacy_b9.json"
+        rep_b9 = run_pilot(parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--resume-student-ckpt",
+            str(leg_smoke_ckpt),
+            "--resume-transport-ckpt",
+            str(comp_cal_ckpt),
+            "--no-tier1",
+            "--heal-steps",
+            "0",
+            "--out",
+            str(out_smoke_b9),
+        ]))
+        assert rep_b9["all_gates_passed"] is True
+        assert rep_b9["resumed_student_checkpoint"]["checkpoint_format"] == "student_params_legacy"
+        assert rep_b9["resumed_student_checkpoint"]["grouped_paged_calib_source"] == "companion_transport_checkpoint"
+        assert rep_b9["resumed_student_checkpoint"]["ngram_residual_included"] is True
+        cal_b9 = rep_b9["resumed_student_checkpoint"]["grouped_paged_calib_stats"]
+        assert abs(float(cal_b9["beta_min"]) - 0.91) < 1.0e-6 and abs(float(cal_b9["bias_min"]) - 0.04) < 1.0e-6, (
+            f"B9b: Companion calibration buffers were not inherited: {cal_b9}"
+        )
+        assert "eval_with_ngram_residual" in rep_b9["zero_shot_4arm"]["s2_atg_full"]
+        json.dumps(rep_b9, allow_nan=False)
+        del resumed_s_for_leg, ng_for_leg
+
+        # Dual-cert validator unit checks (N1, N2, N3): accept +inf ratioCert cleanly as None; reject tampered/bad-dtype/bad-remote!
+        g_cl = torch.tensor([[[0.5, 1.0]]], dtype=torch.float64)
+        g_rc_inf = torch.tensor([[[float("inf"), 0.8]]], dtype=torch.float64)
+        g_rc_all_inf = torch.tensor([[[float("inf"), float("inf")]]], dtype=torch.float64)
+        g_eps_ok = torch.minimum(g_cl, g_rc_inf)
+        ok_inf, eps_inf_v, det_inf = _validate_pilot_retrieval_cert_dict(
+            {
+                "mode": "grouped_paged",
+                "all_certified": True,
+                "tol_satisfied": True,
+                "opened_pages": 0,
+                "total_remote_pages": 2,
+                "eps_r_max": float(g_eps_ok.amax().item()),
+                "eps_r": g_eps_ok,
+                "eps_r_closed_pages": g_cl,
+                "eps_r_ratio_cert": g_rc_inf,
+            },
+            expected_mode="grouped_paged",
+            page_open_tol=None,
+            expected_grid_shape=(1, 1, 2),
+            expected_device=cpu_dev,
+        )
+        assert ok_inf and math.isclose(eps_inf_v, 0.8)
+        assert det_inf is not None and det_inf["ratio_cert_finite_count"] == 1 and det_inf["ratio_cert_total_count"] == 2
+        assert math.isclose(det_inf["eps_r_ratio_cert_max_finite"], 0.8)
+        json.dumps(det_inf, allow_nan=False)
+        ok_all_inf, _, det_all_inf = _validate_pilot_retrieval_cert_dict(
+            {
+                "mode": "grouped_paged",
+                "all_certified": True,
+                "tol_satisfied": True,
+                "opened_pages": 0,
+                "total_remote_pages": 2,
+                "eps_r_max": 1.0,
+                "eps_r": g_cl,
+                "eps_r_closed_pages": g_cl,
+                "eps_r_ratio_cert": g_rc_all_inf,
+            },
+            expected_mode="grouped_paged",
+            page_open_tol=None,
+            expected_grid_shape=(1, 1, 2),
+            expected_device=cpu_dev,
+        )
+        assert ok_all_inf and det_all_inf is not None and det_all_inf["eps_r_ratio_cert_max_finite"] is None
+        for bad_cert in (
+            {
+                "mode": "grouped_paged", "all_certified": True, "tol_satisfied": True, "opened_pages": 1, "total_remote_pages": 2,
+                "eps_r_max": 0.8, "eps_r": g_eps_ok, "eps_r_closed_pages": g_cl, "eps_r_ratio_cert": g_rc_inf,
+            },
+            {
+                "mode": "grouped_paged", "all_certified": True, "tol_satisfied": True, "opened_pages": 0, "total_remote_pages": -1,
+                "eps_r_max": 0.8, "eps_r": g_eps_ok, "eps_r_closed_pages": g_cl, "eps_r_ratio_cert": g_rc_inf,
+            },
+            {
+                "mode": "grouped_paged", "all_certified": True, "tol_satisfied": True, "opened_pages": 0, "total_remote_pages": 2,
+                "eps_r_max": 0.8, "eps_r": g_eps_ok.float(), "eps_r_closed_pages": g_cl, "eps_r_ratio_cert": g_rc_inf,
+            },
+            {
+                "mode": "grouped_paged", "all_certified": True, "tol_satisfied": True, "opened_pages": 0, "total_remote_pages": 2,
+                "eps_r_max": 1.0, "eps_r": g_cl, "eps_r_closed_pages": g_cl, "eps_r_ratio_cert": g_rc_inf,
+            },
+        ):
+            ok_b, _, _ = _validate_pilot_retrieval_cert_dict(
+                bad_cert, expected_mode="grouped_paged", page_open_tol=None, expected_grid_shape=(1, 1, 2), expected_device=cpu_dev
+            )
+            assert not ok_b, f"Expected dual-cert validator to reject tampered cert: {bad_cert}"
+
+        # N3: Failed MasterTransportCertificate with inf values serializes cleanly under allow_nan=False!
+        failed_cert_mock = tr70.MasterTransportCertificate(
+            e0_embed=float("inf"),
+            macro_defects=[float("inf")],
+            macro_observed_errors=[0.1],
+            macro_lipschitz=None,
+            eps_h_unrolled=None,
+            compositional_budget_verified=False,
+            actual_h_err_max=float("inf"),
+            actual_h_norm_err_max=float("inf"),
+            eps_r_max=float("inf"),
+            retrieval_all_certified=False,
+            macro_retrieval_eps_r=[float("inf")],
+            macro_retrieval_out_bounds=[float("inf")],
+            eps_logit_max=float("inf"),
+            oscillation_certs={"logit_linf_max": float("inf"), "violations": 1},
+            top1_agreement=0.0,
+            top1_certified_fraction=0.0,
+            all_certificates_valid=False,
+            total_violations=1,
+            discharged_obligations=[],
+            unverified_obligations=["all"],
+        )
+        fc_json = _certificate_to_json(failed_cert_mock)
+        json.dumps(fc_json, allow_nan=False)
+        assert fc_json["eps_r_max"] is None and fc_json["oscillation_certs"]["logit_linf_max"] is None
+
+        # #666 B8 TorchDispatchMode purity + sync-count verification!
+        import traceback as _tb
+
+        class _PurityTracer(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.nonzero_calls = 0
+                self.bool_index_calls = 0
+                self.svd_calls = 0
+                self.qr_calls = 0
+                self.scalar_sync_calls = 0
+                self.pilot_scalar_sync_calls = 0
+
+            def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+                kwargs = kwargs or {}
+                name = str(func)
+                if "aten.nonzero" in name:
+                    self.nonzero_calls += 1
+                elif "aten.index.Tensor" in name:
+                    if len(args) >= 2 and isinstance(args[1], (list, tuple)):
+                        for idx_t in args[1]:
+                            if isinstance(idx_t, torch.Tensor) and idx_t.dtype == torch.bool:
+                                self.bool_index_calls += 1
+                elif "linalg_svd" in name or "aten.svd" in name:
+                    self.svd_calls += 1
+                elif "linalg_qr" in name or "aten.qr" in name or "geqrf" in name:
+                    self.qr_calls += 1
+                elif "_local_scalar_dense" in name:
+                    self.scalar_sync_calls += 1
+                    for fr in reversed(_tb.extract_stack(limit=16)):
+                        if fr.name == "__torch_dispatch__":
+                            continue
+                        if "v7_0_transport" in fr.filename:
+                            if fr.filename.endswith("pilot_qwen35_0p8b_v70.py"):
+                                self.pilot_scalar_sync_calls += 1
+                            break
+                return func(*args, **kwargs)
+
+        resumed_s, resumed_uq, resumed_lam, _ = load_student_checkpoint(ckpt_smoke, device=cpu_dev, dtype=torch.float32)
+        assert resumed_uq is not None and resumed_lam is not None
+        with _PurityTracer() as tr_eval:
+            ev_pure = evaluate_model_vs_teacher(
+                teacher_chk,
+                resumed_s,
+                val_b_chk[:2],
+                uq=resumed_uq,
+                lam_width=resumed_lam,
+                attn_mode="grouped_paged",
+                kl_chunk_tokens=8,
+            )
+        with _PurityTracer() as tr_eval_64:
+            _ = evaluate_model_vs_teacher(
+                teacher_chk,
+                resumed_s,
+                val_b_chk[:2],
+                uq=resumed_uq,
+                lam_width=resumed_lam,
+                attn_mode="grouped_paged",
+                kl_chunk_tokens=64,
+            )
+        assert tr_eval.nonzero_calls == 0, f"evaluate_model_vs_teacher invoked nonzero ({tr_eval.nonzero_calls})"
+        assert tr_eval.bool_index_calls == 0, f"evaluate_model_vs_teacher invoked bool-mask index ({tr_eval.bool_index_calls})"
+        assert tr_eval.svd_calls == 0, f"evaluate_model_vs_teacher invoked svd ({tr_eval.svd_calls})"
+        assert tr_eval.qr_calls == 0, f"evaluate_model_vs_teacher invoked qr ({tr_eval.qr_calls})"
+        assert tr_eval.pilot_scalar_sync_calls == 0, (
+            f"B8: pilot evaluate_model_vs_teacher invoked _local_scalar_dense ({tr_eval.pilot_scalar_sync_calls}); expected 0"
+        )
+        assert tr_eval.scalar_sync_calls == tr_eval_64.scalar_sync_calls, (
+            f"B8: token chunking introduced per-chunk scalar syncs: chunk8={tr_eval.scalar_sync_calls} vs chunk64={tr_eval_64.scalar_sync_calls}"
+        )
+        # B8: Verify evaluate_model_vs_teacher WITH logit_bias ALSO has 0 pilot _local_scalar_dense syncs,
+        # and still raises ValueError on non-finite logit_bias!
+        bias_ok = torch.linspace(-0.1, 0.1, int(resumed_s.cfg.vocab_size), dtype=torch.float32)
+        with _PurityTracer() as tr_eval_bias:
+            _ = evaluate_model_vs_teacher(
+                teacher_chk,
+                resumed_s,
+                val_b_chk[:2],
+                uq=resumed_uq,
+                lam_width=resumed_lam,
+                attn_mode="grouped_paged",
+                kl_chunk_tokens=8,
+                logit_scale=1.05,
+                logit_bias=bias_ok,
+            )
+        assert tr_eval_bias.pilot_scalar_sync_calls == 0, (
+            f"B8: pilot evaluate_model_vs_teacher(logit_bias=...) invoked _local_scalar_dense ({tr_eval_bias.pilot_scalar_sync_calls}); expected 0"
+        )
+        bias_nan = bias_ok.clone()
+        bias_nan[0] = float("nan")
+        bias_nan_raised = False
+        try:
+            evaluate_model_vs_teacher(
+                teacher_chk, resumed_s, val_b_chk[:1], logit_bias=bias_nan, kl_chunk_tokens=8
+            )
+        except ValueError:
+            bias_nan_raised = True
+        assert bias_nan_raised, "B8: Expected ValueError on NaN logit_bias"
+
+        # B8: Verify certify_transport_v70_streamed has ZERO additional scalar syncs when increasing vocab chunks 1 -> 4!
+        with _PurityTracer() as tr_cert_1:
+            cert_pure_1 = certify_transport_v70_streamed(
+                teacher_chk,
+                resumed_s,
+                val_b_chk[:1],
+                resumed_uq,
+                resumed_lam,
+                attn_mode="grouped_paged",
+                vocab_row_chunk=64,
+            )
+        with _PurityTracer() as tr_cert_4:
+            cert_pure = certify_transport_v70_streamed(
+                teacher_chk,
+                resumed_s,
+                val_b_chk[:1],
+                resumed_uq,
+                resumed_lam,
+                attn_mode="grouped_paged",
+                vocab_row_chunk=16,
+            )
+        assert cert_pure_1.all_certificates_valid is True and cert_pure.all_certificates_valid is True
+        assert tr_cert_4.nonzero_calls == 0, f"certify_transport_v70_streamed invoked nonzero ({tr_cert_4.nonzero_calls})"
+        assert tr_cert_4.bool_index_calls == 0, f"certify_transport_v70_streamed invoked bool-mask index ({tr_cert_4.bool_index_calls})"
+        assert tr_cert_4.qr_calls == 0, f"certify_transport_v70_streamed invoked qr ({tr_cert_4.qr_calls})"
+        assert tr_cert_4.scalar_sync_calls == tr_cert_1.scalar_sync_calls, (
+            f"B8: vocab chunking introduced per-chunk scalar syncs: 1-chunk={tr_cert_1.scalar_sync_calls} vs "
+            f"4-chunk={tr_cert_4.scalar_sync_calls}"
+        )
+        tr_cert = tr_cert_4
+
+        # R3-1: Resume healed checkpoint with DEFAULT Tier-1 enabled & export; verify eval_pre_tier1_with_ngram_residual
+        # matches input checkpoint AND eval_with_ngram_residual matches the newly exported post-Tier-1 checkpoint!
+        ckpt_r31_exp = tmp_dir / "smoke_r31_tier1_exported.pt"
+        rep_r31_t1 = run_pilot(parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--resume-student-ckpt",
+            str(ckpt_smoke),
+            "--save-student-ckpt",
+            str(ckpt_r31_exp),
+            "--heal-steps",
+            "0",
+            "--out",
+            str(tmp_dir / "smoke_r31_tier1.json"),
+        ]))
+        assert rep_r31_t1["all_gates_passed"] is True
+        atg_r31 = rep_r31_t1["zero_shot_4arm"]["s2_atg_full"]
+        assert "eval_pre_tier1_with_ngram_residual" in atg_r31
+        assert "eval_with_ngram_residual" in atg_r31
+        pre_t1_ng_kl = float(atg_r31["eval_pre_tier1_with_ngram_residual"]["teacher_student_kl_mean"])
+        post_t1_ng_kl = float(atg_r31["eval_with_ngram_residual"]["teacher_student_kl_mean"])
+        assert abs(pre_t1_ng_kl - he_kl_saved) < 1.0e-5, (
+            f"R3-1 pre-Tier-1 residual mismatch: {pre_t1_ng_kl:.6f} vs {he_kl_saved:.6f}"
+        )
+        rep_r31_reload = run_pilot(parser.parse_args([
+            "--smoke",
+            "--chord-v73",
+            "--resume-student-ckpt",
+            str(ckpt_r31_exp),
+            "--no-tier1",
+            "--heal-steps",
+            "0",
+            "--out",
+            str(tmp_dir / "smoke_r31_reload.json"),
+        ]))
+        assert rep_r31_reload["all_gates_passed"] is True
+        reloaded_post_ng_kl = float(
+            rep_r31_reload["zero_shot_4arm"]["s2_atg_full"]["eval_with_ngram_residual"]["teacher_student_kl_mean"]
+        )
+        assert abs(post_t1_ng_kl - reloaded_post_ng_kl) < 1.0e-5, (
+            f"R3-1 post-Tier-1 exported residual mismatch: reported={post_t1_ng_kl:.6f} vs reloaded={reloaded_post_ng_kl:.6f}"
+        )
+
+        # B3a/B3b/B3c + zero-mkdir prevalidation: transposed serialized weight, extra persistent buffer,
+        # NaN N-gram buffer, and hidden-size-mismatched N-gram MUST fail BEFORE mkdir/mkstemp/replace!
+        resumed_s_b3, uq_b3, lam_b3, _, ng_b3 = load_student_checkpoint(
+            ckpt_smoke, device=cpu_dev, dtype=torch.float32, return_ngram=True
+        )
+        assert uq_b3 is not None and lam_b3 is not None and ng_b3 is not None
+        # B3a: State-dict hook transposing an ordinary parameter
+        def _bad_sd_hook(_mod: Any, state_dict: dict[str, Any], _prefix: str, _local_meta: Any) -> dict[str, Any]:
+            k_tr = "macro_blocks.0.deltas.0.mixer.in_proj_qkv.weight"
+            state_dict[k_tr] = state_dict[k_tr].T.contiguous()
+            return state_dict
+
+        h_b3a = resumed_s_b3.register_state_dict_post_hook(_bad_sd_hook)
+        dir_b3a = tmp_dir / "must_not_create_b3a"
+        b3a_raised = False
+        try:
+            save_student_checkpoint_atomic(dir_b3a / "bad.pt", resumed_s_b3, uq=uq_b3, lam_width=lam_b3)
+        except RuntimeError:
+            b3a_raised = True
+        finally:
+            h_b3a.remove()
+        assert b3a_raised and (not dir_b3a.exists()), "B3a: transposed serialized weight must fail before mkdir"
+
+        # B3b: Extra unexpected persistent buffer
+        resumed_s_b3.macro_blocks[0].attn.mixer.register_buffer("activation_max", torch.zeros(2))
+        dir_b3b = tmp_dir / "must_not_create_b3b"
+        b3b_raised = False
+        try:
+            save_student_checkpoint_atomic(dir_b3b / "bad.pt", resumed_s_b3, uq=uq_b3, lam_width=lam_b3)
+        except RuntimeError:
+            b3b_raised = True
+        finally:
+            delattr(resumed_s_b3.macro_blocks[0].attn.mixer, "activation_max")
+        assert b3b_raised and (not dir_b3b.exists()), "B3b: unexpected persistent buffer must fail before mkdir"
+
+        # B3c: NaN N-gram table & mismatched hidden_size N-gram
+        ng_b3.table.detach()[0, 0] = float("nan")
+        dir_b3c_nan = tmp_dir / "must_not_create_b3c_nan"
+        b3c_nan_raised = False
+        try:
+            save_student_checkpoint_atomic(
+                dir_b3c_nan / "bad.pt", resumed_s_b3, uq=uq_b3, lam_width=lam_b3, ngram_residual=ng_b3
+            )
+        except RuntimeError:
+            b3c_nan_raised = True
+        assert b3c_nan_raised and (not dir_b3c_nan.exists()), "B3c: NaN N-gram table must fail before mkdir"
+        he_b3c = _import_healing_engine()
+        ng_wrong_h = he_b3c.LowRankHashedNGramResidual(
+            hidden_size=int(resumed_s_b3.cfg.hidden_size) * 2, rank=4, num_buckets=16, order=3, device=cpu_dev
+        )
+        dir_b3c_h = tmp_dir / "must_not_create_b3c_h"
+        b3c_h_raised = False
+        try:
+            save_student_checkpoint_atomic(
+                dir_b3c_h / "bad.pt", resumed_s_b3, uq=uq_b3, lam_width=lam_b3, ngram_residual=ng_wrong_h
+            )
+        except RuntimeError:
+            b3c_h_raised = True
+        assert b3c_h_raised and (not dir_b3c_h.exists()), "B3c: mismatched N-gram hidden_size must fail before mkdir"
+        del resumed_s_b3, ng_b3, ng_wrong_h
+
+        # B9: Damaged modern chord_v73_* companion (all calibration keys removed OR entire state_dict removed)
+        # MUST fail closed instead of silently resetting calibration to (1.0, 0.0)!
+        comp_ok_pl = torch.load(comp_cal_ckpt, map_location="cpu", weights_only=True)
+        comp_nocal_pl = dict(comp_ok_pl)
+        comp_nocal_pl["model_state_dict"] = {
+            k: v
+            for k, v in comp_ok_pl["model_state_dict"].items()
+            if not (k.endswith(".grouped_page_beta") or k.endswith(".grouped_page_bias"))
+        }
+        comp_nocal_p = tmp_dir / "comp_modern_nocal.pt"
+        torch.save(comp_nocal_pl, comp_nocal_p)
+        b9_nocal_raised = False
+        try:
+            load_student_checkpoint(
+                leg_smoke_ckpt, device=cpu_dev, dtype=torch.float32, transport_ckpt_path=comp_nocal_p, return_ngram=True
+            )
+        except RuntimeError:
+            b9_nocal_raised = True
+        assert b9_nocal_raised, "B9: modern companion with all calibration keys removed must fail closed"
+
+        comp_nosd_pl = {k: v for k, v in comp_ok_pl.items() if k not in ("model_state_dict", "state_dict")}
+        comp_nosd_p = tmp_dir / "comp_modern_nosd.pt"
+        torch.save(comp_nosd_pl, comp_nosd_p)
+        b9_nosd_raised = False
+        try:
+            load_student_checkpoint(
+                leg_smoke_ckpt, device=cpu_dev, dtype=torch.float32, transport_ckpt_path=comp_nosd_p, return_ngram=True
+            )
+        except RuntimeError:
+            b9_nosd_raised = True
+        assert b9_nosd_raised, "B9: modern companion missing model_state_dict must fail closed"
+
+        # B2 cross-mode execution-path labels & explicit fresh smoke --secant-rank
+        cert_ae = certify_transport_v70_streamed(
+            teacher_chk, resumed_s, val_b_chk[:1], resumed_uq, resumed_lam, attn_mode="anchor_exact", vocab_row_chunk=64
+        )
+        cert_ae_j = _certificate_to_json(cert_ae)
+        assert cert_ae_j["certified_eval_path"] == "anchor_exact_fp32_trace"
+        assert cert_ae_j["retrieval_accum_dtype"] == "float32"
+        cert_ex = certify_transport_v70_streamed(
+            teacher_chk, resumed_s, val_b_chk[:1], resumed_uq, resumed_lam, attn_mode="exact", vocab_row_chunk=64
+        )
+        cert_ex_j = _certificate_to_json(cert_ex)
+        assert cert_ex_j["certified_eval_path"] == "exact_fp32_trace"
+        assert cert_ex_j["retrieval_accum_dtype"] == "float32"
+        ev_ps_none = evaluate_model_vs_teacher(
+            teacher_chk, resumed_s, val_b_chk[:1], attn_mode="paged_secant", kl_chunk_tokens=8
+        )
+        assert ev_ps_none["eval_path"] == "deployed_fast_fp32" and ev_ps_none["retrieval_accum_dtype"] == "float32"
+        old_tols = [blk.attn.mixer.page_open_tol for blk in resumed_s.macro_blocks]
+        try:
+            for blk in resumed_s.macro_blocks:
+                blk.attn.mixer.page_open_tol = 1.0
+            ev_ps_tol = evaluate_model_vs_teacher(
+                teacher_chk, resumed_s, val_b_chk[:1], attn_mode="paged_secant", kl_chunk_tokens=8
+            )
+        finally:
+            for blk, ot in zip(resumed_s.macro_blocks, old_tols):
+                blk.attn.mixer.page_open_tol = ot
+        assert ev_ps_tol["eval_path"] == "deployed_fp64_tol" and ev_ps_tol["retrieval_accum_dtype"] == "float64"
+        assert _resolve_attn_eval_path("grouped_paged", src_dtype=torch.float64, certified_attn_trace=False) == (
+            "deployed_fp64",
+            "float64",
+        )
+        _t_sr, cfg_sr, _, _, _, _ = build_smoke_planted_teacher_and_data(attn_mode="paged_secant", secant_rank=1)
+        assert int(cfg_sr.secant_rank) == 1
+        del _t_sr
+
+    return {
+        "self_test_passed": True,
+        "wall_time_s": float(time.perf_counter() - t0),
+        "qwen35_0p8b_target_configs_verified": qwen_target_cfgs,
+        "smoke_grouped_paged_val_kl": float(atg1["eval"]["teacher_student_kl_mean"]),
+        "smoke_grouped_paged_eps_r_max": float(gp_aud1["eps_r_max"]),
+        "smoke_grouped_paged_eps_r_closed_pages_max": gp_cert1["eps_r_closed_pages_max"],
+        "smoke_grouped_paged_eps_r_ratio_cert_max_finite": gp_cert1["eps_r_ratio_cert_max_finite"],
+        "smoke_grouped_paged_fast_vs_cert_max_l2": float(gp_aud1["fast_vs_certified_max_l2"]),
+        "smoke_grouped_paged_eps_r_fast_enclosure_max": float(gp_aud1["eps_r_fast_enclosure_max"]),
+        "smoke_resumed_val_kl": float(atg2["eval"]["teacher_student_kl_mean"]),
+        "smoke_resumed_ngram_kl_parity_err": float(abs(resumed_ng_kl - he_kl_saved)),
+        "purity_eval_nonzero_bool_svd_qr_pilot_sync": [
+            int(tr_eval.nonzero_calls),
+            int(tr_eval.bool_index_calls),
+            int(tr_eval.svd_calls),
+            int(tr_eval.qr_calls),
+            int(tr_eval.pilot_scalar_sync_calls),
+        ],
+        "purity_cert_nonzero_bool_qr_sync_1chk_4chk": [
+            int(tr_cert.nonzero_calls),
+            int(tr_cert.bool_index_calls),
+            int(tr_cert.qr_calls),
+            int(tr_cert_1.scalar_sync_calls),
+            int(tr_cert_4.scalar_sync_calls),
+        ],
+        "eval_pure_val_kl": float(ev_pure["teacher_student_kl_mean"]),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if bool(getattr(args, "self_test", False)):
+        st = run_grouped_paged_pilot_self_test()
+        print(json.dumps(st, indent=2, allow_nan=False))
+        return
     if bool(getattr(args, "pareto_sweep", False)):
         report = run_pareto_sweep(args)
         mk_rt = bool(report.get("megakernel_status", {}).get("megakernel_active_runtime", False))
@@ -10189,16 +14398,37 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"beta*+prior KL={t1_info['val_kl_post_tier1_beta_plus_prior']:.4f} "
             f"(PPL={_fmt_ppl(t1_info['val_ppl_post_tier1_beta_plus_prior'])})\n"
         )
+    gp_line = ""
+    gp_aud = atg_arm.get("grouped_paged_audit")
+    if isinstance(gp_aud, dict):
+        gp_c = gp_aud.get("grouped_paged_cert") or {}
+        gp_line = (
+            f"  Grouped-Paged Audit (S={gp_aud['sink_tokens']}, W={gp_aud['window_size']}, "
+            f"P={gp_aud['page_size']}, K={gp_aud['page_outliers']}): "
+            f"valid={gp_aud['all_certificates_valid']}, opened={gp_aud['opened_pages']}/{gp_aud['total_remote_pages']}, "
+            f"eps_r={gp_aud['eps_r_max']:.3e}, closed={gp_c.get('eps_r_closed_pages_max')}, "
+            f"ratio_fin={gp_c.get('eps_r_ratio_cert_max_finite')}\n"
+        )
+    if "random_init" in zs:
+        zs_line = (
+            f"  Zero-Shot KL(T||S): random={zs['random_init']['eval']['teacher_student_kl_mean']:.4f} | "
+            f"rand_sm={zs['random_init_scale_matched']['eval']['teacher_student_kl_mean']:.4f} | "
+            f"weight_only={zs['weight_only_pca']['eval']['teacher_student_kl_mean']:.4f} | "
+            f"s2_pca={zs['s2_pca']['eval']['teacher_student_kl_mean']:.4f} | "
+            f"s2_atg_full={atg_arm['eval']['teacher_student_kl_mean']:.4f}\n"
+        )
+    else:
+        zs_line = (
+            f"  Resumed Student KL(T||S): s2_atg_full={atg_arm['eval']['teacher_student_kl_mean']:.4f} "
+            f"(PPL={_fmt_ppl(atg_arm['eval']['val_ppl'])})\n"
+        )
     print(
         f"[PASS] Chord v7.0 Pilot ({report['mode']}, dev={report['device']}, "
         f"compile={report['compile_device']}/{report['compile_solver_dtype']}, "
         f"mk_active={mk_rt}, {report['total_wall_time_s']:.2f}s) -> {args.out}\n"
-        f"  Zero-Shot KL(T||S): random={zs['random_init']['eval']['teacher_student_kl_mean']:.4f} | "
-        f"rand_sm={zs['random_init_scale_matched']['eval']['teacher_student_kl_mean']:.4f} | "
-        f"weight_only={zs['weight_only_pca']['eval']['teacher_student_kl_mean']:.4f} | "
-        f"s2_pca={zs['s2_pca']['eval']['teacher_student_kl_mean']:.4f} | "
-        f"s2_atg_full={atg_arm['eval']['teacher_student_kl_mean']:.4f}\n"
+        f"{zs_line}"
         f"{t1_line}"
+        f"{gp_line}"
         f"  O6 Primal-Dual Diagnostic (pre-heal): {report['o6_primal_dual_diagnostic_before_healing']['diagnosis']} "
         f"(r={report['o6_primal_dual_diagnostic_before_healing']['current_residual_l2']:.4f}, "
         f"L_nl={report['o6_primal_dual_diagnostic_before_healing']['dual_lower_nl']:.4f}, "

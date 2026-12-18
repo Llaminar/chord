@@ -1,0 +1,282 @@
+{
+  "cuda_version": "13.0",
+  "gpu_name": "NVIDIA L4",
+  "schema_version": "chord_v73_l4_native_qwen_sdpa_baseline_v1",
+  "single_attn_layer_bf16_b1": {
+    "scaling_exponents": {
+      "flat_gp_S4_W16_P4_K1": {
+        "alpha_1024_to_4096": 0.714,
+        "alpha_16384_to_32768": 2.162,
+        "alpha_4096_to_16384": 1.933,
+        "alpha_8192_to_16384": 2.221,
+        "alpha_ols_all_non_oom": 1.506
+      },
+      "flat_gp_S4_W32_P16_K1": {
+        "alpha_1024_to_4096": 0.727,
+        "alpha_16384_to_32768": 1.903,
+        "alpha_4096_to_16384": 1.027,
+        "alpha_8192_to_16384": 1.128,
+        "alpha_ols_all_non_oom": 1.043
+      },
+      "materialized_exact": {
+        "alpha_1024_to_4096": 1.914,
+        "alpha_16384_to_32768": null,
+        "alpha_4096_to_16384": null,
+        "alpha_8192_to_16384": null,
+        "alpha_ols_all_non_oom": 1.914
+      },
+      "sdpa_flash_memeff": {
+        "alpha_1024_to_4096": 0.591,
+        "alpha_16384_to_32768": 1.486,
+        "alpha_4096_to_16384": 1.425,
+        "alpha_8192_to_16384": 1.422,
+        "alpha_ols_all_non_oom": 1.171
+      }
+    },
+    "sdpa_backends_bf16_dh256": {
+      "flash": true,
+      "math": true,
+      "mem_efficient": true
+    },
+    "seq_lens": [
+      1024,
+      2048,
+      4096,
+      8192,
+      16384,
+      32768
+    ],
+    "timings": {
+      "flat_gp_S4_W16_P4_K1": {
+        "1024": {
+          "ms": 21.805,
+          "oom": false,
+          "peak_gb": 0.148
+        },
+        "16384": {
+          "ms": 855.684,
+          "oom": false,
+          "peak_gb": 1.731
+        },
+        "2048": {
+          "ms": 35.479,
+          "oom": false,
+          "peak_gb": 0.249
+        },
+        "32768": {
+          "ms": 3829.357,
+          "oom": false,
+          "peak_gb": 3.64
+        },
+        "4096": {
+          "ms": 58.674,
+          "oom": false,
+          "peak_gb": 0.45
+        },
+        "8192": {
+          "ms": 183.566,
+          "oom": false,
+          "peak_gb": 0.863
+        }
+      },
+      "flat_gp_S4_W32_P16_K1": {
+        "1024": {
+          "ms": 20.962,
+          "oom": false,
+          "peak_gb": 0.13
+        },
+        "16384": {
+          "ms": 238.4,
+          "oom": false,
+          "peak_gb": 1.421
+        },
+        "2048": {
+          "ms": 33.239,
+          "oom": false,
+          "peak_gb": 0.212
+        },
+        "32768": {
+          "ms": 891.362,
+          "oom": false,
+          "peak_gb": 2.871
+        },
+        "4096": {
+          "ms": 57.402,
+          "oom": false,
+          "peak_gb": 0.38
+        },
+        "8192": {
+          "ms": 109.063,
+          "oom": false,
+          "peak_gb": 0.724
+        }
+      },
+      "materialized_exact": {
+        "1024": {
+          "ms": 39.41,
+          "oom": false,
+          "peak_gb": 0.566
+        },
+        "16384": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        },
+        "2048": {
+          "ms": 144.243,
+          "oom": false,
+          "peak_gb": 1.919
+        },
+        "32768": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        },
+        "4096": {
+          "ms": 559.497,
+          "oom": false,
+          "peak_gb": 7.117
+        },
+        "8192": {
+          "ms": null,
+          "oom": true,
+          "peak_gb": null
+        }
+      },
+      "sdpa_flash_memeff": {
+        "1024": {
+          "ms": 3.055,
+          "oom": false,
+          "peak_gb": 0.104
+        },
+        "16384": {
+          "ms": 49.989,
+          "oom": false,
+          "peak_gb": 1.027
+        },
+        "2048": {
+          "ms": 3.16,
+          "oom": false,
+          "peak_gb": 0.165
+        },
+        "32768": {
+          "ms": 140.014,
+          "oom": false,
+          "peak_gb": 2.011
+        },
+        "4096": {
+          "ms": 6.933,
+          "oom": false,
+          "peak_gb": 0.288
+        },
+        "8192": {
+          "ms": 18.652,
+          "oom": false,
+          "peak_gb": 0.534
+        }
+      }
+    }
+  },
+  "torch_version": "2.14.1+cu130",
+  "total_wall_s": 127.26,
+  "whole_model_hf_qwen35_0p8b_sdpa_bf16_b1": {
+    "backends_info": {
+      "has_causal_conv1d": false,
+      "has_fla": false,
+      "has_flash_attn": false,
+      "hf_attn_implementation": "sdpa"
+    },
+    "decode_32tok": {
+      "1024": {
+        "ms_per_tok": 48.698,
+        "oom": false,
+        "peak_gb": 1.475,
+        "tok_per_s": 20.53
+      },
+      "16384": {
+        "ms_per_tok": 47.295,
+        "oom": false,
+        "peak_gb": 1.652,
+        "tok_per_s": 21.14
+      },
+      "2048": {
+        "ms_per_tok": 48.101,
+        "oom": false,
+        "peak_gb": 1.477,
+        "tok_per_s": 20.79
+      },
+      "32768": {
+        "ms_per_tok": 47.074,
+        "oom": false,
+        "peak_gb": 1.855,
+        "tok_per_s": 21.24
+      },
+      "4096": {
+        "ms_per_tok": 48.573,
+        "oom": false,
+        "peak_gb": 1.501,
+        "tok_per_s": 20.59
+      },
+      "8192": {
+        "ms_per_tok": 47.376,
+        "oom": false,
+        "peak_gb": 1.55,
+        "tok_per_s": 21.11
+      }
+    },
+    "n_params": 752393024,
+    "seq_lens": [
+      1024,
+      2048,
+      4096,
+      8192,
+      16384,
+      32768
+    ],
+    "ttft_prefill": {
+      "1024": {
+        "ms": 165.74,
+        "oom": false,
+        "peak_gb": 1.573,
+        "prefill_tok_per_s": 6178.2
+      },
+      "16384": {
+        "ms": 2510.24,
+        "oom": false,
+        "peak_gb": 3.396,
+        "prefill_tok_per_s": 6526.9
+      },
+      "2048": {
+        "ms": 266.35,
+        "oom": false,
+        "peak_gb": 1.694,
+        "prefill_tok_per_s": 7689.0
+      },
+      "32768": {
+        "ms": 6108.12,
+        "oom": false,
+        "peak_gb": 5.345,
+        "prefill_tok_per_s": 5364.7
+      },
+      "4096": {
+        "ms": 490.49,
+        "oom": false,
+        "peak_gb": 1.938,
+        "prefill_tok_per_s": 8350.8
+      },
+      "8192": {
+        "ms": 999.13,
+        "oom": false,
+        "peak_gb": 2.423,
+        "prefill_tok_per_s": 8199.2
+      }
+    },
+    "ttft_scaling_exponents": {
+      "alpha_1024_to_4096": 0.783,
+      "alpha_16384_to_32768": 1.283,
+      "alpha_4096_to_16384": 1.178,
+      "alpha_8192_to_16384": 1.329,
+      "alpha_ols_all_non_oom": 1.05
+    }
+  }
+}

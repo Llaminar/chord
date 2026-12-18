@@ -1,0 +1,100 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
+name: Chord Python CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  OMP_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+  TORCH_COMPILE_DISABLE: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  docs-and-licenses:
+    name: Docs & License Headers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check README and historical docs Markdown integrity
+        run: python3 -B -Werror scripts/check_readme_markdown.py README.md docs/historical_versions.md
+      - name: Check AGPL-3.0-or-later license headers
+        run: python3 -B -Werror scripts/check_license_headers.py
+
+  quickstart-smoke:
+    name: README Quickstart Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Cache CPU PyTorch pip wheels
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-torch-cpu-v1
+          restore-keys: |
+            ${{ runner.os }}-py312-torch-cpu-
+      - name: Install lightweight CPU PyTorch & NumPy
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch numpy
+          python3 -c "import torch, numpy; print('torch:', torch.__version__, 'numpy:', numpy.__version__)"
+      - name: Run README quickstart smoke (--smoke --chord-v73 --enable-tier1)
+        run: python3 -B -Werror benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py --smoke --chord-v73 --enable-tier1
+      - name: Run grouped_paged smoke (--smoke --chord-v73 --attn-mode grouped_paged --enable-tier1)
+        run: python3 -B -Werror benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py --smoke --chord-v73 --attn-mode grouped_paged --enable-tier1 --out "${RUNNER_TEMP}/smoke_grouped_paged.json"
+
+  v73-self-tests:
+    name: Self-Test (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: chord_v70_macroblock
+            script: benchmarks/v7_0_transport/chord_v70_macroblock.py
+          - name: subquadratic_grouped_paged_v73
+            script: benchmarks/v7_0_transport/subquadratic_grouped_paged_v73.py
+          - name: atg_transport_v70
+            script: benchmarks/v7_0_transport/atg_transport_v70.py
+          - name: tier1_zero_backprop_v70
+            script: benchmarks/v7_0_transport/tier1_zero_backprop_v70.py
+          - name: healing_engine_v70
+            script: benchmarks/v7_0_transport/healing_engine_v70.py
+          - name: pilot_qwen35_0p8b_v70
+            script: benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Cache CPU PyTorch pip wheels
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-py312-torch-cpu-v1
+          restore-keys: |
+            ${{ runner.os }}-py312-torch-cpu-
+      - name: Install lightweight CPU PyTorch & NumPy
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch numpy
+          python3 -c "import torch, numpy; print('torch:', torch.__version__, 'numpy:', numpy.__version__)"
+      - name: Run ${{ matrix.name }} --self-test
+        run: python3 -B -Werror ${{ matrix.script }} --self-test
