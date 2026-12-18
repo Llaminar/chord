@@ -26,3 +26,7 @@ import Chord.OptimizationAndPagingBoundsV66
 import Chord.ATGVisionAndUnifiedOptV67
 import Chord.SemanticScalingAndCertsV67
 import Chord.InferenceComplexityV67
+import Chord.ATGWeightTransportV70
+import Chord.ZeroBackpropAlignmentV70
+import Chord.DeepSeekAndHealingBoundsV71
+import Chord.NGramTrainingBoundsV72

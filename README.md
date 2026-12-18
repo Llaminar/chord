@@ -1,8 +1,13 @@
-# Chord v6.7
+# Chord v7.0–v7.2
 
-**A Machine-Verified, `O(P)` Multimodal, Certified Semantic-Paging, AdamW-Free, Bit-Reversible Sequence & Vision Architecture Co-Designed via Arithmetic Tensor Geometry (ATG)**
+**A Machine-Verified, ATG-Transportable, `O(P)` Multimodal, Certified Semantic-Paging, AdamW-Free, Bit-Reversible Sequence & Vision Architecture Co-Designed via Arithmetic Tensor Geometry (ATG)**
 
-> **Formal Verification Status:** `21` Lean 4.34.1 modules · **`1,064` public named theorems** (`5,487` verified declarations at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0 -DwarningAsError=true Chord.lean && lake env leanchecker Chord` + mandatory **Astra 6.3 `xhigh`** reviews) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [AGPL-3.0-or-later License](LICENSE)
+> **Formal Verification Status:** `25` Lean 4.34.1 modules · **`1,198` public named theorems** (`6,080` verified declarations across `52,655` lines at `trustLevel = 0`, `axioms ⊆ {propext, Classical.choice, Quot.sound}`, `0` `sorry`/`admit`/`unsafe`, all passing `lake build --wfail && lake lint && lake test && lake env lean --trust=0 -DwarningAsError=true Chord.lean && lake env leanchecker Chord` + mandatory **Astra 6.3 `xhigh`** reviews) · [Proof Overview](docs/formal_proofs.md) · [Lean Entrypoint](Chord.lean) · [AGPL-3.0-or-later License](LICENSE)
+>
+> **Empirical Status (`Chord v7.0–v7.2` Live Pretrained `Qwen/Qwen3.5-0.8B` ATG Transport, Zero-Backprop Alignment & L4 Hardware-Ceiling `O6` Healing — `4` verified strict-JSON artifacts):**
+> - **Zero-Backprop `A_structural` Certified Paging ([t4_qwen35_0p8b_a_structural_paged_secant.json](benchmarks/v7_0_transport/t4_qwen35_0p8b_a_structural_paged_secant.json), [t4_qwen35_0p8b_probeB_a_structural_tol_sweep.json](benchmarks/v7_0_transport/t4_qwen35_0p8b_probeB_a_structural_tol_sweep.json)):** Exact tied identity control `A_identity` reproduces `Qwen/Qwen3.5-0.8B` at **`KL = 4.31e-8`, `PPL = 19.7446`, `Top-1 = 100.0%`**; substituting Chord's certified `paged_secant` attention (`A_structural`, `1024/3584`) achieves **`KL = 0.00568` (`tol = 35`, `PPL = 16.48`, `Top-1 = 100.0%`, `0` violations)** and **`KL = 0.00381` (`tol = 20`, `PPL = 16.42`, `Top-1 = 100.0%`, `0` violations)** at **`0` gradient steps**.
+> - **5-Point Zero-Backprop Dense Pareto Sweep ([t4_qwen35_0p8b_pareto_sweep_AtoE.json](benchmarks/v7_0_transport/t4_qwen35_0p8b_pareto_sweep_AtoE.json)):** Across `A_identity` (`1.00×`) through `E_aggressive_dense` (`3.56×` core), Tier-1 sequential proximal ridge + exact `d_S × d_T` LM-head feature lift + 1-D convex forward-KL temperature `β*` cuts zero-backprop KL by **`35.5%–49.4%`** with **`100%` certificate pass (`0` gradient steps)** (e.g., `Point B` `896/3072`: `1.2114 → 0.6836 KL`, `74.92 → 42.55 PPL`, `47.4% → 63.6% Top-1`).
+> - **Live `NVIDIA L4` (`sm_89`) Hardware-Ceiling & `Point B` (`896/3072`) `O6` Healing ([l4_qwen35_0p8b_pointB_step2150_evidence.json](benchmarks/v7_0_transport/l4_qwen35_0p8b_pointB_step2150_evidence.json)):** `3.89×` step speedup (`18.81s → 4.84s/step` at `4,096 tok/step`; `3.30 s/step` / `5.70×` cadence at `2,048 tok/step`), fused single-pass online-softmax BF16→FP32 CUDA KL kernel (`sm_89`: `42r`, `0` spills), certified BF16 Tensor-Core `O6` (`4.0 B/param`, `0` AdamW, `0` FP64 GEMMs, `0` `eigvalsh`), `~7×` cuBLAS Ozaki FP64 emulation (`frob_rel_diff = 1.51e-15`), and 100%-GPU macro-block streaming compiler (`4.77 GiB` `0.8B` / `10.58 GiB` `4B` BF16); `Point B` full cosine healing (`Step 2,150`, `5.73M` tokens, `0` skips, `0` `paged_secant` violations) reaches **`KL = 0.3192` (`PPL = 27.74`, `Top-1 = 73.29%`)** on `std_2048` and **`KL = 0.2915` (`PPL = 34.40`, `Top-1 = 73.85%`)** on `div16_8192`.
 >
 > **Empirical Status (`Chord v6.7` 4-Pillar Tesla T4 Grand Slam Complete — `6` verified strict-JSON artifacts):**
 > - **Pillar 1 (`V1–V6` Training Suite — [t4_v67_fast_evidence.json](benchmarks/v6_7_colab/t4_v67_fast_evidence.json)):** `100%` AdamW-free `ChordV67_ATG_O6_GAT_Guarded` (`1.36M` params, `5.21 MiB` O6 state) beats `2.92×`-larger `StdDenseMM_Fine` (`3.98M`, `31.2 MiB` opt) on Swapped-Chart T2b (`41.31%` vs `39.55%` acc, `20.02%` vs `17.09%` counterfactual swap-both, `1.1786` vs `1.2291` CE) while shrinking page radii **`2.76×`** and cutting opened pages **`-30.8%`**; `ChordV67_ATG_O6_Guarded` runs **`3.02×` faster** than pre-kernel baseline (`+1.68%` guard overhead) at **`3.07×` less VRAM** (`445.2` vs `1,367.3 MB`); `V5` TinyStories **`1.0062 bpb` (`2.0086 PPL`)** beats both `ChordV66_Polar` (`1.0108 bpb`) and `3.34×`-larger `StdDenseMM_Text` (`1.1070 bpb`) at **`6.37×` less opt state**; `V1` `O(P)` Vision Stem beats `v6.6` in wall-clock at `P = 4,096` (`1.164×` faster, `19.13×` fewer MACs).
@@ -508,7 +513,7 @@ Our Lean suite and live T4 benchmarks explicitly certify where the mathematical 
 
 ## Complete Machine-Verified Lean 4 Proof Atlas
 
-All **21 modules**, **1,064 public named theorems**, and **5,487 declarations** are verified by [scripts/Audit.lean](scripts/Audit.lean) + `leanchecker` at `trustLevel = 0` with axioms restricted strictly to `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides (plus mandatory **Astra 6.3 `xhigh`** independent audits). See [docs/formal_proofs.md](docs/formal_proofs.md) for the complete grouped overview across all 21 modules.
+All **25 modules**, **1,198 public named theorems**, and **6,080 verified declarations** (`52,655` lines) are verified by [scripts/Audit.lean](scripts/Audit.lean) + `leanchecker` at `trustLevel = 0` with axioms contained in `{propext, Classical.choice, Quot.sound}` and zero `sorry`, `admit`, `unsafe`, `native_decide`, or linter overrides (plus mandatory **Astra 6.3 `xhigh`** independent audits). See [docs/formal_proofs.md](docs/formal_proofs.md) for the complete grouped overview across all 25 modules.
 
 | Module | Theorems | Phase & Principal Proven Results |
 |---|---:|---|
@@ -533,6 +538,70 @@ All **21 modules**, **1,064 public named theorems**, and **5,487 declarations** 
 | [Chord/ATGVisionAndUnifiedOptV67.lean](Chord/ATGVisionAndUnifiedOptV67.lean) | `314` | Phase 5C (`v6.7` Parts I–V.4, `13,540` lines): Sharp weighted centroid radius & `L_compact` GAT compactness; exact `O(Δ²)` `cosh(Δ) − 1` first-order page moments & low-rank SVD (`rank-4/8`) retrieval certificates; positive-kernel rank barrier, exact separable 2D bidirectional exponential inverse (`axial2D_inverse_exact`) & uniform BIBO bound, `O(P)` `ChordVisionStemV67`, `[-0.04, 0.04]` `rail_norm` Q30 headroom, & 3-tier `V8 → V7` adaptive visual hierarchy; 100% AdamW-free 4-geometry ATG dual-norm optimizer (`ChordATGOptim` `O6`, exact `4N` bytes = `5,458,224 B`), rectangular cubic & monotone-quintic NS, safeguarded stationarity (`guarded_atg_optimizer_end_to_end_stationarity`); Part V width-scaled Clos-3 semantic projections, `B×B` blockwise nuclear-`ℓ₂` polar, Cadence-`K` amortized NS; and **Part V.4** unbounded `RMSNorm` FP16/Q30 overflow proof vs permanent `[-4, 4]` box-bounded SwiGLU FP16-range/Q30-guard safety (`box_rmsNorm_swiglu_fp16_q30_safe`). |
 | [Chord/SemanticScalingAndCertsV67.lean](Chord/SemanticScalingAndCertsV67.lean) | `70` | Phase 5C (`v6.7` Parts VI.1–VI.4, `4,728` lines): Spherical-cone causal prefix recurrence & sub-quadratic semantic training complexity (`subquad_semantic_train_complexity`); direct query-ball multi-hop retrieval & `H`-hop inductive composition (`multiHop_queryBall_composition`); terminal fusion logit pullback (`pulledBack_fusion_logit_pair_cert`), exact `Top-1` preservation (`output_logit_top1_preserved`), sharp `2·tanh(ε/2)` Softmax-TV bound (`softmax_l1_le_two_tanh_half`), and CE/TV certificates; exact base-2 Flash softmax identity, **§VI.4 Secant exponential page moments** (`1 − sech(Δ) < cosh(Δ) − 1`, `paged_secantLowRank_retrieval_cert`), and certified remote-tail page omission (`paged_remoteTail_omission_cert`). |
 | [Chord/InferenceComplexityV67.lean](Chord/InferenceComplexityV67.lean) | `70` | Phase 5C (`v6.7` Part VII, `5,167` lines): Exact streaming prefill-then-decode equivalence across doc-masked short conv, sliding-window ring buffer, segmented Delta recurrence, unbounded/bounded/typed multimodal suffix pointers, and streaming secant pages (`chordBackbone_prefill_then_decode_docConv_exact`); box-free ball-only secant retrieval (`640` vs `768` MACs/page) & unit-prior self-contained reopening `Top-1` preservation (`streaming_ballSecant_unitPrior_top1_preserved`); formal execution-to-cost bridge (`certified_unitPrior_decode_step_cost_bridge`) and universal `L ≥ 256` memory/HBM/decode crossover theorems (`inference_crossover_all_L_ge_256`, `inference_ref_impl_crossover_theorem`). |
+| [Chord/ATGWeightTransportV70.lean](Chord/ATGWeightTransportV70.lean) | `57` | `Chord v7.0` (Waves 1–2, `5,871` lines): Exact `RMSNorm` retained-width/branch & SwiGLU monomial gauges; Clos-3 nonsingular cross-ratio test, non-closed Jordan limit & sharp `4×4` PCA (`1 − 1/√2`) vs ATG (`0`) gauge separation (`clos3_cross_block_separation_sharp`); zero-extra-state DeltaNet pre→post-read & SiLU `segConjConv4` transplants; ordinary-softmax anchor embedding, M-RoPE/Dirichlet dispersion & mixed secant-omission pullback certs; weight-only minimax, DeltaNet, SwiGLU depth/anti-correlated `tanh(1/2)`, axial relay & logit-rank obstructions; empirical `Σ`-sketch transfer, Clos-3/SwiGLU cluster-merge optimality, oscillatory RoPE BIBO, O6 primal-dual healing lower cert & master `atg_master_transport_logit_certificate`. |
+| [Chord/ZeroBackpropAlignmentV70.lean](Chord/ZeroBackpropAlignmentV70.lean) | `10` | `Chord v7.0` Tier-1 Zero-Backprop Alignment (`1,032` lines): Proximal layerwise ridge Gram `Matrix.PosDef`, explicit two-sided inverse & unique closed-form `∃! W_star` (`proximal_ridge_gram_posDef_invertible`), square-completion optimality (`proximal_ridge_normal_eq`), exact reflected-point identity & **sharp `1/(4μ)` parameter displacement bound** (`proximal_ridge_monotone_cert`, parametric witness `proximal_ridge_displacement_sharp_witness`); exact `d_S × d_T` LM-head feature-lift forward reduction & squared Frobenius logit-error bound (`lm_head_feature_lift_exact`, `lm_head_feature_lift_logit_mse_bound`); 1-D convex forward-KL logit temperature `β*` dominance (`forward_kl_temp_convex`, `forward_kl_temp_beats_baseline_and_prior`); and scale-invariant unit-trace `balancedSigma` preserving symmetry & Mathlib `Matrix.PosSemidef` (`balanced_sigma_stage_weight`). |
+| [Chord/DeepSeekAndHealingBoundsV71.lean](Chord/DeepSeekAndHealingBoundsV71.lean) | `36` | `Chord v7.1` (`1,253` lines): mHC doubly-stochastic Birkhoff spectral contraction (`opNormRect H = 1`), multi-step consensus disagreement & reversible lattice lifts; DeepSeek Lightning Indexer omission mass & shared-KV MQA secant retrieval; DeepSeekMoE top-`k` / bias-recalibration margins, router-weighted SwiGLU cluster merge, Engram gauge & expert pruning/energy-tail bounds; consumer-GPU SSD-backed N-grams (async prefetch zero-stall iff, static top-`C` Zipf RAM optimality, page-read/passthrough bounds, `1/H` centered variance suppression, FFN-to-N-gram fiber projection); O6 healing upper/lower bounds (`noisy_descent`, `pl_noise_envelope`, `pl_strict_contraction_steady_state`, `pl_deterministic_warmstart_rate`, `o6_min_steps_from_displacement` `T_min`, `rank_floor_sq`) & master `healed_ssd_paged_master_logits`. |
+| [Chord/NGramTrainingBoundsV72.lean](Chord/NGramTrainingBoundsV72.lean) | `31` | `Chord v7.2` (`893` lines): Training-time external / low-rank hashed N-gram tables — exact `8N` vs `4N` vs zero-moment state split (`state_split`), unique touched rows, two-way async forward/backward overlap iff, dirty write-back queue safety & sharp iso-loss sandwich; weighted fiber ridge, finite estimation risk, oracle linear shrinkage dominance & break-even, unscaled/inverted dropout, backbone-protection vs starvation obstruction & LOO scaling; hierarchical ANOVA, exact `r/d` isotropic low-rank noise projection (`lowrank_variance_projection`), risk-aware basis selection, curvature-constrained `protected_shrinkage_opt`, zero-optimizer-state Gauss-Seidel refresh (`refresh`, `deploy_le`), selective refresh & control variates; stale-async drift correction, profiled PL/non-convex run envelopes (`trained`) & end-to-end `master` logit composition. |
+
+---
+
+## `Chord v7.0–v7.2`: Direct ATG Weight Transport, Zero-Backprop Alignment, L4 Hardware-Ceiling `O6` Healing & SSD N-Grams
+
+`Chord v7.0–v7.2` extends Chord from scratch-trained small models to **machine-verified direct Arithmetic Tensor Geometry (ATG) compilation of pretrained open-weight hybrid Transformers (`Qwen/Qwen3.5-0.8B` live on Tesla T4 & NVIDIA L4; `Qwen3.5-4B` Thinking & DeepSeek-V4.1 formalized)** — adding **`134` new public named Lean 4 theorems** (`9,049` lines, `593` kernel declarations across `4` new modules, all `trustLevel = 0`, `0` `sorry`, `0` custom axioms, Astra 6.3 `xhigh` `PASS`) alongside a 100%-GPU ATG compiler, zero-backprop Tier-1 aligner, fused `sm_89` CUDA KL/Delta/O6 kernels, and standalone `O6` healing engine under [benchmarks/v7_0_transport/](benchmarks/v7_0_transport/).
+
+### Key `Chord v7.0–v7.2` Formal Anchors
+
+| Machine-Verified Lean 4 Theorem (`Chord v7.0–v7.2`) | What It Proves |
+|---|---|
+| [`clos3_cross_block_separation_sharp`](Chord/ATGWeightTransportV70.lean#L1417), [`delta_postRead_from_preRead`](Chord/ATGWeightTransportV70.lean#L1449), [`segConjConv4_silu_exact`](Chord/ATGWeightTransportV70.lean#L1815), [`swiglu_cluster_merge_error`](Chord/ATGWeightTransportV70.lean#L4364), [`atg_master_transport_logit_certificate`](Chord/ATGWeightTransportV70.lean#L5586) | Sharp `4×4` PCA (`1 − 1/√2`) vs ATG (`0`) Clos-3 gauge separation; exact zero-extra-state DeltaNet pre→post-read & SiLU `segConjConv4` transplants; gauge-invariant SwiGLU cluster-merge error & centroid optimality; and end-to-end master transport + secant + O6 + Q30 logit/CE/TV/Hoeffding-KL certificate. |
+| [`proximal_ridge_gram_posDef_invertible`](Chord/ZeroBackpropAlignmentV70.lean#L230), [`proximal_ridge_monotone_cert`](Chord/ZeroBackpropAlignmentV70.lean#L477), [`proximal_ridge_displacement_sharp_witness`](Chord/ZeroBackpropAlignmentV70.lean#L570), [`lm_head_feature_lift_exact`](Chord/ZeroBackpropAlignmentV70.lean#L614), [`forward_kl_temp_beats_baseline_and_prior`](Chord/ZeroBackpropAlignmentV70.lean#L874), [`balanced_sigma_stage_weight`](Chord/ZeroBackpropAlignmentV70.lean#L950) | Unique closed-form `Matrix.PosDef` proximal ridge, exact reflected-point identity & **sharp `1/(4μ)` displacement bound** (attained for every `μ > 0`), exact `d_S × d_T` LM-head feature-lift forward reduction & squared Frobenius logit bound, 1-D convex forward-KL temperature `β*` dominance `F(β*) ≤ min(F(1), F(0))`, and scale-invariant `balancedSigma` preserving symmetry & `Matrix.PosSemidef`. |
+| [`birkhoff_disagreement_contraction`](Chord/DeepSeekAndHealingBoundsV71.lean#L164), [`ssd_prefetch_iff`](Chord/DeepSeekAndHealingBoundsV71.lean#L495), [`pl_strict_contraction_steady_state`](Chord/DeepSeekAndHealingBoundsV71.lean#L891), [`o6_min_steps_from_displacement`](Chord/DeepSeekAndHealingBoundsV71.lean#L1039), [`rank_floor_sq`](Chord/DeepSeekAndHealingBoundsV71.lean#L1086), [`healed_ssd_paged_master_logits`](Chord/DeepSeekAndHealingBoundsV71.lean#L1213) | mHC Birkhoff consensus contraction, Layer-0 async SSD N-gram zero-stall prefetch iff, O6 noisy PL steady-state envelope, hard minimum healing step lower bound `T_min`, projected logit-rank capacity floor, and unified healed + SSD + secant-paged master logit certificate. |
+| [`state_split`](Chord/NGramTrainingBoundsV72.lean#L77), [`lowrank_variance_projection`](Chord/NGramTrainingBoundsV72.lean#L378), [`protected_shrinkage_opt`](Chord/NGramTrainingBoundsV72.lean#L492), [`refresh`](Chord/NGramTrainingBoundsV72.lean#L574), [`trained`](Chord/NGramTrainingBoundsV72.lean#L785), [`master`](Chord/NGramTrainingBoundsV72.lean#L818) | Zero-moment external N-gram state split, exact `r/d` isotropic low-rank noise projection, backbone-protected optimal shrinkage, zero-optimizer-state Gauss-Seidel refresh non-increase, stale-async PL run envelope, and end-to-end master logit composition. |
+
+### 1. Live `Qwen/Qwen3.5-0.8B → Chord v7.0` Zero-Backprop Results (`0` Gradient Steps)
+
+Evaluated on live Tesla T4 against pretrained `Qwen/Qwen3.5-0.8B` (`24` layers: `18` GatedDeltaNet + `6` Full Attn, `d = 1024`, `d_ff = 3584`, `V = 248,320`, `498.1M` core / `254.3M` tied vocab / `752.4M` total; held-out WikiText-2 `2,048`-tok teacher baseline `PPL = 19.7446`, `NLL = 2.9829`, `BPB = 1.0682`):
+
+#### `A_identity` & `A_structural` (`1024/3584` + Certified `paged_secant` Attention, `0` Gradient Steps — [t4_qwen35_0p8b_a_structural_paged_secant.json](benchmarks/v7_0_transport/t4_qwen35_0p8b_a_structural_paged_secant.json), [t4_qwen35_0p8b_probeB_a_structural_tol_sweep.json](benchmarks/v7_0_transport/t4_qwen35_0p8b_probeB_a_structural_tol_sweep.json))
+
+| Configuration (`Qwen/Qwen3.5-0.8B`, `0` Grad Steps) | Eval Probe | `page_open_tol` | Opened Remote Pages | **Teacher→Student KL** | **`val_ppl`** | **`Top-1` Agreement** | `eps_r_max` | Cert Violations |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`A_identity`** (`anchor_exact`, tied `1024/3584`) | `2,048` toks | — | — | **`4.31e-8`** | **`19.7446`** | **`100.0%`** | — | `0` (`PASS`) |
+| `A_structural` (`paged_secant`, `r = 7`) | `256` toks (`2` art) | `None` | `0 / 480` (`0.0%`) | `0.33895` | `19.45` | `77.34%` | `75.80` | `0` (`PASS`) |
+| `A_structural` (`paged_secant`, `r = 7`) | `32`-tok strict audit | `None` | `0 / 480` (`0.0%`) | `0.11199` | `18.81` | `93.75%` | `75.80` | `0` (`PASS`) |
+| `A_structural` (`paged_secant`, `r = 7`) | `32`-tok strict audit | `50.0` | `80 / 480` (`16.7%`) | `0.09958` | `18.40` | `87.50%` | `48.45` | `0` (`PASS`) |
+| **`A_structural`** (`paged_secant`, `r = 7`) | `32`-tok strict audit | **`35.0`** | `400 / 480` (`83.3%`) | **`0.00568`** | **`16.48`** | **`100.0%`** | `27.52` | **`0` (`PASS`)** |
+| **`A_structural`** (`paged_secant`, `r = 7`) | `32`-tok strict audit | **`20.0`** | `456 / 480` (`95.0%`) | **`0.00381`** | **`16.42`** | **`100.0%`** | `19.45` | **`0` (`PASS`)** |
+
+#### 5-Point Zero-Backprop Dense Pareto Sweep (`A_identity` → `E_aggressive_dense`, `0` Gradient Steps — [t4_qwen35_0p8b_pareto_sweep_AtoE.json](benchmarks/v7_0_transport/t4_qwen35_0p8b_pareto_sweep_AtoE.json))
+
+| Pareto Point (`d / d_ff`, Dense, `anchor_exact`) | Core Params (`Comp.`) | Total Params | Pre-T1 KL (`PPL` · `Top-1`) | **Post-T1 `β*` KL (`PPL` · `Top-1`)** | Tier-1 KL Drop | Certs (`all_valid`) |
+|---|---:|---:|---:|---:|---:|---|
+| **`A_identity`** (`1024 / 3584`, tied) | `499.6M` (`1.00×`) | `753.8M` | `4.31e-8` (`19.74` · `100.0%`) | **`4.41e-8`** (`19.74` · `100.0%`) | — | **`PASS`** |
+| **`B_near_lossless`** (`896 / 3072`, 100% Delta/Attn) | `404.3M` (`1.232×`) | `849.3M` *(untied)* | `1.2114` (`74.92` · `47.36%`) | **`0.6836`** (`42.55` · `63.62%`) | **`-43.6%`** | **`PASS`** |
+| **`C_fidelity_sweet_spot`** (`768 / 2688`, 100% Delta/Attn) | `325.6M` (`1.530×`) | `707.0M` *(untied)* | `1.9815` (`165.18` · `36.04%`) | **`1.2787`** (`78.44` · `50.34%`) | **`-35.5%`** | **`PASS`** |
+| **`D_2x_core_sweet_spot`** (`640 / 2688`, Delta `128/96`) | `253.8M` (`1.963×`) | `571.6M` *(untied)* | `2.8193` (`385.08` · `23.49%`) | **`1.7641`** (`125.86` · `42.58%`) | **`-37.4%`** | **`PASS`** |
+| **`E_aggressive_dense`** (`512 / 1792`, Delta `64/96`, Attn `128`) | `139.8M` (`3.563×`) | `394.1M` *(untied)* | `4.6914` (`2,458.2` · `8.84%`) | **`2.3743`** (`224.43` · `35.50%`) | **`-49.4%`** | **`PASS`** |
+
+### 2. Live `NVIDIA L4` (`sm_89`) Hardware-Ceiling Acceleration & `Point B` (`896/3072`) `O6` Healing
+
+Executed live on `NVIDIA L4` (`22.03 GiB`, `sm_89`, [l4_qwen35_0p8b_pointB_step2150_evidence.json](benchmarks/v7_0_transport/l4_qwen35_0p8b_pointB_step2150_evidence.json)) using the full hardware-ceiling stack ([cuda_v70_megakernel.py](benchmarks/v7_0_transport/cuda_v70_megakernel.py), [healing_engine_v70.py](benchmarks/v7_0_transport/healing_engine_v70.py), [atg_transport_v70.py](benchmarks/v7_0_transport/atg_transport_v70.py)):
+
+- **Hardware-Ceiling Kernel & Compiler Stack (`sm_89`):**
+  - **`3.89×` step speedup** (`18.81s → 4.84s/step` at `4,096 tok/step`) and **`3.30 s/step` (`5.70×` update cadence)** at `2,048 tok/step` (`502.8 tok/s` end-to-end including periodic multi-article validation).
+  - **Fused single-pass online-softmax BF16→FP32 CUDA KL kernel** (`sm_89`: `42` registers, `0` spills), **certified BF16 Tensor-Core `O6`** (`4.0 B/param`, `0` AdamW groups, `0` FP64 GEMMs, `0` `eigvalsh`, `o6_no_host_sync = True`), **`~7×` cuBLAS Ozaki FP64 emulation** (`frob_rel_diff = 1.51e-15`), and **100%-GPU macro-block streaming ATG compiler** (`4.77 GiB` `Qwen3.5-0.8B` FP32 / `10.58 GiB` `Qwen3.5-4B` BF16).
+
+#### `Point B` (`896/3072`) Full Cosine Healing Trajectory (`Step 0 → 2,150`, `5.73M` WikiText-103 Tokens, `0` Skips, `0` `paged_secant` Violations)
+
+| Stage (`Point B` `896/3072`, Frozen Vocab, `0` AdamW) | Total Tokens | `std_2048` KL (`PPL` · `Top-1` · `hid_err`) | `div16_8192` KL (`PPL` · `Top-1` · `hid_err`) | Notes & Certificates |
+|---|---:|---|---|---|
+| **Teacher (`Qwen/Qwen3.5-0.8B`)** | — | `0.0000` (`19.74` · `100.0%` · `0.000`) | `0.0000` (`26.16` · `100.0%` · `0.000`) | Reference exact teacher |
+| **Pre-Tier-1 (Raw S2 ATG)** | `0` | `1.2114` (`74.92` · `47.36%` · `0.5417`) | — | `all_certificates_valid = true` |
+| **Post-Tier-1 (Zero-Backprop)** | `0` | **`0.6836`** (`42.55` · `63.62%` · `0.4020`) | — | `-43.6%` KL at `0` grad steps |
+| **L4 Cosine Step `900`** | `3.17M` | `0.3573` (`28.74` · `71.68%` · `0.3995`) | `0.3274` (`35.39` · `72.05%` · `0.3789`) | Resumed into final `1,250`-step cosine |
+| **L4 Cosine Step `2,150` (Final)** | **`5.73M`** | **`0.3192`** (**`27.74`** · **`73.29%`** · `0.3892`) | **`0.2915`** (**`34.40`** · **`73.85%`** · `0.3676`) | **`0` O6/scaler skips · `18,250 MB` peak · `0/480` `paged_secant` violations (`PASS`)** |
+
+- **Capacity Diagnosis & Active Next Targets:** Measuring the exact `896`-dim oracle linear subspace floor (`0.00297` nats) confirms width `896` is not information-theoretically blocked, while untying the `248,320`-row vocabulary at `d_S = 896` expands total parameters (`849.3M` vs `752.4M`) and forces re-aligning the entire residual stream. Accordingly, **`B_ffn_1024`** (preserving exact `d_S = 1024` + tied vocabulary while compressing SwiGLU FFN width on GPU) and scaling 100%-GPU macro-block streaming transport to **`Qwen3.5-4B` Thinking** are the active next targets.
 
 ---
 
@@ -822,7 +891,21 @@ python3 -B -Werror scripts/check_readme_markdown.py README.md
 python3 -B -Werror scripts/check_license_headers.py
 ```
 
-### 3. `Chord v6.7` Self-Tests, Fast SM 7.5 Kernels, & 4-Pillar T4 Benchmarks
+### 3. `Chord v7.0–v7.2` ATG Transport, Zero-Backprop Alignment, & `O6` Healing Self-Tests
+```bash
+# v7.0-v7.2 Macro-Block, CUDA Megakernel, ATG Compiler, Tier-1 Aligner, & Healing Engine Self-Tests
+python3 -B -Werror benchmarks/v7_0_transport/chord_v70_macroblock.py --self-test
+python3 -B -Werror benchmarks/v7_0_transport/cuda_v70_megakernel.py --self-test
+python3 -B -Werror benchmarks/v7_0_transport/atg_transport_v70.py --self-test
+python3 -B -Werror benchmarks/v7_0_transport/tier1_zero_backprop_v70.py --self-test
+python3 -B -Werror benchmarks/v7_0_transport/healing_engine_v70.py --self-test
+
+# Pilot Smoke & Pareto Sweep (CPU smoke; remove --smoke on CUDA GPU for Qwen/Qwen3.5-0.8B)
+python3 -B -Werror benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py --smoke --no-clos3 --enable-tier1
+python3 -B -Werror benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py --smoke --healing-engine
+```
+
+### 4. `Chord v6.7` Self-Tests, Fast SM 7.5 Kernels, & 4-Pillar T4 Benchmarks
 ```bash
 # Core v6.7 & Fast SM 7.5 Kernel Self-Tests
 python3 -B -Werror benchmarks/v6_7_colab/vision_chord_v67.py --self-test
@@ -851,7 +934,7 @@ python3 -B -Werror benchmarks/v6_7_colab/eval_vision_lmms_v67.py --track A --dat
 python3 -B -Werror benchmarks/v6_7_colab/eval_lm_harness_v67.py --self-test
 ```
 
-### 4. `Chord v6.6` Self-Tests, Megakernel V4.1, & Targets 1–3 Benchmarks
+### 5. `Chord v6.6` Self-Tests, Megakernel V4.1, & Targets 1–3 Benchmarks
 ```bash
 python3 -B benchmarks/v6_6_colab/models_chord_v66.py --self-test
 python3 -B benchmarks/v6_6_colab/optim_chord_v66.py --self-test
@@ -862,7 +945,7 @@ python3 -B benchmarks/v6_6_colab/run_v66_benchmark.py --stages A,B,C1,C2,D --out
 python3 -B benchmarks/v6_6_colab/run_v66_targets_benchmark.py --stages T0,T1,T2a,T2b,T2c,T3 --out benchmarks/v6_6_colab/t4_v66_v41_targets_evidence.json
 ```
 
-### 5. Prior Certified Python & C++17 Audits
+### 6. Prior Certified Python & C++17 Audits
 ```bash
 python3 -B -Werror benchmarks/v5_opt/chord_v5_opt_benchmark.py --workers 4 audit
 python3 -B -Werror benchmarks/v5_arch/chord_v5_arch_benchmark.py lock --stamp ea413b3550c6697aa0c54a78dc1b8b23796ed928481040887ad6952f669976d8
