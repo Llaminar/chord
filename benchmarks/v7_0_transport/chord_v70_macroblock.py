@@ -42,9 +42,12 @@ Implements the Qwen3.5/3.8-isomorphic Chord v7.0 student architecture synchroniz
 from __future__ import annotations
 
 import argparse
+import ast
 from fractions import Fraction
+import inspect
 import json
 import math
+import textwrap
 from dataclasses import dataclass
 from typing import Any
 
@@ -478,6 +481,183 @@ def _validated_spectral_ub_f64(mat: torch.Tensor) -> float:
     schur_ub = s * math.sqrt(norm1_u * norminf_u) * (1.0 + 2.0 * _gamma_for_dtype(d0 + d1 + 10, torch.float64))
     ub = min(frob_ub, schur_ub)
     return ub if _is_safe_normal_f64(ub) else float("inf")
+
+
+def _safe_normal_mask_f64(t: torch.Tensor) -> torch.Tensor:
+    """Vectorized elementwise mask for exact `0.0` or safe normal FP64 range `[1e-250, 1e250]`."""
+    at = t.detach().abs()
+    return torch.isfinite(t) & ((at == 0.0) | ((at >= 1.0e-250) & (at <= 1.0e250)))
+
+
+def _nan_to_inf_max_f64(t: torch.Tensor) -> torch.Tensor:
+    """Vectorized NaN-safe fail-closed maximum (maps any NaN to `+inf`, ZERO `.item()`)."""
+    if t.numel() == 0:
+        return torch.zeros((), device=t.device, dtype=torch.float64)
+    return torch.where(torch.isnan(t), torch.full_like(t, float("inf")), t).amax()
+
+
+def _gamma_f64_tensor(n_t: torch.Tensor) -> torch.Tensor:
+    """Vectorized Higham rounding factor `gamma_n(u_64)` failing closed to `+inf` (ZERO `.item()`)."""
+    u64 = 1.1102230246251565e-16
+    nu = n_t.clamp_min(0).to(dtype=torch.float64) * u64
+    safe_den = torch.where(nu < 0.5, 1.0 - nu, torch.ones_like(nu))
+    return torch.where(nu >= 0.5, torch.full_like(nu, float("inf")), nu / safe_den)
+
+
+def _batched_validated_spectral_ub_f64(mat: torch.Tensor) -> torch.Tensor:
+    """Vectorized batched elementary upper bound on `||mat[..., :, :]||_2` (ZERO SVD, ZERO `.item()`)."""
+    if mat.numel() == 0:
+        return torch.zeros(mat.shape[:-2], device=mat.device, dtype=torch.float64)
+    m = mat.detach().to(dtype=torch.float64)
+    inf_out = torch.full(m.shape[:-2], float("inf"), device=m.device, dtype=torch.float64)
+    all_fin = torch.isfinite(m).all(dim=(-2, -1))
+    s = torch.where(all_fin, m.abs().amax(dim=(-2, -1)), inf_out)
+    is_zero = all_fin & (s == 0.0)
+    s_ok = all_fin & (s > 0.0) & _safe_normal_mask_f64(s)
+    s_safe = torch.where(s_ok, s, torch.ones_like(s))
+    ms = torch.where(
+        s_ok.unsqueeze(-1).unsqueeze(-1),
+        m / s_safe.unsqueeze(-1).unsqueeze(-1),
+        torch.zeros_like(m),
+    )
+    d0, d1 = int(m.shape[-2]), int(m.shape[-1])
+    frob_u = torch.sqrt((ms * ms).sum(dim=(-2, -1)))
+    frob_ub = s_safe * frob_u * (1.0 + 2.0 * _gamma_for_dtype(d0 * d1 + 10, torch.float64))
+    norm1_u = ms.abs().sum(dim=-2).amax(dim=-1)
+    norminf_u = ms.abs().sum(dim=-1).amax(dim=-1)
+    schur_ub = s_safe * torch.sqrt(norm1_u * norminf_u) * (1.0 + 2.0 * _gamma_for_dtype(d0 + d1 + 10, torch.float64))
+    ub = torch.minimum(frob_ub, schur_ub)
+    ub_ok = s_ok & _safe_normal_mask_f64(ub)
+    return torch.where(is_zero, torch.zeros_like(ub), torch.where(ub_ok, ub, inf_out))
+
+
+class _LazyPagedSecantCert(dict):
+    """Dict of `paged_secant` certificates keeping scalar reductions on-device until inspected.
+
+    Guarantees ZERO GPU->CPU host syncs (`.cpu()`/`.item()`/`.tolist()`) inside `_compute_paged_secant`
+    while materializing exact Python `float`/`bool`/`int` scalar fields in a single batched host read
+    whenever a caller inspects any scalar summary key (`eps_r_max`, `all_certified`, `opened_pages`, etc.).
+    """
+
+    _LAZY_KEYS: tuple[str, ...] = (
+        "eps_r_max",
+        "eps_r_analytical_max",
+        "eps_r_fp_max",
+        "all_certified",
+        "tol_satisfied",
+        "opened_pages",
+        "total_remote_pages",
+    )
+
+    def __init__(
+        self,
+        *,
+        eps_r: torch.Tensor,
+        eps_r_max_t: torch.Tensor,
+        eps_alg_max_t: torch.Tensor,
+        eps_fp_max_t: torch.Tensor,
+        all_cert_t: torch.Tensor,
+        tol_ok_t: torch.Tensor,
+        opened_pages_t: torch.Tensor,
+        total_remote_pages_t: torch.Tensor,
+    ) -> None:
+        super().__init__(mode="paged_secant", eps_r=eps_r)
+        self._lazy_tensors: tuple[torch.Tensor, ...] | None = (
+            eps_r_max_t.detach(),
+            eps_alg_max_t.detach(),
+            eps_fp_max_t.detach(),
+            all_cert_t.detach(),
+            tol_ok_t.detach(),
+            opened_pages_t.detach(),
+            total_remote_pages_t.detach(),
+        )
+        self._materialized = False
+
+    def _materialize(self) -> None:
+        if self._materialized:
+            return
+        assert self._lazy_tensors is not None
+        e_max_t, e_alg_t, e_fp_t, all_c_t, tol_t, open_t, tot_t = self._lazy_tensors
+        # Coalesced single batched host read for all 7 summary scalars (exact in FP64 for counts < 2^53)
+        vals = (
+            torch.stack(
+                (
+                    e_max_t.to(dtype=torch.float64),
+                    e_alg_t.to(dtype=torch.float64),
+                    e_fp_t.to(dtype=torch.float64),
+                    all_c_t.to(dtype=torch.float64),
+                    tol_t.to(dtype=torch.float64),
+                    open_t.to(dtype=torch.float64),
+                    tot_t.to(dtype=torch.float64),
+                )
+            )
+            .tolist()
+        )
+        super().__setitem__("eps_r_max", float(vals[0]))
+        super().__setitem__("eps_r_analytical_max", float(vals[1]))
+        super().__setitem__("eps_r_fp_max", float(vals[2]))
+        super().__setitem__("all_certified", bool(int(vals[3])))
+        super().__setitem__("tol_satisfied", bool(int(vals[4])))
+        super().__setitem__("opened_pages", int(vals[5]))
+        super().__setitem__("total_remote_pages", int(vals[6]))
+        self._lazy_tensors = None
+        self._materialized = True
+
+    def __contains__(self, key: object) -> bool:
+        if key in self._LAZY_KEYS:
+            return True
+        return super().__contains__(key)
+
+    def __getitem__(self, key: str) -> Any:
+        if (not self._materialized) and (key in self._LAZY_KEYS):
+            self._materialize()
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if (not self._materialized) and (key in self._LAZY_KEYS):
+            self._materialize()
+        return super().get(key, default)
+
+    def keys(self):  # type: ignore[override]
+        self._materialize()
+        return super().keys()
+
+    def values(self):  # type: ignore[override]
+        self._materialize()
+        return super().values()
+
+    def items(self):  # type: ignore[override]
+        self._materialize()
+        return super().items()
+
+    def __iter__(self):  # type: ignore[override]
+        self._materialize()
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        return 2 + len(self._LAZY_KEYS) if not self._materialized else super().__len__()
+
+    def copy(self) -> dict[str, Any]:
+        self._materialize()
+        return dict(super().items())
+
+    def __repr__(self) -> str:
+        self._materialize()
+        return super().__repr__()
+
+    def __eq__(self, other: object) -> bool:
+        self._materialize()
+        return super().__eq__(other)
+
+    def pop(self, key: str, *args: Any) -> Any:  # type: ignore[override]
+        if (not self._materialized) and (key in self._LAZY_KEYS):
+            self._materialize()
+        return super().pop(key, *args)
+
+    def setdefault(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        if (not self._materialized) and (key in self._LAZY_KEYS):
+            self._materialize()
+        return super().setdefault(key, default)
 
 
 def rms_norm_v70(
@@ -1600,14 +1780,384 @@ class PositiveNullAnchorPagedAttentionV70(nn.Module):
             "total_remote_pages": 0,
         }
 
-    def _compute_paged_secant(
+    def _paged_secant_partition(
+        self,
+        bsz: int,
+        seqlen: int,
+        seg_ids: torch.Tensor | None,
+        device: torch.device,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Vectorized same-document page partition matching Lean §VI.4 (ZERO Python loops, ZERO `.item()`).
+
+        Because every remote page `[p_start, p_end)` satisfies `p_end <= win_lo(t) <= t < seg_end(t)`
+        within a contiguous document segment, EVERY remote-capable page has exact length `m_len == page_size`
+        and there are at most `n_rem_cap = max(0, (seqlen - window_size) // page_size)` remote-capable pages
+        per batch item regardless of `seg_ids`.
+        """
+        win_sz = self.window_size
+        page_sz = self.page_size
+        t_idx = torch.arange(seqlen, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, seqlen)
+        if seg_ids is None:
+            seg_vals = torch.zeros((bsz, seqlen), device=device, dtype=torch.long)
+            seg_start = seg_vals
+            seg_end = torch.full((bsz, seqlen), seqlen, device=device, dtype=torch.long)
+        else:
+            seg_vals = seg_ids.to(device=device, dtype=torch.long)
+            is_seg_start = torch.ones((bsz, seqlen), device=device, dtype=torch.bool)
+            is_seg_end = torch.ones((bsz, seqlen), device=device, dtype=torch.bool)
+            if seqlen > 1:
+                diff = seg_vals[:, 1:] != seg_vals[:, :-1]
+                is_seg_start[:, 1:] = diff
+                is_seg_end[:, :-1] = diff
+            seg_start = torch.where(is_seg_start, t_idx, torch.zeros_like(t_idx)).cummax(dim=1).values
+            end_cand = torch.where(is_seg_end, t_idx + 1, torch.full_like(t_idx, seqlen))
+            seg_end = end_cand.flip(1).cummin(dim=1).values.flip(1)
+
+        doc_pos = t_idx - seg_start
+        win_lo = torch.maximum(seg_start, t_idx - (win_sz - 1))
+        rem_end = seg_start + ((win_lo - seg_start) // page_sz) * page_sz
+
+        n_rem_cap = max(0, (seqlen - win_sz) // page_sz)
+        if n_rem_cap == 0:
+            return seg_vals, seg_start, doc_pos, win_lo, rem_end, 0, None, None, None
+
+        is_rem_start = ((doc_pos % page_sz) == 0) & ((t_idx + page_sz + win_sz) <= seg_end)
+        slot_idx = is_rem_start.to(torch.long).cumsum(dim=1) - 1
+        safe_slot = slot_idx.clamp(0, n_rem_cap - 1)
+        page_starts = torch.zeros((bsz, n_rem_cap), device=device, dtype=torch.long)
+        page_starts.scatter_add_(1, safe_slot, torch.where(is_rem_start, t_idx, torch.zeros_like(t_idx)))
+        page_valid_cnt = torch.zeros((bsz, n_rem_cap), device=device, dtype=torch.long)
+        page_valid_cnt.scatter_add_(1, safe_slot, is_rem_start.to(torch.long))
+        page_valid = page_valid_cnt > 0  # [B, N_p]
+
+        offs = torch.arange(page_sz, device=device, dtype=torch.long).view(1, 1, page_sz)
+        page_tok_idx = (page_starts.unsqueeze(-1) + offs).clamp(0, seqlen - 1)  # [B, N_p, P]
+        page_seg = seg_vals.gather(1, page_starts)  # [B, N_p]
+        page_ends = page_starts + page_sz  # [B, N_p]
+        rem_mask = (
+            page_valid.unsqueeze(1)
+            & (page_seg.unsqueeze(1) == seg_vals.unsqueeze(2))
+            & (page_ends.unsqueeze(1) <= win_lo.unsqueeze(2))
+        )  # [B, T, N_p]
+        return seg_vals, seg_start, doc_pos, win_lo, rem_end, n_rem_cap, page_valid, page_tok_idx, rem_mask
+
+    def _compute_paged_secant_fast_fp32(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
         seg_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Local exact window + Lean §VI.4 symmetric-ball rank-`r` Secant Page Cache with sound FP64 certificates.
+        """Vectorized GPU FP32 fast-path for training/eval (`return_trace=False`, `page_open_tol=None`, `orig_dtype != fp64`).
+
+        Executes 100% vectorized batched GPU tensor ops with ZERO Python `(b, h, t, pg)` loops,
+        ZERO `.cpu()`, ZERO `.item()`, `O(B*H*T*(W+P+N_p))` linear memory, detached value-scale
+        overflow immunity, and thin-QR `[P x P]` SVD when `P < d_h`.
+        """
+        bsz, seqlen, heads, d_h = q.shape
+        orig_dtype = q.dtype
+        device = q.device
+        scale = 1.0 / math.sqrt(float(d_h))
+        page_sz = self.page_size
+        win_sz = self.window_size
+        rank_r = self.secant_rank
+        need_kv_grad = bool(k.requires_grad or v.requires_grad)
+
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            q_bh_raw = q.permute(0, 2, 1, 3).to(dtype=torch.float32)  # [B, H, T, d_h]
+            k_bh_raw = k.permute(0, 2, 1, 3).to(dtype=torch.float32)
+            v_bh_raw = v.permute(0, 2, 1, 3).to(dtype=torch.float32)
+
+            # Causal/same-doc nonfinite operand sanitization (prevents IEEE 0.0 * inf/NaN pollution
+            # from future or cross-document tokens while propagating NaN ONLY to affected queries, B1!)
+            q_fin_el = torch.isfinite(q_bh_raw.detach())
+            k_fin_el = torch.isfinite(k_bh_raw.detach())
+            v_fin_el = torch.isfinite(v_bh_raw.detach())
+            q_fin_tok = q_fin_el.all(dim=-1)  # [B, H, T]
+            k_fin_tok = k_fin_el.all(dim=-1)
+            v_fin_tok = v_fin_el.all(dim=-1)
+            q_bh = torch.where(q_fin_el, q_bh_raw, torch.zeros_like(q_bh_raw))
+            k_bh = torch.where(k_fin_el, k_bh_raw, torch.zeros_like(k_bh_raw))
+            v_clean_raw = torch.where(v_fin_el, v_bh_raw, torch.zeros_like(v_bh_raw))
+
+            # Detached homogeneous value rescaling on finite elements only (prevents FP32 overflow on large |v|)
+            v_max_abs = v_clean_raw.detach().abs().amax(dim=(-2, -1), keepdim=True)
+            v_scale = torch.where(
+                v_max_abs > 1.0,
+                v_max_abs,
+                torch.ones_like(v_max_abs),
+            )
+            v_bh = v_clean_raw / v_scale
+
+            qt_sc = q_bh * scale
+            q_norm_t = _scaled_l2_norm(qt_sc, dim=-1)  # [B, H, T]
+            q_fin_tok = q_fin_tok & torch.isfinite(qt_sc.detach()).all(dim=-1) & torch.isfinite(q_norm_t.detach())
+
+            _, _, _, _, rem_end, n_rem_cap, page_valid, page_tok_idx, rem_mask = self._paged_secant_partition(
+                bsz, seqlen, seg_ids, device
+            )
+
+            # 1. Local exact visible window `[rem_end[b, t], t]` in linear O(B*H*T*(W+P)) striped matmuls
+            l_vis_max = min(seqlen, win_sz + page_sz - 1)
+            q_blk = seqlen if seqlen <= 512 else max(256, l_vis_max)
+            m_vis_chunks: list[torch.Tensor] = []
+            z_vis_loc_chunks: list[torch.Tensor] = []
+            num_vis_loc_chunks: list[torch.Tensor] = []
+            vis_ok_chunks: list[torch.Tensor] = []
+            for t0 in range(0, seqlen, q_blk):
+                t1 = min(seqlen, t0 + q_blk)
+                k0 = max(0, t0 - (win_sz + page_sz - 2))
+                q_len = t1 - t0
+                k_len = t1 - k0
+                j_idx = torch.arange(k0, t1, device=device, dtype=torch.long)
+                t_sub = torch.arange(t0, t1, device=device, dtype=torch.long)
+                vis_m = (
+                    (j_idx.view(1, 1, k_len) >= rem_end[:, t0:t1].unsqueeze(-1))
+                    & (j_idx.view(1, 1, k_len) <= t_sub.view(1, q_len, 1))
+                ).unsqueeze(1)  # [B, 1, Q_len, K_len]
+                s_sub = torch.matmul(qt_sc[:, :, t0:t1, :], k_bh[:, :, k0:t1, :].transpose(-1, -2))
+                kv_fin_sub = k_fin_tok[:, :, k0:t1].unsqueeze(-2) & v_fin_tok[:, :, k0:t1].unsqueeze(-2)
+                vis_ok_sub = ((~vis_m) | (kv_fin_sub & torch.isfinite(s_sub.detach()))).all(dim=-1)
+                m_sub = torch.where(
+                    vis_m, s_sub.detach(), torch.full_like(s_sub, float("-inf"))
+                ).amax(dim=-1)
+                m_sub_safe = torch.where(torch.isfinite(m_sub), m_sub, torch.zeros_like(m_sub))
+                s_shift = torch.where(
+                    vis_m & vis_ok_sub.unsqueeze(-1) & torch.isfinite(m_sub).unsqueeze(-1),
+                    s_sub - m_sub_safe.unsqueeze(-1),
+                    torch.zeros_like(s_sub),
+                )
+                w_loc = torch.where(
+                    vis_m & vis_ok_sub.unsqueeze(-1) & torch.isfinite(m_sub).unsqueeze(-1),
+                    torch.exp(s_shift),
+                    torch.zeros_like(s_sub),
+                )
+                m_vis_chunks.append(m_sub)
+                z_vis_loc_chunks.append(w_loc.sum(dim=-1))
+                num_vis_loc_chunks.append(torch.matmul(w_loc, v_bh[:, :, k0:t1, :]))
+                vis_ok_chunks.append(vis_ok_sub)
+
+            m_vis = m_vis_chunks[0] if len(m_vis_chunks) == 1 else torch.cat(m_vis_chunks, dim=2)
+            z_vis_loc = z_vis_loc_chunks[0] if len(z_vis_loc_chunks) == 1 else torch.cat(z_vis_loc_chunks, dim=2)
+            num_vis_loc = num_vis_loc_chunks[0] if len(num_vis_loc_chunks) == 1 else torch.cat(num_vis_loc_chunks, dim=2)
+            vis_ok = vis_ok_chunks[0] if len(vis_ok_chunks) == 1 else torch.cat(vis_ok_chunks, dim=2)
+
+            if n_rem_cap == 0:
+                query_ok = q_fin_tok & vis_ok & torch.isfinite(m_vis)
+                z_safe = torch.where(query_ok, z_vis_loc, torch.ones_like(z_vis_loc))
+                y_w = torch.where(
+                    query_ok.unsqueeze(-1),
+                    (num_vis_loc / z_safe.unsqueeze(-1)) * v_scale,
+                    torch.full_like(num_vis_loc, float("nan")),
+                )
+                out_final = y_w.to(dtype=orig_dtype).permute(0, 2, 1, 3)
+                return out_final, {"mode": "paged_secant"}
+
+            assert page_valid is not None and page_tok_idx is not None and rem_mask is not None
+            rem_mask_h = rem_mask.unsqueeze(1)  # [B, 1, T, N_p]
+            idx_gather = page_tok_idx.reshape(bsz, 1, n_rem_cap * page_sz, 1).expand(
+                bsz, heads, n_rem_cap * page_sz, d_h
+            )
+            kp = k_bh.gather(2, idx_gather).reshape(bsz, heads, n_rem_cap, page_sz, d_h)
+            vp = v_bh.gather(2, idx_gather).reshape(bsz, heads, n_rem_cap, page_sz, d_h)
+
+            tok_idx_bh = page_tok_idx.reshape(bsz, 1, n_rem_cap * page_sz).expand(
+                bsz, heads, n_rem_cap * page_sz
+            )
+            pg_kv_fin = (
+                page_valid.unsqueeze(1)
+                & k_fin_tok.gather(2, tok_idx_bh).reshape(bsz, heads, n_rem_cap, page_sz).all(dim=-1)
+                & v_fin_tok.gather(2, tok_idx_bh).reshape(bsz, heads, n_rem_cap, page_sz).all(dim=-1)
+            )  # [B, H, N_p]
+
+            k_bar = kp.mean(dim=-2)  # [B, H, N_p, d_h]
+            v_sum = vp.sum(dim=-2)
+            v_bar = vp.mean(dim=-2)
+            dk = kp - k_bar.unsqueeze(-2)
+            dv = vp - v_bar.unsqueeze(-2)
+            r_k_rad_t = _scaled_l2_norm(dk, dim=-1).amax(dim=-1)  # [B, H, N_p]
+
+            s_bar_t = torch.matmul(qt_sc, k_bar.transpose(-1, -2))  # [B, H, T, N_p]
+            delta_t = q_norm_t.unsqueeze(-1) * r_k_rad_t.unsqueeze(-2)  # [B, H, T, N_p]
+
+            pg_pair_ok = pg_kv_fin.unsqueeze(-2) & torch.isfinite(s_bar_t.detach() + delta_t.detach())
+            rem_active_ok = rem_mask_h & pg_pair_ok
+            rem_ok = ((~rem_mask_h) | pg_pair_ok).all(dim=-1)  # [B, H, T]
+
+            hi_rem = torch.where(
+                rem_active_ok,
+                s_bar_t.detach() + delta_t.detach(),
+                torch.full_like(s_bar_t, float("-inf")),
+            ).amax(dim=-1)
+            m_shift = torch.maximum(m_vis, hi_rem).detach()
+            query_ok = q_fin_tok & vis_ok & rem_ok & torch.isfinite(m_vis) & torch.isfinite(m_shift)
+            m_shift_safe = torch.where(query_ok, m_shift, torch.zeros_like(m_shift))
+            rem_active_ok = rem_active_ok & query_ok.unsqueeze(-1)
+
+            scale_vis = torch.where(
+                query_ok,
+                torch.exp(torch.where(query_ok, m_vis - m_shift_safe, torch.zeros_like(m_vis))),
+                torch.zeros_like(m_vis),
+            )
+            z_vis = scale_vis * z_vis_loc
+            num_vis = scale_vis.unsqueeze(-1) * num_vis_loc
+
+            s_bar_safe = torch.where(rem_active_ok, s_bar_t, torch.zeros_like(s_bar_t))
+            delta_safe = torch.where(rem_active_ok, delta_t, torch.zeros_like(delta_t))
+            e_hi_t = torch.where(
+                rem_active_ok,
+                torch.exp((s_bar_safe - m_shift_safe.unsqueeze(-1)) + delta_safe),
+                torch.zeros_like(s_bar_t),
+            )
+            u_c_t = e_hi_t * 0.5 * (1.0 + torch.exp(-2.0 * delta_safe))
+            two_d = 2.0 * delta_safe
+            safe_two_d = torch.where(two_d > 1.0e-3, two_d, torch.ones_like(two_d))
+            slope_ratio = torch.where(
+                two_d > 1.0e-3,
+                -torch.expm1(-safe_two_d) / safe_two_d,
+                1.0 - delta_safe + (2.0 / 3.0) * (delta_safe * delta_safe),
+            )
+            b_c_t = e_hi_t * slope_ratio
+
+            z_rem = float(page_sz) * u_c_t.sum(dim=-1)
+            num_rem = torch.matmul(u_c_t, v_sum)  # [B, H, T, d_h]
+
+            # Low-rank covariance contraction via two batched GEMMs (striped when T > 512 for linear memory!)
+            if page_sz > 1 and rank_r > 0:
+                bh = bsz * heads
+                q_flat = qt_sc.reshape(bh, seqlen, d_h)
+                q_cov_blk = seqlen if seqlen <= 512 else 256
+                if rank_r >= min(d_h, page_sz - 1):
+                    # Exact factors: dv^T @ (dk @ q_s) with ZERO SVD!
+                    dk_flat = dk.reshape(bh, n_rem_cap * page_sz, d_h)
+                    dv_flat = dv.reshape(bh, n_rem_cap * page_sz, d_h)
+                    if q_cov_blk >= seqlen:
+                        q_dk = torch.bmm(q_flat, dk_flat.transpose(-1, -2)).reshape(bsz, heads, seqlen, n_rem_cap, page_sz)
+                        w_q_dk = (b_c_t.unsqueeze(-1) * q_dk).reshape(bh, seqlen, n_rem_cap * page_sz)
+                        cov_sum = torch.bmm(w_q_dk, dv_flat).reshape(bsz, heads, seqlen, d_h)
+                    else:
+                        cov_chunks: list[torch.Tensor] = []
+                        for t0 in range(0, seqlen, q_cov_blk):
+                            t1 = min(seqlen, t0 + q_cov_blk)
+                            q_dk_c = torch.bmm(q_flat[:, t0:t1, :], dk_flat.transpose(-1, -2)).reshape(
+                                bsz, heads, t1 - t0, n_rem_cap, page_sz
+                            )
+                            w_c = (b_c_t[:, :, t0:t1, :].unsqueeze(-1) * q_dk_c).reshape(bh, t1 - t0, n_rem_cap * page_sz)
+                            cov_chunks.append(torch.bmm(w_c, dv_flat).reshape(bsz, heads, t1 - t0, d_h))
+                        cov_sum = torch.cat(cov_chunks, dim=2)
+                else:
+                    # Genuinely truncated rank: unit-scaled thin-QR [P x P] SVD when P < d_h (4096x faster on d=256!)
+                    with torch.no_grad():
+                        dv_det = dv.detach()
+                        dk_det = dk.detach()
+                        s_dv = dv_det.abs().amax(dim=(-2, -1))  # [B, H, N_p]
+                        s_dk = dk_det.abs().amax(dim=(-2, -1))
+                        nz_ok = (
+                            pg_kv_fin
+                            & torch.isfinite(s_dv)
+                            & torch.isfinite(s_dk)
+                            & (s_dv > 0.0)
+                            & (s_dk > 0.0)
+                        )
+                        s_dv_s = torch.where(nz_ok, s_dv, torch.ones_like(s_dv))
+                        s_dk_s = torch.where(nz_ok, s_dk, torch.ones_like(s_dk))
+                        dv_u = torch.where(
+                            nz_ok[..., None, None], dv_det / s_dv_s[..., None, None], torch.zeros_like(dv_det)
+                        )
+                        dk_u = torch.where(
+                            nz_ok[..., None, None], dk_det / s_dk_s[..., None, None], torch.zeros_like(dk_det)
+                        )
+                        if page_sz < d_h and d_h > 64:
+                            q_v, r_v = torch.linalg.qr(dv_u.transpose(-1, -2), mode="reduced")
+                            q_k, r_k = torch.linalg.qr(dk_u.transpose(-1, -2), mode="reduced")
+                            m_sm = r_v @ r_k.transpose(-1, -2)
+                            u_sm, s_sm, vh_sm = torch.linalg.svd(m_sm, full_matrices=False)
+                            r_eff = min(rank_r, int(s_sm.size(-1)))
+                            u_proj = (q_v @ u_sm[..., :, :r_eff]).detach()  # [B, H, N_p, d_h, r_eff]
+                            b_fac = (u_proj * s_sm[..., :r_eff].unsqueeze(-2)).detach()
+                            a_fac = (q_k @ vh_sm[..., :r_eff, :].transpose(-1, -2)).detach()
+                        else:
+                            cov_u = dv_u.transpose(-1, -2) @ dk_u
+                            cov_fin = nz_ok & torch.isfinite(cov_u).all(dim=(-2, -1))
+                            cov_u_s = torch.where(cov_fin[..., None, None], cov_u, torch.zeros_like(cov_u))
+                            u_s, s_s, vh_s = torch.linalg.svd(cov_u_s, full_matrices=False)
+                            r_eff = min(rank_r, int(s_s.size(-1)))
+                            u_proj = u_s[..., :, :r_eff].detach()
+                            b_fac = (u_proj * s_s[..., :r_eff].unsqueeze(-2)).detach()
+                            a_fac = vh_s[..., :r_eff, :].transpose(-1, -2).detach()
+                    if need_kv_grad:
+                        dk_flat = dk.reshape(bh, n_rem_cap * page_sz, d_h)
+                        dv_up = torch.matmul(dv, u_proj)  # [B, H, N_p, P, r_eff]
+                        up_t_flat = u_proj.transpose(-1, -2).reshape(bh, n_rem_cap * r_eff, d_h)
+                        b_c_nz = b_c_t * nz_ok.to(dtype=b_c_t.dtype).unsqueeze(-2)
+                        if q_cov_blk >= seqlen:
+                            q_dk = torch.bmm(q_flat, dk_flat.transpose(-1, -2)).reshape(bsz, heads, seqlen, n_rem_cap, page_sz)
+                            q_dk_b = b_c_nz.unsqueeze(-1) * q_dk
+                            proj_r = torch.einsum("bhtnp,bhnpr->bhtnr", q_dk_b, dv_up)
+                            cov_sum = torch.bmm(proj_r.reshape(bh, seqlen, n_rem_cap * r_eff), up_t_flat).reshape(
+                                bsz, heads, seqlen, d_h
+                            )
+                        else:
+                            cov_chunks = []
+                            for t0 in range(0, seqlen, q_cov_blk):
+                                t1 = min(seqlen, t0 + q_cov_blk)
+                                q_dk_c = torch.bmm(q_flat[:, t0:t1, :], dk_flat.transpose(-1, -2)).reshape(
+                                    bsz, heads, t1 - t0, n_rem_cap, page_sz
+                                )
+                                q_dk_bc = b_c_nz[:, :, t0:t1, :].unsqueeze(-1) * q_dk_c
+                                proj_rc = torch.einsum("bhtnp,bhnpr->bhtnr", q_dk_bc, dv_up)
+                                cov_chunks.append(
+                                    torch.bmm(proj_rc.reshape(bh, t1 - t0, n_rem_cap * r_eff), up_t_flat).reshape(
+                                        bsz, heads, t1 - t0, d_h
+                                    )
+                                )
+                            cov_sum = torch.cat(cov_chunks, dim=2)
+                    else:
+                        a_t_flat = a_fac.transpose(-1, -2).reshape(bh, n_rem_cap * r_eff, d_h)
+                        b_t_flat = b_fac.transpose(-1, -2).reshape(bh, n_rem_cap * r_eff, d_h)
+                        q_a = torch.bmm(q_flat, a_t_flat.transpose(-1, -2)).reshape(bsz, heads, seqlen, n_rem_cap, r_eff)
+                        q_a_sk = q_a * (s_dk * nz_ok.to(dtype=s_dk.dtype)).unsqueeze(-2).unsqueeze(-1)
+                        w_qa = ((b_c_t * s_dv.unsqueeze(-2)).unsqueeze(-1) * q_a_sk).reshape(
+                            bh, seqlen, n_rem_cap * r_eff
+                        )
+                        cov_sum = torch.bmm(w_qa, b_t_flat).reshape(bsz, heads, seqlen, d_h)
+                num_rem = num_rem + cov_sum
+
+            z_hat = z_vis + z_rem
+            z_safe = torch.where(query_ok, z_hat, torch.ones_like(z_hat))
+            y_w = torch.where(
+                query_ok.unsqueeze(-1),
+                ((num_vis + num_rem) / z_safe.unsqueeze(-1)) * v_scale,
+                torch.full_like(num_vis, float("nan")),
+            )
+            out_final = y_w.to(dtype=orig_dtype).permute(0, 2, 1, 3)
+        return out_final, {"mode": "paged_secant"}
+
+    def _compute_paged_secant(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        seg_ids: torch.Tensor | None,
+        *,
+        need_cert: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Vectorized GPU local exact window + Lean §VI.4 symmetric-ball rank-`r` Secant Page Cache.
+
+        100% vectorized batched GPU tensor operations with ZERO Python `(b, h, t, pg)` loops,
+        ZERO `.cpu()` calls, and ZERO `.item()` / `.tolist()` host syncs inside `_compute_paged_secant`.
+        Scalar summary fields in the returned `_LazyPagedSecantCert` dict stay on-device until
+        explicitly inspected by a caller (e.g. transport certifier or `--self-test`).
 
         For each unopened remote page `c` with centroid score `m_c = k_bar_c^T q_s` and symmetric ball
         half-width `Delta_c = ||q_s||_2 * R_c`, uses common shift `M >= max(s_vis, s_open, m_c + Delta_c)` and:
@@ -1620,11 +2170,12 @@ class PositiveNullAnchorPagedAttentionV70(nn.Module):
         """
         bsz, seqlen, heads, d_h = q.shape
         orig_dtype = q.dtype
+        device = q.device
         if seqlen == 0:
             return torch.empty_like(v), {
                 "mode": "paged_secant",
                 "eps_r_max": 0.0,
-                "eps_r": torch.empty((bsz, 0, heads), device=q.device, dtype=torch.float64),
+                "eps_r": torch.empty((bsz, 0, heads), device=device, dtype=torch.float64),
                 "eps_r_analytical_max": 0.0,
                 "eps_r_fp_max": 0.0,
                 "all_certified": True,
@@ -1633,735 +2184,1207 @@ class PositiveNullAnchorPagedAttentionV70(nn.Module):
                 "total_remote_pages": 0,
             }
 
+        # Ultra-fast FP32 training/eval path when caller discards cert dict (`return_trace=False`),
+        # `page_open_tol is None`, and inputs are not FP64.
+        if (not need_cert) and (self.page_open_tol is None) and (orig_dtype != torch.float64):
+            return self._compute_paged_secant_fast_fp32(q, k, v, seg_ids)
+
         scale = 1.0 / math.sqrt(float(d_h))
         u64 = 1.1102230246251565e-16
         tiny64 = float(torch.finfo(torch.float64).tiny)
+        sqrt_dh = math.sqrt(float(d_h))
+        g_dh6 = _gamma_f64(d_h + 6)
         need_kv_grad = bool(k.requires_grad or v.requires_grad)
+        page_sz = self.page_size
+        win_sz = self.window_size
+        rank_r = self.secant_rank
+        bh = bsz * heads
 
-        with torch.amp.autocast(device_type=q.device.type, enabled=False):
-            qd = q.double()
-            kd = k.double()
-            vd = v.double()
-            out_rows: list[list[list[torch.Tensor]]] = [
-                [[torch.zeros((d_h,), device=q.device, dtype=orig_dtype) for _ in range(heads)] for _ in range(seqlen)]
-                for _ in range(bsz)
-            ]
-            eps_r_grid = torch.zeros((bsz, seqlen, heads), device=q.device, dtype=torch.float64)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            q_raw_bh = q.permute(0, 2, 1, 3)  # [B, H, T, d_h]
+            k_raw_bh = k.permute(0, 2, 1, 3)
+            v_raw_bh = v.permute(0, 2, 1, 3)
 
-            max_eps_r = 0.0
-            max_eps_alg = 0.0
-            max_eps_fp = 0.0
-            all_certified = True
-            total_remote_pages = 0
-            opened_pages = 0
-            page_sz = self.page_size
-            win_sz = self.window_size
-            rank_r = self.secant_rank
+            qd = q_raw_bh.to(dtype=torch.float64)
+            kd = k_raw_bh.to(dtype=torch.float64)
+            vd = v_raw_bh.to(dtype=torch.float64)
 
-            for b_i in range(bsz):
-                for h_i in range(heads):
-                    k_raw_bh = k[b_i, :, h_i, :]  # raw pre-cast [T, d_h] for flush-independent bit checks (B2!)
-                    v_raw_bh = v[b_i, :, h_i, :]
-                    q_raw_bh = q[b_i, :, h_i, :]
-                    k_bh = kd[b_i, :, h_i, :]  # [T, d_h]
-                    v_bh = vd[b_i, :, h_i, :]  # [T, d_h]
-                    q_bh = qd[b_i, :, h_i, :]  # [T, d_h]
+            # Clean copies zeroing nonfinite entries prevent 0.0 * inf = NaN cross-token matmul pollution
+            # (both forward and backward, Round-3 B1!) while all bad tokens are strictly tracked by raw
+            # pre-sanitization bit-masks and fail closed per query.
+            qd_fin_el = torch.isfinite(qd.detach())
+            kd_fin_el = torch.isfinite(kd.detach())
+            vd_fin_el = torch.isfinite(vd.detach())
+            qd_raw_sc_det = qd.detach() * scale
+            qt_sc_fin_el = qd_fin_el & torch.isfinite(qd_raw_sc_det)
+            qd_clean = torch.where(qt_sc_fin_el, qd, torch.zeros_like(qd))
+            kd_clean = torch.where(kd_fin_el, kd, torch.zeros_like(kd))
+            vd_clean = torch.where(vd_fin_el, vd, torch.zeros_like(vd))
 
-                    # Precompute contiguous same-document remote pages with underflow/overflow-free scaled norms
-                    pages: list[dict[str, Any]] = []
-                    p_start = 0
-                    while p_start < seqlen:
-                        p_end = min(seqlen, p_start + page_sz)
-                        if seg_ids is not None:
-                            s0 = int(seg_ids[b_i, p_start].item())
-                            while p_end > p_start + 1 and int(seg_ids[b_i, p_end - 1].item()) != s0:
-                                p_end -= 1
-                            seg_val = s0
-                        else:
-                            seg_val = 0
-                        kp = k_bh[p_start:p_end]  # [m, d_h]
-                        vp = v_bh[p_start:p_end]  # [m, d_h]
-                        m_len = p_end - p_start
-                        k_bar = kp.mean(dim=0)  # [d_h]
-                        v_sum = vp.sum(dim=0)  # [d_h]
-                        v_bar = vp.mean(dim=0)  # [d_h]
-                        dk = kp - k_bar.unsqueeze(0)  # [m, d_h]
-                        dv = vp - v_bar.unsqueeze(0)  # [m, d_h]
+            qt_sc = qd_clean * scale
+            q_norm_t = _scaled_l2_norm(qt_sc, dim=-1)  # [B, H, T]
 
-                        # Overflow- AND underflow-free differentiable ball radius R_c (scales by exact max|dk|, B1!)
-                        dk_norms = _scaled_l2_norm(dk, dim=-1)
-                        r_k_rad_t = dk_norms.max()
-
-                        with torch.no_grad():
-                            kp_det = kp.detach()
-                            vp_det = vp.detach()
-                            dk_det = dk.detach()
-                            dv_det = dv.detach()
-                            pg_finite = bool(
-                                (not _has_ieee_subnormal_or_nonfinite(k_raw_bh[p_start:p_end]))
-                                and (not _has_ieee_subnormal_or_nonfinite(v_raw_bh[p_start:p_end]))
-                                and _all_safe_normal_or_zero_f64(kp_det)
-                                and _all_safe_normal_or_zero_f64(vp_det)
-                                and _all_safe_normal_or_zero_f64(k_bar.detach())
-                                and _all_safe_normal_or_zero_f64(v_sum.detach())
-                                and _all_safe_normal_or_zero_f64(dk_det)
-                                and _all_safe_normal_or_zero_f64(dv_det)
-                                and torch.isfinite(r_k_rad_t.detach()).all().item()
-                            )
-                            k_abs_max = (
-                                kp_det.abs().max(dim=0).values
-                                if pg_finite
-                                else torch.full((d_h,), float("inf"), device=q.device, dtype=torch.float64)
-                            )
-                            k_abs_max_norm = float(_scaled_l2_norm(k_abs_max, dim=-1).item()) if pg_finite else float("inf")
-                            r_k_raw = float(r_k_rad_t.detach().item()) if pg_finite else float("inf")
-                            if not (pg_finite and _is_safe_normal_f64(r_k_raw) and _is_safe_normal_f64(k_abs_max_norm)):
-                                pg_finite = False
-                                r_k_ub = float("inf")
-                                cent_res_ub = float("inf")
-                            elif m_len <= 1:
-                                r_k_ub = 0.0
-                                cent_res_ub = 0.0
-                            else:
-                                r_k_ub = r_k_raw * (1.0 + 2.0 * _gamma_f64(d_h + 6)) + 2.0 * _gamma_f64(d_h + 6) * k_abs_max_norm
-                                cent_sum_err = float(_scaled_l2_norm(dk_det.sum(dim=0), dim=-1).item())
-                                max_k_norm = float(_scaled_l2_norm(kp_det, dim=-1).max().item())
-                                k_bar_norm = float(_scaled_l2_norm(k_bar.detach(), dim=-1).item())
-                                cent_res_ub = cent_sum_err + float(m_len) * 2.0 * _gamma_f64(m_len + 4) * (
-                                    max_k_norm + k_bar_norm
-                                )
-                                if not (_is_safe_normal_f64(r_k_ub) and _is_safe_normal_f64(max_k_norm) and _is_safe_normal_f64(cent_res_ub)):
-                                    pg_finite = False
-                                    r_k_ub = float("inf")
-                                    cent_res_ub = float("inf")
-                            v_norms_p = (
-                                _scaled_l2_norm(vp_det, dim=-1)
-                                if pg_finite
-                                else torch.full((m_len,), float("inf"), device=q.device, dtype=torch.float64)
-                            )
-                            v_norm_max = float(v_norms_p.max().item()) if pg_finite else float("inf")
-                            v_norm_sum = float(v_norms_p.sum().item()) if pg_finite else float("inf")
-                            s_dv = float(dv_det.abs().max().item()) if pg_finite else float("inf")
-                            s_dk = float(dk_det.abs().max().item()) if pg_finite else float("inf")
-                            if not (
-                                _is_safe_normal_f64(v_norm_max)
-                                and _is_safe_normal_f64(v_norm_sum)
-                                and _is_safe_normal_f64(s_dv)
-                                and _is_safe_normal_f64(s_dk)
-                            ):
-                                pg_finite = False
-
-                        # Unit-scaled low-rank covariance representation (immune to dv*dk < 1e-308 underflow!):
-                        #   - rank 0: ZERO SVD / svdvals calls (pure validated scaled Frobenius/Schur bound!)
-                        #   - full structural rank: exact factors dv^T (dk q_s), ZERO SVD calls!
-                        #   - truncated rank: SVD on unit-scaled cov_u + validated spectral residual!
-                        cov_kind = "zero"  # "zero" | "exact_factors" | "svd_factors" | "svd_proj"
-                        b_fac: torch.Tensor | None = None
-                        a_fac: torch.Tensor | None = None
-                        u_proj: torch.Tensor | None = None
-                        eta_u_ub = float("inf")
-                        cov_l1_u_ub = float("inf")
-                        if pg_finite:
-                            if m_len <= 1:
-                                cov_kind = "zero"
-                                eta_u_ub = 0.0
-                                cov_l1_u_ub = 0.0
-                            elif s_dv == 0.0 or s_dk == 0.0:
-                                # Preserve differentiable exact_factors for full structural rank even when
-                                # C_c evaluates to 0 (its derivative w.r.t. k or v can be nonzero, B3!).
-                                cov_kind = "exact_factors" if rank_r >= min(d_h, m_len - 1) else "zero"
-                                eta_u_ub = 0.0
-                                cov_l1_u_ub = 0.0
-                            else:
-                                with torch.no_grad():
-                                    dv_u = dv_det / s_dv
-                                    dk_u = dk_det / s_dk
-                                    dv_dk_l1_u = float(
-                                        (_scaled_l2_norm(dv_u, dim=-1) * _scaled_l2_norm(dk_u, dim=-1)).sum().item()
-                                    )
-                                    cov_u = dv_u.T @ dk_u
-                                if rank_r == 0:
-                                    cov_kind = "zero"
-                                    cov_l1_u_ub = 0.0
-                                    spec_u_ub = _validated_spectral_ub_f64(cov_u)
-                                    eta_u_ub = (
-                                        spec_u_ub + 2.0 * _gamma_f64(m_len + 8) * dv_dk_l1_u
-                                        if math.isfinite(spec_u_ub)
-                                        else float("inf")
-                                    )
-                                elif rank_r >= min(d_h, m_len - 1):
-                                    cov_kind = "exact_factors"
-                                    eta_u_ub = 2.0 * _gamma_f64(m_len + 8) * dv_dk_l1_u
-                                    cov_l1_u_ub = dv_dk_l1_u
-                                else:
-                                    with torch.no_grad():
-                                        if bool(torch.isfinite(cov_u).all().item()):
-                                            u_s, s_s_u, vh_s = torch.linalg.svd(cov_u, full_matrices=False)
-                                            r_eff = min(rank_r, int(s_s_u.numel()))
-                                            if need_kv_grad:
-                                                cov_kind = "svd_proj"
-                                                u_proj = u_s[:, :r_eff].detach()
-                                                e_mat_u = cov_u - u_proj @ (u_proj.T @ cov_u)
-                                                cov_l1_u_ub = (1.0 + float(r_eff)) * dv_dk_l1_u
-                                            else:
-                                                cov_kind = "svd_factors"
-                                                b_fac = (u_s[:, :r_eff] * s_s_u[:r_eff]).detach()
-                                                a_fac = vh_s[:r_eff, :].T.detach()
-                                                e_mat_u = cov_u - b_fac @ a_fac.T
-                                                cov_l1_u_ub = float(
-                                                    (_scaled_l2_norm(b_fac, dim=0) * _scaled_l2_norm(a_fac, dim=0)).sum().item()
-                                                )
-                                            spec_u_ub = _validated_spectral_ub_f64(e_mat_u)
-                                            if math.isfinite(spec_u_ub) and _is_safe_normal_f64(cov_l1_u_ub):
-                                                eta_u_ub = (
-                                                    spec_u_ub
-                                                    + 2.0 * _gamma_f64(m_len + 8) * dv_dk_l1_u
-                                                    + 2.0 * _gamma_f64(d_h + 8) * cov_l1_u_ub
-                                                )
-                                            else:
-                                                eta_u_ub = float("inf")
-                                                cov_l1_u_ub = float("inf")
-                                        else:
-                                            eta_u_ub = float("inf")
-                                            cov_l1_u_ub = float("inf")
-
-                        pages.append({
-                            "start": p_start,
-                            "end": p_end,
-                            "seg": seg_val,
-                            "m_len": m_len,
-                            "W": float(m_len),
-                            "k_bar": k_bar,
-                            "v_sum": v_sum,
-                            "dk": dk,
-                            "dv": dv,
-                            "s_dv": s_dv,
-                            "s_dk": s_dk,
-                            "R_k_t": r_k_rad_t,
-                            "R_k_ub": r_k_ub,
-                            "k_abs_max": k_abs_max,
-                            "cent_res_ub": cent_res_ub,
-                            "v_norm_max": v_norm_max,
-                            "v_norm_sum": v_norm_sum,
-                            "v_norms_p": v_norms_p,
-                            "cov_kind": cov_kind,
-                            "b_fac": b_fac,
-                            "a_fac": a_fac,
-                            "u_proj": u_proj,
-                            "eta_u_ub": eta_u_ub,
-                            "cov_l1_u_ub": cov_l1_u_ub,
-                            "pg_finite": pg_finite,
-                            "kp": kp,
-                            "vp": vp,
-                        })
-                        p_start = p_end
-
-                    for t in range(seqlen):
-                        seg_t = int(seg_ids[b_i, t].item()) if seg_ids is not None else 0
-                        win_lo = max(0, t - win_sz + 1)
-                        if seg_ids is not None:
-                            while win_lo < t and int(seg_ids[b_i, win_lo].item()) != seg_t:
-                                win_lo += 1
-                        qt = q_bh[t]  # [d_h]
-                        qt_sc = qt * scale
-                        vt = v_bh[t]  # anchor v_{i0}
-
-                        # Validate raw pre-cast & scaled query components BEFORE accepting zero (denormal flush immunity, B2!)
-                        q_norm_t = _scaled_l2_norm(qt_sc, dim=-1)
-                        q_norm_f64 = float(q_norm_t.detach().item())
-                        q_raw_safe = (not _has_ieee_subnormal_or_nonfinite(q_raw_bh[t])) and _all_safe_normal_or_zero_f64(qt)
-                        q_sc_safe = _all_safe_normal_or_zero_f64(qt_sc) and bool(
-                            ((qt.detach() == 0.0) == (qt_sc.detach() == 0.0)).all().item()
-                        )
-                        q_norm_safe = bool(q_raw_safe and q_sc_safe and _is_safe_normal_f64(q_norm_f64))
-                        q_norm_ub = (
-                            q_norm_f64 * (1.0 + 2.0 * _gamma_f64(d_h + 6))
-                            if q_norm_safe
-                            else float("inf")
-                        )
-                        qt_abs_det = qt_sc.detach().abs()
-
-                        k_win = k_bh[win_lo : t + 1]
-                        v_win = v_bh[win_lo : t + 1]
-
-                        rem_pages: list[dict[str, Any]] = []
-                        extra_exact_starts: list[tuple[int, int]] = []
-                        for pg in pages:
-                            if pg["seg"] != seg_t:
-                                continue
-                            if pg["end"] <= win_lo:
-                                rem_pages.append(pg)
-                            elif pg["start"] < win_lo < pg["end"]:
-                                extra_exact_starts.append((pg["start"], win_lo))
-
-                        if extra_exact_starts:
-                            ex_k = torch.cat([k_bh[s:e] for s, e in extra_exact_starts] + [k_win], dim=0)
-                            ex_v = torch.cat([v_bh[s:e] for s, e in extra_exact_starts] + [v_win], dim=0)
-                            ex_raw_ok = not any(
-                                _has_ieee_subnormal_or_nonfinite(k_raw_bh[s:e])
-                                or _has_ieee_subnormal_or_nonfinite(v_raw_bh[s:e])
-                                for s, e in extra_exact_starts
-                            )
-                        else:
-                            ex_k = k_win
-                            ex_v = v_win
-                            ex_raw_ok = True
-                        ex_raw_ok = ex_raw_ok and (
-                            (not _has_ieee_subnormal_or_nonfinite(k_raw_bh[win_lo : t + 1]))
-                            and (not _has_ieee_subnormal_or_nonfinite(v_raw_bh[win_lo : t + 1]))
-                        )
-
-                        s_vis = torch.matmul(ex_k, qt_sc)  # [n_vis]
-                        total_remote_pages += len(rem_pages)
-
-                        with torch.no_grad():
-                            vis_finite = bool(
-                                q_norm_safe
-                                and ex_raw_ok
-                                and _all_safe_normal_or_zero_f64(ex_k.detach())
-                                and _all_safe_normal_or_zero_f64(ex_v.detach())
-                                and torch.isfinite(s_vis.detach()).all().item()
-                            )
-                            ex_v_norms = (
-                                _scaled_l2_norm(ex_v.detach(), dim=-1)
-                                if vis_finite
-                                else torch.full((ex_v.size(0),), float("inf"), device=q.device, dtype=torch.float64)
-                            )
-                            ex_v_diff_norms = (
-                                _scaled_l2_norm(ex_v.detach() - vt.detach().unsqueeze(0), dim=-1)
-                                if vis_finite
-                                else torch.full((ex_v.size(0),), float("inf"), device=q.device, dtype=torch.float64)
-                            )
-                            vis_abs_dots = (
-                                (ex_k.detach().abs() @ qt_abs_det)
-                                if vis_finite
-                                else torch.full((ex_k.size(0),), float("inf"), device=q.device, dtype=torch.float64)
-                            )
-                            max_abs_dot_vis = float(vis_abs_dots.max().item()) if vis_finite else float("inf")
-                            max_v_norm_all = float(ex_v_norms.max().item()) if vis_finite else float("inf")
-                            max_v_diff_all = float(ex_v_diff_norms.max().item()) if vis_finite else float("inf")
-                            if not (
-                                _is_safe_normal_f64(max_abs_dot_vis)
-                                and _is_safe_normal_f64(max_v_norm_all)
-                                and _is_safe_normal_f64(max_v_diff_all)
-                            ):
-                                vis_finite = False
-
-                        page_evals: list[dict[str, Any]] = []
-                        max_abs_dot_all = max_abs_dot_vis
-                        max_cent_dot_err = 0.0
-                        all_pages_finite = vis_finite
-
-                        for pg in rem_pages:
-                            s_bar_t = torch.dot(pg["k_bar"], qt_sc)  # differentiable tensor!
-                            delta_t = q_norm_t * pg["R_k_t"]  # differentiable tensor!
-                            s_bar_f = float(s_bar_t.detach().item())
-                            delta_f = float(delta_t.detach().item())
-                            if q_norm_ub == 0.0 or pg["R_k_ub"] == 0.0:
-                                delta_ub = (
-                                    0.0
-                                    if (math.isfinite(q_norm_ub) and math.isfinite(pg["R_k_ub"]))
-                                    else float("inf")
-                                )
-                            else:
-                                delta_prod = q_norm_ub * pg["R_k_ub"] * (1.0 + 4.0 * u64)
-                                delta_ub = (
-                                    delta_prod
-                                    if (delta_prod > 0.0 and _is_safe_normal_f64(delta_prod))
-                                    else float("inf")
-                                )
-                            # Compute scaled covariance factor sv_sk_q = s_dv * (s_dk * ||q_s||) without dv*dk underflow!
-                            if pg["s_dv"] == 0.0 or pg["s_dk"] == 0.0 or q_norm_ub == 0.0:
-                                sv_sk_q = (
-                                    0.0
-                                    if (
-                                        math.isfinite(pg["s_dv"])
-                                        and math.isfinite(pg["s_dk"])
-                                        and math.isfinite(q_norm_ub)
-                                    )
-                                    else float("inf")
-                                )
-                            else:
-                                sk_q = pg["s_dk"] * q_norm_ub
-                                if sk_q > 0.0 and _is_safe_normal_f64(sk_q):
-                                    sv_sk_q_cand = pg["s_dv"] * sk_q
-                                    sv_sk_q = (
-                                        sv_sk_q_cand
-                                        if (sv_sk_q_cand > 0.0 and _is_safe_normal_f64(sv_sk_q_cand))
-                                        else float("inf")
-                                    )
-                                else:
-                                    sv_sk_q = float("inf")
-                            hi_val = s_bar_f + delta_f
-                            pg_raw_ok = bool(pg["pg_finite"] and math.isfinite(hi_val))
-                            pg_ok = bool(
-                                pg_raw_ok
-                                and _is_safe_normal_f64(s_bar_f)
-                                and _is_safe_normal_f64(delta_f)
-                                and _is_safe_normal_f64(delta_ub)
-                                and _is_safe_normal_f64(sv_sk_q)
-                                and _is_safe_normal_f64(hi_val)
-                            )
-                            if not pg_raw_ok:
-                                all_pages_finite = False
-                            with torch.no_grad():
-                                if pg_raw_ok:
-                                    pg_abs_dot = float(torch.dot(pg["k_abs_max"], qt_abs_det).item())
-                                    max_abs_dot_all = max(max_abs_dot_all, pg_abs_dot)
-                                    max_cent_dot_err = max(max_cent_dot_err, 2.0 * _gamma_f64(pg["m_len"] + 4) * pg_abs_dot)
-                                    max_v_norm_all = max(max_v_norm_all, pg["v_norm_max"])
-                                    mv_diff_c = float(
-                                        _scaled_l2_norm(pg["vp"].detach() - vt.detach().unsqueeze(0), dim=-1).max().item()
-                                    )
-                                    max_v_diff_all = max(max_v_diff_all, mv_diff_c)
-                                    if not (
-                                        _is_safe_normal_f64(pg_abs_dot)
-                                        and _is_safe_normal_f64(mv_diff_c)
-                                    ):
-                                        pg_ok = False
-                                        all_pages_finite = False
-                                else:
-                                    max_abs_dot_all = float("inf")
-                                    max_cent_dot_err = float("inf")
-                                    max_v_norm_all = float("inf")
-                                    max_v_diff_all = float("inf")
-                                    mv_diff_c = float("inf")
-                            page_evals.append({
-                                "pg": pg,
-                                "s_bar_t": s_bar_t,
-                                "delta_t": delta_t,
-                                "s_bar_f": s_bar_f,
-                                "delta_f": delta_f,
-                                "delta_ub": delta_ub,
-                                "sv_sk_q": sv_sk_q,
-                                "mv_diff_c": mv_diff_c,
-                                "pg_ok": pg_ok,
-                                "opened": False,
-                            })
-
-                        # Exact shift-invariant value envelope M_v (either unshifted ||v_j||_2 or anchor-shifted ||v_j - v_t||_2)
-                        mv_shift_ub = (
-                            min(max_v_norm_all, max_v_diff_all) * (1.0 + 2.0 * _gamma_f64(d_h + 6))
-                            if (_is_safe_normal_f64(max_v_norm_all) and _is_safe_normal_f64(max_v_diff_all))
-                            else float("inf")
-                        )
-                        # Score-rounding perturbation bound (closes Counterexample C: common score shift +-2^60!)
-                        delta_s_tot = (
-                            2.0 * _gamma_f64(d_h + 6) * max_abs_dot_all + max_cent_dot_err
-                            if (_is_safe_normal_f64(max_abs_dot_all) and math.isfinite(max_cent_dot_err))
-                            else float("inf")
-                        )
-                        if math.isfinite(mv_shift_ub) and math.isfinite(delta_s_tot):
-                            eps_score = 2.0 * mv_shift_ub * math.tanh(min(delta_s_tot, 100.0) * 0.5)
-                        else:
-                            eps_score = float("inf")
-
-                        while True:
-                            # Recompute shift M cleanly over exact tokens + opened pages + unopened upper endpoints
-                            m_shift = float(s_vis.detach().max().item()) if vis_finite else float("inf")
-                            for pe in page_evals:
-                                if pe["opened"]:
-                                    sp_det = torch.matmul(pe["pg"]["kp"].detach(), qt_sc.detach())
-                                    if bool(torch.isfinite(sp_det).all().item()):
-                                        m_shift = max(m_shift, float(sp_det.max().item()))
-                                    else:
-                                        m_shift = float("inf")
-                                else:
-                                    hi_cand = pe["s_bar_f"] + pe["delta_f"]
-                                    if pe["pg"]["pg_finite"] and math.isfinite(hi_cand):
-                                        m_shift = max(m_shift, hi_cand)
-                                    else:
-                                        m_shift = float("inf")
-
-                            if not (vis_finite and math.isfinite(m_shift)):
-                                # Fail-closed immediately on nonfinite or unsafe scores/shift (Counterexample E!)
-                                y_fail = torch.full((d_h,), float("nan"), device=q.device, dtype=orig_dtype)
-                                out_rows[b_i][t][h_i] = y_fail
-                                eps_r_grid[b_i, t, h_i] = float("inf")
-                                max_eps_r = float("inf")
-                                max_eps_alg = float("inf")
-                                max_eps_fp = float("inf")
-                                all_certified = False
-                                break
-
-                            vis_w = torch.exp(s_vis - m_shift)
-                            z_vis = vis_w.sum()
-                            # Unshifted accumulation (B7 + B2 Counterexample B: ZERO anchor cancellation!)
-                            num_vis = (vis_w.unsqueeze(-1) * ex_v).sum(dim=0)
-
-                            z_rem = torch.zeros((), device=q.device, dtype=torch.float64)
-                            num_rem = torch.zeros((d_h,), device=q.device, dtype=torch.float64)
-                            n_acc_l1 = float((vis_w.detach() * ex_v_norms).sum().item())
-                            n_total_tokens = int(ex_v.size(0))
-
-                            e_sec_tot = 0.0
-                            e_q_eta_sec_tot = 0.0
-                            cent_leak_num = 0.0
-                            cent_leak_den = 0.0
-                            unopen_contribs: list[tuple[float, dict[str, Any]]] = []
-                            step_finite = all_pages_finite
-
-                            for pe in page_evals:
-                                pg = pe["pg"]
-                                n_total_tokens += pg["m_len"]
-                                if pe["opened"]:
-                                    sp = torch.matmul(pg["kp"], qt_sc)
-                                    if not bool(torch.isfinite(sp.detach()).all().item()):
-                                        step_finite = False
-                                        continue
-                                    wp = torch.exp(sp - m_shift)
-                                    z_rem = z_rem + wp.sum()
-                                    num_rem = num_rem + (wp.unsqueeze(-1) * pg["vp"]).sum(dim=0)
-                                    n_acc_l1 += float((wp.detach() * pg["v_norms_p"]).sum().item())
-                                else:
-                                    if not pe["pg_ok"]:
-                                        step_finite = False
-                                        unopen_contribs.append((float("inf"), pe))
-                                        continue
-                                    s_bar_t = pe["s_bar_t"]
-                                    delta_t = pe["delta_t"]
-                                    # Exact Lean §VI.4 symmetric-ball secant weights (differentiable tensors!):
-                                    #   U_c = exp((m_c - M) + Delta_c) * (1 + exp(-2*Delta_c)) / 2
-                                    #   b_c = exp((m_c - M) + Delta_c) * (-expm1(-2*Delta_c)) / (2*Delta_c)
-                                    e_hi_t = torch.exp((s_bar_t - m_shift) + delta_t)
-                                    u_c_t = e_hi_t * 0.5 * (1.0 + torch.exp(-2.0 * delta_t))
-                                    two_d = 2.0 * delta_t
-                                    safe_two_d = torch.where(two_d > 1.0e-7, two_d, torch.ones_like(two_d))
-                                    slope_ratio = torch.where(
-                                        two_d > 1.0e-7,
-                                        -torch.expm1(-safe_two_d) / safe_two_d,
-                                        1.0 - delta_t + (2.0 / 3.0) * (delta_t * delta_t),
-                                    )
-                                    b_c_t = e_hi_t * slope_ratio
-
-                                    z_rem = z_rem + pg["W"] * u_c_t
-                                    # Scaled low-rank covariance action C_{c,r} q_s (zero dense [d_h, d_h] alloc & zero dv*dk underflow!)
-                                    cov_kind = pg["cov_kind"]
-                                    if cov_kind == "zero":
-                                        cov_q = torch.zeros((d_h,), device=q.device, dtype=torch.float64)
-                                    elif cov_kind == "exact_factors":
-                                        cov_q = pg["dv"].T @ (pg["dk"] @ qt_sc)
-                                    elif cov_kind == "svd_factors":
-                                        cov_q = pg["s_dv"] * (pg["b_fac"] @ (pg["a_fac"].T @ (pg["s_dk"] * qt_sc)))
-                                    else:
-                                        # svd_proj: detached U_r projector -> exact forward, smooth finite surrogate grad!
-                                        u_p = pg["u_proj"]
-                                        cov_q = u_p @ (u_p.T @ (pg["dv"].T @ (pg["dk"] @ qt_sc)))
-                                    num_rem = num_rem + u_c_t * pg["v_sum"] + b_c_t * cov_q
-
-                                    # Conservative FP64 upper-bound terms for page c (zero under-clamping, B2!)
-                                    d_ub = pe["delta_ub"]
-                                    exp_arg_ub = (pe["s_bar_f"] - m_shift) + d_ub
-                                    e_hi_ub = math.exp(exp_arg_ub) if exp_arg_ub <= 700.0 else float("inf")
-                                    u_c_f = float(u_c_t.detach().item())
-                                    em1_d = -math.expm1(-d_ub)
-                                    e_sec_c = (
-                                        pg["W"] * 0.5 * e_hi_ub * em1_d * em1_d * (1.0 + 8.0 * u64)
-                                        if math.isfinite(e_hi_ub)
-                                        else float("inf")
-                                    )
-                                    if not math.isfinite(e_hi_ub):
-                                        b_c_ub = float("inf")
-                                    elif d_ub <= 1.0e-7:
-                                        b_c_ub = e_hi_ub * (1.0 - d_ub + (2.0 / 3.0) * d_ub * d_ub)
-                                    else:
-                                        b_c_ub = e_hi_ub * (-math.expm1(-2.0 * d_ub)) / (2.0 * d_ub)
-                                    b_c_ub = (
-                                        max(b_c_ub, float(b_c_t.detach().item())) * (1.0 + 8.0 * u64)
-                                        if math.isfinite(b_c_ub)
-                                        else float("inf")
-                                    )
-
-                                    sv_sk_q = pe["sv_sk_q"]
-                                    dv_cent_err_c = (
-                                        b_c_ub * 2.0 * _gamma_f64(pg["m_len"] + 4) * pg["W"] * pg["v_norm_max"] * d_ub
-                                        if (math.isfinite(b_c_ub) and math.isfinite(d_ub))
-                                        else float("inf")
-                                    )
-                                    q_eta_term_c = (
-                                        b_c_ub * sv_sk_q * pg["eta_u_ub"] + dv_cent_err_c
-                                        if (
-                                            math.isfinite(b_c_ub)
-                                            and math.isfinite(sv_sk_q)
-                                            and math.isfinite(pg["eta_u_ub"])
-                                            and math.isfinite(dv_cent_err_c)
-                                        )
-                                        else float("inf")
-                                    )
-                                    cent_den_c = (
-                                        (b_c_ub * q_norm_ub * pg["cent_res_ub"])
-                                        if (math.isfinite(b_c_ub) and pg["cent_res_ub"] > 0.0)
-                                        else (0.0 if pg["cent_res_ub"] == 0.0 else float("inf"))
-                                    )
-                                    cent_num_c = (cent_den_c * pg["v_norm_max"]) if math.isfinite(cent_den_c) else float("inf")
-
-                                    e_sec_tot = (
-                                        (e_sec_tot + e_sec_c)
-                                        if (math.isfinite(e_sec_tot) and math.isfinite(e_sec_c))
-                                        else float("inf")
-                                    )
-                                    e_q_eta_sec_tot = (
-                                        (e_q_eta_sec_tot + q_eta_term_c)
-                                        if (math.isfinite(e_q_eta_sec_tot) and math.isfinite(q_eta_term_c))
-                                        else float("inf")
-                                    )
-                                    cent_leak_den = (
-                                        (cent_leak_den + cent_den_c)
-                                        if (math.isfinite(cent_leak_den) and math.isfinite(cent_den_c))
-                                        else float("inf")
-                                    )
-                                    cent_leak_num = (
-                                        (cent_leak_num + cent_num_c)
-                                        if (math.isfinite(cent_leak_num) and math.isfinite(cent_num_c))
-                                        else float("inf")
-                                    )
-                                    n_acc_l1 += (
-                                        u_c_f * pg["v_norm_sum"] + b_c_ub * sv_sk_q * pg["cov_l1_u_ub"]
-                                        if (math.isfinite(sv_sk_q) and math.isfinite(pg["cov_l1_u_ub"]))
-                                        else float("inf")
-                                    )
-                                    c_score = (
-                                        2.0 * mv_shift_ub * e_sec_c + q_eta_term_c
-                                        if (math.isfinite(mv_shift_ub) and math.isfinite(q_eta_term_c))
-                                        else float("inf")
-                                    )
-                                    unopen_contribs.append((c_score, pe))
-
-                            z_hat = z_vis + z_rem
-                            num_tot = num_vis + num_rem
-                            y_hat_d = num_tot / z_hat
-
-                            z_hat_f = float(z_hat.detach().item())
-                            # Account for EVERY token including page-internal v_sum reductions (B2.3)!
-                            n_ops = n_total_tokens + d_h + 24
-                            g_den = 2.0 * _gamma_f64(n_ops + 8)
-                            g_num = 2.0 * _gamma_f64(n_ops + d_h + 12)
-                            z_lb = z_hat_f * (1.0 - g_den) if (math.isfinite(z_hat_f) and math.isfinite(g_den)) else 0.0
-                            y_hat_norm = float(_scaled_l2_norm(y_hat_d.detach(), dim=-1).item())
-                            y_hat_finite = bool(
-                                step_finite
-                                and torch.isfinite(z_hat.detach()).all().item()
-                                and torch.isfinite(y_hat_d.detach()).all().item()
-                                and _is_safe_normal_f64(y_hat_norm)
-                                and _is_safe_normal_f64(n_acc_l1)
-                                and z_lb > 1.0e-200
-                            )
-
-                            # Analytical Lean §VI.4 secant bound: (2 * M_v * E_sec + ||q_s|| * E_{eta,sec}) / Z_U
-                            if (
-                                y_hat_finite
-                                and math.isfinite(mv_shift_ub)
-                                and math.isfinite(e_sec_tot)
-                                and math.isfinite(e_q_eta_sec_tot)
-                                and math.isfinite(cent_leak_num)
-                                and math.isfinite(cent_leak_den)
-                            ):
-                                eps_alg = (
-                                    2.0 * mv_shift_ub * e_sec_tot
-                                    + e_q_eta_sec_tot
-                                    + cent_leak_num
-                                    + mv_shift_ub * cent_leak_den
-                                ) / z_lb
-                                if not math.isfinite(eps_alg):
-                                    eps_alg = float("inf")
-                            else:
-                                eps_alg = float("inf")
-
-                            # Single destination cast certified directly (ZERO independent second recast, B2!)
-                            y_row_out = y_hat_d if orig_dtype == torch.float64 else y_hat_d.to(dtype=orig_dtype)
-                            # Conservative FP64 evaluation rounding + destination cast rounding enclosure!
-                            if y_hat_finite and math.isfinite(g_num) and math.isfinite(eps_score):
-                                eps_fp64 = (
-                                    (g_num * n_acc_l1 + y_hat_norm * g_den * z_hat_f) / z_lb
-                                    + 4.0 * u64 * math.sqrt(float(d_h)) * y_hat_norm
-                                    + float(n_ops) * tiny64 * math.sqrt(float(d_h))
-                                )
-                                if orig_dtype != torch.float64:
-                                    y_hat_det = y_hat_d.detach()
-                                    dest_tiny = float(torch.finfo(orig_dtype).tiny)
-                                    dest_subnormal_src = (
-                                        orig_dtype in (torch.float32, torch.bfloat16)
-                                        and bool(((y_hat_det != 0.0) & (y_hat_det.abs() < dest_tiny)).any().item())
-                                    )
-                                    if (
-                                        _has_ieee_subnormal_or_nonfinite(y_hat_det)
-                                        or _has_ieee_subnormal_or_nonfinite(y_row_out)
-                                        or dest_subnormal_src
-                                        or (not bool(torch.isfinite(y_row_out.detach()).all().item()))
-                                    ):
-                                        eps_cast = float("inf")
-                                    else:
-                                        y_cast_d = y_row_out.detach().double()
-                                        cast_diff = float(_scaled_l2_norm(y_cast_d - y_hat_det, dim=-1).item())
-                                        y_cast_norm = float(_scaled_l2_norm(y_cast_d, dim=-1).item())
-                                        eps_cast = cast_diff * (1.0 + 2.0 * _gamma_f64(d_h + 6)) + 2.0 * u64 * math.sqrt(
-                                            float(d_h)
-                                        ) * (y_hat_norm + y_cast_norm)
-                                else:
-                                    eps_cast = 0.0
-                                eps_fp = (
-                                    (eps_score + eps_fp64 + eps_cast) * (1.0 + 8.0 * u64)
-                                    if (math.isfinite(eps_fp64) and math.isfinite(eps_cast))
-                                    else float("inf")
-                                )
-                            else:
-                                eps_fp = float("inf")
-
-                            eps_r = (
-                                (eps_alg + eps_fp) * (1.0 + 8.0 * u64)
-                                if (math.isfinite(eps_alg) and math.isfinite(eps_fp))
-                                else float("inf")
-                            )
-
-                            # Adaptive greedy page opening when tolerance is requested
-                            if (
-                                self.page_open_tol is not None
-                                and ((not math.isfinite(eps_r)) or eps_r > self.page_open_tol)
-                                and len(unopen_contribs) > 0
-                            ):
-                                worst_score = -1.0
-                                worst_pe = unopen_contribs[0][1]
-                                for sc_val, cand_pe in unopen_contribs:
-                                    if not math.isfinite(sc_val):
-                                        worst_pe = cand_pe
-                                        break
-                                    if sc_val > worst_score:
-                                        worst_score = sc_val
-                                        worst_pe = cand_pe
-                                worst_pe["opened"] = True
-                                opened_pages += 1
-                                continue
-
-                            out_rows[b_i][t][h_i] = y_row_out
-                            eps_r_grid[b_i, t, h_i] = eps_r
-                            max_eps_r = _max_cert_f64(max_eps_r, eps_r)
-                            max_eps_alg = _max_cert_f64(max_eps_alg, eps_alg)
-                            max_eps_fp = _max_cert_f64(max_eps_fp, eps_fp)
-                            if not math.isfinite(eps_r):
-                                all_certified = False
-                            break
-
-            # Stack the EXACT already-certified `orig_dtype` rows (zero second recast, B2!)
-            out_final = torch.stack(
-                [torch.stack([torch.stack(out_rows[b_i][t], dim=0) for t in range(seqlen)], dim=0) for b_i in range(bsz)],
-                dim=0,
+            _, seg_start, doc_pos, _, rem_end, n_rem_cap, page_valid, page_tok_idx, rem_mask = (
+                self._paged_secant_partition(bsz, seqlen, seg_ids, device)
             )
-            if (not bool(torch.isfinite(out_final.detach()).all().item())) or _has_ieee_subnormal_or_nonfinite(out_final):
-                all_certified = False
-                max_eps_r = float("inf")
-                max_eps_fp = float("inf")
-            tol_ok = all_certified and (self.page_open_tol is None or max_eps_r <= self.page_open_tol)
-        return out_final, {
-            "mode": "paged_secant",
-            "eps_r_max": max_eps_r,
-            "eps_r": eps_r_grid,
-            "eps_r_analytical_max": max_eps_alg,
-            "eps_r_fp_max": max_eps_fp,
-            "all_certified": all_certified,
-            "tol_satisfied": tol_ok,
-            "opened_pages": opened_pages,
-            "total_remote_pages": total_remote_pages,
-        }
+
+            inf_t = torch.full((bsz, heads, seqlen), float("inf"), device=device, dtype=torch.float64)
+            zeros_t = torch.zeros((bsz, heads, seqlen), device=device, dtype=torch.float64)
+            neg_inf_0 = torch.tensor(float("-inf"), device=device, dtype=torch.float64)
+            inf_0 = torch.tensor(float("inf"), device=device, dtype=torch.float64)
+            zero_0 = torch.zeros((), device=device, dtype=torch.float64)
+
+            with torch.no_grad():
+                # Flush-independent bit-pattern validation BEFORE float operations (B2!)
+                q_raw_bad_tok = _ieee_subnormal_or_nonfinite_mask(q_raw_bh).any(dim=-1)  # [B, H, T]
+                k_raw_bad_tok = _ieee_subnormal_or_nonfinite_mask(k_raw_bh).any(dim=-1)
+                v_raw_bad_tok = _ieee_subnormal_or_nonfinite_mask(v_raw_bh).any(dim=-1)
+
+                qd_det = qd.detach()
+                kd_det = kd.detach()
+                vd_det = vd.detach()
+                kd_det_clean = kd_clean.detach()
+                vd_det_clean = vd_clean.detach()
+                qt_sc_det = qd_raw_sc_det
+                qt_sc_det_clean = qt_sc.detach()
+
+                k_tok_safe = _safe_normal_mask_f64(kd_det).all(dim=-1)  # [B, H, T]
+                v_tok_safe = _safe_normal_mask_f64(vd_det).all(dim=-1)
+                v_tok_norms = _scaled_l2_norm(vd_det_clean, dim=-1)  # [B, H, T]
+
+                q_raw_safe = (~q_raw_bad_tok) & _safe_normal_mask_f64(qd_det).all(dim=-1)
+                q_sc_safe = _safe_normal_mask_f64(qt_sc_det).all(dim=-1) & (
+                    (qd_det == 0.0) == (qt_sc_det == 0.0)
+                ).all(dim=-1)
+                q_norm_det = q_norm_t.detach()
+                q_norm_safe = q_raw_safe & q_sc_safe & _safe_normal_mask_f64(q_norm_det)
+                q_norm_ub = torch.where(q_norm_safe, q_norm_det * (1.0 + 2.0 * g_dh6), inf_t)
+
+                # Exact shift-invariant value-difference envelope ||v_j - v_t||_2 at ALL sizes (B2!):
+                # Direct 5D tensor for small batches (<= 4M elements), and exact bounded-memory
+                # striped local window + exact centroid-shifted remote page norm (<= 4M elements/stripe,
+                # ZERO triangle looseness, ZERO cancellation because sum(dv) == 0!) for large workloads.
+                exact_v_diff = (bsz * heads * seqlen * seqlen * d_h) <= 4_000_000
+                v_diff_all: torch.Tensor | None = None
+                v_pad_loc: torch.Tensor | None = None
+                l_vis_max = min(seqlen, win_sz + page_sz - 1)
+                if exact_v_diff:
+                    v_diff_all = _scaled_l2_norm(
+                        vd_det_clean.unsqueeze(-3) - vd_det_clean.unsqueeze(-2), dim=-1
+                    )  # [B, H, T_q, T_k]
+                else:
+                    if l_vis_max > 1:
+                        v_pad_loc = torch.cat(
+                            (
+                                torch.zeros((bsz, heads, l_vis_max - 1, d_h), device=device, dtype=torch.float64),
+                                vd_det_clean,
+                            ),
+                            dim=2,
+                        )
+                    else:
+                        v_pad_loc = vd_det_clean
+
+            # 1. Local exact visible window `[rem_end[b, t], t]` (O(B*H*T*(W+P)) linear-memory stripes!)
+            q_blk = seqlen if seqlen <= 512 else max(256, l_vis_max)
+            q_vd_blk = max(1, 4_000_000 // max(1, bsz * heads * l_vis_max * d_h))
+            m_vis_chunks: list[torch.Tensor] = []
+            z_vis_loc_chunks: list[torch.Tensor] = []
+            num_vis_loc_chunks: list[torch.Tensor] = []
+            l1_vis_loc_chunks: list[torch.Tensor] = []
+            vis_fin_chunks: list[torch.Tensor] = []
+            max_adot_vis_chunks: list[torch.Tensor] = []
+            max_vn_vis_chunks: list[torch.Tensor] = []
+            max_vd_vis_chunks: list[torch.Tensor] = []
+
+            for t0 in range(0, seqlen, q_blk):
+                t1 = min(seqlen, t0 + q_blk)
+                k0 = max(0, t0 - (win_sz + page_sz - 2))
+                q_len = t1 - t0
+                k_len = t1 - k0
+                j_idx = torch.arange(k0, t1, device=device, dtype=torch.long)
+                t_sub = torch.arange(t0, t1, device=device, dtype=torch.long)
+                vis_m = (
+                    (j_idx.view(1, 1, k_len) >= rem_end[:, t0:t1].unsqueeze(-1))
+                    & (j_idx.view(1, 1, k_len) <= t_sub.view(1, q_len, 1))
+                ).unsqueeze(1)  # [B, 1, Q_len, K_len]
+
+                s_sub = torch.matmul(qt_sc[:, :, t0:t1, :], kd_clean[:, :, k0:t1, :].transpose(-1, -2))
+                with torch.no_grad():
+                    s_sub_det = s_sub.detach()
+                    s_vis_fin_sub = ((~vis_m) | torch.isfinite(s_sub_det)).all(dim=-1)
+                    vis_bad_k = k_raw_bad_tok[:, :, k0:t1].unsqueeze(-2) | v_raw_bad_tok[:, :, k0:t1].unsqueeze(-2)
+                    vis_raw_ok_sub = (~(vis_m & vis_bad_k)).all(dim=-1)
+                    vis_safe_sub = (
+                        (~vis_m) | (k_tok_safe[:, :, k0:t1].unsqueeze(-2) & v_tok_safe[:, :, k0:t1].unsqueeze(-2))
+                    ).all(dim=-1)
+                    vis_adots = torch.matmul(
+                        qt_sc_det_clean[:, :, t0:t1, :].abs(), kd_det_clean[:, :, k0:t1, :].abs().transpose(-1, -2)
+                    )
+                    max_adot_sub = torch.where(vis_m, vis_adots, zero_0).amax(dim=-1)
+                    max_vn_sub = torch.where(vis_m, v_tok_norms[:, :, k0:t1].unsqueeze(-2), zero_0).amax(dim=-1)
+                    if exact_v_diff:
+                        assert v_diff_all is not None
+                        max_vd_sub = torch.where(vis_m, v_diff_all[:, :, t0:t1, k0:t1], zero_0).amax(dim=-1)
+                    else:
+                        assert v_pad_loc is not None
+                        vd_parts: list[torch.Tensor] = []
+                        offs_w = torch.arange(l_vis_max, device=device, dtype=torch.long).view(1, 1, l_vis_max)
+                        for s0 in range(t0, t1, q_vd_blk):
+                            s1 = min(t1, s0 + q_vd_blk)
+                            q_s = s1 - s0
+                            v_win_s = v_pad_loc[:, :, s0 : s1 + l_vis_max - 1, :].unfold(2, l_vis_max, 1).permute(
+                                0, 1, 2, 4, 3
+                            )  # [B, H, q_s, l_vis_max, d_h]
+                            j_win_s = (
+                                torch.arange(s0, s1, device=device, dtype=torch.long).view(1, q_s, 1)
+                                - (l_vis_max - 1)
+                                + offs_w
+                            )
+                            w_val_s = ((j_win_s >= rem_end[:, s0:s1].unsqueeze(-1)) & (j_win_s >= 0)).unsqueeze(1)
+                            d_win_s = _scaled_l2_norm(
+                                v_win_s - vd_det_clean[:, :, s0:s1, :].unsqueeze(-2), dim=-1
+                            )
+                            vd_parts.append(torch.where(w_val_s, d_win_s, zero_0).amax(dim=-1))
+                        max_vd_sub = vd_parts[0] if len(vd_parts) == 1 else torch.cat(vd_parts, dim=2)
+                    vis_fin_sub = (
+                        q_norm_safe[:, :, t0:t1]
+                        & vis_raw_ok_sub
+                        & vis_safe_sub
+                        & s_vis_fin_sub
+                        & _safe_normal_mask_f64(max_adot_sub)
+                        & _safe_normal_mask_f64(max_vn_sub)
+                        & _safe_normal_mask_f64(max_vd_sub)
+                    )
+                    m_sub = torch.where(
+                        vis_fin_sub,
+                        torch.where(vis_m, s_sub_det, neg_inf_0).amax(dim=-1),
+                        inf_0,
+                    )
+                m_sub_safe = torch.where(torch.isfinite(m_sub), m_sub, zero_0).detach()
+                vis_eval_m = vis_m & vis_fin_sub.unsqueeze(-1) & torch.isfinite(m_sub).unsqueeze(-1)
+                s_shift_safe = torch.where(vis_eval_m, s_sub - m_sub_safe.unsqueeze(-1), zero_0)
+                w_loc = torch.where(vis_eval_m, torch.exp(s_shift_safe), zero_0)
+                m_vis_chunks.append(m_sub)
+                z_vis_loc_chunks.append(w_loc.sum(dim=-1))
+                num_vis_loc_chunks.append(torch.matmul(w_loc, vd_clean[:, :, k0:t1, :]))
+                with torch.no_grad():
+                    l1_vis_loc_chunks.append((w_loc.detach() * v_tok_norms[:, :, k0:t1].unsqueeze(-2)).sum(dim=-1))
+                    vis_fin_chunks.append(vis_fin_sub)
+                    max_adot_vis_chunks.append(max_adot_sub)
+                    max_vn_vis_chunks.append(max_vn_sub)
+                    max_vd_vis_chunks.append(max_vd_sub)
+
+            if len(m_vis_chunks) == 1:
+                m_vis = m_vis_chunks[0]
+                z_vis_loc = z_vis_loc_chunks[0]
+                num_vis_loc = num_vis_loc_chunks[0]
+                l1_vis_loc = l1_vis_loc_chunks[0]
+                vis_finite = vis_fin_chunks[0]
+                max_abs_dot_vis = max_adot_vis_chunks[0]
+                max_v_norm_vis = max_vn_vis_chunks[0]
+                max_v_diff_vis = max_vd_vis_chunks[0]
+            else:
+                m_vis = torch.cat(m_vis_chunks, dim=2)
+                z_vis_loc = torch.cat(z_vis_loc_chunks, dim=2)
+                num_vis_loc = torch.cat(num_vis_loc_chunks, dim=2)
+                l1_vis_loc = torch.cat(l1_vis_loc_chunks, dim=2)
+                vis_finite = torch.cat(vis_fin_chunks, dim=2)
+                max_abs_dot_vis = torch.cat(max_adot_vis_chunks, dim=2)
+                max_v_norm_vis = torch.cat(max_vn_vis_chunks, dim=2)
+                max_v_diff_vis = torch.cat(max_vd_vis_chunks, dim=2)
+
+            # Number of causal same-doc tokens for query (b, t) = doc_pos[b, t] + 1 (exact partition!)
+            n_ops_t = (doc_pos + 1 + d_h + 24).unsqueeze(1).expand(bsz, heads, seqlen)
+            g_den_t = 2.0 * _gamma_f64_tensor(n_ops_t + 8)
+            g_num_t = 2.0 * _gamma_f64_tensor(n_ops_t + d_h + 12)
+            n_ops_tiny_term = n_ops_t.to(dtype=torch.float64) * tiny64 * sqrt_dh
+
+            def _finalize_eps_and_out(
+                *,
+                y_hat_d: torch.Tensor,
+                z_hat: torch.Tensor,
+                n_acc_l1: torch.Tensor,
+                shift_ok: torch.Tensor,
+                step_finite: torch.Tensor,
+                mv_shift_ub: torch.Tensor,
+                eps_score: torch.Tensor,
+                e_sec_tot: torch.Tensor,
+                e_q_eta_sec_tot: torch.Tensor,
+                cent_leak_num: torch.Tensor,
+                cent_leak_den: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                """Compute certified `orig_dtype` output and exact `(eps_r, eps_alg, eps_fp)` grids (ZERO `.item()`)."""
+                nan_y = torch.full_like(y_hat_d, float("nan"))
+                y_hat_masked = torch.where(shift_ok.unsqueeze(-1), y_hat_d, nan_y)
+                y_row_out = y_hat_masked if orig_dtype == torch.float64 else y_hat_masked.to(dtype=orig_dtype)
+                with torch.no_grad():
+                    z_hat_det = z_hat.detach()
+                    z_lb = torch.where(
+                        torch.isfinite(z_hat_det) & torch.isfinite(g_den_t),
+                        z_hat_det * (1.0 - g_den_t),
+                        zeros_t,
+                    )
+                    y_hat_det = y_hat_masked.detach()
+                    y_hat_norm = _scaled_l2_norm(y_hat_det, dim=-1)
+                    y_hat_finite = (
+                        shift_ok
+                        & step_finite
+                        & torch.isfinite(z_hat_det)
+                        & torch.isfinite(y_hat_det).all(dim=-1)
+                        & _safe_normal_mask_f64(y_hat_norm)
+                        & _safe_normal_mask_f64(n_acc_l1)
+                        & (z_lb > 1.0e-200)
+                    )
+                    z_lb_safe = torch.where(y_hat_finite, z_lb, torch.ones_like(z_lb))
+                    alg_ok = (
+                        y_hat_finite
+                        & torch.isfinite(mv_shift_ub)
+                        & torch.isfinite(e_sec_tot)
+                        & torch.isfinite(e_q_eta_sec_tot)
+                        & torch.isfinite(cent_leak_num)
+                        & torch.isfinite(cent_leak_den)
+                    )
+                    eps_alg_cand = (
+                        2.0 * mv_shift_ub * e_sec_tot
+                        + e_q_eta_sec_tot
+                        + cent_leak_num
+                        + mv_shift_ub * cent_leak_den
+                    ) / z_lb_safe
+                    eps_alg = torch.where(alg_ok & torch.isfinite(eps_alg_cand), eps_alg_cand, inf_t)
+
+                    fp_pre_ok = y_hat_finite & torch.isfinite(g_num_t) & torch.isfinite(eps_score)
+                    eps_fp64_cand = (
+                        (g_num_t * n_acc_l1 + y_hat_norm * g_den_t * z_hat_det) / z_lb_safe
+                        + 4.0 * u64 * sqrt_dh * y_hat_norm
+                        + n_ops_tiny_term
+                    )
+                    eps_fp64 = torch.where(fp_pre_ok & torch.isfinite(eps_fp64_cand), eps_fp64_cand, inf_t)
+
+                    if orig_dtype != torch.float64:
+                        dest_tiny = float(torch.finfo(orig_dtype).tiny)
+                        if orig_dtype in (torch.float32, torch.bfloat16):
+                            dest_sub = ((y_hat_det != 0.0) & (y_hat_det.abs() < dest_tiny)).any(dim=-1)
+                        else:
+                            dest_sub = torch.zeros_like(y_hat_finite)
+                        y_out_det = y_row_out.detach()
+                        cast_bad = (
+                            _ieee_subnormal_or_nonfinite_mask(y_hat_det).any(dim=-1)
+                            | _ieee_subnormal_or_nonfinite_mask(y_out_det).any(dim=-1)
+                            | dest_sub
+                            | (~torch.isfinite(y_out_det).all(dim=-1))
+                        )
+                        y_cast_d = torch.where(
+                            (~cast_bad).unsqueeze(-1), y_out_det.to(dtype=torch.float64), torch.zeros_like(y_hat_det)
+                        )
+                        y_hat_d_ok = torch.where((~cast_bad).unsqueeze(-1), y_hat_det, torch.zeros_like(y_hat_det))
+                        cast_diff = _scaled_l2_norm(y_cast_d - y_hat_d_ok, dim=-1)
+                        y_cast_norm = _scaled_l2_norm(y_cast_d, dim=-1)
+                        eps_cast_cand = cast_diff * (1.0 + 2.0 * g_dh6) + 2.0 * u64 * sqrt_dh * (
+                            y_hat_norm + y_cast_norm
+                        )
+                        eps_cast = torch.where((~cast_bad) & torch.isfinite(eps_cast_cand), eps_cast_cand, inf_t)
+                    else:
+                        eps_cast = zeros_t
+
+                    fp_ok = fp_pre_ok & torch.isfinite(eps_fp64) & torch.isfinite(eps_cast)
+                    eps_fp_cand = (eps_score + eps_fp64 + eps_cast) * (1.0 + 8.0 * u64)
+                    eps_fp = torch.where(fp_ok & torch.isfinite(eps_fp_cand), eps_fp_cand, inf_t)
+
+                    tot_ok = torch.isfinite(eps_alg) & torch.isfinite(eps_fp)
+                    eps_r_cand = (eps_alg + eps_fp) * (1.0 + 8.0 * u64)
+                    eps_r = torch.where(tot_ok & torch.isfinite(eps_r_cand), eps_r_cand, inf_t)
+
+                return y_row_out, eps_r, eps_alg, eps_fp
+
+            # Fast completion when there are ZERO remote-capable pages in the entire sequence
+            if n_rem_cap == 0:
+                with torch.no_grad():
+                    mv_ok = _safe_normal_mask_f64(max_v_norm_vis) & _safe_normal_mask_f64(max_v_diff_vis)
+                    mv_shift_ub = torch.where(
+                        vis_finite & mv_ok,
+                        torch.minimum(max_v_norm_vis, max_v_diff_vis) * (1.0 + 2.0 * g_dh6),
+                        inf_t,
+                    )
+                    delta_s_tot = torch.where(
+                        vis_finite & _safe_normal_mask_f64(max_abs_dot_vis),
+                        2.0 * g_dh6 * max_abs_dot_vis,
+                        inf_t,
+                    )
+                    eps_score = torch.where(
+                        torch.isfinite(mv_shift_ub) & torch.isfinite(delta_s_tot),
+                        2.0 * mv_shift_ub * torch.tanh(delta_s_tot.clamp(max=100.0) * 0.5),
+                        inf_t,
+                    )
+                    shift_ok = vis_finite & torch.isfinite(m_vis)
+                z_safe = torch.where(shift_ok, z_vis_loc, torch.ones_like(z_vis_loc))
+                y_hat_d = num_vis_loc / z_safe.unsqueeze(-1)
+                y_row_out, eps_r_bh, eps_alg_bh, eps_fp_bh = _finalize_eps_and_out(
+                    y_hat_d=y_hat_d,
+                    z_hat=z_vis_loc,
+                    n_acc_l1=l1_vis_loc,
+                    shift_ok=shift_ok,
+                    step_finite=vis_finite,
+                    mv_shift_ub=mv_shift_ub,
+                    eps_score=eps_score,
+                    e_sec_tot=zeros_t,
+                    e_q_eta_sec_tot=zeros_t,
+                    cent_leak_num=zeros_t,
+                    cent_leak_den=zeros_t,
+                )
+                out_final = y_row_out.permute(0, 2, 1, 3)
+                eps_r_grid = eps_r_bh.permute(0, 2, 1)
+                with torch.no_grad():
+                    out_bad = (~torch.isfinite(out_final.detach())).any() | _ieee_subnormal_or_nonfinite_mask(
+                        out_final
+                    ).any()
+                    eps_r_max_t = torch.where(out_bad, inf_0, _nan_to_inf_max_f64(eps_r_grid))
+                    eps_alg_max_t = _nan_to_inf_max_f64(eps_alg_bh)
+                    eps_fp_max_t = torch.where(out_bad, inf_0, _nan_to_inf_max_f64(eps_fp_bh))
+                    all_cert_t = (~out_bad) & torch.isfinite(eps_r_grid).all()
+                    tol_ok_t = all_cert_t if self.page_open_tol is None else (all_cert_t & (eps_r_max_t <= float(self.page_open_tol)))
+                    zero_i = torch.zeros((), device=device, dtype=torch.int64)
+                return out_final, _LazyPagedSecantCert(
+                    eps_r=eps_r_grid,
+                    eps_r_max_t=eps_r_max_t,
+                    eps_alg_max_t=eps_alg_max_t,
+                    eps_fp_max_t=eps_fp_max_t,
+                    all_cert_t=all_cert_t,
+                    tol_ok_t=tol_ok_t,
+                    opened_pages_t=zero_i,
+                    total_remote_pages_t=zero_i,
+                )
+
+            # 2. Vectorized Remote Page Summaries & Validated Covariance Residuals (ZERO Python loops!)
+            assert page_valid is not None and page_tok_idx is not None and rem_mask is not None
+            rem_mask_h = rem_mask.unsqueeze(1).expand(bsz, heads, seqlen, n_rem_cap)  # [B, H, T, N_p]
+            idx_gather = page_tok_idx.reshape(bsz, 1, n_rem_cap * page_sz, 1).expand(
+                bsz, heads, n_rem_cap * page_sz, d_h
+            )
+            kp = kd_clean.gather(2, idx_gather).reshape(bsz, heads, n_rem_cap, page_sz, d_h)
+            vp = vd_clean.gather(2, idx_gather).reshape(bsz, heads, n_rem_cap, page_sz, d_h)
+
+            k_bar = kp.mean(dim=-2)  # [B, H, N_p, d_h]
+            v_sum = vp.sum(dim=-2)
+            v_bar = vp.mean(dim=-2)
+            dk = kp - k_bar.unsqueeze(-2)  # [B, H, N_p, P, d_h]
+            dv = vp - v_bar.unsqueeze(-2)
+            r_k_rad_t = _scaled_l2_norm(dk, dim=-1).amax(dim=-1)  # [B, H, N_p]
+
+            inf_pg = torch.full((bsz, heads, n_rem_cap), float("inf"), device=device, dtype=torch.float64)
+            zeros_pg = torch.zeros((bsz, heads, n_rem_cap), device=device, dtype=torch.float64)
+            g_m4 = _gamma_f64(page_sz + 4)
+            g_m8 = _gamma_f64(page_sz + 8)
+            g_dh8 = _gamma_f64(d_h + 8)
+
+            with torch.no_grad():
+                tok_idx_bh = page_tok_idx.reshape(bsz, 1, n_rem_cap * page_sz).expand(
+                    bsz, heads, n_rem_cap * page_sz
+                )
+                k_pg_raw_bad = k_raw_bad_tok.gather(2, tok_idx_bh).reshape(bsz, heads, n_rem_cap, page_sz).any(dim=-1)
+                v_pg_raw_bad = v_raw_bad_tok.gather(2, tok_idx_bh).reshape(bsz, heads, n_rem_cap, page_sz).any(dim=-1)
+                kp_orig_safe = k_tok_safe.gather(2, tok_idx_bh).reshape(bsz, heads, n_rem_cap, page_sz).all(dim=-1)
+                vp_orig_safe = v_tok_safe.gather(2, tok_idx_bh).reshape(bsz, heads, n_rem_cap, page_sz).all(dim=-1)
+
+                kp_det = kp.detach()
+                vp_det = vp.detach()
+                dk_det = dk.detach()
+                dv_det = dv.detach()
+                pg_finite = (
+                    page_valid.unsqueeze(1)
+                    & (~k_pg_raw_bad)
+                    & (~v_pg_raw_bad)
+                    & kp_orig_safe
+                    & vp_orig_safe
+                    & _safe_normal_mask_f64(k_bar.detach()).all(dim=-1)
+                    & _safe_normal_mask_f64(v_sum.detach()).all(dim=-1)
+                    & _safe_normal_mask_f64(dk_det).all(dim=(-2, -1))
+                    & _safe_normal_mask_f64(dv_det).all(dim=(-2, -1))
+                    & torch.isfinite(r_k_rad_t.detach())
+                )
+                k_abs_max = torch.where(pg_finite.unsqueeze(-1), kp_det.abs().amax(dim=-2), inf_0)  # [B, H, N_p, d_h]
+                k_abs_max_clean = torch.where(pg_finite.unsqueeze(-1), kp_det.abs().amax(dim=-2), zero_0)
+                k_abs_max_norm = torch.where(pg_finite, _scaled_l2_norm(k_abs_max_clean, dim=-1), inf_pg)
+                r_k_raw = torch.where(pg_finite, r_k_rad_t.detach(), inf_pg)
+                pg_finite = pg_finite & _safe_normal_mask_f64(r_k_raw) & _safe_normal_mask_f64(k_abs_max_norm)
+
+                if page_sz <= 1:
+                    r_k_ub = torch.where(pg_finite, zeros_pg, inf_pg)
+                    cent_res_ub = torch.where(pg_finite, zeros_pg, inf_pg)
+                else:
+                    r_k_ub_c = r_k_raw * (1.0 + 2.0 * g_dh6) + 2.0 * g_dh6 * k_abs_max_norm
+                    cent_sum_err = _scaled_l2_norm(dk_det.sum(dim=-2), dim=-1)
+                    max_k_norm = _scaled_l2_norm(kp_det, dim=-1).amax(dim=-1)
+                    k_bar_norm = _scaled_l2_norm(k_bar.detach(), dim=-1)
+                    cent_res_c = cent_sum_err + float(page_sz) * 2.0 * g_m4 * (max_k_norm + k_bar_norm)
+                    pg_finite = (
+                        pg_finite
+                        & _safe_normal_mask_f64(r_k_ub_c)
+                        & _safe_normal_mask_f64(max_k_norm)
+                        & _safe_normal_mask_f64(cent_res_c)
+                    )
+                    r_k_ub = torch.where(pg_finite, r_k_ub_c, inf_pg)
+                    cent_res_ub = torch.where(pg_finite, cent_res_c, inf_pg)
+
+                v_norms_p = torch.where(
+                    pg_finite.unsqueeze(-1), _scaled_l2_norm(vp_det, dim=-1), inf_0
+                )  # [B, H, N_p, P]
+                v_norms_p_clean = torch.where(pg_finite.unsqueeze(-1), _scaled_l2_norm(vp_det, dim=-1), zero_0)
+                v_norm_max = torch.where(pg_finite, v_norms_p_clean.amax(dim=-1), inf_pg)
+                v_norm_sum = torch.where(pg_finite, v_norms_p_clean.sum(dim=-1), inf_pg)
+                s_dv = torch.where(pg_finite, dv_det.abs().amax(dim=(-2, -1)), inf_pg)
+                s_dk = torch.where(pg_finite, dk_det.abs().amax(dim=(-2, -1)), inf_pg)
+                pg_finite = (
+                    pg_finite
+                    & _safe_normal_mask_f64(v_norm_max)
+                    & _safe_normal_mask_f64(v_norm_sum)
+                    & _safe_normal_mask_f64(s_dv)
+                    & _safe_normal_mask_f64(s_dk)
+                )
+                r_k_ub = torch.where(pg_finite, r_k_ub, inf_pg)
+                cent_res_ub = torch.where(pg_finite, cent_res_ub, inf_pg)
+                v_norm_max = torch.where(pg_finite, v_norm_max, inf_pg)
+                v_norm_sum = torch.where(pg_finite, v_norm_sum, inf_pg)
+                s_dv = torch.where(pg_finite, s_dv, inf_pg)
+                s_dk = torch.where(pg_finite, s_dk, inf_pg)
+
+                # Unit-scaled low-rank covariance factorization (ZERO SVD for rank=0 or full rank!)
+                u_proj: torch.Tensor | None = None
+                b_fac: torch.Tensor | None = None
+                a_fac: torch.Tensor | None = None
+                r_eff = 0
+                if page_sz <= 1:
+                    cov_kind = "zero"
+                    eta_u_ub = torch.where(pg_finite, zeros_pg, inf_pg)
+                    cov_l1_u_ub = torch.where(pg_finite, zeros_pg, inf_pg)
+                    nz_cov = torch.zeros_like(pg_finite)
+                else:
+                    nz_cov = pg_finite & (s_dv > 0.0) & (s_dk > 0.0)
+                    s_dv_s = torch.where(nz_cov, s_dv, torch.ones_like(s_dv))
+                    s_dk_s = torch.where(nz_cov, s_dk, torch.ones_like(s_dk))
+                    dv_u = torch.where(
+                        nz_cov[..., None, None], dv_det / s_dv_s[..., None, None], torch.zeros_like(dv_det)
+                    )
+                    dk_u = torch.where(
+                        nz_cov[..., None, None], dk_det / s_dk_s[..., None, None], torch.zeros_like(dk_det)
+                    )
+                    dv_dk_l1_u = (_scaled_l2_norm(dv_u, dim=-1) * _scaled_l2_norm(dk_u, dim=-1)).sum(dim=-1)
+
+                    if rank_r == 0:
+                        cov_kind = "zero"
+                        if d_h <= 64 or page_sz >= d_h:
+                            cov_u = dv_u.transpose(-1, -2) @ dk_u
+                            spec_u_ub = _batched_validated_spectral_ub_f64(cov_u)
+                        else:
+                            # O(P^2) Gram Frobenius bound (ZERO [d_h, d_h] alloc, ZERO SVD!)
+                            g_v = dv_u @ dv_u.transpose(-1, -2)
+                            g_k = dk_u @ dk_u.transpose(-1, -2)
+                            g_v_abs = dv_u.abs() @ dv_u.abs().transpose(-1, -2)
+                            g_k_abs = dk_u.abs() @ dk_u.abs().transpose(-1, -2)
+                            tr_val = (g_v * g_k).sum(dim=(-2, -1)).clamp_min(0.0)
+                            tr_err = 4.0 * _gamma_f64(d_h + page_sz * page_sz + 16) * (g_v_abs * g_k_abs).sum(
+                                dim=(-2, -1)
+                            )
+                            frob_g = torch.sqrt(tr_val + tr_err) * (1.0 + 2.0 * _gamma_f64(page_sz * page_sz + 8))
+                            spec_u_ub = torch.minimum(frob_g, dv_dk_l1_u)
+                            spec_u_ub = torch.where(
+                                _safe_normal_mask_f64(spec_u_ub), spec_u_ub, inf_pg
+                            )
+                        eta_nz = torch.where(
+                            torch.isfinite(spec_u_ub), spec_u_ub + 2.0 * g_m8 * dv_dk_l1_u, inf_pg
+                        )
+                        eta_u_ub = torch.where(pg_finite, torch.where(nz_cov, eta_nz, zeros_pg), inf_pg)
+                        cov_l1_u_ub = torch.where(pg_finite, zeros_pg, inf_pg)
+                    elif rank_r >= min(d_h, page_sz - 1):
+                        cov_kind = "exact_factors"
+                        eta_u_ub = torch.where(
+                            pg_finite, torch.where(nz_cov, 2.0 * g_m8 * dv_dk_l1_u, zeros_pg), inf_pg
+                        )
+                        cov_l1_u_ub = torch.where(
+                            pg_finite, torch.where(nz_cov, dv_dk_l1_u, zeros_pg), inf_pg
+                        )
+                    else:
+                        cov_kind = "svd_proj" if need_kv_grad else "svd_factors"
+                        if page_sz < d_h and d_h > 64:
+                            # Thin-QR [P x P] SVD: 4096x faster on d_h=256, P=16 with exact validated residual!
+                            q_v, r_v = torch.linalg.qr(dv_u.transpose(-1, -2), mode="reduced")
+                            q_k, r_k = torch.linalg.qr(dk_u.transpose(-1, -2), mode="reduced")
+                            m_sm = r_v @ r_k.transpose(-1, -2)
+                            sm_fin = (
+                                nz_cov
+                                & torch.isfinite(q_v).all(dim=(-2, -1))
+                                & torch.isfinite(r_v).all(dim=(-2, -1))
+                                & torch.isfinite(q_k).all(dim=(-2, -1))
+                                & torch.isfinite(r_k).all(dim=(-2, -1))
+                                & torch.isfinite(m_sm).all(dim=(-2, -1))
+                            )
+                            m_sm_s = torch.where(sm_fin[..., None, None], m_sm, torch.zeros_like(m_sm))
+                            u_sm, s_sm, vh_sm = torch.linalg.svd(m_sm_s, full_matrices=False)
+                            r_eff = min(rank_r, int(s_sm.size(-1)))
+                            u_r_sm = u_sm[..., :, :r_eff]
+                            s_r = s_sm[..., :r_eff]
+                            vh_r_sm = vh_sm[..., :r_eff, :]
+                            u_proj = (q_v @ u_r_sm).detach()  # [B, H, N_p, d_h, r_eff]
+                            b_fac = (u_proj * s_r.unsqueeze(-2)).detach()
+                            a_fac = (q_k @ vh_r_sm.transpose(-1, -2)).detach()
+
+                            eye_p = torch.eye(page_sz, device=device, dtype=torch.float64)
+                            qv_n = torch.sqrt(
+                                1.0 + _batched_validated_spectral_ub_f64(q_v.transpose(-1, -2) @ q_v - eye_p)
+                            ) * (1.0 + 4.0 * u64)
+                            qk_n = torch.sqrt(
+                                1.0 + _batched_validated_spectral_ub_f64(q_k.transpose(-1, -2) @ q_k - eye_p)
+                            ) * (1.0 + 4.0 * u64)
+                            g_dp10 = _gamma_f64(d_h * page_sz + 10)
+                            g_pp10 = _gamma_f64(page_sz * page_sz + 10)
+                            ev_res = _scaled_l2_norm(
+                                (dv_u.transpose(-1, -2) - q_v @ r_v).reshape(bsz, heads, n_rem_cap, -1), dim=-1
+                            ) * (1.0 + 2.0 * g_dp10)
+                            ek_res = _scaled_l2_norm(
+                                (dk_u.transpose(-1, -2) - q_k @ r_k).reshape(bsz, heads, n_rem_cap, -1), dim=-1
+                            ) * (1.0 + 2.0 * g_dp10)
+                            dk_frob = _scaled_l2_norm(
+                                dk_u.reshape(bsz, heads, n_rem_cap, -1), dim=-1
+                            ) * (1.0 + 2.0 * g_dp10)
+                            rv_frob = _scaled_l2_norm(
+                                r_v.reshape(bsz, heads, n_rem_cap, -1), dim=-1
+                            ) * (1.0 + 2.0 * g_pp10)
+                            qr_fact_err = ev_res * dk_frob + qv_n * rv_frob * ek_res
+                            g_p6 = _gamma_f64(page_sz + 6)
+                            if need_kv_grad:
+                                e_sm = m_sm_s - u_r_sm @ (u_r_sm.transpose(-1, -2) @ m_sm_s)
+                                spec_sm = _batched_validated_spectral_ub_f64(e_sm)
+                                eye_r = torch.eye(r_eff, device=device, dtype=torch.float64)
+                                up_n = torch.sqrt(
+                                    1.0 + _batched_validated_spectral_ub_f64(u_proj.transpose(-1, -2) @ u_proj - eye_r)
+                                ) * (1.0 + 4.0 * u64)
+                                proj_mm = _batched_validated_spectral_ub_f64(
+                                    u_proj.transpose(-1, -2) @ q_v - u_r_sm.transpose(-1, -2)
+                                )
+                                ms_frob = _scaled_l2_norm(
+                                    m_sm_s.reshape(bsz, heads, n_rem_cap, -1), dim=-1
+                                ) * (1.0 + 2.0 * g_pp10)
+                                spec_u_ub = (
+                                    qv_n * qk_n * spec_sm
+                                    + (1.0 + up_n * up_n) * qr_fact_err
+                                    + (up_n * proj_mm + 2.0 * g_p6 * math.sqrt(float(page_sz * r_eff)) * qv_n)
+                                    * ms_frob
+                                    * qk_n
+                                ) * (1.0 + 8.0 * u64)
+                                cov_l1_cand = (1.0 + float(r_eff)) * dv_dk_l1_u
+                            else:
+                                e_sm = m_sm_s - (u_r_sm * s_r.unsqueeze(-2)) @ vh_r_sm
+                                spec_sm = _batched_validated_spectral_ub_f64(e_sm)
+                                s_max_r = s_r.amax(dim=-1)
+                                fac_rnd = 4.0 * g_p6 * math.sqrt(float(page_sz * r_eff)) * qv_n * qk_n * s_max_r
+                                spec_u_ub = (qv_n * qk_n * spec_sm + qr_fact_err + fac_rnd) * (1.0 + 8.0 * u64)
+                                cov_l1_cand = (
+                                    _scaled_l2_norm(b_fac, dim=-2) * _scaled_l2_norm(a_fac, dim=-2)
+                                ).sum(dim=-1)
+                            svd_ok = sm_fin & torch.isfinite(spec_u_ub) & _safe_normal_mask_f64(cov_l1_cand)
+                        else:
+                            cov_u = dv_u.transpose(-1, -2) @ dk_u
+                            cov_fin = nz_cov & torch.isfinite(cov_u).all(dim=(-2, -1))
+                            cov_u_s = torch.where(cov_fin[..., None, None], cov_u, torch.zeros_like(cov_u))
+                            u_s, s_s_u, vh_s = torch.linalg.svd(cov_u_s, full_matrices=False)
+                            r_eff = min(rank_r, int(s_s_u.size(-1)))
+                            if need_kv_grad:
+                                u_proj = u_s[..., :, :r_eff].detach()  # [B, H, N_p, d_h, r_eff]
+                                e_mat_u = cov_u_s - u_proj @ (u_proj.transpose(-1, -2) @ cov_u_s)
+                                cov_l1_cand = (1.0 + float(r_eff)) * dv_dk_l1_u
+                            else:
+                                b_fac = (u_s[..., :, :r_eff] * s_s_u[..., :r_eff].unsqueeze(-2)).detach()
+                                a_fac = vh_s[..., :r_eff, :].transpose(-1, -2).detach()
+                                e_mat_u = cov_u_s - b_fac @ a_fac.transpose(-1, -2)
+                                cov_l1_cand = (
+                                    _scaled_l2_norm(b_fac, dim=-2) * _scaled_l2_norm(a_fac, dim=-2)
+                                ).sum(dim=-1)
+                            spec_u_ub = _batched_validated_spectral_ub_f64(e_mat_u)
+                            svd_ok = cov_fin & torch.isfinite(spec_u_ub) & _safe_normal_mask_f64(cov_l1_cand)
+
+                        eta_nz = torch.where(
+                            svd_ok,
+                            spec_u_ub + 2.0 * g_m8 * dv_dk_l1_u + 2.0 * g_dh8 * cov_l1_cand,
+                            inf_pg,
+                        )
+                        cov_l1_nz = torch.where(svd_ok, cov_l1_cand, inf_pg)
+                        eta_u_ub = torch.where(pg_finite, torch.where(nz_cov, eta_nz, zeros_pg), inf_pg)
+                        cov_l1_u_ub = torch.where(pg_finite, torch.where(nz_cov, cov_l1_nz, zeros_pg), inf_pg)
+
+            # 3. Vectorized Per-(Query, Remote-Page) Scores, Radii & Sound Bounds `[B, H, T, N_p]`
+            s_bar_t = torch.matmul(qt_sc, k_bar.transpose(-1, -2))  # [B, H, T, N_p]
+            delta_t = q_norm_t.unsqueeze(-1) * r_k_rad_t.unsqueeze(-2)  # [B, H, T, N_p]
+
+            inf_p = torch.full((bsz, heads, seqlen, n_rem_cap), float("inf"), device=device, dtype=torch.float64)
+            zeros_p = torch.zeros((bsz, heads, seqlen, n_rem_cap), device=device, dtype=torch.float64)
+            ones_p = torch.ones((bsz, heads, seqlen, n_rem_cap), device=device, dtype=torch.float64)
+
+            with torch.no_grad():
+                s_bar_f = s_bar_t.detach()
+                delta_f = delta_t.detach()
+                q_u = q_norm_ub.unsqueeze(-1)  # [B, H, T, 1]
+                r_u = r_k_ub.unsqueeze(-2)  # [B, H, 1, N_p]
+                zero_d = (q_u == 0.0) | (r_u == 0.0)
+                both_fin_d = torch.isfinite(q_u) & torch.isfinite(r_u)
+                delta_prod = q_u * r_u * (1.0 + 4.0 * u64)
+                delta_ub = torch.where(
+                    zero_d,
+                    torch.where(both_fin_d, zeros_p, inf_p),
+                    torch.where((delta_prod > 0.0) & _safe_normal_mask_f64(delta_prod), delta_prod, inf_p),
+                )
+
+                sdv_b = s_dv.unsqueeze(-2)  # [B, H, 1, N_p]
+                sdk_b = s_dk.unsqueeze(-2)
+                zero_sv = (sdv_b == 0.0) | (sdk_b == 0.0) | (q_u == 0.0)
+                fin_sv = torch.isfinite(sdv_b) & torch.isfinite(sdk_b) & torch.isfinite(q_u)
+                sk_q = sdk_b * q_u
+                sk_q_ok = (sk_q > 0.0) & _safe_normal_mask_f64(sk_q)
+                sv_cand = sdv_b * torch.where(sk_q_ok, sk_q, zeros_p)
+                sv_ok = sk_q_ok & (sv_cand > 0.0) & _safe_normal_mask_f64(sv_cand)
+                sv_sk_q = torch.where(
+                    zero_sv,
+                    torch.where(fin_sv, zeros_p, inf_p),
+                    torch.where(sv_ok, sv_cand, inf_p),
+                )
+
+                hi_val = s_bar_f + delta_f
+                pg_fin_b = pg_finite.unsqueeze(-2)  # [B, H, 1, N_p]
+                pg_raw_ok = pg_fin_b & torch.isfinite(hi_val)
+
+                pg_abs_dot_raw = torch.matmul(qt_sc_det_clean.abs(), k_abs_max_clean.transpose(-1, -2))
+                pg_abs_dot = torch.where(pg_raw_ok, pg_abs_dot_raw, inf_p)
+
+                if exact_v_diff:
+                    assert v_diff_all is not None
+                    # Gather [B, H, T, N_p * P] from v_diff_all [B, H, T, T] -> max over P!
+                    g_vd_idx = page_tok_idx.reshape(bsz, 1, 1, n_rem_cap * page_sz).expand(
+                        bsz, heads, seqlen, n_rem_cap * page_sz
+                    )
+                    mv_diff_c_raw = v_diff_all.gather(3, g_vd_idx).reshape(
+                        bsz, heads, seqlen, n_rem_cap, page_sz
+                    ).amax(dim=-1)
+                else:
+                    # Exact bounded-memory centroid-shifted remote value-difference norm (B2!):
+                    # Because sum_{j in p} (v_j - v_bar_p) == 0, max_j ||(v_j - v_bar_p) - (v_t - v_bar_p)||^2
+                    # is guaranteed >= (1/P) * (max_j ||dv_j||^2 + ||v_t - v_bar_p||^2), so ZERO cancellation,
+                    # ZERO overflow/underflow via s_ab scaling, and bounded <= 4M-element stripes!
+                    v_bar_det = v_bar.detach()  # [B, H, N_p, d_h]
+                    s_dv_cl = torch.where(pg_finite, dv_det.abs().amax(dim=(-2, -1)), zero_0)  # [B, H, N_p]
+                    s_dv_pos = (s_dv_cl > 0.0) & torch.isfinite(s_dv_cl)
+                    s_dv_safe = torch.where(s_dv_pos, s_dv_cl, torch.ones_like(s_dv_cl))
+                    dv_u_p = torch.where(
+                        s_dv_pos[..., None, None], dv_det / s_dv_safe[..., None, None], zero_0
+                    )  # [B, H, N_p, P, d_h]
+                    dv_u_sq = (dv_u_p * dv_u_p).sum(dim=-1)  # [B, H, N_p, P]
+                    q_rem_blk = max(1, 4_000_000 // max(1, bsz * heads * n_rem_cap * d_h))
+                    mv_rem_parts: list[torch.Tensor] = []
+                    for s0 in range(0, seqlen, q_rem_blk):
+                        s1 = min(seqlen, s0 + q_rem_blk)
+                        b_sub = vd_det_clean[:, :, s0:s1, :].unsqueeze(-2) - v_bar_det.unsqueeze(-3)  # [B, H, q_s, N_p, d_h]
+                        b_abs_max = b_sub.abs().amax(dim=-1)  # [B, H, q_s, N_p]
+                        s_ab = torch.maximum(b_abs_max, s_dv_cl.unsqueeze(-2))
+                        s_ab_pos = (s_ab > 0.0) & torch.isfinite(s_ab)
+                        s_ab_safe = torch.where(s_ab_pos, s_ab, torch.ones_like(s_ab))
+                        b_u = torch.where(s_ab_pos.unsqueeze(-1), b_sub / s_ab_safe.unsqueeze(-1), zero_0)
+                        b_u_sq = (b_u * b_u).sum(dim=-1)  # [B, H, q_s, N_p]
+                        r_dv = torch.where(s_ab_pos, s_dv_cl.unsqueeze(-2) / s_ab_safe, zero_0)  # in [0, 1]
+                        a_u_sq = (r_dv * r_dv).unsqueeze(-1) * dv_u_sq.unsqueeze(-3)  # [B, H, q_s, N_p, P]
+                        ba_dot = r_dv.unsqueeze(-1) * torch.einsum("bhqnd,bhnpd->bhqnp", b_u, dv_u_p)
+                        d_sq = (b_u_sq.unsqueeze(-1) + a_u_sq - 2.0 * ba_dot).clamp_min(0.0)
+                        mv_rem_parts.append(
+                            torch.where(s_ab_pos, s_ab_safe * torch.sqrt(d_sq.amax(dim=-1)), zero_0)
+                        )
+                    mv_diff_c_raw = mv_rem_parts[0] if len(mv_rem_parts) == 1 else torch.cat(mv_rem_parts, dim=2)
+                mv_diff_c = torch.where(pg_raw_ok, mv_diff_c_raw, inf_p)
+
+                pg_dot_v_ok = pg_raw_ok & _safe_normal_mask_f64(pg_abs_dot) & _safe_normal_mask_f64(mv_diff_c)
+                pg_ok = (
+                    pg_dot_v_ok
+                    & _safe_normal_mask_f64(s_bar_f)
+                    & _safe_normal_mask_f64(delta_f)
+                    & _safe_normal_mask_f64(delta_ub)
+                    & _safe_normal_mask_f64(sv_sk_q)
+                    & _safe_normal_mask_f64(hi_val)
+                )
+
+                all_pages_finite = vis_finite & ((~rem_mask_h) | pg_dot_v_ok).all(dim=-1)
+                max_abs_dot_rem = torch.where(rem_mask_h, pg_abs_dot, zeros_p).amax(dim=-1)
+                max_abs_dot_all = torch.where(
+                    all_pages_finite, torch.maximum(max_abs_dot_vis, max_abs_dot_rem), inf_t
+                )
+                max_cent_dot_err = torch.where(
+                    all_pages_finite,
+                    (2.0 * g_m4 * torch.where(rem_mask_h, pg_abs_dot, zeros_p)).amax(dim=-1),
+                    inf_t,
+                )
+                max_v_norm_rem = torch.where(rem_mask_h, v_norm_max.unsqueeze(-2), zeros_p).amax(dim=-1)
+                max_v_norm_all = torch.where(
+                    all_pages_finite, torch.maximum(max_v_norm_vis, max_v_norm_rem), inf_t
+                )
+                max_v_diff_rem = torch.where(rem_mask_h, mv_diff_c, zeros_p).amax(dim=-1)
+                max_v_diff_all = torch.where(
+                    all_pages_finite, torch.maximum(max_v_diff_vis, max_v_diff_rem), inf_t
+                )
+
+                mv_ok = _safe_normal_mask_f64(max_v_norm_all) & _safe_normal_mask_f64(max_v_diff_all)
+                mv_shift_ub = torch.where(
+                    mv_ok, torch.minimum(max_v_norm_all, max_v_diff_all) * (1.0 + 2.0 * g_dh6), inf_t
+                )
+                delta_s_tot = torch.where(
+                    _safe_normal_mask_f64(max_abs_dot_all) & torch.isfinite(max_cent_dot_err),
+                    2.0 * g_dh6 * max_abs_dot_all + max_cent_dot_err,
+                    inf_t,
+                )
+                eps_score = torch.where(
+                    torch.isfinite(mv_shift_ub) & torch.isfinite(delta_s_tot),
+                    2.0 * mv_shift_ub * torch.tanh(delta_s_tot.clamp(max=100.0) * 0.5),
+                    inf_t,
+                )
+
+            # Precompute covariance projection operands ONCE (reused across adaptive opening rounds & final pass!)
+            q_flat_all = qt_sc.reshape(bh, seqlen, d_h)
+            q_flat_det = qt_sc_det_clean.reshape(bh, seqlen, d_h)
+            q_dk_diff: torch.Tensor | None = None
+            q_dk_det: torch.Tensor | None = None
+            dv_flat_all: torch.Tensor | None = None
+            dv_up_diff: torch.Tensor | None = None
+            dv_up_det: torch.Tensor | None = None
+            up_t_flat: torch.Tensor | None = None
+            q_a_sk_diff: torch.Tensor | None = None
+            q_a_sk_det: torch.Tensor | None = None
+            b_t_flat: torch.Tensor | None = None
+
+            if cov_kind == "exact_factors":
+                dk_flat_all = dk.reshape(bh, n_rem_cap * page_sz, d_h)
+                dv_flat_all = dv.reshape(bh, n_rem_cap * page_sz, d_h)
+                q_dk_diff = torch.bmm(q_flat_all, dk_flat_all.transpose(-1, -2)).reshape(
+                    bsz, heads, seqlen, n_rem_cap, page_sz
+                )
+                q_dk_det = q_dk_diff.detach()
+            elif cov_kind == "svd_proj":
+                assert u_proj is not None
+                dk_flat_all = dk.reshape(bh, n_rem_cap * page_sz, d_h)
+                q_dk_diff = torch.bmm(q_flat_all, dk_flat_all.transpose(-1, -2)).reshape(
+                    bsz, heads, seqlen, n_rem_cap, page_sz
+                )
+                q_dk_det = q_dk_diff.detach()
+                dv_up_diff = torch.matmul(dv, u_proj)  # [B, H, N_p, P, r_eff]
+                dv_up_det = dv_up_diff.detach()
+                up_t_flat = u_proj.transpose(-1, -2).reshape(bh, n_rem_cap * r_eff, d_h)
+            elif cov_kind == "svd_factors":
+                assert a_fac is not None and b_fac is not None
+                a_t_flat = a_fac.transpose(-1, -2).reshape(bh, n_rem_cap * r_eff, d_h)
+                b_t_flat = b_fac.transpose(-1, -2).reshape(bh, n_rem_cap * r_eff, d_h)
+                sdk_clean = torch.where(nz_cov, s_dk, zeros_pg)
+                # Multiply s_dk * q_s BEFORE a_fac (immune to dv*dk < 1e-308 underflow, B2.2-v2!)
+                q_a_diff = torch.bmm(q_flat_all, a_t_flat.transpose(-1, -2)).reshape(
+                    bsz, heads, seqlen, n_rem_cap, r_eff
+                )
+                q_a_sk_diff = q_a_diff * sdk_clean.unsqueeze(-2).unsqueeze(-1)
+                q_a_sk_det = q_a_sk_diff.detach()
+
+            # Precompute exact remote-page scores ONLY when adaptive page opening (`page_open_tol is not None`) is active!
+            sp_page_fin: torch.Tensor | None = None
+            m_p_ex: torch.Tensor | None = None
+            z_p_ex_loc: torch.Tensor | None = None
+            l1_p_ex_loc: torch.Tensor | None = None
+            sp_full_cache: torch.Tensor | None = None
+            kp_flat_all = kp.reshape(bh, n_rem_cap * page_sz, d_h)
+            vp_flat_all = vp.reshape(bh, n_rem_cap * page_sz, d_h)
+            kp_flat_det = kp_flat_all.detach()
+            vp_flat_det = vp_flat_all.detach()
+
+            if self.page_open_tol is not None:
+                with torch.no_grad():
+                    if seqlen <= 512:
+                        sp_det = torch.bmm(q_flat_det, kp_flat_det.transpose(-1, -2)).reshape(
+                            bsz, heads, seqlen, n_rem_cap, page_sz
+                        )
+                        sp_full_cache = sp_det
+                        sp_page_fin = torch.isfinite(sp_det).all(dim=-1)
+                        sp_s = torch.where(sp_page_fin.unsqueeze(-1), sp_det, zero_0)
+                        m_p_ex = sp_s.amax(dim=-1)
+                        wp_loc = torch.exp(sp_s - m_p_ex.unsqueeze(-1))
+                        z_p_ex_loc = wp_loc.sum(dim=-1)
+                        l1_p_ex_loc = (wp_loc * v_norms_p_clean.unsqueeze(-3)).sum(dim=-1)
+                    else:
+                        sp_fin_l: list[torch.Tensor] = []
+                        mp_l: list[torch.Tensor] = []
+                        zp_l: list[torch.Tensor] = []
+                        l1p_l: list[torch.Tensor] = []
+                        for t0 in range(0, seqlen, 256):
+                            t1 = min(seqlen, t0 + 256)
+                            sp_c = torch.bmm(
+                                q_flat_det[:, t0:t1, :], kp_flat_det.transpose(-1, -2)
+                            ).reshape(bsz, heads, t1 - t0, n_rem_cap, page_sz)
+                            sfin_c = torch.isfinite(sp_c).all(dim=-1)
+                            sp_cs = torch.where(sfin_c.unsqueeze(-1), sp_c, zero_0)
+                            mp_c = sp_cs.amax(dim=-1)
+                            wp_c = torch.exp(sp_cs - mp_c.unsqueeze(-1))
+                            sp_fin_l.append(sfin_c)
+                            mp_l.append(mp_c)
+                            zp_l.append(wp_c.sum(dim=-1))
+                            l1p_l.append((wp_c * v_norms_p_clean.unsqueeze(-3)).sum(dim=-1))
+                        sp_page_fin = torch.cat(sp_fin_l, dim=2)
+                        m_p_ex = torch.cat(mp_l, dim=2)
+                        z_p_ex_loc = torch.cat(zp_l, dim=2)
+                        l1_p_ex_loc = torch.cat(l1p_l, dim=2)
+
+            def _eval_state(
+                opened_mask: torch.Tensor,
+                *,
+                has_any_open: bool,
+                differentiable: bool,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                """Evaluate `(y_row_out, eps_r, eps_alg, eps_fp, c_score, shift_ok)` for a given `opened_mask`."""
+                active_unopen = rem_mask_h & (~opened_mask)
+                active_unopen_ok = active_unopen & pg_ok
+
+                with torch.no_grad():
+                    # Exact common shift M over visible tokens + opened pages + unopened upper endpoints
+                    m_shift = torch.where(vis_finite, m_vis, inf_t)
+                    if has_any_open:
+                        assert sp_page_fin is not None and m_p_ex is not None
+                        open_bad = opened_mask & (~sp_page_fin)
+                        m_open_cand = torch.where(
+                            opened_mask, torch.where(sp_page_fin, m_p_ex, inf_p), neg_inf_0
+                        ).amax(dim=-1)
+                        m_shift = torch.maximum(m_shift, m_open_cand)
+                    else:
+                        open_bad = torch.zeros_like(opened_mask)
+                    m_unopen_cand = torch.where(
+                        active_unopen,
+                        torch.where(pg_raw_ok, hi_val, inf_p),
+                        neg_inf_0,
+                    ).amax(dim=-1)
+                    m_shift = torch.maximum(m_shift, m_unopen_cand)
+                    shift_ok = vis_finite & torch.isfinite(m_shift)
+                    m_shift_safe = torch.where(shift_ok, m_shift, zeros_t)
+
+                # Visible window shifted to m_shift (gated by shift_ok to prevent backward exp overflow on invalid queries!)
+                vis_exp_arg = torch.where(
+                    shift_ok,
+                    m_vis - m_shift_safe,
+                    zeros_t,
+                )
+                scale_vis = torch.where(shift_ok, torch.exp(vis_exp_arg), zeros_t)
+                if differentiable:
+                    z_vis = scale_vis * z_vis_loc
+                    num_vis = scale_vis.unsqueeze(-1) * num_vis_loc
+                else:
+                    z_vis = scale_vis * z_vis_loc.detach()
+                    num_vis = scale_vis.unsqueeze(-1) * num_vis_loc.detach()
+                l1_vis = scale_vis.detach() * l1_vis_loc
+
+                # Unopened remote pages: exact Lean §VI.4 symmetric-ball secant weights
+                # Gate by shift_ok so invalid queries never evaluate unshifted exp(s_bar + delta) in backward!
+                unopen_eval_ok = active_unopen_ok & shift_ok.unsqueeze(-1)
+                s_bar_use = s_bar_t if differentiable else s_bar_f
+                delta_use = delta_t if differentiable else delta_f
+                s_bar_safe = torch.where(unopen_eval_ok, s_bar_use, zeros_p)
+                delta_safe = torch.where(unopen_eval_ok, delta_use, zeros_p)
+                e_hi_t = torch.where(
+                    unopen_eval_ok,
+                    torch.exp((s_bar_safe - m_shift_safe.unsqueeze(-1)) + delta_safe),
+                    zeros_p,
+                )
+                u_c_t = e_hi_t * 0.5 * (1.0 + torch.exp(-2.0 * delta_safe))
+                two_d = 2.0 * delta_safe
+                safe_two_d = torch.where(two_d > 1.0e-7, two_d, ones_p)
+                slope_ratio = torch.where(
+                    two_d > 1.0e-7,
+                    -torch.expm1(-safe_two_d) / safe_two_d,
+                    1.0 - delta_safe + (2.0 / 3.0) * (delta_safe * delta_safe),
+                )
+                b_c_t = e_hi_t * slope_ratio
+
+                z_rem = float(page_sz) * u_c_t.sum(dim=-1)
+                v_sum_use = v_sum if differentiable else v_sum.detach()
+                num_rem = torch.matmul(u_c_t, v_sum_use)
+
+                if cov_kind == "exact_factors":
+                    assert q_dk_diff is not None and q_dk_det is not None and dv_flat_all is not None
+                    q_dk_u = q_dk_diff if differentiable else q_dk_det
+                    dv_f_u = dv_flat_all if differentiable else dv_flat_all.detach()
+                    w_q_dk = (b_c_t.unsqueeze(-1) * q_dk_u).reshape(bh, seqlen, n_rem_cap * page_sz)
+                    num_rem = num_rem + torch.bmm(w_q_dk, dv_f_u).reshape(bsz, heads, seqlen, d_h)
+                elif cov_kind == "svd_proj":
+                    assert q_dk_diff is not None and q_dk_det is not None
+                    assert dv_up_diff is not None and dv_up_det is not None and up_t_flat is not None
+                    q_dk_u = q_dk_diff if differentiable else q_dk_det
+                    dv_up_u = dv_up_diff if differentiable else dv_up_det
+                    b_c_nz = b_c_t * nz_cov.to(dtype=torch.float64).unsqueeze(-2)
+                    q_dk_b = b_c_nz.unsqueeze(-1) * q_dk_u
+                    proj_r = torch.einsum("bhtnp,bhnpr->bhtnr", q_dk_b, dv_up_u)
+                    num_rem = num_rem + torch.bmm(
+                        proj_r.reshape(bh, seqlen, n_rem_cap * r_eff), up_t_flat
+                    ).reshape(bsz, heads, seqlen, d_h)
+                elif cov_kind == "svd_factors":
+                    assert q_a_sk_diff is not None and q_a_sk_det is not None and b_t_flat is not None
+                    q_a_u = q_a_sk_diff if differentiable else q_a_sk_det
+                    sdv_clean = torch.where(nz_cov, s_dv, zeros_pg)
+                    w_qa = ((b_c_t * sdv_clean.unsqueeze(-2)).unsqueeze(-1) * q_a_u).reshape(
+                        bh, seqlen, n_rem_cap * r_eff
+                    )
+                    num_rem = num_rem + torch.bmm(w_qa, b_t_flat).reshape(bsz, heads, seqlen, d_h)
+
+                # Opened remote pages: exact token weights & values
+                l1_open = zeros_t
+                if has_any_open:
+                    assert sp_page_fin is not None and m_p_ex is not None
+                    assert z_p_ex_loc is not None and l1_p_ex_loc is not None
+                    open_ok = opened_mask & sp_page_fin & shift_ok.unsqueeze(-1)
+                    if not differentiable:
+                        # Zero-matmul scalar Z & L1 from precomputed local page summaries!
+                        sc_open = torch.where(
+                            open_ok,
+                            torch.exp(torch.where(open_ok, m_p_ex - m_shift_safe.unsqueeze(-1), zeros_p)),
+                            zeros_p,
+                        )
+                        z_rem = z_rem + (sc_open * z_p_ex_loc).sum(dim=-1)
+                        l1_open = (sc_open * l1_p_ex_loc).sum(dim=-1)
+                        if sp_full_cache is not None:
+                            sp_s = torch.where(
+                                open_ok.unsqueeze(-1),
+                                sp_full_cache - m_shift_safe.unsqueeze(-1).unsqueeze(-1),
+                                zero_0,
+                            )
+                            wp_f = torch.where(open_ok.unsqueeze(-1), torch.exp(sp_s), zero_0).reshape(
+                                bh, seqlen, n_rem_cap * page_sz
+                            )
+                            num_rem = num_rem + torch.bmm(wp_f, vp_flat_det).reshape(bsz, heads, seqlen, d_h)
+                        else:
+                            num_open_l: list[torch.Tensor] = []
+                            for t0 in range(0, seqlen, 256):
+                                t1 = min(seqlen, t0 + 256)
+                                sp_c = torch.bmm(
+                                    q_flat_det[:, t0:t1, :], kp_flat_det.transpose(-1, -2)
+                                ).reshape(bsz, heads, t1 - t0, n_rem_cap, page_sz)
+                                ok_c = open_ok[:, :, t0:t1, :].unsqueeze(-1)
+                                ms_c = m_shift_safe[:, :, t0:t1].unsqueeze(-1).unsqueeze(-1)
+                                wp_c = torch.where(
+                                    ok_c, torch.exp(torch.where(ok_c, sp_c - ms_c, zero_0)), zero_0
+                                ).reshape(bh, t1 - t0, n_rem_cap * page_sz)
+                                num_open_l.append(torch.bmm(wp_c, vp_flat_det).reshape(bsz, heads, t1 - t0, d_h))
+                            num_rem = num_rem + torch.cat(num_open_l, dim=2)
+                    else:
+                        if seqlen <= 512:
+                            sp_diff = torch.bmm(q_flat_all, kp_flat_all.transpose(-1, -2)).reshape(
+                                bsz, heads, seqlen, n_rem_cap, page_sz
+                            )
+                            ok_e = open_ok.unsqueeze(-1)
+                            sp_s = torch.where(ok_e, sp_diff - m_shift_safe.unsqueeze(-1).unsqueeze(-1), zero_0)
+                            wp_d = torch.where(ok_e, torch.exp(sp_s), zero_0)
+                            z_rem = z_rem + wp_d.sum(dim=(-2, -1))
+                            num_rem = num_rem + torch.bmm(
+                                wp_d.reshape(bh, seqlen, n_rem_cap * page_sz), vp_flat_all
+                            ).reshape(bsz, heads, seqlen, d_h)
+                            with torch.no_grad():
+                                l1_open = (wp_d.detach() * v_norms_p_clean.unsqueeze(-3)).sum(dim=(-2, -1))
+                        else:
+                            z_op_l: list[torch.Tensor] = []
+                            n_op_l: list[torch.Tensor] = []
+                            l1_op_l: list[torch.Tensor] = []
+                            for t0 in range(0, seqlen, 256):
+                                t1 = min(seqlen, t0 + 256)
+                                sp_c = torch.bmm(
+                                    q_flat_all[:, t0:t1, :], kp_flat_all.transpose(-1, -2)
+                                ).reshape(bsz, heads, t1 - t0, n_rem_cap, page_sz)
+                                ok_c = open_ok[:, :, t0:t1, :].unsqueeze(-1)
+                                ms_c = m_shift_safe[:, :, t0:t1].unsqueeze(-1).unsqueeze(-1)
+                                wp_c = torch.where(
+                                    ok_c, torch.exp(torch.where(ok_c, sp_c - ms_c, zero_0)), zero_0
+                                )
+                                z_op_l.append(wp_c.sum(dim=(-2, -1)))
+                                n_op_l.append(
+                                    torch.bmm(
+                                        wp_c.reshape(bh, t1 - t0, n_rem_cap * page_sz), vp_flat_all
+                                    ).reshape(bsz, heads, t1 - t0, d_h)
+                                )
+                                with torch.no_grad():
+                                    l1_op_l.append(
+                                        (wp_c.detach() * v_norms_p_clean.unsqueeze(-3)).sum(dim=(-2, -1))
+                                    )
+                            z_rem = z_rem + torch.cat(z_op_l, dim=2)
+                            num_rem = num_rem + torch.cat(n_op_l, dim=2)
+                            l1_open = torch.cat(l1_op_l, dim=2)
+
+                # Conservative FP64 upper-bound terms for unopened pages (ZERO under-clamping, B2!)
+                with torch.no_grad():
+                    step_finite = (
+                        all_pages_finite
+                        & (~(active_unopen & (~pg_ok))).all(dim=-1)
+                        & (~open_bad).all(dim=-1)
+                    )
+                    exp_arg_ub = (s_bar_f - m_shift_safe.unsqueeze(-1)) + delta_ub
+                    e_hi_ok = active_unopen_ok & torch.isfinite(exp_arg_ub) & (exp_arg_ub <= 700.0)
+                    e_hi_ub = torch.where(
+                        e_hi_ok,
+                        torch.exp(torch.where(e_hi_ok, exp_arg_ub, zeros_p)),
+                        torch.where(active_unopen, inf_p, zeros_p),
+                    )
+                    em1_d = -torch.expm1(-delta_ub.clamp(max=700.0))
+                    e_sec_c = torch.where(
+                        e_hi_ok,
+                        float(page_sz) * 0.5 * e_hi_ub * em1_d * em1_d * (1.0 + 8.0 * u64),
+                        torch.where(active_unopen, inf_p, zeros_p),
+                    )
+                    d_ub_safe = torch.where(delta_ub > 1.0e-7, delta_ub, ones_p)
+                    b_c_small = e_hi_ub * (1.0 - delta_ub + (2.0 / 3.0) * delta_ub * delta_ub)
+                    b_c_large = e_hi_ub * (-torch.expm1(-2.0 * d_ub_safe.clamp(max=700.0))) / (2.0 * d_ub_safe)
+                    b_c_raw = torch.where(delta_ub <= 1.0e-7, b_c_small, b_c_large)
+                    b_c_ok = e_hi_ok & torch.isfinite(b_c_raw)
+                    b_c_ub = torch.where(
+                        b_c_ok,
+                        torch.maximum(b_c_raw, b_c_t.detach()) * (1.0 + 8.0 * u64),
+                        torch.where(active_unopen, inf_p, zeros_p),
+                    )
+
+                    vn_max_b = v_norm_max.unsqueeze(-2)
+                    vn_sum_b = v_norm_sum.unsqueeze(-2)
+                    eta_b = eta_u_ub.unsqueeze(-2)
+                    cov_l1_b = cov_l1_u_ub.unsqueeze(-2)
+                    cent_res_b = cent_res_ub.unsqueeze(-2)
+
+                    dv_cent_ok = b_c_ok & torch.isfinite(delta_ub) & torch.isfinite(vn_max_b)
+                    dv_cent_err_c = torch.where(
+                        dv_cent_ok,
+                        b_c_ub * 2.0 * g_m4 * float(page_sz) * vn_max_b * delta_ub,
+                        torch.where(active_unopen, inf_p, zeros_p),
+                    )
+                    q_eta_ok = dv_cent_ok & torch.isfinite(sv_sk_q) & torch.isfinite(eta_b) & torch.isfinite(dv_cent_err_c)
+                    q_eta_term_c = torch.where(
+                        q_eta_ok,
+                        b_c_ub * sv_sk_q * eta_b + dv_cent_err_c,
+                        torch.where(active_unopen, inf_p, zeros_p),
+                    )
+                    cent_zero = cent_res_b == 0.0
+                    cent_den_ok = b_c_ok & torch.isfinite(q_u) & torch.isfinite(cent_res_b) & (cent_res_b > 0.0)
+                    cent_den_c = torch.where(
+                        ~active_unopen,
+                        zeros_p,
+                        torch.where(
+                            ~pg_ok,
+                            inf_p,
+                            torch.where(
+                                cent_zero,
+                                zeros_p,
+                                torch.where(cent_den_ok, b_c_ub * q_u * cent_res_b, inf_p),
+                            ),
+                        ),
+                    )
+                    cent_num_c = torch.where(
+                        ~active_unopen,
+                        zeros_p,
+                        torch.where(torch.isfinite(cent_den_c) & torch.isfinite(vn_max_b), cent_den_c * vn_max_b, inf_p),
+                    )
+                    n_acc_unopen_c = torch.where(
+                        ~active_unopen,
+                        zeros_p,
+                        torch.where(
+                            active_unopen_ok & torch.isfinite(sv_sk_q) & torch.isfinite(cov_l1_b) & torch.isfinite(b_c_ub),
+                            u_c_t.detach() * vn_sum_b + b_c_ub * sv_sk_q * cov_l1_b,
+                            inf_p,
+                        ),
+                    )
+
+                    e_sec_tot = e_sec_c.sum(dim=-1)
+                    e_q_eta_sec_tot = q_eta_term_c.sum(dim=-1)
+                    cent_leak_den = cent_den_c.sum(dim=-1)
+                    cent_leak_num = cent_num_c.sum(dim=-1)
+                    n_acc_l1 = l1_vis + l1_open + n_acc_unopen_c.sum(dim=-1)
+
+                    c_score_ok = active_unopen_ok & torch.isfinite(mv_shift_ub.unsqueeze(-1)) & torch.isfinite(q_eta_term_c) & torch.isfinite(e_sec_c)
+                    c_score = torch.where(
+                        ~active_unopen,
+                        neg_inf_0,
+                        torch.where(c_score_ok, 2.0 * mv_shift_ub.unsqueeze(-1) * e_sec_c + q_eta_term_c, inf_p),
+                    )
+
+                z_hat = z_vis + z_rem
+                num_tot = num_vis + num_rem
+                z_safe = torch.where(shift_ok, z_hat, torch.ones_like(z_hat))
+                y_hat_d = num_tot / z_safe.unsqueeze(-1)
+
+                y_row_out, eps_r_bh, eps_alg_bh, eps_fp_bh = _finalize_eps_and_out(
+                    y_hat_d=y_hat_d,
+                    z_hat=z_hat,
+                    n_acc_l1=n_acc_l1,
+                    shift_ok=shift_ok,
+                    step_finite=step_finite,
+                    mv_shift_ub=mv_shift_ub,
+                    eps_score=eps_score,
+                    e_sec_tot=e_sec_tot,
+                    e_q_eta_sec_tot=e_q_eta_sec_tot,
+                    cent_leak_num=cent_leak_num,
+                    cent_leak_den=cent_leak_den,
+                )
+                return y_row_out, eps_r_bh, eps_alg_bh, eps_fp_bh, c_score, shift_ok
+
+            # 4. Discrete Adaptive Greedy Page Opening (detached `torch.no_grad()`, ZERO `.item()`!)
+            opened_mask = torch.zeros((bsz, heads, seqlen, n_rem_cap), device=device, dtype=torch.bool)
+            if self.page_open_tol is None:
+                y_row_out, eps_r_bh, eps_alg_bh, eps_fp_bh, _, _ = _eval_state(
+                    opened_mask, has_any_open=False, differentiable=True
+                )
+            else:
+                tol_f = float(self.page_open_tol)
+                with torch.no_grad():
+                    for round_idx in range(n_rem_cap):
+                        _, eps_r_cur, _, _, c_score_cur, shift_ok_cur = _eval_state(
+                            opened_mask, has_any_open=(round_idx > 0), differentiable=False
+                        )
+                        active_unopen = rem_mask_h & (~opened_mask)
+                        need_open = (
+                            shift_ok_cur
+                            & ((~torch.isfinite(eps_r_cur)) | (eps_r_cur > tol_f))
+                            & active_unopen.any(dim=-1)
+                        )
+                        is_nonfin_cand = active_unopen & (~torch.isfinite(c_score_cur))
+                        has_nonfin = is_nonfin_cand.any(dim=-1)
+                        first_nonfin_p = is_nonfin_cand.to(dtype=torch.int8).argmax(dim=-1)
+                        finite_c = torch.where(
+                            active_unopen & torch.isfinite(c_score_cur),
+                            c_score_cur,
+                            neg_inf_0,
+                        )
+                        best_fin_p = finite_c.argmax(dim=-1)
+                        worst_p = torch.where(has_nonfin, first_nonfin_p, best_fin_p)
+                        one_hot_p = F.one_hot(worst_p, num_classes=n_rem_cap).to(dtype=torch.bool)
+                        opened_mask = opened_mask | (one_hot_p & need_open.unsqueeze(-1))
+
+                # Single final differentiable forward pass with the finalized discrete `opened_mask`!
+                y_row_out, eps_r_bh, eps_alg_bh, eps_fp_bh, _, _ = _eval_state(
+                    opened_mask, has_any_open=True, differentiable=True
+                )
+
+            out_final = y_row_out.permute(0, 2, 1, 3)  # [B, T, H, d_h]
+            eps_r_grid = eps_r_bh.permute(0, 2, 1)  # [B, T, H]
+            with torch.no_grad():
+                out_bad = (~torch.isfinite(out_final.detach())).any() | _ieee_subnormal_or_nonfinite_mask(
+                    out_final
+                ).any()
+                eps_r_max_t = torch.where(out_bad, inf_0, _nan_to_inf_max_f64(eps_r_grid))
+                eps_alg_max_t = _nan_to_inf_max_f64(eps_alg_bh)
+                eps_fp_max_t = torch.where(out_bad, inf_0, _nan_to_inf_max_f64(eps_fp_bh))
+                all_cert_t = (~out_bad) & torch.isfinite(eps_r_grid).all()
+                tol_ok_t = (
+                    all_cert_t
+                    if self.page_open_tol is None
+                    else (all_cert_t & (eps_r_max_t <= float(self.page_open_tol)))
+                )
+                opened_pages_t = opened_mask.to(dtype=torch.int64).sum()
+                total_remote_pages_t = rem_mask_h.to(dtype=torch.int64).sum()
+
+        return out_final, _LazyPagedSecantCert(
+            eps_r=eps_r_grid,
+            eps_r_max_t=eps_r_max_t,
+            eps_alg_max_t=eps_alg_max_t,
+            eps_fp_max_t=eps_fp_max_t,
+            all_cert_t=all_cert_t,
+            tol_ok_t=tol_ok_t,
+            opened_pages_t=opened_pages_t,
+            total_remote_pages_t=total_remote_pages_t,
+        )
 
     def forward(
         self,
@@ -2371,6 +3394,7 @@ class PositiveNullAnchorPagedAttentionV70(nn.Module):
         positions: torch.Tensor | None = None,
         mode: str | None = None,
         return_trace: bool = False,
+        _need_cert: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         bsz, seqlen, _ = x.shape
         orig_dtype = x.dtype
@@ -2425,7 +3449,7 @@ class PositiveNullAnchorPagedAttentionV70(nn.Module):
         elif use_mode == "anchor_exact":
             attn_out, cert = self._compute_anchor_exact(q, k_full, v_full, seg_ids)
         else:
-            attn_out, cert = self._compute_paged_secant(q, k_full, v_full, seg_ids)
+            attn_out, cert = self._compute_paged_secant(q, k_full, v_full, seg_ids, need_cert=_need_cert)
 
         gated = attn_out * torch.sigmoid(gate)
         out = self.o_proj(gated.reshape(bsz, seqlen, self.num_q_heads * self.head_dim))
@@ -2828,7 +3852,12 @@ class ChordV70AttnSubLayer(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         xn = self.input_norm(h)
         m_out, m_info = self.mixer(
-            xn, doc_ids=doc_ids, positions=positions, mode=attn_mode, return_trace=return_trace
+            xn,
+            doc_ids=doc_ids,
+            positions=positions,
+            mode=attn_mode,
+            return_trace=return_trace,
+            _need_cert=return_trace,
         )
         h_mid = h + m_out
         fn = self.post_attn_norm(h_mid)
@@ -4949,6 +5978,737 @@ def self_test() -> dict[str, Any]:
         ):
             raise AssertionError(f"Per-query secant cert violated or uncertified for {dt_chk}")
 
+    # 12. `#698`/`#666` Vectorized GPU `paged_secant` Oracle Parity, AST Purity & Live Runtime Sync Trap!
+    def _paged_secant_scalar_oracle(
+        attn_m: PositiveNullAnchorPagedAttentionV70,
+        q_in: torch.Tensor,
+        k_in: torch.Tensor,
+        v_in: torch.Tensor,
+        seg_in: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Reference scalar Lean §VI.4 oracle retained strictly inside `--self-test` for parity audits."""
+        b_o, t_o, h_o, dh_o = q_in.shape
+        orig_dt_o = q_in.dtype
+        sc_o = 1.0 / math.sqrt(float(dh_o))
+        u64_o = 1.1102230246251565e-16
+        tiny64_o = float(torch.finfo(torch.float64).tiny)
+        need_kv_o = bool(k_in.requires_grad or v_in.requires_grad)
+        with torch.amp.autocast(device_type=q_in.device.type, enabled=False):
+            qd_o, kd_o, vd_o = q_in.double(), k_in.double(), v_in.double()
+            out_r_o: list[list[list[torch.Tensor]]] = [
+                [[torch.zeros((dh_o,), device=q_in.device, dtype=orig_dt_o) for _ in range(h_o)] for _ in range(t_o)]
+                for _ in range(b_o)
+            ]
+            eps_grid_o = torch.zeros((b_o, t_o, h_o), device=q_in.device, dtype=torch.float64)
+            max_er_o, max_ea_o, max_ef_o = 0.0, 0.0, 0.0
+            all_cert_o = True
+            tot_rem_o, open_o = 0, 0
+            pg_sz_o, win_sz_o, rk_o = attn_m.page_size, attn_m.window_size, attn_m.secant_rank
+            for bi in range(b_o):
+                for hi in range(h_o):
+                    kr_bh, vr_bh, qr_bh = k_in[bi, :, hi, :], v_in[bi, :, hi, :], q_in[bi, :, hi, :]
+                    kb_bh, vb_bh, qb_bh = kd_o[bi, :, hi, :], vd_o[bi, :, hi, :], qd_o[bi, :, hi, :]
+                    pages_o: list[dict[str, Any]] = []
+                    ps = 0
+                    while ps < t_o:
+                        pe_idx = min(t_o, ps + pg_sz_o)
+                        if seg_in is not None:
+                            s0 = int(seg_in[bi, ps].item())
+                            while pe_idx > ps + 1 and int(seg_in[bi, pe_idx - 1].item()) != s0:
+                                pe_idx -= 1
+                            sval = s0
+                        else:
+                            sval = 0
+                        kp_o, vp_o = kb_bh[ps:pe_idx], vb_bh[ps:pe_idx]
+                        ml = pe_idx - ps
+                        kbar_o, vsum_o, vbar_o = kp_o.mean(dim=0), vp_o.sum(dim=0), vp_o.mean(dim=0)
+                        dk_o, dv_o = kp_o - kbar_o.unsqueeze(0), vp_o - vbar_o.unsqueeze(0)
+                        r_rad_o = _scaled_l2_norm(dk_o, dim=-1).max()
+                        with torch.no_grad():
+                            pg_fin_o = bool(
+                                (not _has_ieee_subnormal_or_nonfinite(kr_bh[ps:pe_idx]))
+                                and (not _has_ieee_subnormal_or_nonfinite(vr_bh[ps:pe_idx]))
+                                and _all_safe_normal_or_zero_f64(kp_o.detach())
+                                and _all_safe_normal_or_zero_f64(vp_o.detach())
+                                and _all_safe_normal_or_zero_f64(kbar_o.detach())
+                                and _all_safe_normal_or_zero_f64(vsum_o.detach())
+                                and _all_safe_normal_or_zero_f64(dk_o.detach())
+                                and _all_safe_normal_or_zero_f64(dv_o.detach())
+                                and torch.isfinite(r_rad_o.detach()).all().item()
+                            )
+                            kam = kp_o.detach().abs().max(dim=0).values if pg_fin_o else torch.full((dh_o,), float("inf"), dtype=torch.float64)
+                            kam_n = float(_scaled_l2_norm(kam, dim=-1).item()) if pg_fin_o else float("inf")
+                            rk_raw = float(r_rad_o.detach().item()) if pg_fin_o else float("inf")
+                            if not (pg_fin_o and _is_safe_normal_f64(rk_raw) and _is_safe_normal_f64(kam_n)):
+                                pg_fin_o, rk_ub_o, cr_ub_o = False, float("inf"), float("inf")
+                            elif ml <= 1:
+                                rk_ub_o, cr_ub_o = 0.0, 0.0
+                            else:
+                                rk_ub_o = rk_raw * (1.0 + 2.0 * _gamma_f64(dh_o + 6)) + 2.0 * _gamma_f64(dh_o + 6) * kam_n
+                                cr_ub_o = float(_scaled_l2_norm(dk_o.detach().sum(dim=0), dim=-1).item()) + float(ml) * 2.0 * _gamma_f64(ml + 4) * (
+                                    float(_scaled_l2_norm(kp_o.detach(), dim=-1).max().item()) + float(_scaled_l2_norm(kbar_o.detach(), dim=-1).item())
+                                )
+                            vnp = _scaled_l2_norm(vp_o.detach(), dim=-1) if pg_fin_o else torch.full((ml,), float("inf"), dtype=torch.float64)
+                            vn_max_o = float(vnp.max().item()) if pg_fin_o else float("inf")
+                            vn_sum_o = float(vnp.sum().item()) if pg_fin_o else float("inf")
+                            sdv_o = float(dv_o.detach().abs().max().item()) if pg_fin_o else float("inf")
+                            sdk_o = float(dk_o.detach().abs().max().item()) if pg_fin_o else float("inf")
+                        ck_o, bf_o, af_o, up_o = "zero", None, None, None
+                        eta_o, cl1_o = float("inf"), float("inf")
+                        if pg_fin_o:
+                            if ml <= 1:
+                                eta_o, cl1_o = 0.0, 0.0
+                            elif sdv_o == 0.0 or sdk_o == 0.0:
+                                ck_o = "exact_factors" if rk_o >= min(dh_o, ml - 1) else "zero"
+                                eta_o, cl1_o = 0.0, 0.0
+                            else:
+                                with torch.no_grad():
+                                    dvu_o, dku_o = dv_o.detach() / sdv_o, dk_o.detach() / sdk_o
+                                    dd_l1_o = float((_scaled_l2_norm(dvu_o, dim=-1) * _scaled_l2_norm(dku_o, dim=-1)).sum().item())
+                                    covu_o = dvu_o.T @ dku_o
+                                if rk_o == 0:
+                                    cl1_o = 0.0
+                                    eta_o = _validated_spectral_ub_f64(covu_o) + 2.0 * _gamma_f64(ml + 8) * dd_l1_o
+                                elif rk_o >= min(dh_o, ml - 1):
+                                    ck_o, eta_o, cl1_o = "exact_factors", 2.0 * _gamma_f64(ml + 8) * dd_l1_o, dd_l1_o
+                                else:
+                                    with torch.no_grad():
+                                        uu_o, ss_o, vh_o = torch.linalg.svd(covu_o, full_matrices=False)
+                                        re_o = min(rk_o, int(ss_o.numel()))
+                                        if need_kv_o:
+                                            ck_o = "svd_proj"
+                                            up_o = uu_o[:, :re_o].detach()
+                                            em_o = covu_o - up_o @ (up_o.T @ covu_o)
+                                            cl1_o = (1.0 + float(re_o)) * dd_l1_o
+                                        else:
+                                            ck_o = "svd_factors"
+                                            bf_o = (uu_o[:, :re_o] * ss_o[:re_o]).detach()
+                                            af_o = vh_o[:re_o, :].T.detach()
+                                            em_o = covu_o - bf_o @ af_o.T
+                                            cl1_o = float((_scaled_l2_norm(bf_o, dim=0) * _scaled_l2_norm(af_o, dim=0)).sum().item())
+                                        eta_o = _validated_spectral_ub_f64(em_o) + 2.0 * _gamma_f64(ml + 8) * dd_l1_o + 2.0 * _gamma_f64(dh_o + 8) * cl1_o
+                        pages_o.append({
+                            "start": ps, "end": pe_idx, "seg": sval, "m_len": ml, "W": float(ml),
+                            "k_bar": kbar_o, "v_sum": vsum_o, "dk": dk_o, "dv": dv_o,
+                            "s_dv": sdv_o, "s_dk": sdk_o, "R_k_t": r_rad_o, "R_k_ub": rk_ub_o,
+                            "k_abs_max": kam, "cent_res_ub": cr_ub_o, "v_norm_max": vn_max_o,
+                            "v_norm_sum": vn_sum_o, "v_norms_p": vnp, "cov_kind": ck_o,
+                            "b_fac": bf_o, "a_fac": af_o, "u_proj": up_o, "eta_u_ub": eta_o,
+                            "cov_l1_u_ub": cl1_o, "pg_finite": pg_fin_o, "kp": kp_o, "vp": vp_o,
+                        })
+                        ps = pe_idx
+                    for ti in range(t_o):
+                        st = int(seg_in[bi, ti].item()) if seg_in is not None else 0
+                        wlo = max(0, ti - win_sz_o + 1)
+                        if seg_in is not None:
+                            while wlo < ti and int(seg_in[bi, wlo].item()) != st:
+                                wlo += 1
+                        qt_o = qb_bh[ti]
+                        qsc_o = qt_o * sc_o
+                        vt_o = vb_bh[ti]
+                        qn_o = _scaled_l2_norm(qsc_o, dim=-1)
+                        qn_f = float(qn_o.detach().item())
+                        qn_ub_o = qn_f * (1.0 + 2.0 * _gamma_f64(dh_o + 6))
+                        qabs_o = qsc_o.detach().abs()
+                        kw_o, vw_o = kb_bh[wlo : ti + 1], vb_bh[wlo : ti + 1]
+                        rem_o: list[dict[str, Any]] = []
+                        ext_o: list[tuple[int, int]] = []
+                        for pg_i in pages_o:
+                            if pg_i["seg"] != st:
+                                continue
+                            if pg_i["end"] <= wlo:
+                                rem_o.append(pg_i)
+                            elif pg_i["start"] < wlo < pg_i["end"]:
+                                ext_o.append((pg_i["start"], wlo))
+                        exk_o = torch.cat([kb_bh[s:e] for s, e in ext_o] + [kw_o], dim=0) if ext_o else kw_o
+                        exv_o = torch.cat([vb_bh[s:e] for s, e in ext_o] + [vw_o], dim=0) if ext_o else vw_o
+                        svis_o = torch.matmul(exk_o, qsc_o)
+                        tot_rem_o += len(rem_o)
+                        ex_vn_o = _scaled_l2_norm(exv_o.detach(), dim=-1)
+                        ex_vd_o = _scaled_l2_norm(exv_o.detach() - vt_o.detach().unsqueeze(0), dim=-1)
+                        mad_o = float((exk_o.detach().abs() @ qabs_o).max().item())
+                        mvn_o = float(ex_vn_o.max().item())
+                        mvd_o = float(ex_vd_o.max().item())
+                        mcde_o = 0.0
+                        pevs_o: list[dict[str, Any]] = []
+                        for pg_i in rem_o:
+                            sb_t = torch.dot(pg_i["k_bar"], qsc_o)
+                            dl_t = qn_o * pg_i["R_k_t"]
+                            sb_f, dl_f = float(sb_t.detach().item()), float(dl_t.detach().item())
+                            dl_ub = 0.0 if (qn_ub_o == 0.0 or pg_i["R_k_ub"] == 0.0) else qn_ub_o * pg_i["R_k_ub"] * (1.0 + 4.0 * u64_o)
+                            svsq = 0.0 if (pg_i["s_dv"] == 0.0 or pg_i["s_dk"] == 0.0 or qn_ub_o == 0.0) else pg_i["s_dv"] * (pg_i["s_dk"] * qn_ub_o)
+                            pad_o = float(torch.dot(pg_i["k_abs_max"], qabs_o).item())
+                            mad_o = max(mad_o, pad_o)
+                            mcde_o = max(mcde_o, 2.0 * _gamma_f64(pg_i["m_len"] + 4) * pad_o)
+                            mvn_o = max(mvn_o, pg_i["v_norm_max"])
+                            mvd_o = max(mvd_o, float(_scaled_l2_norm(pg_i["vp"].detach() - vt_o.detach().unsqueeze(0), dim=-1).max().item()))
+                            pevs_o.append({"pg": pg_i, "s_bar_t": sb_t, "delta_t": dl_t, "s_bar_f": sb_f, "delta_f": dl_f, "delta_ub": dl_ub, "sv_sk_q": svsq, "opened": False})
+                        mv_ub_o = min(mvn_o, mvd_o) * (1.0 + 2.0 * _gamma_f64(dh_o + 6))
+                        ds_o = 2.0 * _gamma_f64(dh_o + 6) * mad_o + mcde_o
+                        esc_o = 2.0 * mv_ub_o * math.tanh(min(ds_o, 100.0) * 0.5)
+                        while True:
+                            ms_o = float(svis_o.detach().max().item())
+                            for pev in pevs_o:
+                                if pev["opened"]:
+                                    ms_o = max(ms_o, float(torch.matmul(pev["pg"]["kp"].detach(), qsc_o.detach()).max().item()))
+                                else:
+                                    ms_o = max(ms_o, pev["s_bar_f"] + pev["delta_f"])
+                            vw_e = torch.exp(svis_o - ms_o)
+                            zv_o = vw_e.sum()
+                            nv_o = (vw_e.unsqueeze(-1) * exv_o).sum(dim=0)
+                            zr_o = torch.zeros((), device=q_in.device, dtype=torch.float64)
+                            nr_o = torch.zeros((dh_o,), device=q_in.device, dtype=torch.float64)
+                            l1_o = float((vw_e.detach() * ex_vn_o).sum().item())
+                            ntok_o = int(exv_o.size(0))
+                            es_tot_o, eq_tot_o, cln_o, cld_o = 0.0, 0.0, 0.0, 0.0
+                            unop_o: list[tuple[float, dict[str, Any]]] = []
+                            for pev in pevs_o:
+                                pg_i = pev["pg"]
+                                ntok_o += pg_i["m_len"]
+                                if pev["opened"]:
+                                    sp_o = torch.matmul(pg_i["kp"], qsc_o)
+                                    wp_o = torch.exp(sp_o - ms_o)
+                                    zr_o = zr_o + wp_o.sum()
+                                    nr_o = nr_o + (wp_o.unsqueeze(-1) * pg_i["vp"]).sum(dim=0)
+                                    l1_o += float((wp_o.detach() * pg_i["v_norms_p"]).sum().item())
+                                else:
+                                    eh_t = torch.exp((pev["s_bar_t"] - ms_o) + pev["delta_t"])
+                                    uc_t = eh_t * 0.5 * (1.0 + torch.exp(-2.0 * pev["delta_t"]))
+                                    td_o = 2.0 * pev["delta_t"]
+                                    std_o = torch.where(td_o > 1.0e-7, td_o, torch.ones_like(td_o))
+                                    bc_t = eh_t * torch.where(td_o > 1.0e-7, -torch.expm1(-std_o) / std_o, 1.0 - pev["delta_t"] + (2.0 / 3.0) * pev["delta_t"] * pev["delta_t"])
+                                    zr_o = zr_o + pg_i["W"] * uc_t
+                                    ck_i = pg_i["cov_kind"]
+                                    if ck_i == "zero":
+                                        cq_o = torch.zeros((dh_o,), device=q_in.device, dtype=torch.float64)
+                                    elif ck_i == "exact_factors":
+                                        cq_o = pg_i["dv"].T @ (pg_i["dk"] @ qsc_o)
+                                    elif ck_i == "svd_factors":
+                                        cq_o = pg_i["s_dv"] * (pg_i["b_fac"] @ (pg_i["a_fac"].T @ (pg_i["s_dk"] * qsc_o)))
+                                    else:
+                                        cq_o = pg_i["u_proj"] @ (pg_i["u_proj"].T @ (pg_i["dv"].T @ (pg_i["dk"] @ qsc_o)))
+                                    nr_o = nr_o + uc_t * pg_i["v_sum"] + bc_t * cq_o
+                                    dub_o = pev["delta_ub"]
+                                    ea_ub = (pev["s_bar_f"] - ms_o) + dub_o
+                                    eh_ub = math.exp(ea_ub) if ea_ub <= 700.0 else float("inf")
+                                    em1_o = -math.expm1(-dub_o)
+                                    es_c = pg_i["W"] * 0.5 * eh_ub * em1_o * em1_o * (1.0 + 8.0 * u64_o)
+                                    bc_ub = eh_ub * (1.0 - dub_o + (2.0 / 3.0) * dub_o * dub_o) if dub_o <= 1.0e-7 else eh_ub * (-math.expm1(-2.0 * dub_o)) / (2.0 * dub_o)
+                                    bc_ub = max(bc_ub, float(bc_t.detach().item())) * (1.0 + 8.0 * u64_o)
+                                    dvc_o = bc_ub * 2.0 * _gamma_f64(pg_i["m_len"] + 4) * pg_i["W"] * pg_i["v_norm_max"] * dub_o
+                                    qet_o = bc_ub * pev["sv_sk_q"] * pg_i["eta_u_ub"] + dvc_o
+                                    cd_o = bc_ub * qn_ub_o * pg_i["cent_res_ub"] if pg_i["cent_res_ub"] > 0.0 else 0.0
+                                    cn_o = cd_o * pg_i["v_norm_max"]
+                                    es_tot_o += es_c
+                                    eq_tot_o += qet_o
+                                    cld_o += cd_o
+                                    cln_o += cn_o
+                                    l1_o += float(uc_t.detach().item()) * pg_i["v_norm_sum"] + bc_ub * pev["sv_sk_q"] * pg_i["cov_l1_u_ub"]
+                                    unop_o.append((2.0 * mv_ub_o * es_c + qet_o, pev))
+                            zh_o = zv_o + zr_o
+                            yh_o = (nv_o + nr_o) / zh_o
+                            zh_f = float(zh_o.detach().item())
+                            no_o = ntok_o + dh_o + 24
+                            gd_o, gn_o = 2.0 * _gamma_f64(no_o + 8), 2.0 * _gamma_f64(no_o + dh_o + 12)
+                            zlb_o = zh_f * (1.0 - gd_o)
+                            yhn_o = float(_scaled_l2_norm(yh_o.detach(), dim=-1).item())
+                            ea_o = (2.0 * mv_ub_o * es_tot_o + eq_tot_o + cln_o + mv_ub_o * cld_o) / zlb_o
+                            yr_o = yh_o if orig_dt_o == torch.float64 else yh_o.to(dtype=orig_dt_o)
+                            ef64_o = (gn_o * l1_o + yhn_o * gd_o * zh_f) / zlb_o + 4.0 * u64_o * math.sqrt(float(dh_o)) * yhn_o + float(no_o) * tiny64_o * math.sqrt(float(dh_o))
+                            if orig_dt_o != torch.float64:
+                                ycd_o = yr_o.detach().double()
+                                ec_o = float(_scaled_l2_norm(ycd_o - yh_o.detach(), dim=-1).item()) * (1.0 + 2.0 * _gamma_f64(dh_o + 6)) + 2.0 * u64_o * math.sqrt(float(dh_o)) * (yhn_o + float(_scaled_l2_norm(ycd_o, dim=-1).item()))
+                            else:
+                                ec_o = 0.0
+                            ef_o = (esc_o + ef64_o + ec_o) * (1.0 + 8.0 * u64_o)
+                            er_o = (ea_o + ef_o) * (1.0 + 8.0 * u64_o)
+                            if attn_m.page_open_tol is not None and ((not math.isfinite(er_o)) or er_o > attn_m.page_open_tol) and len(unop_o) > 0:
+                                wsc_o, wpe_o = -1.0, unop_o[0][1]
+                                for sv_i, cp_i in unop_o:
+                                    if not math.isfinite(sv_i):
+                                        wpe_o = cp_i
+                                        break
+                                    if sv_i > wsc_o:
+                                        wsc_o, wpe_o = sv_i, cp_i
+                                wpe_o["opened"] = True
+                                open_o += 1
+                                continue
+                            out_r_o[bi][ti][hi] = yr_o
+                            eps_grid_o[bi, ti, hi] = er_o
+                            max_er_o = _max_cert_f64(max_er_o, er_o)
+                            max_ea_o = _max_cert_f64(max_ea_o, ea_o)
+                            max_ef_o = _max_cert_f64(max_ef_o, ef_o)
+                            if not math.isfinite(er_o):
+                                all_cert_o = False
+                            break
+            out_f_o = torch.stack([torch.stack([torch.stack(out_r_o[bi][ti], dim=0) for ti in range(t_o)], dim=0) for bi in range(b_o)], dim=0)
+            tol_ok_o = all_cert_o and (attn_m.page_open_tol is None or max_er_o <= attn_m.page_open_tol)
+        return out_f_o, {
+            "mode": "paged_secant", "eps_r_max": max_er_o, "eps_r": eps_grid_o,
+            "eps_r_analytical_max": max_ea_o, "eps_r_fp_max": max_ef_o,
+            "all_certified": all_cert_o, "tol_satisfied": tol_ok_o,
+            "opened_pages": open_o, "total_remote_pages": tot_rem_o,
+        }
+
+    # 12a. Exact oracle parity sweep: FP64 (< 1e-11) & FP32 (< 1e-5) across tol=None, finite tol partial opens,
+    #      multi-doc doc_ids (singleton + short + partial + multi-page), GQA, odd seq_len, ranks 0/2/4, and grads!
+    oracle_fp64_out_max_diff = 0.0
+    oracle_fp64_eps_max_diff = 0.0
+    oracle_fp64_grad_max_diff = 0.0
+    oracle_fp32_out_max_diff = 0.0
+    oracle_fp32_eps_max_diff = 0.0
+    parity_cases = [
+        # (label, bsz, seqlen, heads, d_h, win, page, rank, tol, doc_pattern, dtype, check_grad)
+        ("fp64_odd_multidoc_tol_none_r0", 2, 19, 4, 8, 5, 4, 0, None, "mixed", torch.float64, True),
+        ("fp64_odd_multidoc_tol_none_r2", 2, 19, 4, 8, 5, 4, 2, None, "mixed", torch.float64, True),
+        ("fp64_odd_multidoc_tol_none_r4", 2, 19, 4, 8, 5, 4, 4, None, "mixed", torch.float64, True),
+        ("fp64_odd_multidoc_tol_partial", 2, 19, 4, 8, 4, 4, 2, 0.25, "mixed", torch.float64, True),
+        ("fp64_odd7_single_tol_partial", 2, 23, 2, 8, 3, 7, 2, 0.15, "none", torch.float64, False),
+        ("fp32_odd_multidoc_tol_none", 2, 19, 4, 8, 4, 4, 2, None, "mixed", torch.float32, False),
+        ("fp32_odd_multidoc_tol_partial", 2, 19, 4, 8, 4, 4, 2, 0.25, "mixed", torch.float32, False),
+    ]
+    for lbl_p, b_p, t_p, h_p, dh_p, w_p, pg_p, rk_p, tol_p, dp_p, dt_p, chk_g in parity_cases:
+        torch.manual_seed(7000 + len(lbl_p) + rk_p)
+        am_p = PositiveNullAnchorPagedAttentionV70(
+            hidden_size=h_p * dh_p, num_q_heads=h_p, num_kv_heads=max(1, h_p // 2), head_dim=dh_p,
+            partial_rotary_factor=0.25, default_mode="paged_secant",
+            window_size=w_p, page_size=pg_p, secant_rank=rk_p, page_open_tol=tol_p,
+        ).to(dt_p)
+        q_p = (torch.randn(b_p, t_p, h_p, dh_p) * 0.4).to(dt_p)
+        k_p = (torch.randn(b_p, t_p, h_p, dh_p) * 0.4).to(dt_p)
+        v_p = (torch.randn(b_p, t_p, h_p, dh_p) * 0.5).to(dt_p)
+        if dp_p == "mixed":
+            doc_p = torch.zeros((b_p, t_p), dtype=torch.long)
+            # Row 0: singleton doc [0], short doc [1..3], long doc [4..18]; Row 1: two medium docs [0..9], [10..18]
+            doc_p[0, 0] = 0
+            doc_p[0, 1:4] = 1
+            doc_p[0, 4:] = 2
+            doc_p[1, :10] = 10
+            doc_p[1, 10:] = 11
+            seg_p = _compute_doc_segment_ids(doc_p)
+        else:
+            seg_p = None
+        qv = q_p.clone().requires_grad_(chk_g)
+        kv = k_p.clone().requires_grad_(chk_g)
+        vv = v_p.clone().requires_grad_(chk_g)
+        qo = q_p.clone().requires_grad_(chk_g)
+        ko = k_p.clone().requires_grad_(chk_g)
+        vo = v_p.clone().requires_grad_(chk_g)
+
+        out_v, cert_v = am_p._compute_paged_secant(qv, kv, vv, seg_p)
+        out_o, cert_o = _paged_secant_scalar_oracle(am_p, qo, ko, vo, seg_p)
+        out_diff = float((out_v.double() - out_o.double()).abs().max().item())
+        eps_diff = float((cert_v["eps_r"] - cert_o["eps_r"]).abs().max().item())
+        if int(cert_v["opened_pages"]) != int(cert_o["opened_pages"]):
+            raise AssertionError(f"{lbl_p}: opened_pages mismatch vec={cert_v['opened_pages']} vs oracle={cert_o['opened_pages']}")
+        if int(cert_v["total_remote_pages"]) != int(cert_o["total_remote_pages"]):
+            raise AssertionError(f"{lbl_p}: total_remote_pages mismatch vec={cert_v['total_remote_pages']} vs oracle={cert_o['total_remote_pages']}")
+        if bool(cert_v["all_certified"]) != bool(cert_o["all_certified"]) or bool(cert_v["tol_satisfied"]) != bool(cert_o["tol_satisfied"]):
+            raise AssertionError(f"{lbl_p}: cert flags mismatch vec={cert_v} vs oracle={cert_o}")
+        if dt_p == torch.float64:
+            oracle_fp64_out_max_diff = _max_err_nan_prop(oracle_fp64_out_max_diff, out_diff)
+            oracle_fp64_eps_max_diff = _max_err_nan_prop(oracle_fp64_eps_max_diff, eps_diff)
+            _assert_finite_le(out_diff, 1.0e-11, f"{lbl_p} FP64 output parity")
+            _assert_finite_le(eps_diff, 1.0e-11, f"{lbl_p} FP64 eps_r parity")
+            if chk_g:
+                g_w = torch.randn_like(out_v)
+                (out_v * g_w).sum().backward()
+                (out_o * g_w).sum().backward()
+                for nm_pg, gv_t, go_t in (("q", qv.grad, qo.grad), ("k", kv.grad, ko.grad), ("v", vv.grad, vo.grad)):
+                    assert gv_t is not None and go_t is not None
+                    gd_err = float((gv_t - go_t).abs().max().item())
+                    oracle_fp64_grad_max_diff = _max_err_nan_prop(oracle_fp64_grad_max_diff, gd_err)
+                    _assert_finite_le(gd_err, 1.0e-11, f"{lbl_p} FP64 {nm_pg}.grad parity")
+        else:
+            oracle_fp32_out_max_diff = _max_err_nan_prop(oracle_fp32_out_max_diff, out_diff)
+            oracle_fp32_eps_max_diff = _max_err_nan_prop(oracle_fp32_eps_max_diff, eps_diff)
+            _assert_finite_le(out_diff, 1.0e-5, f"{lbl_p} FP32 output parity")
+            _assert_finite_le(eps_diff, 1.0e-5, f"{lbl_p} FP32 eps_r parity")
+
+    # 12b. Thin-QR [P x P] SVD high-d_h (`d_h = 80 > 64, P = 6 < d_h`) parity & cert soundness (ranks 0, 2, 5)!
+    torch.manual_seed(7080)
+    q_qr = torch.randn(1, 15, 2, 80, dtype=torch.float64) * 0.25
+    k_qr = torch.randn(1, 15, 2, 80, dtype=torch.float64) * 0.25
+    v_qr = torch.randn(1, 15, 2, 80, dtype=torch.float64) * 0.5
+    thin_qr_out_max_diff = 0.0
+    for rk_qr in (0, 2, 5):
+        for nkg_qr in (False, True):
+            am_qr = PositiveNullAnchorPagedAttentionV70(
+                hidden_size=160, num_q_heads=2, num_kv_heads=1, head_dim=80,
+                partial_rotary_factor=0.25, default_mode="paged_secant",
+                window_size=3, page_size=6, secant_rank=rk_qr, page_open_tol=None,
+            ).double()
+            qv_qr = q_qr.clone().requires_grad_(nkg_qr)
+            kv_qr = k_qr.clone().requires_grad_(nkg_qr)
+            vv_qr = v_qr.clone().requires_grad_(nkg_qr)
+            out_qr_v, cert_qr_v = am_qr._compute_paged_secant(qv_qr, kv_qr, vv_qr, None)
+            out_qr_o, _ = _paged_secant_scalar_oracle(am_qr, q_qr, k_qr.clone().requires_grad_(nkg_qr), v_qr.clone().requires_grad_(nkg_qr), None)
+            out_qr_ex, _ = am_qr._compute_anchor_exact(q_qr, k_qr, v_qr, None)
+            qr_diff = float((out_qr_v.detach() - out_qr_o.detach()).abs().max().item())
+            thin_qr_out_max_diff = _max_err_nan_prop(thin_qr_out_max_diff, qr_diff)
+            _assert_finite_le(qr_diff, 1.0e-11, f"Thin-QR d_h=80 rank={rk_qr} grad={nkg_qr} output parity")
+            per_q_qr = _scaled_l2_norm(out_qr_v.detach() - out_qr_ex, dim=-1)
+            if not (bool(cert_qr_v["all_certified"]) and bool((per_q_qr <= cert_qr_v["eps_r"]).all().item())):
+                raise AssertionError(f"Thin-QR d_h=80 rank={rk_qr} grad={nkg_qr} cert violated")
+            if nkg_qr:
+                out_qr_v.sum().backward()
+                for g_t in (qv_qr.grad, kv_qr.grad, vv_qr.grad):
+                    if g_t is None or not bool(torch.isfinite(g_t).all().item()):
+                        raise AssertionError(f"Thin-QR d_h=80 rank={rk_qr} nonfinite grad")
+
+    # 12c. Fast FP32 training path (`need_cert=False, tol=None`) parity + extreme value overflow immunity + causal inf isolation!
+    am_fast = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=160, num_q_heads=2, num_kv_heads=1, head_dim=80,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=3, page_size=6, secant_rank=2, page_open_tol=None,
+    )
+    q_f32 = q_qr.float().clone().requires_grad_(True)
+    k_f32 = k_qr.float().clone().requires_grad_(True)
+    v_f32 = v_qr.float().clone().requires_grad_(True)
+    out_fast, _ = am_fast._compute_paged_secant(q_f32, k_f32, v_f32, None, need_cert=False)
+    out_cert_f32, _ = am_fast._compute_paged_secant(q_f32.detach(), k_f32.detach(), v_f32.detach(), None, need_cert=True)
+    fast_fp32_diff = float((out_fast.detach() - out_cert_f32).abs().max().item())
+    _assert_finite_le(fast_fp32_diff, 1.0e-5, "Fast FP32 path vs certified FP64 parity (d_h=80 thin-QR)")
+    out_fast.sum().backward()
+    for g_t in (q_f32.grad, k_f32.grad, v_f32.grad):
+        if g_t is None or not bool(torch.isfinite(g_t).all().item()):
+            raise AssertionError("Fast FP32 path produced nonfinite gradients")
+    # Extreme 0.75 * finfo(fp32).max overflow immunity in fast FP32 path
+    mx_f32 = 0.75 * float(torch.finfo(torch.float32).max)
+    am_fast1 = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=4, num_q_heads=1, num_kv_heads=1, head_dim=1,
+        partial_rotary_factor=0.0, default_mode="paged_secant", window_size=1, page_size=2, secant_rank=1,
+    )
+    r_ext_f32, _ = am_fast1._compute_paged_secant(
+        torch.tensor([[[[0.0]], [[0.0]], [[1.0]]]], dtype=torch.float32),
+        torch.tensor([[[[3.0]], [[-3.0]], [[0.0]]]], dtype=torch.float32),
+        torch.tensor([[[[mx_f32]], [[-mx_f32]], [[0.0]]]], dtype=torch.float32),
+        None,
+        need_cert=False,
+    )
+    if not bool(torch.isfinite(r_ext_f32).all().item()):
+        raise AssertionError(f"Fast FP32 path overflowed on 0.75*finfo.max: {r_ext_f32}")
+    # Causal isolation against future-token +inf and cross-doc NaN on BOTH certified FP64 AND fast FP32/BF16 paths (B1!)
+    r_iso, cert_iso = am_fast1._compute_paged_secant(
+        torch.zeros((1, 2, 1, 1), dtype=torch.float64),
+        torch.zeros((1, 2, 1, 1), dtype=torch.float64),
+        torch.tensor([[[[1.0]], [[float("inf")]]]], dtype=torch.float64),
+        None,
+    )
+    _assert_finite_le(abs(float(r_iso[0, 0, 0, 0].item()) - 1.0), 1.0e-14, "Causal isolation t=0 contaminated by future inf")
+    if (not math.isfinite(float(cert_iso["eps_r"][0, 0, 0].item()))) or (not math.isinf(float(cert_iso["eps_r"][0, 1, 0].item()))):
+        raise AssertionError(f"Causal isolation per-query eps_r invalid: {cert_iso['eps_r']}")
+    for dt_b1 in (torch.float32, torch.bfloat16):
+        am_b1_f = PositiveNullAnchorPagedAttentionV70(
+            hidden_size=4, num_q_heads=1, num_kv_heads=1, head_dim=4,
+            partial_rotary_factor=0.0, default_mode="paged_secant",
+            window_size=2, page_size=2, secant_rank=1, page_open_tol=None,
+        ).to(dt_b1)
+        # 6 tokens: doc 0 = [0..3] (remote page [0:2], local [2:4]), doc 1 = [4..5] with inf k & NaN v!
+        q_b1f = torch.ones((1, 6, 1, 4), dtype=dt_b1) * 0.25
+        k_b1f = torch.ones((1, 6, 1, 4), dtype=dt_b1) * 0.25
+        v_b1f = torch.ones((1, 6, 1, 4), dtype=dt_b1) * 2.0
+        k_b1f[0, 4, 0, 0] = float("inf")
+        v_b1f[0, 5, 0, 0] = float("nan")
+        seg_b1f = _compute_doc_segment_ids(torch.tensor([[0, 0, 0, 0, 1, 1]], dtype=torch.long))
+        # Also test future inf inside the SAME doc (t=3 has v=+inf -> t=0,1,2 MUST stay exact 2.0!)
+        r_b1_cross, _ = am_b1_f._compute_paged_secant(q_b1f, k_b1f, v_b1f, seg_b1f, need_cert=False)
+        _assert_finite_le(float((r_b1_cross[0, :4, 0].float() - 2.0).abs().max().item()), 1.0e-2, f"B1 fast {dt_b1} cross-doc inf/NaN isolation")
+        if not bool(torch.isnan(r_b1_cross[0, 4:, 0]).all().item()):
+            raise AssertionError(f"B1 fast {dt_b1} failed to propagate NaN on affected doc 1: {r_b1_cross[0, 4:, 0]}")
+        v_b1_fut = torch.ones((1, 6, 1, 4), dtype=dt_b1) * 2.0
+        v_b1_fut[0, 3, 0, 0] = float("inf")
+        q_b1_fut = torch.ones((1, 6, 1, 4), dtype=dt_b1) * 0.25
+        k_b1_fut = torch.ones((1, 6, 1, 4), dtype=dt_b1) * 0.25
+        r_b1_fut, _ = am_b1_f._compute_paged_secant(q_b1_fut, k_b1_fut, v_b1_fut, None, need_cert=False)
+        _assert_finite_le(float((r_b1_fut[0, :3, 0].float() - 2.0).abs().max().item()), 1.0e-2, f"B1 fast {dt_b1} future-inf causal isolation")
+        if not bool(torch.isnan(r_b1_fut[0, 3:, 0]).all().item()):
+            raise AssertionError(f"B1 fast {dt_b1} failed to propagate NaN for t>=3: {r_b1_fut[0, 3:, 0]}")
+
+    # 12c1. Round-2 B1 Backward Isolation Regression (invalid query with large remote scores s_rem ~ 99):
+    # Reproduces B=2, H=2, T=256, d=256, W=P=16, r=7, q=k=1.5 (every 16th key negated), final v = inf/NaN,
+    # loss = out[:, 0].sum() -> token-0 q/k/v grads MUST stay finite & match clean reference in FP32 & BF16!
+    am_b1_bwd = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=512, num_q_heads=2, num_kv_heads=1, head_dim=256,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=16, page_size=16, secant_rank=7, page_open_tol=None,
+    )
+    for dt_b1b in (torch.float32, torch.bfloat16):
+        q_cln = torch.full((2, 256, 2, 256), 1.5, dtype=dt_b1b, requires_grad=True)
+        k_cln_base = torch.full((2, 256, 2, 256), 1.5, dtype=dt_b1b)
+        k_cln_base[:, ::16, :, :] = -1.5
+        k_cln = k_cln_base.clone().requires_grad_(True)
+        v_cln = torch.ones((2, 256, 2, 256), dtype=dt_b1b, requires_grad=True)
+        out_cln, _ = am_b1_bwd._compute_paged_secant(q_cln, k_cln, v_cln, None, need_cert=False)
+        out_cln[:, 0].float().sum().backward()
+        for bad_val in (float("inf"), float("nan")):
+            q_bad = torch.full((2, 256, 2, 256), 1.5, dtype=dt_b1b, requires_grad=True)
+            k_bad = k_cln_base.clone().requires_grad_(True)
+            v_bad_base = torch.ones((2, 256, 2, 256), dtype=dt_b1b)
+            v_bad_base[:, -1, :, :] = bad_val
+            v_bad = v_bad_base.clone().requires_grad_(True)
+            out_bad, _ = am_b1_bwd._compute_paged_secant(q_bad, k_bad, v_bad, None, need_cert=False)
+            out_bad[:, 0].float().sum().backward()
+            for nm_g, g_b, g_c in (
+                ("q", q_bad.grad, q_cln.grad),
+                ("k", k_bad.grad, k_cln.grad),
+                ("v", v_bad.grad, v_cln.grad),
+            ):
+                assert g_b is not None and g_c is not None
+                if not bool(torch.isfinite(g_b[:, 0]).all().item()):
+                    raise AssertionError(f"Round-2 B1 {dt_b1b} bad={bad_val}: nonfinite token-0 {nm_g}.grad")
+                _assert_finite_le(
+                    float((g_b[:, 0].float() - g_c[:, 0].float()).abs().max().item()),
+                    1.0e-5,
+                    f"Round-2 B1 {dt_b1b} bad={bad_val} token-0 {nm_g}.grad parity",
+                )
+    # Also verify certified FP64 backward isolation when invalid query has s_rem > 709 (FP64 exp overflow threshold!)
+    am_b1_f64 = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=4, num_q_heads=1, num_kv_heads=1, head_dim=4,
+        partial_rotary_factor=0.0, default_mode="paged_secant",
+        window_size=1, page_size=2, secant_rank=1, page_open_tol=None,
+    ).double()
+    q_f64b = torch.full((1, 4, 1, 4), 25.0, dtype=torch.float64, requires_grad=True)
+    k_f64b = torch.tensor([[[[25.0] * 4], [[-25.0] * 4], [[25.0] * 4], [[25.0] * 4]]], dtype=torch.float64, requires_grad=True)
+    v_f64b = torch.tensor([[[[1.0] * 4], [[2.0] * 4], [[3.0] * 4], [[float("inf")] * 4]]], dtype=torch.float64, requires_grad=True)
+    out_f64b, _ = am_b1_f64._compute_paged_secant(q_f64b, k_f64b, v_f64b, None, need_cert=True)
+    out_f64b[:, 0].sum().backward()
+    for nm_g, g_b in (("q", q_f64b.grad), ("k", k_f64b.grad), ("v", v_f64b.grad)):
+        if g_b is None or not bool(torch.isfinite(g_b[:, 0]).all().item()):
+            raise AssertionError(f"Round-2 B1 certified FP64 s_rem>709: nonfinite token-0 {nm_g}.grad")
+    # Round-3 B1: certified FP64 intermediate nonfinite query q[t] (`T=16` & `T=256`, `inf` and `nan`)
+    # MUST NOT contaminate token-0 q.grad / k.grad / v.grad via 0 * Inf/NaN in backward!
+    for t_r3, wp_r3 in ((16, 4), (256, 16)):
+        am_r3 = PositiveNullAnchorPagedAttentionV70(
+            hidden_size=16, num_q_heads=2, num_kv_heads=1, head_dim=8,
+            partial_rotary_factor=0.25, default_mode="paged_secant",
+            window_size=wp_r3, page_size=wp_r3, secant_rank=2, page_open_tol=None,
+        ).double()
+        torch.manual_seed(7300 + t_r3)
+        q_r3_base = torch.randn((1, t_r3, 2, 8), dtype=torch.float64) * 0.5
+        k_r3_base = torch.randn((1, t_r3, 2, 8), dtype=torch.float64) * 0.5
+        v_r3_base = torch.randn((1, t_r3, 2, 8), dtype=torch.float64) * 0.5
+        q_r3_c = q_r3_base.clone().requires_grad_(True)
+        k_r3_c = k_r3_base.clone().requires_grad_(True)
+        v_r3_c = v_r3_base.clone().requires_grad_(True)
+        o_r3_c, _ = am_r3._compute_paged_secant(q_r3_c, k_r3_c, v_r3_c, None, need_cert=True)
+        o_r3_c[:, 0].sum().backward()
+        mid_t = t_r3 // 2
+        for bad_q_val in (float("inf"), float("nan")):
+            q_r3_b = q_r3_base.clone()
+            q_r3_b[:, mid_t, 0, 0] = bad_q_val
+            q_r3_b.requires_grad_(True)
+            k_r3_b = k_r3_base.clone().requires_grad_(True)
+            v_r3_b = v_r3_base.clone().requires_grad_(True)
+            o_r3_b, cert_r3_b = am_r3._compute_paged_secant(q_r3_b, k_r3_b, v_r3_b, None, need_cert=True)
+            if bool(cert_r3_b["all_certified"]) or (not math.isinf(float(cert_r3_b["eps_r"][0, mid_t, 0].item()))):
+                raise AssertionError(f"Round-3 B1 T={t_r3} bad_q={bad_q_val}: failed to fail closed at mid_t")
+            o_r3_b[:, 0].sum().backward()
+            for nm_g, g_b, g_c in (
+                ("q", q_r3_b.grad, q_r3_c.grad),
+                ("k", k_r3_b.grad, k_r3_c.grad),
+                ("v", v_r3_b.grad, v_r3_c.grad),
+            ):
+                assert g_b is not None and g_c is not None
+                if not bool(torch.isfinite(g_b[:, 0]).all().item()):
+                    raise AssertionError(f"Round-3 B1 T={t_r3} bad_q={bad_q_val}: nonfinite token-0 {nm_g}.grad")
+                _assert_finite_le(
+                    float((g_b[:, 0] - g_c[:, 0]).abs().max().item()),
+                    1.0e-12,
+                    f"Round-3 B1 T={t_r3} bad_q={bad_q_val} token-0 {nm_g}.grad parity",
+                )
+
+    # 12c2. B2 Large-workload exact value-difference & adaptive-opening parity counterexample!
+    # Exact analytical construction (`B=8, H=8, d=256, W=P=16, r=4, tol=0.6`, 32-tok doc + singleton docs,
+    # total B*H*T*T*d_h = 8*8*34*34*256 = 18.9M > 4M forcing the bounded-memory striped/centroid-shifted path!):
+    am_b2_lg = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=2048, num_q_heads=8, num_kv_heads=2, head_dim=256,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=16, page_size=16, secant_rank=4, page_open_tol=0.6,
+    ).double()
+    t_b2_lg = 34  # 32-token doc [0..31] + 2 singleton docs [32], [33] -> B*H*T*T*d_h = 18.9M > 4M!
+    q_b2_lg = torch.zeros((8, t_b2_lg, 8, 256), dtype=torch.float64)
+    k_b2_lg = torch.zeros((8, t_b2_lg, 8, 256), dtype=torch.float64)
+    v_b2_lg = torch.zeros((8, t_b2_lg, 8, 256), dtype=torch.float64)
+    k_b2_lg[:, 0, :, 0] = 1.0
+    k_b2_lg[:, 1, :, 0] = -1.0
+    v_b2_lg[:, :16, :, 0] = 3.0
+    v_b2_lg[:, 16:32, :, 0] = 2.0
+    q_b2_lg[:, 31, :, 0] = 16.0  # q_s = 16 / sqrt(256) = 1.0 -> Delta_c = 1.0!
+    doc_b2_lg = torch.zeros((8, t_b2_lg), dtype=torch.long)
+    doc_b2_lg[:, 32] = 1
+    doc_b2_lg[:, 33] = 2
+    seg_b2_lg = _compute_doc_segment_ids(doc_b2_lg)
+    out_b2_lg, cert_b2_lg = am_b2_lg._compute_paged_secant(q_b2_lg, k_b2_lg, v_b2_lg, seg_b2_lg)
+    # Oracle on slice [0:1, :, 0:1, :] (all 8x8 batch/head slices are identical!)
+    out_b2_o, cert_b2_o = _paged_secant_scalar_oracle(
+        am_b2_lg, q_b2_lg[:1, :, :1, :], k_b2_lg[:1, :, :1, :], v_b2_lg[:1, :, :1, :], seg_b2_lg[:1, :]
+    )
+    b2_lg_out_diff = float((out_b2_lg[0, :, 0, :] - out_b2_o[0, :, 0, :]).abs().max().item())
+    b2_lg_eps_diff = float((cert_b2_lg["eps_r"][0, :, 0] - cert_b2_o["eps_r"][0, :, 0]).abs().max().item())
+    _assert_finite_le(b2_lg_out_diff, 1.0e-11, "B2 large-workload exact value-diff output parity")
+    _assert_finite_le(b2_lg_eps_diff, 1.0e-11, "B2 large-workload exact value-diff eps_r parity")
+    if int(cert_b2_lg["opened_pages"]) != 64 * int(cert_b2_o["opened_pages"]) or int(cert_b2_lg["opened_pages"]) != 0:
+        raise AssertionError(
+            f"B2 large-workload spurious page opening: vec={cert_b2_lg['opened_pages']} vs 64*oracle={64 * int(cert_b2_o['opened_pages'])}"
+        )
+    # Also verify non-constant remote page values on large-workload striped path (B=8, H=8, T=34, d=256),
+    # BOTH unit scale (abs <= 1e-11) AND huge common offset=1e6 (rel <= 1e-13, immune to offset cancellation!)
+    torch.manual_seed(7256)
+    q_b2_r = torch.randn((8, 34, 8, 256), dtype=torch.float64) * 0.2
+    k_b2_r = torch.randn((8, 34, 8, 256), dtype=torch.float64) * 0.2
+    v_b2_r0 = torch.randn((8, 34, 8, 256), dtype=torch.float64) * 0.5
+    out_b2_r0v, cert_b2_r0v = am_b2_lg._compute_paged_secant(q_b2_r, k_b2_r, v_b2_r0, seg_b2_lg)
+    out_b2_r0o, cert_b2_r0o = _paged_secant_scalar_oracle(
+        am_b2_lg, q_b2_r[:1, :, :1, :], k_b2_r[:1, :, :1, :], v_b2_r0[:1, :, :1, :], seg_b2_lg[:1, :]
+    )
+    _assert_finite_le(
+        float((out_b2_r0v[0, :, 0, :] - out_b2_r0o[0, :, 0, :]).abs().max().item()),
+        1.0e-11,
+        "B2 large-workload non-constant unit-scale output parity",
+    )
+    _assert_finite_le(
+        float((cert_b2_r0v["eps_r"][0, :, 0] - cert_b2_r0o["eps_r"][0, :, 0]).abs().max().item()),
+        1.0e-11,
+        "B2 large-workload non-constant unit-scale eps_r parity",
+    )
+    v_b2_r = v_b2_r0 + 1.0e6  # huge common offset (1 FP64 ULP ~ 1.16e-10; tests offset-cancellation immunity!)
+    out_b2_rv, cert_b2_rv = am_b2_lg._compute_paged_secant(q_b2_r, k_b2_r, v_b2_r, seg_b2_lg)
+    out_b2_ro, cert_b2_ro = _paged_secant_scalar_oracle(
+        am_b2_lg, q_b2_r[:1, :, :1, :], k_b2_r[:1, :, :1, :], v_b2_r[:1, :, :1, :], seg_b2_lg[:1, :]
+    )
+    _assert_finite_le(
+        float((out_b2_rv[0, :, 0, :] - out_b2_ro[0, :, 0, :]).abs().max().item()) / 1.0e6,
+        1.0e-13,
+        "B2 large-workload non-constant offset=1e6 rel output parity",
+    )
+    _assert_finite_le(
+        float((cert_b2_rv["eps_r"][0, :, 0] - cert_b2_ro["eps_r"][0, :, 0]).abs().max().item()),
+        1.0e-9,
+        "B2 large-workload non-constant offset=1e6 eps_r parity",
+    )
+
+    # 12d. Long-context striped path (`seq_len = 544 > 512`, O(B*H*T*(W+P+N_p)) linear memory!)
+    torch.manual_seed(7544)
+    q_lc = torch.randn(1, 544, 2, 8, dtype=torch.float64) * 0.25
+    k_lc = torch.randn(1, 544, 2, 8, dtype=torch.float64) * 0.25
+    v_lc = torch.randn(1, 544, 2, 8, dtype=torch.float64) * 0.5
+    doc_lc = torch.zeros((1, 544), dtype=torch.long)
+    doc_lc[:, 270:] = 1
+    seg_lc = _compute_doc_segment_ids(doc_lc)
+    for tol_lc in (None, 0.5):
+        am_lc = PositiveNullAnchorPagedAttentionV70(
+            hidden_size=16, num_q_heads=2, num_kv_heads=1, head_dim=8,
+            partial_rotary_factor=0.25, default_mode="paged_secant",
+            window_size=16, page_size=16, secant_rank=2, page_open_tol=tol_lc,
+        ).double()
+        out_lc, cert_lc = am_lc._compute_paged_secant(q_lc, k_lc, v_lc, seg_lc)
+        out_lc_ex, _ = am_lc._compute_anchor_exact(q_lc, k_lc, v_lc, seg_lc)
+        err_lc = _scaled_l2_norm(out_lc - out_lc_ex, dim=-1)
+        if not (bool(cert_lc["all_certified"]) and bool(cert_lc["tol_satisfied"]) and bool((err_lc <= cert_lc["eps_r"]).all().item())):
+            raise AssertionError(f"Long-context T=544 tol={tol_lc} cert violated: {cert_lc}")
+
+    # 12e. AST Purity Audit (`#666`/`#698`): STRICTLY 0 `.cpu()`, `.item()`, `.tolist()`, `.numpy()`, `while` loops!
+    forbidden_attrs = {"cpu", "item", "tolist", "numpy"}
+    for meth_obj in (
+        PositiveNullAnchorPagedAttentionV70._compute_paged_secant,
+        PositiveNullAnchorPagedAttentionV70._compute_paged_secant_fast_fp32,
+        PositiveNullAnchorPagedAttentionV70._paged_secant_partition,
+    ):
+        tree_m = ast.parse(textwrap.dedent(inspect.getsource(meth_obj)))
+        for node_m in ast.walk(tree_m):
+            if isinstance(node_m, ast.While):
+                raise AssertionError(f"AST purity violation: while-loop found in {meth_obj.__name__}")
+            if isinstance(node_m, ast.Call) and isinstance(node_m.func, ast.Attribute) and node_m.func.attr in forbidden_attrs:
+                raise AssertionError(f"AST purity violation: .{node_m.func.attr}() found in {meth_obj.__name__}")
+
+    # 12f. Live Runtime Host-Sync Trap (`#666`/`#698`): monkeypatch Tensor.{cpu,item,tolist,numpy} -> 0 calls allowed!
+    orig_t_cpu = torch.Tensor.cpu
+    orig_t_item = torch.Tensor.item
+    orig_t_tolist = torch.Tensor.tolist
+    orig_t_numpy = torch.Tensor.numpy
+    sync_calls: list[str] = []
+
+    def _make_sync_trap(name_s: str):
+        def _trapped(self_t: Any, *args_t: Any, **kwargs_t: Any) -> Any:
+            sync_calls.append(name_s)
+            raise AssertionError(f"Runtime host-sync trap triggered: Tensor.{name_s}() called inside _compute_paged_secant!")
+        return _trapped
+
+    am_trap_none = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=32, num_q_heads=4, num_kv_heads=2, head_dim=8,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=4, page_size=4, secant_rank=2, page_open_tol=None,
+    ).double()
+    am_trap_tol = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=32, num_q_heads=4, num_kv_heads=2, head_dim=8,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=4, page_size=4, secant_rank=2, page_open_tol=0.25,
+    ).double()
+    am_trap_bf16 = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=160, num_q_heads=2, num_kv_heads=1, head_dim=80,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=3, page_size=6, secant_rank=2, page_open_tol=None,
+    ).to(torch.bfloat16)
+    am_trap_r0 = PositiveNullAnchorPagedAttentionV70(
+        hidden_size=32, num_q_heads=4, num_kv_heads=2, head_dim=8,
+        partial_rotary_factor=0.25, default_mode="paged_secant",
+        window_size=4, page_size=4, secant_rank=0, page_open_tol=None,
+    )
+    q_tr = torch.randn(2, 19, 4, 8, dtype=torch.float64, requires_grad=True)
+    k_tr = torch.randn(2, 19, 4, 8, dtype=torch.float64, requires_grad=True)
+    v_tr = torch.randn(2, 19, 4, 8, dtype=torch.float64, requires_grad=True)
+    seg_tr = _compute_doc_segment_ids(torch.cat([torch.zeros((2, 11), dtype=torch.long), torch.ones((2, 8), dtype=torch.long)], dim=1))
+    q_tr_bf = torch.randn(2, 15, 2, 80, dtype=torch.bfloat16, requires_grad=True)
+    k_tr_bf = torch.randn(2, 15, 2, 80, dtype=torch.bfloat16, requires_grad=True)
+    v_tr_bf = torch.randn(2, 15, 2, 80, dtype=torch.bfloat16, requires_grad=True)
+    mdl_trap_cfg = ChordV70Config(
+        vocab_size=64, hidden_size=32, n_macro_blocks=1, delta_per_macro=1, ffn_size=64,
+        delta_num_k_heads=2, delta_num_v_heads=2, delta_head_k_dim=8, delta_head_v_dim=8,
+        conv_kernel_size=4, attn_num_q_heads=4, attn_num_kv_heads=2, attn_head_dim=8,
+        partial_rotary_factor=0.25, use_clos3=False, attn_mode="paged_secant",
+        window_size=4, page_size=4, secant_rank=2, page_open_tol=None, tie_word_embeddings=True,
+    )
+    mdl_trap = ChordV70Model(mdl_trap_cfg).to(torch.bfloat16)
+    ids_trap = torch.randint(0, 64, (2, 19), dtype=torch.long)
+
+    torch.Tensor.cpu = _make_sync_trap("cpu")  # type: ignore[method-assign]
+    torch.Tensor.item = _make_sync_trap("item")  # type: ignore[method-assign]
+    torch.Tensor.tolist = _make_sync_trap("tolist")  # type: ignore[method-assign]
+    torch.Tensor.numpy = _make_sync_trap("numpy")  # type: ignore[method-assign]
+    try:
+        o_t1, c_t1 = am_trap_none._compute_paged_secant(q_tr, k_tr, v_tr, seg_tr)
+        o_t1.sum().backward()
+        o_t2, c_t2 = am_trap_tol._compute_paged_secant(q_tr.detach().requires_grad_(True), k_tr.detach().requires_grad_(True), v_tr.detach().requires_grad_(True), seg_tr)
+        o_t2.sum().backward()
+        o_t3, _ = am_trap_bf16._compute_paged_secant(q_tr_bf, k_tr_bf, v_tr_bf, None, need_cert=False)
+        o_t3.float().sum().backward()
+        o_t4, _ = am_trap_r0._compute_paged_secant(q_tr.detach().float(), k_tr.detach().float(), v_tr.detach().float(), seg_tr)
+        o_mdl = mdl_trap(ids_trap, doc_ids=seg_tr, attn_mode="paged_secant", return_trace=False)
+        o_mdl.float().sum().backward()
+    finally:
+        torch.Tensor.cpu = orig_t_cpu  # type: ignore[method-assign]
+        torch.Tensor.item = orig_t_item  # type: ignore[method-assign]
+        torch.Tensor.tolist = orig_t_tolist  # type: ignore[method-assign]
+        torch.Tensor.numpy = orig_t_numpy  # type: ignore[method-assign]
+
+    if sync_calls:
+        raise AssertionError(f"Runtime host-sync trap recorded calls: {sync_calls}")
+    # Verify _LazyPagedSecantCert materializes exact Python float/bool/int types AFTER exiting trap!
+    if not (
+        isinstance(c_t2, dict)
+        and isinstance(c_t2["all_certified"], bool)
+        and isinstance(c_t2["tol_satisfied"], bool)
+        and isinstance(c_t2["eps_r_max"], float)
+        and isinstance(c_t2["opened_pages"], int)
+        and isinstance(c_t2["total_remote_pages"], int)
+        and bool(c_t2["all_certified"])
+        and bool(c_t2["tol_satisfied"])
+        and int(c_t2["opened_pages"]) > 0
+        and c_t2.copy()["opened_pages"] == c_t2["opened_pages"]
+    ):
+        raise AssertionError(f"_LazyPagedSecantCert post-trap materialization failed: {c_t2}")
+
     return {
         "clos3_fp64_max_err": clos_max_err,
         "delta_pre_to_post_read_fp64_err": delta_lift_err,
@@ -4963,6 +6723,14 @@ def self_test() -> dict[str, Any]:
         "secant_high_delta_actual_err": secant_high_delta_err,
         "secant_high_delta_cert_eps_r": secant_high_delta_cert,
         "secant_adaptive_opened_pages": int(open_tr["cert"]["opened_pages"]),
+        "secant_vec_oracle_fp64_out_max_diff": oracle_fp64_out_max_diff,
+        "secant_vec_oracle_fp64_eps_max_diff": oracle_fp64_eps_max_diff,
+        "secant_vec_oracle_fp64_grad_max_diff": oracle_fp64_grad_max_diff,
+        "secant_vec_oracle_fp32_out_max_diff": oracle_fp32_out_max_diff,
+        "secant_vec_oracle_fp32_eps_max_diff": oracle_fp32_eps_max_diff,
+        "secant_thin_qr_dh80_out_max_diff": thin_qr_out_max_diff,
+        "secant_fast_fp32_vs_cert_max_diff": fast_fp32_diff,
+        "secant_ast_and_runtime_zero_sync_ok": True,
         "oscillatory_rope_conv_fp64_err": osc_conv_err,
         "reversible_rail_inv_fp64_err": rail_inv_err,
         "width_rmsnorm_transport_fp64_err": width_rn_err,
