@@ -1,0 +1,112 @@
+{
+  "baseline_v70": {
+    "achieved_tflops": 3.3257031804220354,
+    "mean_phases_ms": {
+      "kl_248k_ms": 141.3607391357422,
+      "o6_step_ms": 1753.9997314453126,
+      "student_bwd_ms": 776.4957275390625,
+      "student_fwd_ms": 257.58986206054686,
+      "teacher_fwd_ms": 397.27943725585936,
+      "total_ms": 3326.72548828125
+    },
+    "mk_info": {
+      "conj_convs_hooked": 18,
+      "core_o6_attached": true,
+      "core_o6_error": "None",
+      "cuda_available": true,
+      "delta_banks_hooked": 18,
+      "extension_error": "None",
+      "extension_loaded": true,
+      "fast_train": true,
+      "qwen_delta_hooked": 0,
+      "rmsnorm_gated_hooked": 18,
+      "v73_o6_fused_attached": false,
+      "v73_paged_secant_hooked": 0,
+      "v73_qwen_delta_wy_hooked": 0,
+      "v73_register_fusion_enabled": false,
+      "v73_rmsnorm_hooked": 0,
+      "v73_swiglu_hooked": 0,
+      "v73_trace_roots_hooked": 0,
+      "vocab_o6_attached": true
+    },
+    "o6_audit": {
+      "adamw_groups": null,
+      "bytes_per_allocated_param": null,
+      "nonfinite_skips": null,
+      "o6_bf16_ns": null
+    },
+    "peak_vram_mb": 19968.79833984375,
+    "s_per_step": 3.32672548828125,
+    "step0_grad_norm": 45.51370316709297,
+    "step0_kl": 0.5332109270875662,
+    "tok_per_s": 615.6203772190706,
+    "v73_o6_counters": {
+      "_v73_o6_guard_update_calls": 0,
+      "_v73_o6_higham_ip_calls": 0,
+      "_v73_o6_pre_ns_calls": 0
+    },
+    "v73_register_fusion": false
+  },
+  "checkpoint": "/content/v73_b_ffn_3072_paged_secant_post_t1.pt",
+  "fused_v73": {
+    "achieved_tflops": 3.6262215759254612,
+    "mean_phases_ms": {
+      "kl_248k_ms": 140.83993835449218,
+      "o6_step_ms": 1601.6125732421874,
+      "student_bwd_ms": 753.0342407226562,
+      "student_fwd_ms": 230.22080078125,
+      "teacher_fwd_ms": 325.31988525390625,
+      "total_ms": 3051.02744140625
+    },
+    "mk_info": {
+      "conj_convs_hooked": 18,
+      "core_o6_attached": true,
+      "core_o6_error": "None",
+      "cuda_available": true,
+      "delta_banks_hooked": 18,
+      "extension_error": "None",
+      "extension_loaded": true,
+      "fast_train": true,
+      "qwen_delta_hooked": 0,
+      "rmsnorm_gated_hooked": 18,
+      "v73_o6_fused_attached": true,
+      "v73_paged_secant_hooked": 6,
+      "v73_qwen_delta_wy_hooked": 0,
+      "v73_register_fusion_enabled": true,
+      "v73_rmsnorm_hooked": 61,
+      "v73_swiglu_hooked": 24,
+      "v73_trace_roots_hooked": 31,
+      "vocab_o6_attached": true
+    },
+    "o6_audit": {
+      "adamw_groups": null,
+      "bytes_per_allocated_param": null,
+      "nonfinite_skips": null,
+      "o6_bf16_ns": null
+    },
+    "peak_vram_mb": 17503.21826171875,
+    "s_per_step": 3.05102744140625,
+    "step0_grad_norm": 45.52606413509168,
+    "step0_kl": 0.5333698848862696,
+    "tok_per_s": 671.2492887497779,
+    "v73_o6_counters": {
+      "_v73_o6_guard_update_calls": 0,
+      "_v73_o6_higham_ip_calls": 0,
+      "_v73_o6_pre_ns_calls": 0
+    },
+    "v73_register_fusion": true
+  },
+  "gpu_name": "NVIDIA L4",
+  "overall_speedup": 1.0903623622434309,
+  "phase_speedups": {
+    "kl_248k_ms": 1.003697820286879,
+    "o6_step_ms": 1.0951460801126478,
+    "student_bwd_ms": 1.0311559362744132,
+    "student_fwd_ms": 1.1188817916818135,
+    "teacher_fwd_ms": 1.2211962909853789,
+    "total_ms": 1.0903623622434309
+  },
+  "schema_version": "chord_v73_l4_megakernel_roofline_v1",
+  "step0_grad_norm_rel_diff": 0.0002715878326430474,
+  "step0_kl_abs_diff": 0.0001589577987033408
+}

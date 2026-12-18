@@ -30,3 +30,5 @@ import Chord.ATGWeightTransportV70
 import Chord.ZeroBackpropAlignmentV70
 import Chord.DeepSeekAndHealingBoundsV71
 import Chord.NGramTrainingBoundsV72
+import Chord.CompileTimeSwiGLUOptimalityV73
+import Chord.GroupedPagedOptimalityV73
