@@ -26,8 +26,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Check README and historical docs Markdown integrity
-        run: python3 -B -Werror scripts/check_readme_markdown.py README.md docs/historical_versions.md
+      - name: Check README and docs Markdown integrity
+        run: python3 -B -Werror scripts/check_readme_markdown.py README.md docs/formal_proofs.md docs/historical_versions.md
       - name: Check AGPL-3.0-or-later license headers
         run: python3 -B -Werror scripts/check_license_headers.py
 
@@ -78,6 +78,12 @@ jobs:
             script: benchmarks/v7_0_transport/healing_engine_v70.py
           - name: pilot_qwen35_0p8b_v70
             script: benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py
+          - name: vocab_compression_v73
+            script: benchmarks/v7_0_transport/vocab_compression_v73.py
+          - name: attn_to_delta_transport_v73
+            script: benchmarks/v7_0_transport/attn_to_delta_transport_v73.py
+          - name: eval_suite_v73
+            script: benchmarks/v7_0_transport/eval_suite_v73.py
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Set up Python 3.12
