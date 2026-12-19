@@ -814,52 +814,56 @@ def solve_proximal_ridge_2rhs_f64(
 
 
 def _dual_thin_svd_ridge_f64(x_64: torch.Tensor, rhs: torch.Tensor, mu_f: float) -> torch.Tensor:
-    """Exact cancellation-free 100%-GPU thin-SVD ridge solve for ``N < d`` without ``[d, d]`` alloc (B5!).
+    """Exact cancellation-free 100%-GPU Demmel-Veselic + Bjorck equilibrated QR ridge solve for ``N < d`` (B5!).
 
-    Evaluates un-truncated ``s/(s^2+mu)``, rank-truncated ``s_eff/(s_eff^2+mu)``, and per-mode ``(XV)^T R/(||Xv||^2+mu)``
-    from ONE thin SVD and picks per column by exact cancellation-free ridge objective difference ``dJ(W) - J(W_trunc)``
-    (0 `.item()`, exact on both genuine tiny-`s` modes and duplicate-row nullspaces at `mu=1e-18`!).
+    Normalizes nonzero rows of ``X`` to unit 2-norm (``x_hat`` has condition number ``O(1)`` on row-graded matrices
+    like ``s_0=2`` vs ``s_1=1e-16``), masks ``x_hat`` right singular vectors strictly to
+    ``s_hat > 16*sqrt(max(N,d))*eps*s_0`` (matching LAPACK ``O(sqrt(max(N,d))*eps)`` bidiagonalization backward error:
+    preserves genuine ``1e-10`` near-collinear modes at ``d=7936+`` while cleanly nulling wide Householder-reflected
+    rank-1 duplicates so ``b_mat = X Q`` is identically zero on nullspaces!), and solves
+    ``min_Z ||[sqrt(mu) I; B] Z - [0; R]||_F^2`` via top-augmented overflow-safe column-equilibrated QR
+    (0 ``.item()``, 0 ``.cpu()``, 0 ``[d, d]`` alloc, single SVD!).
     """
     n_tr, d_in = int(x_64.shape[0]), int(x_64.shape[1])
-    u_svd, s_svd, vh_svd = torch.linalg.svd(x_64, full_matrices=False)
-    ut_rhs = u_svd.transpose(0, 1) @ rhs
-    v_mat = vh_svd.transpose(0, 1)
+    ncols = int(rhs.shape[1])
+    r_dim = min(n_tr, d_in)
+    if r_dim == 0:
+        return torch.zeros((d_in, ncols), dtype=torch.float64, device=x_64.device)
 
-    w_full = v_mat @ (ut_rhs * (s_svd / (s_svd * s_svd + mu_f)).unsqueeze(-1))
+    ones_row = torch.ones((n_tr, 1), dtype=torch.float64, device=x_64.device)
+    row_max = x_64.abs().amax(dim=1, keepdim=True)
+    row_ok = torch.isfinite(row_max) & (row_max > 0.0)
+    x_row_s = torch.where(row_ok, x_64 / torch.where(row_ok, row_max, ones_row), torch.zeros_like(x_64))
+    row_n_s = torch.linalg.vector_norm(x_row_s, dim=1, keepdim=True)
+    row_n_ok = row_ok & torch.isfinite(row_n_s) & (row_n_s > 0.0)
+    x_hat = torch.where(row_n_ok, x_row_s / torch.where(row_n_ok, row_n_s, ones_row), torch.zeros_like(x_row_s))
 
-    s_max = s_svd[:1].clamp_min(0.0) if int(s_svd.numel()) > 0 else torch.zeros((1,), dtype=torch.float64, device=x_64.device)
-    tol_s = float(max(n_tr, d_in)) * 2.220446049250313e-16 * s_max
-    s_eff = torch.where(s_svd > tol_s, s_svd, torch.zeros_like(s_svd))
-    w_trunc = v_mat @ (ut_rhs * (s_eff / (s_eff * s_eff + mu_f)).unsqueeze(-1))
+    _, s_hat, vh_hat = torch.linalg.svd(x_hat, full_matrices=False)
+    s_hat_max = s_hat[:1].clamp_min(0.0)
+    tol_hat = 16.0 * math.sqrt(float(max(n_tr, d_in))) * 2.220446049250313e-16 * s_hat_max
+    keep_hat = (s_hat > tol_hat).unsqueeze(0)
+    q_basis = torch.where(
+        keep_hat,
+        vh_hat.transpose(0, 1),
+        torch.zeros((d_in, r_dim), dtype=torch.float64, device=x_64.device),
+    )
 
-    xv = x_64 @ v_mat
-    s_xv_sq = (xv * xv).sum(dim=0, dtype=torch.float64)
-    w_xv = v_mat @ ((xv.transpose(0, 1) @ rhs) / (s_xv_sq + mu_f).unsqueeze(-1))
+    b_mat = x_64 @ q_basis  # [n_tr, r_dim]; masked nullspace columns are identically 0.0
+    sqrt_mu = math.sqrt(mu_f)
+    a_aug = torch.cat((sqrt_mu * torch.eye(r_dim, dtype=torch.float64, device=x_64.device), b_mat), dim=0)
+    ones_col = torch.ones((1, r_dim), dtype=torch.float64, device=x_64.device)
+    col_max = a_aug.abs().amax(dim=0, keepdim=True)
+    col_max_safe = torch.where(torch.isfinite(col_max) & (col_max > 0.0), col_max, ones_col)
+    a_col_s = a_aug / col_max_safe
+    col_n_s = torch.linalg.vector_norm(a_col_s, dim=0, keepdim=True)
+    col_n_s_safe = torch.where(torch.isfinite(col_n_s) & (col_n_s > 0.0), col_n_s, ones_col)
+    a_eq = a_col_s / col_n_s_safe
 
-    # Exact cancellation-free ridge objective delta relative to w_trunc:
-    # dJ(W) = ||X(W - W_tr)||_2^2 + 2 <X(W - W_tr), X W_tr - R> + mu * <(W - W_tr), (W + W_tr)>
-    res_tr = x_64 @ w_trunc - rhs
-
-    def _delta_obj(w_c: torch.Tensor) -> torch.Tensor:
-        dw = w_c - w_trunc
-        xd = x_64 @ dw
-        dj = (
-            (xd * xd).sum(dim=0, dtype=torch.float64)
-            + 2.0 * (xd * res_tr).sum(dim=0, dtype=torch.float64)
-            + mu_f * (dw * (w_c + w_trunc)).sum(dim=0, dtype=torch.float64)
-        )
-        fin_col = torch.isfinite(w_c).all(dim=0) & torch.isfinite(dj)
-        return torch.where(fin_col, dj, torch.full_like(dj, float("inf")))
-
-    dj_full = _delta_obj(w_full)
-    dj_xv = _delta_obj(w_xv)
-    best_dj = torch.zeros_like(dj_full)
-    best_w = w_trunc
-    take_full = dj_full < best_dj
-    best_w = torch.where(take_full.unsqueeze(0), w_full, best_w)
-    best_dj = torch.where(take_full, dj_full, best_dj)
-    take_xv = dj_xv < best_dj
-    return torch.where(take_xv.unsqueeze(0), w_xv, best_w)
+    q_aug, r_aug = torch.linalg.qr(a_eq, mode="reduced")
+    qt_r = q_aug[r_dim:].transpose(0, 1) @ rhs
+    z_eq = torch.linalg.solve_triangular(r_aug, qt_r, upper=True)
+    z = (z_eq / col_n_s_safe.transpose(0, 1)) / col_max_safe.transpose(0, 1)
+    return q_basis @ z
 
 
 def solve_dual_woodbury_ridge_2rhs_f64(
@@ -7566,6 +7570,7 @@ def _run_self_test() -> Dict[str, Any]:
     mb_mod = _import_sibling("chord_v70_macroblock")
     atg_mod = _import_sibling("atg_transport_v70")
 
+    torch.manual_seed(70701)
     gen = torch.Generator(device="cpu").manual_seed(70701)
 
     # 1. Lean proximal_ridge_normal_eq & proximal_ridge_monotone_cert witness
@@ -8999,12 +9004,14 @@ def _run_self_test() -> Dict[str, Any]:
         )
 
     # 21d (B4): (i) Atomic rollback on injected failure (VarProj + Step 3b/3c); (ii) Biased lm_head end-to-end calibration!
+    torch.manual_seed(70721)
+    gen_21d = torch.Generator(device="cpu").manual_seed(70721)
     s21_rb = mb_mod.SwiGLUFFNV70(16, 24).double()
     t21_rb = mb_mod.SwiGLUFFNV70(16, 24).double()
     with torch.no_grad():
         s21_rb.load_state_dict(t21_rb.state_dict())
-        s21_rb.gate_proj.weight.add_(torch.randn(s21_rb.gate_proj.weight.shape, generator=gen, dtype=torch.float64) * 0.08)
-        s21_rb.up_proj.weight.add_(torch.randn(s21_rb.up_proj.weight.shape, generator=gen, dtype=torch.float64) * 0.08)
+        s21_rb.gate_proj.weight.add_(torch.randn(s21_rb.gate_proj.weight.shape, generator=gen_21d, dtype=torch.float64) * 0.08)
+        s21_rb.up_proj.weight.add_(torch.randn(s21_rb.up_proj.weight.shape, generator=gen_21d, dtype=torch.float64) * 0.08)
     rb_snap = {k: v.detach().clone() for k, v in s21_rb.state_dict().items()}
     orig_checked_copy = globals()["_checked_copy_"]
     fail_armed = [False]
@@ -9014,7 +9021,7 @@ def _run_self_test() -> Dict[str, Any]:
             raise RuntimeError("injected_down_proj_commit_failure")
         return orig_checked_copy(dst, src, name)
 
-    x21rb = [torch.randn((2, 12, 16), generator=gen, dtype=torch.float64) for _ in range(4)]
+    x21rb = [torch.randn((2, 12, 16), generator=gen_21d, dtype=torch.float64) for _ in range(4)]
     globals()["_checked_copy_"] = _failing_checked_copy
     caught_vp_fail = False
     try:
@@ -9518,7 +9525,47 @@ def _run_self_test() -> Dict[str, Any]:
         for k_3a, v_3a in s22_3a.state_dict().items():
             assert torch.equal(v_3a, snap_3a[k_3a]), f"Test 22c(v) (tied={tied_3a_case}) leaked Step 3a mutation on {k_3a}!"
 
-    # 22d (R3/R4-B5): Dual thin-SVD exactness on [[2,3,2],[2,3,2]] + tiny-s + mixed_3x4 + scaled_dups at mu=1e-18!
+    # 22d (R3/R4-B5 + #1016/#1018): Dual Demmel-Veselic + Bjorck equilibrated QR exactness across
+    # duplicate & scaled-duplicate rows (incl. Astra [[1,2,1],[3,6,3]] + rotated), uniform 1e-16,
+    # axis-aligned & randomly rotated row-graded 1e-16 / 1e-12, and zero rows at mu=1e-18!
+    gen_22d = torch.Generator(device="cpu").manual_seed(70722)
+    q3_22d, _ = torch.linalg.qr(torch.randn((3, 3), generator=gen_22d, dtype=torch.float64))
+    q4_22d, _ = torch.linalg.qr(torch.randn((4, 4), generator=gen_22d, dtype=torch.float64))
+    x_sdup_22d = torch.tensor([[1.0, 2.0, 1.0], [3.0, 6.0, 3.0]], dtype=torch.float64)
+    r_sdup_22d = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+    exp_sdup_22d = torch.tensor([[3.0], [6.0], [3.0]], dtype=torch.float64) / (60.0 + 1e-18)
+    x_mix16_22d = torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1e-16, 0.0]], dtype=torch.float64)
+    exp_mix16_22d = torch.tensor([[0.25], [0.25], [1e-16 / (1e-32 + 1e-18)], [0.0]], dtype=torch.float64)
+    x_mix12_22d = torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1e-12, 0.0]], dtype=torch.float64)
+    exp_mix12_22d = torch.tensor([[0.25], [0.25], [1e-12 / (1e-24 + 1e-18)], [0.0]], dtype=torch.float64)
+    r_mix_22d = torch.tensor([[1.0], [0.0], [1.0]], dtype=torch.float64)
+    # Wide d=4096 & d=7936 near-collinear (delta=1e-10, mu=1e-18) + Astra exact h=[1,0,1,0,...] & random
+    # Householder-reflected wide rank-1 scaled duplicates: verifies sqrt(max(N,d)) rank threshold!
+    det_wnc = (1e-10) ** 2 + 2.0 * 1e-18 + 1e-18 * ((1e-10) ** 2) + (1e-18) ** 2
+    wide_cases_22d: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for d_w_i in (4096, 7936):
+        x_wnc_i = torch.zeros((2, d_w_i), dtype=torch.float64)
+        x_wnc_i[0, 0] = 1.0
+        x_wnc_i[1, 0] = 1.0
+        x_wnc_i[1, 1] = 1e-10
+        exp_wnc_i = torch.zeros((d_w_i, 1), dtype=torch.float64)
+        exp_wnc_i[0, 0] = 1e-18 / det_wnc
+        exp_wnc_i[1, 0] = (1.0 + 1e-18) * 1e-10 / det_wnc
+        wide_cases_22d.append((x_wnc_i, r_sdup_22d, exp_wnc_i))
+        # Astra exact alternating Householder reflector h = [1, 0, 1, 0, ...] + random Householder reflector
+        h_alt = torch.zeros((d_w_i,), dtype=torch.float64)
+        h_alt[0::2] = 1.0
+        h_alt = h_alt / torch.linalg.vector_norm(h_alt)
+        h_rnd = torch.randn((d_w_i,), generator=gen_22d, dtype=torch.float64)
+        h_rnd = h_rnd / torch.linalg.vector_norm(h_rnd)
+        x_wdup_raw_i = torch.zeros((2, d_w_i), dtype=torch.float64)
+        x_wdup_raw_i[:, :3] = x_sdup_22d
+        exp_wdup_raw_i = torch.zeros((d_w_i, 1), dtype=torch.float64)
+        exp_wdup_raw_i[:3, :] = exp_sdup_22d
+        for h_vec_i in (h_alt, h_rnd):
+            x_ref_i = x_wdup_raw_i - 2.0 * (x_wdup_raw_i @ h_vec_i).unsqueeze(1) * h_vec_i.unsqueeze(0)
+            exp_ref_i = exp_wdup_raw_i - 2.0 * (h_vec_i @ exp_wdup_raw_i) * h_vec_i.unsqueeze(1)
+            wide_cases_22d.append((x_ref_i, r_sdup_22d, exp_ref_i))
     b5_r3_err = 0.0
     for x_case, r_case, exp_case in (
         (
@@ -9536,10 +9583,21 @@ def _run_self_test() -> Dict[str, Any]:
             torch.tensor([[1.0], [0.0]], dtype=torch.float64),
             torch.tensor([[1.0], [2.0], [3.0]], dtype=torch.float64) / (70.0 + 1e-18),
         ),
+        (x_sdup_22d, r_sdup_22d, exp_sdup_22d),
+        (x_sdup_22d @ q3_22d, r_sdup_22d, q3_22d.transpose(0, 1) @ exp_sdup_22d),
+        *wide_cases_22d,
+        (x_mix16_22d, r_mix_22d, exp_mix16_22d),
+        (x_mix16_22d @ q4_22d, r_mix_22d, q4_22d.transpose(0, 1) @ exp_mix16_22d),
+        (x_mix12_22d @ q4_22d, r_mix_22d, q4_22d.transpose(0, 1) @ exp_mix12_22d),
         (
-            torch.tensor([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1e-16, 0.0]], dtype=torch.float64),
-            torch.tensor([[1.0], [0.0], [1.0]], dtype=torch.float64),
-            torch.tensor([[0.25], [0.25], [1e-16 / (1e-32 + 1e-18)], [0.0]], dtype=torch.float64),
+            torch.tensor([[1e-16, 0.0, 0.0], [0.0, 1e-16, 0.0]], dtype=torch.float64),
+            torch.tensor([[1.0], [2.0]], dtype=torch.float64),
+            torch.tensor([[1e-16 / (1e-32 + 1e-18)], [2e-16 / (1e-32 + 1e-18)], [0.0]], dtype=torch.float64),
+        ),
+        (
+            torch.tensor([[0.0, 0.0, 0.0], [1.0, 2.0, 0.0]], dtype=torch.float64),
+            torch.tensor([[5.0], [1.0]], dtype=torch.float64),
+            torch.tensor([[1.0], [2.0], [0.0]], dtype=torch.float64) / (5.0 + 1e-18),
         ),
     ):
         k_case = x_case @ x_case.transpose(0, 1)
