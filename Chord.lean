@@ -35,3 +35,4 @@ import Chord.GroupedPagedOptimalityV73
 import Chord.SubquadraticGroupedPagedV73
 import Chord.VocabCompressionOptimalityV73
 import Chord.AttnToDeltaTransportV73
+import Chord.Sub5PctCompressionOptimalityV73
