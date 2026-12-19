@@ -19820,9 +19820,19 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
         torch.tensor([0, 1]), torch.tensor([2]), torch.tensor([[1.0]], dtype=torch.float64),
         lam=1e-18, g_tilde=None, a_tilde=a_ns3,
     )
-    exact_g_ns3 = torch.linalg.solve(
-        g_ns3[:2, :2] + 1e-18 * torch.eye(2, dtype=torch.float64), g_ns3[:2, 2:3]
-    ).transpose(0, 1)
+    # Exact 2x2 rational Cramer solve of the FP64 Gram system (immune to BLAS LU rounding at cond=2e14)
+    from fractions import Fraction as _Frac
+    _m00 = _Frac(float((g_ns3[0, 0] + 1e-18).item()))
+    _m01 = _Frac(float(g_ns3[0, 1].item()))
+    _m10 = _Frac(float(g_ns3[1, 0].item()))
+    _m11 = _Frac(float((g_ns3[1, 1] + 1e-18).item()))
+    _b0 = _Frac(float(g_ns3[0, 2].item()))
+    _b1 = _Frac(float(g_ns3[1, 2].item()))
+    _det_ns3 = _m00 * _m11 - _m01 * _m10
+    exact_g_ns3 = torch.tensor(
+        [[float((_m11 * _b0 - _m01 * _b1) / _det_ns3), float((-_m10 * _b0 + _m00 * _b1) / _det_ns3)]],
+        dtype=torch.float64,
+    )
     assert abs(float(dd_ns3_d[0, 0].item()) + 4999500.05) < 1.0, f"R73-8-B4 dual near-singular wrong: {dd_ns3_d}"
     assert float(((dd_ns3_p - exact_g_ns3).abs() / exact_g_ns3.abs().clamp(min=1.0)).max().item()) < 1e-3, (
         f"R73-8-B4 primal near-singular diverged from exact G solve: p={dd_ns3_p}, ref={exact_g_ns3}"

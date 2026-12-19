@@ -3681,9 +3681,12 @@ def _run_self_test() -> Dict[str, Any]:
     n_s_null, n_b_null, d_null, k_ev_null = 24, 24, 8, 4
     xb_null = torch.zeros((n_s_null + n_b_null, d_null), device=dev, dtype=torch.float64)
     xb_null[:n_s_null, :4] = torch.randn((n_s_null, 4), device=dev, dtype=torch.float64)
-    xb_null[n_s_null:, 4:] = torch.randn((n_b_null, 4), device=dev, dtype=torch.float64)
+    # Base is active on col 3 (inside u_eye_4) and cols 4..7, strictly 0 on ker(B) cols 0..2;
+    # tiny 1e-6 leakage on true_c[3] ensures ONLY `ker_B_protected` satisfies max_base_kl_budget=0.0.
+    xb_null[n_s_null:, 3:] = torch.randn((n_b_null, 5), device=dev, dtype=torch.float64)
     s_null = torch.randn((n_s_null + n_b_null, k_ev_null + 1), device=dev, dtype=torch.float64) * 0.3
     true_c = torch.randn((4, k_ev_null), device=dev, dtype=torch.float64) * 0.5
+    true_c[3] = true_c[3] * 1e-6
     t_null = s_null.clone()
     t_null[:n_s_null, :k_ev_null] = t_null[:n_s_null, :k_ev_null] + xb_null[:n_s_null, :4] @ true_c
     u_eye_4 = torch.cat((torch.eye(4, device=dev, dtype=torch.float64), torch.zeros((4, 4), device=dev, dtype=torch.float64)), dim=0)
