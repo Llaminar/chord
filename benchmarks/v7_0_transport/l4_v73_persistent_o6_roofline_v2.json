@@ -1,0 +1,305 @@
+{
+  "cuda_version": "13.0",
+  "gate1_live_self_test": {
+    "cuda13_sm89_offline_table": {
+      "error": "Missing compiled kernels on sm_89: ['chord_v73p_o6_pre_ns_stats_fast_f32', 'chord_v73p_o6_higham_ip_fast_f32', 'chord_v73p_o6_persistent_step_sm89', 'chord_v73p_delta_wy_tc_prep_fwd_bf16', 'chord_v73p_delta_wy_tc_state_fwd_bf16', 'chord_v73p_delta_wy_tc_state_bwd_bf16', 'chord_v73p_delta_wy_tc_prep_bwd_bf16', 'chord_v73p_delta_postconv_l2_gate_bwd_bf16', 'chord_v73p_grouped_paged_build_fwd_bf16', ",
+      "status": "cuda13_offline_note"
+    },
+    "returncode": 1,
+    "summary": {
+      "all_passed": false,
+      "cpu_status": "passed",
+      "live_cuda": {
+        "device": "NVIDIA L4",
+        "ext_loaded": true,
+        "live_cuda_status": "passed",
+        "p1_delta_max_diff": 7.62939453125e-06,
+        "p1_grid_sz": 174,
+        "p1_o6_cudagraph_ok": true,
+        "p2_delta_tc_diffs": {
+          "student_out": 0.00047425366938114166,
+          "student_sfinal": 0.004076540470123291,
+          "teacher_out": 0.001697152853012085,
+          "teacher_sfinal": 0.005665421485900879
+        },
+        "p3_grouped_paged_max_diff": 0.0078125,
+        "p4_kl_mean": 0.4431324601173401,
+        "p5_decode_multipage_diff": 5.960464477539062e-07,
+        "p5_train_losses": [
+          0.8449975252151489,
+          0.8079999685287476,
+          0.774556577205658
+        ],
+        "p5_zero_lm_head_loss": 0.6493836045265198,
+        "phase_dispatch_deltas": {
+          "p1": {
+            "bf16_gemv": 0,
+            "decode_persistent": 0,
+            "delta_tc_bwd": 0,
+            "delta_tc_fwd": 0,
+            "grouped_paged_bwd": 0,
+            "grouped_paged_fwd": 0,
+            "kl_ce": 0,
+            "o6_persistent": 4
+          },
+          "p2": {
+            "bf16_gemv": 0,
+            "decode_persistent": 0,
+            "delta_tc_bwd": 3,
+            "delta_tc_fwd": 3,
+            "grouped_paged_bwd": 0,
+            "grouped_paged_fwd": 0,
+            "kl_ce": 0,
+            "o6_persistent": 0
+          },
+          "p3": {
+            "bf16_gemv": 0,
+            "decode_persistent": 0,
+            "delta_tc_bwd": 0,
+            "delta_tc_fwd": 0,
+            "grouped_paged_bwd": 2,
+            "grouped_paged_fwd": 2,
+            "kl_ce": 0,
+            "o6_persistent": 0
+          },
+          "p4": {
+            "bf16_gemv": 0,
+            "decode_persistent": 0,
+            "delta_tc_bwd": 0,
+            "delta_tc_fwd": 0,
+            "grouped_paged_bwd": 0,
+            "grouped_paged_fwd": 0,
+            "kl_ce": 1,
+            "o6_persistent": 0
+          },
+          "p5_decode": {
+            "bf16_gemv": 3,
+            "decode_persistent": 3,
+            "delta_tc_bwd": 0,
+            "delta_tc_fwd": 0,
+            "grouped_paged_bwd": 0,
+            "grouped_paged_fwd": 0,
+            "kl_ce": 0,
+            "o6_persistent": 0
+          },
+          "p5_train": {
+            "bf16_gemv": 0,
+            "decode_persistent": 0,
+            "delta_tc_bwd": 6,
+            "delta_tc_fwd": 9,
+            "grouped_paged_bwd": 3,
+            "grouped_paged_fwd": 3,
+            "kl_ce": 3,
+            "o6_persistent": 3
+          }
+        },
+        "skipped": false
+      },
+      "live_cuda_status": "passed",
+      "offline_and_cpu_passed": false,
+      "offline_sm89_sm75_gpp": {
+        "error": "RuntimeError: Kernel chord_v73p_o6_persistent_step_sm89 spilled on sm_75: {'regs': 168, 'smem_bytes': 16848, 'stack_bytes': 8, 'spill_stores': 4, 'spill_loads': 20}",
+        "status": "failed"
+      },
+      "offline_status": "failed",
+      "pillar_p1_o6": {
+        "extreme_scale_1e30_ok": true,
+        "max_sv_strict_le_1": 0.9922603370183806,
+        "o6_guard_restarts": 52,
+        "o6_skips": 1,
+        "o6_steps": 2,
+        "persistent_bytes_4N_ok": true,
+        "r2_03_04_05_06_07_ok": true
+      },
+      "pillar_p2_delta_tc": {
+        "r2_08_doc_nan_isolation_ok": true,
+        "student_delta_max_diff": 2.384185791015625e-07,
+        "teacher_delta_max_diff": 2.086162567138672e-07
+      },
+      "pillar_p3_grouped_paged": {
+        "b13_n1_n2_ok": true,
+        "grouped_paged_max_diff": 0.0,
+        "nan_and_reused_seg_isolation_ok": true,
+        "zero_sync_static_meta_ok": true
+      },
+      "pillar_p4_elementwise_kl": {
+        "b9_shared_ds_guard_ok": true,
+        "ce_mean": 4.085403919219971,
+        "kl_mean": 0.4472692906856537,
+        "n3_n4_ok": true,
+        "p4_elementwise_kl_parity_ok": true
+      },
+      "pillar_p5_decode_graph_hooks": {
+        "decode_max_diff": 5.960464477539062e-07,
+        "hook_counts": {
+          "exact_attn": 0,
+          "grouped_paged_attn": 1,
+          "lm_head": 1,
+          "rmsnorm": 9,
+          "rmsnorm_gated": 2,
+          "student_delta": 2,
+          "swiglu": 3,
+          "teacher_delta": 0
+        },
+        "r2_12_14_15_16_17_ok": true,
+        "train_losses": [
+          1.0862232446670532,
+          1.03205144405365,
+          0.9852666854858398
+        ],
+        "weakref_gc_clean": true
+      }
+    },
+    "wall_s": 178.88
+  },
+  "gate2_compute_sanitizer_memcheck": {
+    "memcheck_errors": 0,
+    "passed": true,
+    "returncode": 0,
+    "stderr_tail": " AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:310.)\n  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass\n",
+    "stdout_tail": "========= COMPUTE-SANITIZER\nMEMCHECK_SMOKE_ALL_5_PILLARS_OK\n========= ERROR SUMMARY: 0 errors\n",
+    "wall_s": 15.7
+  },
+  "gate3_real_qwen_o6_and_captured_train_step": {
+    "captured_train_steps": {
+      "B2_T256": {
+        "batch_size": 2,
+        "capture_wall_s": 3.351,
+        "cupti": {
+          "cupti_cuda_kernel_events": 13304,
+          "host_cuda_graph_launch_calls": 1,
+          "host_cuda_launch_api_calls": 1
+        },
+        "equiv_2048_tok_step_ms": 5494.19,
+        "loss_finite": true,
+        "opt_telemetry": {
+          "grid_sz": 174,
+          "guard_restarts": 1089914,
+          "last_step_ok": 1,
+          "persistent_state_bytes": 1847209216,
+          "skips": 0,
+          "steps": 10
+        },
+        "parity_vs_eager": {
+          "abs_loss_diff": 0.0,
+          "captured_loss": 0.171393,
+          "eager_loss": 0.171393,
+          "max_param_diff_first6": 8.005e-05
+        },
+        "peak_vram_gb": 18.336,
+        "restarts_across_8_steps": 939836,
+        "seq_len": 256,
+        "skips_across_8_steps": 0,
+        "speedup_vs_old_3130ms_per_2048tok": 0.57,
+        "status": "passed",
+        "timing": {
+          "iters": 6,
+          "max_ms": 1376.1249,
+          "mean_ms": 1370.8783,
+          "median_ms": 1373.5465,
+          "min_ms": 1364.4554
+        },
+        "tok_per_s": 372.8,
+        "tokens_per_step": 512
+      },
+      "B4_T256": {
+        "error": "OutOfMemoryError: CUDA out of memory. Tried to allocate 486.00 MiB. GPU 0 has a total capacity of 22.03 GiB of which 471.12 MiB is free. Including non-PyTorch memory, this process has 21.57 GiB memory in use. Of the allocated memory 21.00 GiB is allocated by PyTorch, and 218.31 MiB is reserved by PyTorch but unalloca",
+        "status": "error"
+      },
+      "B8_T256": {
+        "error": "OutOfMemoryError: CUDA out of memory. Tried to allocate 48.00 MiB. GPU 0 has a total capacity of 22.03 GiB of which 29.12 MiB is free. Including non-PyTorch memory, this process has 22.00 GiB memory in use. Of the allocated memory 21.34 GiB is allocated by PyTorch, and 306.89 MiB is reserved by PyTorch but unallocate",
+        "status": "error"
+      }
+    },
+    "core_trainable_params": 461802304,
+    "standalone_persistent_o6": {
+      "cupti": {
+        "cupti_cuda_kernel_events": 1,
+        "host_cuda_graph_launch_calls": 0,
+        "host_cuda_launch_api_calls": 1,
+        "top10_kernels": [
+          {
+            "count": 1,
+            "name": "chord_v73p_o6_persistent_step_sm89",
+            "self_cuda_ms": 708.272
+          }
+        ],
+        "total_self_cuda_ms": 708.272
+      },
+      "meets_sub80ms_target": false,
+      "min_traffic_eff_bw_gbs": 7.64,
+      "restarts_across_10_steps": 0,
+      "restarts_per_step": 0.0,
+      "skips_across_10_steps": 0,
+      "speedup_vs_old_eager_1602ms": 2.21,
+      "speedup_vs_phase1_1759p7ms": 2.43,
+      "step_ok": 1,
+      "timing": {
+        "iters": 10,
+        "max_ms": 727.3278,
+        "mean_ms": 723.7533,
+        "median_ms": 724.8722,
+        "min_ms": 716.7682
+      }
+    },
+    "student_hooks": {
+      "exact_attn": 0,
+      "grouped_paged_attn": 6,
+      "lm_head": 1,
+      "rmsnorm": 61,
+      "rmsnorm_gated": 18,
+      "student_delta": 18,
+      "swiglu": 24,
+      "teacher_delta": 0
+    },
+    "teacher_hooks": {
+      "exact_attn": 6,
+      "grouped_paged_attn": 0,
+      "lm_head": 1,
+      "rmsnorm": 61,
+      "rmsnorm_gated": 18,
+      "student_delta": 0,
+      "swiglu": 24,
+      "teacher_delta": 18
+    },
+    "wall_s": 52.15
+  },
+  "gate4_ncu_2025_3_1_o6_roofline": {
+    "kernels": {
+      "chord_v73p_o6_persistent_step_sm89": {
+        "achieved_dram_gbs": 16.26,
+        "achieved_occupancy_pct": 25.0,
+        "dram_bytes": 23476927744.0,
+        "dram_gb": 23.477,
+        "dram_pct_of_300_spec": 5.4,
+        "duration_ms": 1444.18,
+        "duration_us": 1444180.38,
+        "l2_hit_rate_pct": 95.9,
+        "local_mem_ld_sectors": 0,
+        "local_mem_st_sectors": 0,
+        "pct_empirical_l4_dram_233p3": 7.0,
+        "peak_roofline_pct_empirical": 24.4,
+        "registers_per_thread": 163,
+        "sm_pct_of_spec": 24.4,
+        "tensor_pipe_active_pct": 12.9
+      }
+    },
+    "returncode": 0,
+    "stderr_tail": "",
+    "wall_s": 33.34
+  },
+  "gpu_name": "NVIDIA L4",
+  "phase1_baseline_comparison": {
+    "old_eager_o6_ms": 1602.0,
+    "old_eager_train_launches": 82297,
+    "old_eager_train_step_ms_2048tok": 3130.0,
+    "phase1_o6_dram_gb": 41.74,
+    "phase1_o6_ms": 1759.74,
+    "phase1_o6_restarts": 1093212,
+    "phase1_o6_tc_pct": 6.0
+  },
+  "schema_version": "chord_v73_persistent_o6_roofline_v2",
+  "torch_version": "2.14.1+cu130",
+  "total_wall_s": 283.01,
+  "track_d_sha256": "2672b313f774aeaf249ad9c1a995c6fb082290e07ab3c94100fe2a8ee7c903d2"
+}
