@@ -2,16 +2,28 @@
 # Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
-"""Live Tesla T4 & CPU-Smoke Pilot Harness for Chord v7.0 / v7.1 ATG Weight Transport.
+"""Live GPU & CPU-Smoke Pilot Harness for Chord v7.3 Canonical ATG Weight Transport (<= v7.2 Legacy Deprecated).
 
 End-to-end empirical verification of `Qwen3.5-0.8B` (or planted synthetic hybrid teacher in
-`--smoke`) -> **Chord v7.0** macro-block compilation + **Guarded `O6` Healing** (`4.0 B/param`,
-100% AdamW-free, chunked vocab-row guarded updates for 16 GB T4 VRAM safety) +
-**Lean v7.1 §4 SSD-Backed N-Gram Tier Micro-Benchmark**.
+`--smoke`) -> **Chord v7.3** macro-block compilation (Group-OBS `obs_hybrid` + exact-budget GPU DP
+nonuniform FFN widths + adaptive Tier-1 zero-backprop alignment + unified `grouped_paged` Track C
+calibration) + **Guarded `O6` Healing** (`4.0 B/param`, 100% AdamW-free, chunked vocab-row guarded
+updates) + **Lean v7.1 §4 SSD-Backed N-Gram Tier Micro-Benchmark**.
+
+Canonical Chord v7.3 Default vs. Deprecated <= v7.2 Legacy Paths:
+  - **Chord v7.3 (`--chord-v73`) is ON by default**, with default `--attn-mode grouped_paged`,
+    `--swiglu-compress-mode obs_hybrid`, `--enable-nonuniform-ffn-dp`, adaptive Tier-1 alignment,
+    Track C `grouped_paged` log-MGF calibration + `W_V` proximal ridge, BF16 O6/KL healing, and
+    hashed N-gram residual.
+  - **DEPRECATED (`<= v7.2` archival/ablation only):** Legacy versions `v6.7`, `v7.0`, `v7.2`,
+    `--legacy-v72` / `--no-chord-v73`, `--swiglu-compress-mode ward_legacy`, and
+    `--attn-mode paged_secant` are explicitly deprecated and retained strictly for archival
+    reproduction/ablation controls.
 
 Memory & Correctness Guarantees (Round 2 Hardened):
-  - **Zero `S_states` retention** during evaluation, healing, paged-secant audit, and streamed
-    certification (Delta recurrence state sequences are materialized ONLY inside `collect_s2_sketch`).
+  - **Zero `S_states` retention** during evaluation, healing, paged-secant/grouped-paged audit, and
+    streamed certification (Delta recurrence state sequences are materialized ONLY inside
+    `collect_s2_sketch`).
   - **Row-chunked Guarded `O6` vocab updates (`ChunkedVocabO6Optimizer`):** reuses `ChordATGOptim`'s
     exact `_guarded_vector_direction` in `16,384`-row slices (~`0.6 GiB` scratch vs `~9 GiB` unchunked
     on `V=248,320`), preserving exact `4.0 B/param` persistent state, `0` AdamW groups, and strict
@@ -20,9 +32,9 @@ Memory & Correctness Guarantees (Round 2 Hardened):
     matches `tr70.certify_transport_v70` Higham rounding enclosures & zero-tolerance checks in
     `< 0.15 GiB` host RAM instead of `16–21 GiB` for full `Qwen3.5-0.8B`.
   - **Fail-closed HF provenance (`output_loading_info=True`), strict precision preflight (FP32 master
-    weights + `none`/`fp16` CUDA autocast), same-document masked CE, exact non-clamped PPL, matched
-    resolved configs across all arms (`strict_clos3=True`), active 3rd-order `SegConjConv4SiLU` branch,
-    strict paged-secant certification, frozen FP-enclosed `O6` healing diagnostic, and exact
+    weights + `none`/`fp16`/`bf16` autocast), same-document masked CE, exact non-clamped PPL, matched
+    resolved configs across all arms, active 3rd-order `SegConjConv4SiLU` branch, strict grouped-paged
+    and paged-secant certification, frozen FP-enclosed `O6` healing diagnostic, and exact
     FFN-residual + cancellation-free Lean v7.1 §4 SSD verification.**
 """
 
@@ -35,6 +47,7 @@ from dataclasses import asdict, fields as dc_fields, replace as dc_replace
 import gc
 import hashlib
 import inspect
+import io
 import json
 import math
 import numbers
@@ -49,6 +62,7 @@ import threading
 import time
 import types
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+import warnings
 import weakref
 
 import numpy as np
@@ -73,8 +87,72 @@ import vision_chord_v67 as vis67  # noqa: E402
 
 
 # ============================================================================
-# SECTION 1: Strict RFC-8259 JSON, Atomic Checkpointing, & Utility Helpers
+# SECTION 1: Canonical Version / Legacy Deprecation & Strict JSON Helpers
 # ============================================================================
+
+CHORD_CANONICAL_VERSION: str = "7.3"
+LEGACY_DEPRECATED_VERSIONS: tuple[str, ...] = ("v6.7", "v7.0", "v7.2")
+LEGACY_DEPRECATED_SWIGLU_MODES: frozenset[str] = frozenset({"ward_legacy"})
+LEGACY_DEPRECATED_ATTN_MODES: frozenset[str] = frozenset({"paged_secant"})
+
+
+def _collect_legacy_deprecation_reasons(
+    args: argparse.Namespace,
+    v73_opts: Mapping[str, Any],
+) -> list[str]:
+    """Collect explicit deprecation reasons for any active <= v7.2 legacy preset or mode."""
+    reasons: list[str] = []
+    if not bool(v73_opts.get("chord_v73", True)):
+        reasons.append(
+            "Chord <=v7.2 legacy preset (--legacy-v72 / --no-chord-v73) is DEPRECATED; "
+            f"Chord {CHORD_CANONICAL_VERSION} (--chord-v73) is the canonical default"
+        )
+    attn_m = str(getattr(args, "attn_mode", ""))
+    if attn_m in LEGACY_DEPRECATED_ATTN_MODES:
+        reasons.append(
+            "--attn-mode paged_secant is DEPRECATED (<=v7.2); canonical Chord v7.3 default is --attn-mode grouped_paged"
+        )
+    sw_m = str(v73_opts.get("transport_kwargs", {}).get("swiglu_compress_mode", ""))
+    if sw_m in LEGACY_DEPRECATED_SWIGLU_MODES:
+        reasons.append(
+            "--swiglu-compress-mode ward_legacy is DEPRECATED (<=v7.2); canonical Chord v7.3 default is obs_hybrid"
+        )
+    enable_tier1 = bool(getattr(args, "enable_tier1", True))
+    t1_adaptive_eta = bool(v73_opts.get("tier1_kwargs", {}).get("adaptive_drift_eta", True))
+    if enable_tier1 and (not t1_adaptive_eta):
+        reasons.append(
+            "fixed-eta Tier-1 sequential ridge (--no-tier1-adaptive-drift-eta / adaptive_drift_eta=False) "
+            "is DEPRECATED (<=v7.2); canonical Chord v7.3 uses adaptive_drift_eta=True"
+        )
+    return reasons
+
+
+def _emit_legacy_deprecation_stderr(reasons: Sequence[str]) -> None:
+    """Emit a single structured stderr deprecation banner when any <= v7.2 legacy path is active."""
+    if not reasons:
+        return
+    print(
+        f"[DEPRECATED <=v7.2] Chord {CHORD_CANONICAL_VERSION} is the canonical default "
+        f"(deprecated versions: {', '.join(LEGACY_DEPRECATED_VERSIONS)}): "
+        + "; ".join(reasons),
+        file=sys.stderr,
+    )
+
+
+def _maybe_warn_legacy_cli_preset(args: argparse.Namespace) -> None:
+    """Emit Python `DeprecationWarning` ONLY when CLI explicitly selects `--legacy-v72` /
+    `--no-chord-v73` without `--suppress-legacy-deprecation-warning`."""
+    if bool(getattr(args, "chord_v73", True)):
+        return
+    if bool(getattr(args, "suppress_legacy_deprecation_warning", False)):
+        return
+    warnings.warn(
+        f"Chord <=v7.2 legacy preset (--legacy-v72 / --no-chord-v73) is DEPRECATED; "
+        f"Chord {CHORD_CANONICAL_VERSION} is canonical. Pass --suppress-legacy-deprecation-warning "
+        f"for archival reproduction under -Werror.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
 
 def _assert_json_finite(obj: Any, path: str = "$") -> None:
@@ -838,6 +916,10 @@ def _environment_metadata(device: torch.device) -> dict[str, Any]:
         "tier1_zero_backprop_v70.py": V70_DIR / "tier1_zero_backprop_v70.py",
         "healing_engine_v70.py": V70_DIR / "healing_engine_v70.py",
     }
+    macroblock_pkg_dir = V70_DIR / "macroblock_v73"
+    if macroblock_pkg_dir.is_dir():
+        for mb_py in sorted(macroblock_pkg_dir.glob("*.py")):
+            dep_paths[f"macroblock_v73/{mb_py.name}"] = mb_py.resolve()
     meta: dict[str, Any] = {
         "python_version": platform.python_version(),
         "torch_version": str(torch.__version__),
@@ -8713,7 +8795,7 @@ def build_t4_student_config(
         )
     s_partial_rotary = float(t_rot_dim) / float(attn_hd)
     clos_b = int(args.clos_b)
-    is_v73 = bool(getattr(args, "chord_v73", False))
+    is_v73 = bool(getattr(args, "chord_v73", True))
     no_clos3_raw = getattr(args, "no_clos3", None)
     use_clos3 = not (is_v73 if no_clos3_raw is None else bool(no_clos3_raw))
     if use_clos3:
@@ -8744,7 +8826,11 @@ def build_t4_student_config(
             if not bool(teacher_cfg.tie_word_embeddings):
                 raise ValueError("--tie-word-embeddings requested, but teacher has tie_word_embeddings=False")
     absorbed_gains = not tie_emb
-    eff_attn_mode = str(args.attn_mode) if getattr(args, "attn_mode", None) is not None else ("paged_secant" if is_v73 else "anchor_exact")
+    eff_attn_mode = (
+        str(args.attn_mode)
+        if getattr(args, "attn_mode", None) is not None
+        else ("grouped_paged" if is_v73 else "anchor_exact")
+    )
 
     return mb70.ChordV70Config(
         vocab_size=int(teacher_cfg.vocab_size),
@@ -9377,16 +9463,17 @@ def _parse_csv_ints(
 
 
 def _apply_chord_v73_preset(args: argparse.Namespace, device: torch.device) -> argparse.Namespace:
-    """Return a resolved copy of `args` applying `--chord-v73` preset defaults without overwriting
-    explicit user overrides (100% backwards-compatible when `--chord-v73` is False, `#718`/`#722`)."""
+    """Return a resolved copy of `args` applying canonical Chord v7.3 preset defaults (ON by default)
+    without overwriting explicit user overrides; `--legacy-v72` / `--no-chord-v73` selects archival
+    <= v7.2 defaults (DEPRECATED, `#718`/`#722`)."""
     eff = argparse.Namespace(**vars(args))
-    is_v73 = bool(getattr(eff, "chord_v73", False))
+    is_v73 = bool(getattr(eff, "chord_v73", True))
     is_pareto = bool(getattr(eff, "pareto_sweep", False))
     bf16_ok = (device.type == "cpu") or (device.type == "cuda" and _device_supports_bf16_ns(device))
 
     # Normalize optional sentinel flags so downstream code always sees clean concrete values
     if getattr(eff, "attn_mode", None) is None:
-        eff.attn_mode = "paged_secant" if is_v73 else "anchor_exact"
+        eff.attn_mode = "grouped_paged" if is_v73 else "anchor_exact"
     if getattr(eff, "no_clos3", None) is None:
         eff.no_clos3 = bool(is_v73)
     if getattr(eff, "healing_engine", None) is None:
@@ -9433,7 +9520,7 @@ def _resolve_v73_compile_and_tier1_options(
 ) -> dict[str, Any]:
     """Fail-closed validation and resolution of all Track 3 (`#721`) and Track 4 (`#720`)
     Chord v7.3 compile-optimality & Tier-1 CLI options."""
-    is_v73 = bool(getattr(args, "chord_v73", False))
+    is_v73 = bool(getattr(args, "chord_v73", True))
 
     mode_raw = getattr(args, "swiglu_compress_mode", None)
     swiglu_mode = ("obs_hybrid" if is_v73 else "ward_legacy") if mode_raw is None else str(mode_raw).strip()
@@ -9574,10 +9661,14 @@ def _resolve_v73_compile_and_tier1_options(
         raise ValueError(f"--tier1-varproj-gate-rms-trust must be finite > 0, got {t1_vp_trust!r}")
 
     # Track C Tier-1 grouped_paged options (`#788`, `#801`, `#806`):
-    # `--chord-v73` auto-enables both `fit_grouped_paged_calib` and `fit_attn_v_proj_ridge`
-    # whenever effective `attn_mode == "grouped_paged"` (100% backwards-compatible on other modes!).
+    # Canonical Chord v7.3 defaults `--attn-mode` to `grouped_paged` and auto-enables both
+    # `fit_grouped_paged_calib` and `fit_attn_v_proj_ridge` whenever effective `attn_mode == "grouped_paged"`.
     eff_attn_mode_raw = getattr(args, "attn_mode", None)
-    eff_attn_mode = str(eff_attn_mode_raw) if eff_attn_mode_raw is not None else ("paged_secant" if is_v73 else "anchor_exact")
+    eff_attn_mode = (
+        str(eff_attn_mode_raw)
+        if eff_attn_mode_raw is not None
+        else ("grouped_paged" if is_v73 else "anchor_exact")
+    )
     auto_gp_t1 = bool(is_v73 and eff_attn_mode == "grouped_paged")
 
     t1_gp_cal_raw = getattr(args, "fit_grouped_paged_calib", None)
@@ -10495,7 +10586,7 @@ def _build_pareto_student_config(
     if attn_hd < t_rot_dim:
         raise ValueError(f"Pareto point {pt['name']!r}: attn_head_dim ({attn_hd}) < teacher rotary_dim ({t_rot_dim})")
     s_partial_rotary = float(t_rot_dim) / float(attn_hd)
-    is_v73 = bool(getattr(args, "chord_v73", False))
+    is_v73 = bool(getattr(args, "chord_v73", True))
     tie_opt = getattr(args, "tie_word_embeddings", None)
     if is_identity:
         if tie_opt is False and bool(teacher_cfg.tie_word_embeddings):
@@ -10522,7 +10613,11 @@ def _build_pareto_student_config(
                     f"Pareto point {pt['name']!r}: --tie-word-embeddings requested, but teacher has tie_word_embeddings=False"
                 )
     absorbed_gains = not tie_emb
-    eff_attn_mode = str(args.attn_mode) if getattr(args, "attn_mode", None) is not None else ("paged_secant" if is_v73 else "anchor_exact")
+    eff_attn_mode = (
+        str(args.attn_mode)
+        if getattr(args, "attn_mode", None) is not None
+        else ("grouped_paged" if is_v73 else "anchor_exact")
+    )
     return mb70.ChordV70Config(
         vocab_size=int(teacher_cfg.vocab_size),
         hidden_size=d_s,
@@ -10585,6 +10680,8 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
     args = _apply_chord_v73_preset(args, device)
     is_smoke = (run_mode == "smoke")
     v73_opts = _resolve_v73_compile_and_tier1_options(args, is_smoke=is_smoke)
+    legacy_deprecation_reasons = _collect_legacy_deprecation_reasons(args, v73_opts)
+    _emit_legacy_deprecation_stderr(legacy_deprecation_reasons)
     use_megakernel_explicit = bool(getattr(args, "use_megakernel", None) is True)
     use_model_megakernel = bool(use_megakernel and device.type == "cuda")
     use_compile_megakernel = bool(use_megakernel and compile_device.type == "cuda")
@@ -10605,6 +10702,10 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
     t_global = time.perf_counter()
     report: dict[str, Any] = {
         "schema_version": "chord_v70_pilot_v2",
+        "chord_version": CHORD_CANONICAL_VERSION,
+        "legacy_deprecated_versions": list(LEGACY_DEPRECATED_VERSIONS),
+        "legacy_deprecated_mode": bool(legacy_deprecation_reasons),
+        "legacy_deprecation_reasons": list(legacy_deprecation_reasons),
         "mode": run_mode,
         "seed": int(args.seed),
         "device": str(device),
@@ -10804,6 +10905,10 @@ def run_pilot(args: argparse.Namespace) -> dict[str, Any]:
         "resume_student_ckpt": (None if resume_ckpt_path is None else str(Path(resume_ckpt_path).resolve())),
         "resume_transport_ckpt": (None if resume_tr_path is None else str(Path(resume_tr_path).resolve())),
         "reset_resumed_ngram_on_heal": bool(getattr(args, "reset_resumed_ngram_on_heal", False)),
+        "chord_version": CHORD_CANONICAL_VERSION,
+        "legacy_deprecated_versions": list(LEGACY_DEPRECATED_VERSIONS),
+        "legacy_deprecated_mode": bool(legacy_deprecation_reasons),
+        "legacy_deprecation_reasons": list(legacy_deprecation_reasons),
         "chord_v73_preset": bool(v73_opts["chord_v73"]),
         "chord_v73_options": _to_jsonable(v73_opts),
     }
@@ -12217,6 +12322,8 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
     args = _apply_chord_v73_preset(args, device)
     is_smoke = (run_mode == "smoke")
     v73_opts = _resolve_v73_compile_and_tier1_options(args, is_smoke=is_smoke)
+    legacy_deprecation_reasons = _collect_legacy_deprecation_reasons(args, v73_opts)
+    _emit_legacy_deprecation_stderr(legacy_deprecation_reasons)
     use_megakernel_explicit = bool(getattr(args, "use_megakernel", None) is True)
     use_model_megakernel = bool(use_megakernel and device.type == "cuda")
     use_compile_megakernel = bool(use_megakernel and compile_device.type == "cuda")
@@ -12230,6 +12337,10 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
     t_global = time.perf_counter()
     report: dict[str, Any] = {
         "schema_version": "chord_v70_pareto_sweep_v1",
+        "chord_version": CHORD_CANONICAL_VERSION,
+        "legacy_deprecated_versions": list(LEGACY_DEPRECATED_VERSIONS),
+        "legacy_deprecated_mode": bool(legacy_deprecation_reasons),
+        "legacy_deprecation_reasons": list(legacy_deprecation_reasons),
         "mode": run_mode,
         "pareto_sweep": True,
         "seed": int(args.seed),
@@ -12353,6 +12464,10 @@ def run_pareto_sweep(args: argparse.Namespace) -> dict[str, Any]:
         "page_outliers": int(getattr(args, "page_outliers", 1)),
         "secant_rank": int(args.secant_rank),
         "page_open_tol": args.page_open_tol,
+        "chord_version": CHORD_CANONICAL_VERSION,
+        "legacy_deprecated_versions": list(LEGACY_DEPRECATED_VERSIONS),
+        "legacy_deprecated_mode": bool(legacy_deprecation_reasons),
+        "legacy_deprecation_reasons": list(legacy_deprecation_reasons),
         "chord_v73_preset": bool(v73_opts["chord_v73"]),
         "chord_v73_options": _to_jsonable(v73_opts),
     }
@@ -12787,9 +12902,39 @@ class _StrictBooleanOptionalAction(argparse.BooleanOptionalAction):
         setattr(namespace, "_strict_bool_seen", seen)
 
 
+class _StrictBoolConstAction(argparse.Action):
+    """Store a boolean constant (`const=True` or `const=False`) while failing closed via
+    `parser.error(...)` when opposing spellings (e.g. `--chord-v73` and `--legacy-v72`/`--no-chord-v73`)
+    are both passed on the same command line."""
+
+    def __init__(self, option_strings: Sequence[str], dest: str, const: bool, **kwargs: Any) -> None:
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, const=bool(const), **kwargs)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        new_val = bool(self.const)
+        seen = dict(getattr(namespace, "_strict_bool_seen", {}))
+        if self.dest in seen and seen[self.dest] != new_val:
+            parser.error(
+                f"Conflicting opposing boolean CLI flags for --{self.dest.replace('_', '-')} "
+                f"(saw both {seen[self.dest]} and {new_val} via {option_string!r})"
+            )
+        seen[self.dest] = new_val
+        setattr(namespace, "_strict_bool_seen", seen)
+        setattr(namespace, self.dest, new_val)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Chord v7.0 / v7.1 Live Qwen3.5-0.8B Weight-Transport + Guarded O6 Healing + SSD N-Gram Pilot"
+        description=(
+            "Chord v7.3 Canonical Live Qwen3.5-0.8B Weight-Transport + Tier-1 Alignment + "
+            "Guarded O6 Healing + SSD N-Gram Pilot (<= v7.2 legacy presets deprecated)"
+        )
     )
     p.add_argument("--mode", choices=("smoke", "t4_pilot"), default=None, help="Execution mode (default: t4_pilot unless --smoke)")
     p.add_argument("--smoke", action="store_true", help="Fast deterministic CPU smoke test (< 30s, 0 network)")
@@ -12895,7 +13040,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--attn-mode",
         choices=("anchor_exact", "exact", "paged_secant", "grouped_paged"),
         default=None,
-        help="Attention mode (default: paged_secant under --chord-v73, else anchor_exact; pass grouped_paged for Chord v7.3 unified grouped-paged estimator)",
+        help=(
+            "Attention mode (default: grouped_paged under canonical Chord v7.3; anchor_exact under "
+            "DEPRECATED --legacy-v72; paged_secant is DEPRECATED <= v7.2)"
+        ),
     )
     p.add_argument("--window-size", type=int, default=16, action=_StoreAndMarkExplicit, help="Local exact window size W > 0 (paged_secant / grouped_paged)")
     p.add_argument("--page-size", type=int, default=8, action=_StoreAndMarkExplicit, help="Remote page size P > 0 (paged_secant / grouped_paged)")
@@ -13061,24 +13209,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--healing-checkpoint-dir", type=str, default=None, help="Atomic checkpoint directory for --healing-engine")
     p.add_argument("--healing-checkpoint-every", type=int, default=250, help="Periodic checkpoint interval for --healing-engine")
 
-    # Chord v7.3 Compile-Time SwiGLU Optimality & Tier-1 Alignment Preset + Opt-In Flags (`#718`, `#720`, `#721`, `#722`)
+    # Chord v7.3 Canonical Default Preset + Archival <= v7.2 Legacy Opt-In Flags (`#718`, `#720`, `#721`, `#722`)
     p.add_argument(
         "--chord-v73",
+        dest="chord_v73",
+        action=_StrictBoolConstAction,
+        const=True,
+        default=True,
+        help=(
+            "Canonical Chord v7.3 preset (ENABLED BY DEFAULT: Group OBS obs_hybrid + nonuniform FFN DP + "
+            "adaptive eta* drift + terminal gamma Newton-CG + VarProj gate/up LM + grouped_paged attention + "
+            "Track C log-MGF calib & W_V ridge + tied vocab + BF16 O6/KL + N-gram; any explicit flag overrides)"
+        ),
+    )
+    p.add_argument(
+        "--legacy-v72",
+        "--no-chord-v73",
+        dest="chord_v73",
+        action=_StrictBoolConstAction,
+        const=False,
+        help=(
+            "[DEPRECATED <=v7.2] Revert to archival <= v7.2 legacy defaults (anchor_exact, Clos-3, ward_legacy, "
+            "non-adaptive fixed-eta Tier-1, non-healing-engine O6). Emits DeprecationWarning unless "
+            "--suppress-legacy-deprecation-warning is passed."
+        ),
+    )
+    p.add_argument(
+        "--suppress-legacy-deprecation-warning",
         action="store_true",
         default=False,
-        help="Enable full Chord v7.3 preset (Group OBS + hybrid merges + nonuniform DP + adaptive eta* drift + terminal gamma Newton-CG + VarProj gate/up LM + native paged_secant + tied vocab + BF16 O6/KL + N-gram; any flag explicitly passed overrides the preset)",
+        help="Suppress Python DeprecationWarning when explicitly invoking archival --legacy-v72 / --no-chord-v73 under -Werror (still logs stderr banner & JSON metadata)",
     )
     p.add_argument(
         "--max-ffn-x-samples",
         type=int,
         default=None,
-        help="Max FFN input activation samples stored per layer in collect_s2_sketch (default: 4096 when OBS/ward_exact/DP/--chord-v73 active, else 0)",
+        help="Max FFN input activation samples stored per layer in collect_s2_sketch (default: 4096 under canonical Chord v7.3 / OBS / ward_exact / DP, else 0 under --legacy-v72)",
     )
     p.add_argument(
         "--swiglu-compress-mode",
         choices=_VALID_SWIGLU_COMPRESS_MODES,
         default=None,
-        help="SwiGLU FFN compression algorithm: ward_legacy | ward_exact | energy_prune | obs_prune | obs_hybrid (default: obs_hybrid under --chord-v73, else ward_legacy)",
+        help=(
+            "SwiGLU FFN compression algorithm: obs_hybrid (canonical v7.3 default) | obs_prune | energy_prune | "
+            "ward_exact | ward_legacy (DEPRECATED <=v7.2 default under --legacy-v72)"
+        ),
     )
     p.add_argument("--obs-damping-alpha", type=float, default=0.03, help="Group OBS Gram ridge damping alpha > 0")
     p.add_argument("--obs-damping-grid", type=str, default=None, help="Optional comma-separated OBS damping grid floats")
@@ -13092,7 +13267,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--enable-nonuniform-ffn-dp",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable exact-budget GPU DP allocation of per_layer_ffn_sizes (default: True under --chord-v73, else False)",
+        help="Enable exact-budget GPU DP allocation of per_layer_ffn_sizes (default: True under canonical Chord v7.3, False under --legacy-v72)",
     )
     p.add_argument(
         "--ffn-dp-quantum",
@@ -13112,13 +13287,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--tier1-adaptive-drift-eta",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable single-Cholesky 2-RHS adaptive drift eta* ridge in Tier-1 (default: True under --chord-v73, else False)",
+        help="Enable single-Cholesky 2-RHS adaptive drift eta* ridge in Tier-1 (default: True under canonical Chord v7.3, False under DEPRECATED --legacy-v72)",
     )
     p.add_argument(
         "--tier1-fit-terminal-norm-gamma",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable convex Newton-CG optimization of explicit tied final_norm.weight vector gamma in Tier-1 (default: True under --chord-v73, else False)",
+        help="Enable convex Newton-CG optimization of explicit tied final_norm.weight vector gamma in Tier-1 (default: True under canonical Chord v7.3, False under --legacy-v72)",
     )
     p.add_argument("--tier1-terminal-gamma-ridge", type=float, default=1e-2, help="Ridge regularization > 0 for terminal gamma Newton-CG")
     p.add_argument("--tier1-terminal-gamma-newton-iters", type=int, default=3, help="Outer Newton iterations >= 1 for terminal gamma")
@@ -13128,7 +13303,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--tier1-enable-varproj-gate-lm",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable restricted Variable-Projection gate/up Levenberg-Marquardt PCG in Tier-1 (default: True under --chord-v73, else False)",
+        help="Enable restricted Variable-Projection gate/up Levenberg-Marquardt PCG in Tier-1 (default: True under canonical Chord v7.3, False under --legacy-v72)",
     )
     p.add_argument("--tier1-varproj-top-q", type=int, default=256, help="Top-q active SwiGLU neurons >= 1 for VarProj gate/up LM")
     p.add_argument("--tier1-varproj-subspace-r", type=int, default=16, help="Input subspace rank r >= 1 for VarProj gate/up LM")
@@ -13144,7 +13319,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--fit-grouped-paged-calib",
         action=_StrictBooleanOptionalAction,
         default=None,
-        help="Enable closed-form 2x2 log-MGF grouped_paged (beta_h, bias_h) calibration in Tier-1 (default: True under --chord-v73 when attn_mode=grouped_paged, else False)",
+        help="Enable closed-form 2x2 log-MGF grouped_paged (beta_h, bias_h) calibration in Tier-1 (default: True under canonical Chord v7.3 grouped_paged, else False)",
     )
     p.add_argument(
         "--grouped-paged-calib-ridge",
@@ -13168,7 +13343,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--fit-attn-v-proj-ridge",
         action=_StrictBooleanOptionalAction,
         default=None,
-        help="Enable shared-KV attention v_proj proximal ridge recompilation in Tier-1 (default: True under --chord-v73 when attn_mode=grouped_paged, else False)",
+        help="Enable shared-KV attention v_proj proximal ridge recompilation in Tier-1 (default: True under canonical Chord v7.3 grouped_paged, else False)",
     )
     p.add_argument(
         "--attn-v-proj-ridge-grid",
@@ -13206,31 +13381,80 @@ def run_grouped_paged_pilot_self_test() -> dict[str, Any]:
     parser = build_arg_parser()
     cpu_dev = torch.device("cpu")
 
-    # 1. CLI & Preset Resolution
-    args_v73_gp = _apply_chord_v73_preset(
-        parser.parse_args(["--smoke", "--chord-v73", "--attn-mode", "grouped_paged"]),
-        cpu_dev,
-    )
-    opts_v73_gp = _resolve_v73_compile_and_tier1_options(args_v73_gp, is_smoke=True)
-    assert args_v73_gp.attn_mode == "grouped_paged"
-    assert int(args_v73_gp.sink_tokens) == 4 and int(args_v73_gp.page_outliers) == 1
-    assert opts_v73_gp["tier1_kwargs"]["fit_grouped_paged_calib"] is True
-    assert opts_v73_gp["tier1_kwargs"]["fit_attn_v_proj_ridge"] is True
-    assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_beta_bounds"] == (0.25, 4.0)
-    assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_ridge"] == 1e-2
-    assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_bias_max"] == 8.0
-
-    # Backwards compatibility: --chord-v73 on paged_secant (default) and anchor_exact keep Track C off
-    for legacy_argv, exp_mode in (
-        (["--smoke", "--chord-v73"], "paged_secant"),
-        (["--smoke", "--chord-v73", "--attn-mode", "anchor_exact"], "anchor_exact"),
-        (["--smoke"], "anchor_exact"),
+    # 1. CLI & Preset Resolution (`#722`: Chord v7.3 + grouped_paged canonical default; <= v7.2 legacy opt-in)
+    assert CHORD_CANONICAL_VERSION == "7.3"
+    assert LEGACY_DEPRECATED_VERSIONS == ("v6.7", "v7.0", "v7.2")
+    for default_argv in (
+        ["--smoke"],
+        ["--smoke", "--chord-v73"],
+        ["--smoke", "--chord-v73", "--attn-mode", "grouped_paged"],
     ):
-        a_leg = _apply_chord_v73_preset(parser.parse_args(legacy_argv), cpu_dev)
+        args_v73_gp = _apply_chord_v73_preset(parser.parse_args(default_argv), cpu_dev)
+        opts_v73_gp = _resolve_v73_compile_and_tier1_options(args_v73_gp, is_smoke=True)
+        assert args_v73_gp.chord_v73 is True
+        assert args_v73_gp.attn_mode == "grouped_paged"
+        assert int(args_v73_gp.sink_tokens) == 4 and int(args_v73_gp.page_outliers) == 1
+        assert opts_v73_gp["transport_kwargs"]["swiglu_compress_mode"] == "obs_hybrid"
+        assert opts_v73_gp["transport_kwargs"]["enable_nonuniform_ffn_dp"] is True
+        assert opts_v73_gp["tier1_kwargs"]["adaptive_drift_eta"] is True
+        assert opts_v73_gp["tier1_kwargs"]["fit_grouped_paged_calib"] is True
+        assert opts_v73_gp["tier1_kwargs"]["fit_attn_v_proj_ridge"] is True
+        assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_beta_bounds"] == (0.25, 4.0)
+        assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_ridge"] == 1e-2
+        assert opts_v73_gp["tier1_kwargs"]["grouped_paged_calib_bias_max"] == 8.0
+        assert _collect_legacy_deprecation_reasons(args_v73_gp, opts_v73_gp) == []
+
+    # Explicit non-grouped_paged modes, fixed-eta Tier-1, & archival <= v7.2 opt-in stamp legacy deprecation accurately
+    for alt_argv, exp_v73, exp_mode, exp_sw, exp_legacy_dep in (
+        (["--smoke", "--attn-mode", "paged_secant"], True, "paged_secant", "obs_hybrid", True),
+        (["--smoke", "--chord-v73", "--attn-mode", "anchor_exact"], True, "anchor_exact", "obs_hybrid", False),
+        (["--smoke", "--no-tier1-adaptive-drift-eta"], True, "grouped_paged", "obs_hybrid", True),
+        (["--smoke", "--pareto-sweep", "--no-tier1-adaptive-drift-eta"], True, "grouped_paged", "obs_hybrid", True),
+        (["--smoke", "--no-tier1", "--no-tier1-adaptive-drift-eta"], True, "grouped_paged", "obs_hybrid", False),
+        (["--smoke", "--legacy-v72"], False, "anchor_exact", "ward_legacy", True),
+        (["--smoke", "--no-chord-v73"], False, "anchor_exact", "ward_legacy", True),
+    ):
+        a_leg = _apply_chord_v73_preset(parser.parse_args(alt_argv), cpu_dev)
         o_leg = _resolve_v73_compile_and_tier1_options(a_leg, is_smoke=True)
+        assert a_leg.chord_v73 is exp_v73
         assert a_leg.attn_mode == exp_mode
-        assert o_leg["tier1_kwargs"]["fit_grouped_paged_calib"] is False
-        assert o_leg["tier1_kwargs"]["fit_attn_v_proj_ridge"] is False
+        assert o_leg["transport_kwargs"]["swiglu_compress_mode"] == exp_sw
+        exp_track_c = bool(exp_v73 and exp_mode == "grouped_paged")
+        assert o_leg["tier1_kwargs"]["fit_grouped_paged_calib"] is exp_track_c
+        assert o_leg["tier1_kwargs"]["fit_attn_v_proj_ridge"] is exp_track_c
+        reasons_leg = _collect_legacy_deprecation_reasons(a_leg, o_leg)
+        assert bool(reasons_leg) is exp_legacy_dep
+        if "--no-tier1-adaptive-drift-eta" in alt_argv and "--no-tier1" not in alt_argv:
+            assert any("adaptive_drift_eta" in r for r in reasons_leg), f"Missing fixed-eta reason: {reasons_leg}"
+
+    # Verify standalone _environment_metadata hashes chord_v70_macroblock.py + all 6 macroblock_v73/*.py modules!
+    env_deps_chk = _environment_metadata(cpu_dev)["dependency_sha256"]
+    expected_mb_dep_keys = (
+        "chord_v70_macroblock.py",
+        "macroblock_v73/__init__.py",
+        "macroblock_v73/config_and_norms.py",
+        "macroblock_v73/delta_net.py",
+        "macroblock_v73/grouped_paged.py",
+        "macroblock_v73/model.py",
+        "macroblock_v73/selftest.py",
+    )
+    for mb_k in expected_mb_dep_keys:
+        assert mb_k in env_deps_chk and len(env_deps_chk[mb_k]) == 64, f"Missing macroblock provenance key {mb_k!r}"
+
+    # Verify CLI DeprecationWarning fires ONLY on --legacy-v72 / --no-chord-v73 without --suppress-legacy-deprecation-warning
+    for w_argv, expect_warn in (
+        (["--smoke"], False),
+        (["--smoke", "--legacy-v72"], True),
+        (["--smoke", "--no-chord-v73"], True),
+        (["--smoke", "--legacy-v72", "--suppress-legacy-deprecation-warning"], False),
+        (["--smoke", "--no-chord-v73", "--suppress-legacy-deprecation-warning"], False),
+    ):
+        a_w = parser.parse_args(w_argv)
+        with warnings.catch_warnings(record=True) as w_rec:
+            warnings.simplefilter("always", DeprecationWarning)
+            _maybe_warn_legacy_cli_preset(a_w)
+        dep_w = [w for w in w_rec if issubclass(w.category, DeprecationWarning)]
+        assert bool(dep_w) is expect_warn, f"Unexpected DeprecationWarning state for {w_argv!r}: {dep_w}"
 
     # Explicit overrides under --chord-v73 --attn-mode grouped_paged
     a_ovr = _apply_chord_v73_preset(
@@ -13322,6 +13546,22 @@ def run_grouped_paged_pilot_self_test() -> dict[str, Any]:
         except (ValueError, FileNotFoundError):
             raised = True
         assert raised, f"Expected ValueError/FileNotFoundError for invalid CLI args: {bad_argv!r}"
+
+    # Opposing --chord-v73 vs --legacy-v72 / --no-chord-v73 emit clean argparse usage error (SystemExit(2))!
+    for opposing_argv in (
+        ["--smoke", "--chord-v73", "--legacy-v72"],
+        ["--smoke", "--chord-v73", "--no-chord-v73"],
+    ):
+        err_buf = io.StringIO()
+        exit_code: int | str | None = None
+        with contextlib.redirect_stderr(err_buf):
+            try:
+                parser.parse_args(opposing_argv)
+            except SystemExit as exc:
+                exit_code = exc.code
+        assert exit_code == 2 and "--chord-v73" in err_buf.getvalue(), (
+            f"Expected clean parser.error SystemExit(2) for {opposing_argv!r}, got code={exit_code!r}, stderr={err_buf.getvalue()!r}"
+        )
 
     # 2. Checkpoint Save/Load Round-Trip, Legacy Student-Params Reset, & Corrupt Buffer Guards
     with tempfile.TemporaryDirectory(prefix="chord_v73_gp_selftest_") as tmp_dir_s:
@@ -13654,6 +13894,13 @@ def run_grouped_paged_pilot_self_test() -> dict[str, Any]:
         assert rep1["all_gates_passed"] is True
         json.dumps(rep1, allow_nan=False)
         parsed_disk_1 = json.loads(out_smoke_1.read_text(encoding="utf-8"))
+        assert parsed_disk_1["chord_version"] == CHORD_CANONICAL_VERSION
+        assert parsed_disk_1["legacy_deprecated_versions"] == list(LEGACY_DEPRECATED_VERSIONS)
+        assert parsed_disk_1["legacy_deprecated_mode"] is False
+        assert parsed_disk_1["legacy_deprecation_reasons"] == []
+        disk_deps_1 = parsed_disk_1["environment"]["dependency_sha256"]
+        for mb_k in expected_mb_dep_keys:
+            assert mb_k in disk_deps_1 and len(disk_deps_1[mb_k]) == 64, f"Missing disk provenance key {mb_k!r}"
         atg1 = parsed_disk_1["zero_shot_4arm"]["s2_atg_full"]
         assert atg1["certificate"]["all_certificates_valid"] is True
         gp_cert1 = atg1["certificate"]["grouped_paged_cert"]
@@ -14357,12 +14604,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         st = run_grouped_paged_pilot_self_test()
         print(json.dumps(st, indent=2, allow_nan=False))
         return
+    _maybe_warn_legacy_cli_preset(args)
     if bool(getattr(args, "pareto_sweep", False)):
         report = run_pareto_sweep(args)
         mk_rt = bool(report.get("megakernel_status", {}).get("megakernel_active_runtime", False))
         t_ev = report["teacher_eval"]
+        dep_tag = " [LEGACY <=v7.2 DEPRECATED]" if bool(report.get("legacy_deprecated_mode", False)) else ""
         print(
-            f"[PASS] Chord v7.0 Zero-Shot Pareto Sweep ({report['mode']}, dev={report['device']}, "
+            f"[PASS] Chord v7.3 Zero-Shot Pareto Sweep{dep_tag} ({report['mode']}, dev={report['device']}, "
             f"compile={report['compile_device']}/{report['compile_solver_dtype']}, "
             f"tier1={report['enable_tier1']}, mk_active={mk_rt}, {report['total_wall_time_s']:.2f}s) -> {args.out}\n"
             f"  Teacher: PPL={_fmt_ppl(t_ev['val_ppl'])} | NLL={t_ev['val_nll']:.4f} | "
@@ -14422,8 +14671,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"  Resumed Student KL(T||S): s2_atg_full={atg_arm['eval']['teacher_student_kl_mean']:.4f} "
             f"(PPL={_fmt_ppl(atg_arm['eval']['val_ppl'])})\n"
         )
+    dep_tag = " [LEGACY <=v7.2 DEPRECATED]" if bool(report.get("legacy_deprecated_mode", False)) else ""
     print(
-        f"[PASS] Chord v7.0 Pilot ({report['mode']}, dev={report['device']}, "
+        f"[PASS] Chord v7.3 Pilot{dep_tag} ({report['mode']}, dev={report['device']}, "
         f"compile={report['compile_device']}/{report['compile_solver_dtype']}, "
         f"mk_active={mk_rt}, {report['total_wall_time_s']:.2f}s) -> {args.out}\n"
         f"{zs_line}"

@@ -3,11 +3,23 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 
-"""Lean-synced ATG Direct Operator-Transport Compiler & Certificate Suite (Chord v7.0).
+"""Lean-synced ATG Direct Operator-Transport Compiler & Certificate Suite (Chord v7.3 Canonical; <= v7.2 Legacy Deprecated).
 
 Implements the constructive operator-transport algorithms, forward-only S2 calibration
 sketch collector, O6 primal-dual healing diagnostics, and end-to-end master logit
-certificates formally verified in ``Chord/ATGWeightTransportV70.lean``.
+certificates formally verified in ``Chord/ATGWeightTransportV70.lean`` and extended for
+**Chord v7.3** compile-time SwiGLU optimality & nonuniform FFN width allocation.
+
+Canonical Chord v7.3 Standard vs. Deprecated <= v7.2 Legacy Paths:
+  - **Canonical v7.3 (`TransportConfig.v73_default()`):** ``mode="s2_atg_full"`` with
+    downstream metric ``G_j``, Group-OBS + hybrid neuron merges
+    (``swiglu_compress_mode="obs_hybrid"``), and exact-budget GPU DP nonuniform FFN
+    widths (``enable_nonuniform_ffn_dp=True``).
+  - **DEPRECATED (<= v7.2 archival/ablation only):** Legacy versions ``v6.7``, ``v7.0``,
+    ``v7.2``, legacy Ward SwiGLU merging (``swiglu_compress_mode="ward_legacy"``),
+    legacy ``attn_mode="paged_secant"``, and non-ATG baselines (``weight_only_pca``,
+    ``s2_pca``) are retained strictly for archival reproduction/ablation controls and
+    tagged via ``TransportResult.diagnostics["legacy_deprecated_mode"]``.
 
 Core components:
   1. Forward-only S2 calibration sketch collector (``collect_s2_sketch``):
@@ -23,8 +35,9 @@ Core components:
        orthogonal gauge rotation ``Q in O(d_S)`` for Dense -> Clos-3 projection.
      - Asymmetric Delta key/value rank allocation, Hankel-cut budget allocation,
        exact pre->post-read lift, and exact ``conj3`` SiLU depthwise conv transplant.
-     - Gauge-invariant SwiGLU neuron clustering & reduced-rank merging
-       (``A_i = d_i u_i^T``) with certified 11/10-Lipschitz merge error bounds.
+     - Chord v7.3 Group-OBS + hybrid SwiGLU compression (``obs_hybrid``) and
+       exact-budget GPU DP per-layer FFN width allocation, plus archival gauge-invariant
+       Ward merging (``ward_legacy``, DEPRECATED <= v7.2).
      - ViT -> normalized ``BiExpScan2D`` Kronecker least-squares projection +
        optimal rank-``S`` summary relay with Eckart-Young lower bounds.
   3. Certificate evaluator (``certify_transport_v70``) and O6 primal-dual local
@@ -33,7 +46,7 @@ Core components:
      Hoeffding ``KL <= D^2 / 8``).
   4. ``--self-test`` executing Stage 0 (FP64 algebraic witnesses & sharp lower bounds)
      and Stage 1 (128 -> 64 planted hybrid teacher zero-shot compilation comparing
-     weight-only PCA, S2 PCA, and full S2 ATG transport).
+     weight-only PCA, S2 PCA, full S2 ATG transport, and Chord v7.3 Group-OBS + DP).
 """
 
 from __future__ import annotations
@@ -60,8 +73,37 @@ import torch.nn.functional as F
 
 
 # =============================================================================
-# 0. Numeric Helpers & Exact Lean-Synced Primitives
+# 0. Canonical Version / Legacy Deprecation Metadata & Numeric Helpers
 # =============================================================================
+
+CHORD_CANONICAL_VERSION: str = "7.3"
+LEGACY_DEPRECATED_VERSIONS: Tuple[str, ...] = ("v6.7", "v7.0", "v7.2")
+LEGACY_DEPRECATED_SWIGLU_MODES: frozenset[str] = frozenset({"ward_legacy"})
+LEGACY_DEPRECATED_ATTN_MODES: frozenset[str] = frozenset({"paged_secant"})
+LEGACY_DEPRECATED_TRANSPORT_MODES: frozenset[str] = frozenset({"weight_only_pca", "s2_pca"})
+
+
+def _collect_transport_legacy_deprecation_reasons(
+    *,
+    mode: str,
+    swiglu_mode: str,
+    attn_mode: str,
+) -> List[str]:
+    """Return human-readable deprecation reasons for any active <= v7.2 legacy compiler path."""
+    reasons: List[str] = []
+    if mode in LEGACY_DEPRECATED_TRANSPORT_MODES:
+        reasons.append(
+            f"transport mode={mode!r} is a deprecated <=v7.2 baseline (canonical Chord v7.3: 's2_atg_full')"
+        )
+    if swiglu_mode in LEGACY_DEPRECATED_SWIGLU_MODES:
+        reasons.append(
+            "swiglu_compress_mode='ward_legacy' is deprecated (<=v7.2); canonical Chord v7.3 default is 'obs_hybrid'"
+        )
+    if attn_mode in LEGACY_DEPRECATED_ATTN_MODES:
+        reasons.append(
+            "attn_mode='paged_secant' is deprecated (<=v7.2); canonical Chord v7.3 default is 'grouped_paged'"
+        )
+    return reasons
 
 
 def _validate_finite(tensor: torch.Tensor, name: str) -> None:
@@ -79,9 +121,9 @@ def _validate_finite_scalar(
     max_val: Optional[float] = None,
     strict_max: bool = False,
 ) -> float:
-    """Validate that a scalar is finite (not bool) and lies within optional bounds."""
-    if isinstance(val, bool):
-        raise TypeError(f"{name} must be a real number, got bool")
+    """Validate that a scalar is finite (not bool/str) and lies within optional bounds."""
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise TypeError(f"{name} must be a real number, got {type(val).__name__}")
     f = float(val)
     if not math.isfinite(f):
         raise ValueError(f"{name} must be finite, got {val!r}")
@@ -104,7 +146,7 @@ def _validate_int_scalar(
     max_val: Optional[int] = None,
 ) -> int:
     """Validate that a parameter is an integer (not bool) within optional bounds."""
-    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
         raise TypeError(f"{name} must be an integer, got {type(val).__name__}")
     iv = int(val)
     if min_val is not None and iv < min_val:
@@ -10393,9 +10435,16 @@ def _select_residual_subspace_impl(
 
 @dataclass
 class TransportConfig:
-    """Configuration for ``compile_atg_transport_v70``."""
+    """Configuration for ``compile_atg_transport_v70``.
 
-    mode: str = "s2_atg_full"  # "weight_only_pca" | "s2_pca" | "s2_atg_full"
+    Use :meth:`TransportConfig.v73_default` for canonical **Chord v7.3** compilation
+    (``swiglu_compress_mode="obs_hybrid"`` + ``enable_nonuniform_ffn_dp=True``).
+    Bare ``TransportConfig()`` preserves legacy ``<= v7.2`` dataclass field defaults
+    (``ward_legacy``, ``enable_nonuniform_ffn_dp=False``; DEPRECATED) solely so archival
+    unit tests and historical ablation harnesses remain API-compatible.
+    """
+
+    mode: str = "s2_atg_full"  # "s2_atg_full" (canonical v7.3) | "weight_only_pca" / "s2_pca" (DEPRECATED <=v7.2 baselines)
     optimize_clos_gauge: bool = True
     clos_gauge_outer_iters: int = 6
     clos_als_iters: int = 12
@@ -10413,8 +10462,9 @@ class TransportConfig:
     solver_dtype: Optional[Union[torch.dtype, str]] = None
     use_megakernel: Optional[bool] = None
     gpu_fast_compile: Optional[bool] = None
-    # Chord v7.3 Rank-#1 SwiGLU compile-optimality opt-in fields (100% backwards-compatible defaults!)
-    swiglu_compress_mode: str = "ward_legacy"  # "ward_legacy" | "ward_exact" | "energy_prune" | "obs_prune" | "obs_hybrid"
+    # Chord v7.3 Rank-#1 SwiGLU compile-optimality fields; bare default stays "ward_legacy" (DEPRECATED <=v7.2)
+    # for archival API compatibility—call TransportConfig.v73_default() for canonical Chord v7.3 ("obs_hybrid" + DP)!
+    swiglu_compress_mode: str = "ward_legacy"  # "obs_hybrid" (canonical v7.3) | "obs_prune" | "energy_prune" | "ward_exact" | "ward_legacy" (DEPRECATED <=v7.2)
     obs_damping_alpha: float = 0.03
     obs_damping_grid: Optional[Tuple[float, ...]] = None
     obs_block_rounds: int = 1
@@ -10428,6 +10478,131 @@ class TransportConfig:
     ffn_dp_min_width: Optional[int] = None
     ffn_dp_max_width: Optional[int] = None
     ffn_dp_candidate_widths: Optional[Tuple[int, ...]] = None
+
+    @classmethod
+    def v73_default(cls, **overrides: Any) -> "TransportConfig":
+        """Return the canonical Chord v7.3 ``TransportConfig`` (Group-OBS ``obs_hybrid`` +
+        exact-budget GPU DP nonuniform FFN widths + downstream-metric ``s2_atg_full``),
+        strictly validating all override types and bounds upfront."""
+        defaults: Dict[str, Any] = {
+            "mode": "s2_atg_full",
+            "optimize_clos_gauge": True,
+            "use_downstream_metric": True,
+            "use_asymmetric_delta_frames": True,
+            "use_gauge_invariant_swiglu_merge": True,
+            "swiglu_compress_mode": "obs_hybrid",
+            "enable_nonuniform_ffn_dp": True,
+        }
+        defaults.update(overrides)
+        inst = cls(**defaults)
+        inst.validate()
+        return inst
+
+    def validate(self) -> None:
+        """Strictly validate all TransportConfig field types, enums, and numeric bounds."""
+        if not isinstance(self.mode, str):
+            raise TypeError(f"transport_cfg.mode must be str, got {type(self.mode).__name__}")
+        if self.mode not in ("weight_only_pca", "s2_pca", "s2_atg_full"):
+            raise ValueError(f"Unsupported transport_cfg.mode: {self.mode!r}")
+        for bname in (
+            "optimize_clos_gauge",
+            "use_downstream_metric",
+            "use_asymmetric_delta_frames",
+            "use_gauge_invariant_swiglu_merge",
+            "use_off_subspace_rms_approx",
+            "allow_approx_rope_head_compression",
+            "enable_nonuniform_ffn_dp",
+        ):
+            bval = getattr(self, bname)
+            if not isinstance(bval, bool):
+                raise TypeError(f"transport_cfg.{bname} must be bool, got {type(bval).__name__}")
+        for obname in ("use_megakernel", "gpu_fast_compile"):
+            obval = getattr(self, obname)
+            if obval is not None and not isinstance(obval, bool):
+                raise TypeError(f"transport_cfg.{obname} must be bool or None, got {type(obval).__name__}")
+        _validate_int_scalar(self.clos_gauge_outer_iters, "transport_cfg.clos_gauge_outer_iters", min_val=0)
+        _validate_int_scalar(self.clos_als_iters, "transport_cfg.clos_als_iters", min_val=0)
+        _validate_int_scalar(self.clos_random_restarts, "transport_cfg.clos_random_restarts", min_val=0)
+        if self.clos_max_norm is not None:
+            _validate_finite_scalar(self.clos_max_norm, "transport_cfg.clos_max_norm", min_val=0.0, strict_min=True)
+        if self.delta_state_budget is not None:
+            _validate_int_scalar(self.delta_state_budget, "transport_cfg.delta_state_budget", min_val=1)
+        _validate_finite_scalar(self.ridge, "transport_cfg.ridge", min_val=0.0)
+        _validate_int_scalar(self.seed, "transport_cfg.seed")
+        if self.compute_device is not None:
+            if not isinstance(self.compute_device, (torch.device, str)):
+                raise TypeError(
+                    f"transport_cfg.compute_device must be torch.device, str, or None, got {type(self.compute_device).__name__}"
+                )
+            if isinstance(self.compute_device, str):
+                if not self.compute_device.strip():
+                    raise ValueError("transport_cfg.compute_device must be a non-empty device string")
+                if self.compute_device.strip().lower() != "auto":
+                    torch.device(self.compute_device)
+        if self.solver_dtype is not None:
+            if not isinstance(self.solver_dtype, (torch.dtype, str)):
+                raise TypeError(
+                    f"transport_cfg.solver_dtype must be torch.dtype, str, or None, got {type(self.solver_dtype).__name__}"
+                )
+            _resolve_solver_dtype(self.solver_dtype, torch.device("cpu"))
+        if not isinstance(self.swiglu_compress_mode, str):
+            raise TypeError(
+                f"transport_cfg.swiglu_compress_mode must be str, got {type(self.swiglu_compress_mode).__name__}"
+            )
+        if self.swiglu_compress_mode not in ("ward_legacy", "ward_exact", "energy_prune", "obs_prune", "obs_hybrid"):
+            raise ValueError(f"Unsupported transport_cfg.swiglu_compress_mode: {self.swiglu_compress_mode!r}")
+        _validate_finite_scalar(self.obs_damping_alpha, "transport_cfg.obs_damping_alpha", min_val=0.0, strict_min=True)
+        if self.obs_damping_grid is not None:
+            if (
+                isinstance(self.obs_damping_grid, (str, bytes, dict))
+                or not isinstance(self.obs_damping_grid, Sequence)
+                or len(self.obs_damping_grid) == 0
+            ):
+                raise ValueError("transport_cfg.obs_damping_grid must be None or a non-empty sequence of positive finite floats")
+            for idx, alpha in enumerate(self.obs_damping_grid):
+                _validate_finite_scalar(alpha, f"transport_cfg.obs_damping_grid[{idx}]", min_val=0.0, strict_min=True)
+        _validate_int_scalar(self.obs_block_rounds, "transport_cfg.obs_block_rounds", min_val=1)
+        _validate_finite_scalar(self.obs_val_frac, "transport_cfg.obs_val_frac", min_val=0.0, max_val=0.5)
+        _validate_finite_scalar(
+            self.obs_merge_cos_thresh, "transport_cfg.obs_merge_cos_thresh", min_val=0.0, strict_min=True, max_val=1.0
+        )
+        _validate_finite_scalar(self.obs_merge_max_rms_ratio, "transport_cfg.obs_merge_max_rms_ratio", min_val=1.0)
+        _validate_int_scalar(self.obs_merge_topk, "transport_cfg.obs_merge_topk", min_val=1)
+        _validate_finite_scalar(self.obs_rare_neff_min, "transport_cfg.obs_rare_neff_min", min_val=0.0)
+        ffn_dp_q = _validate_int_scalar(self.ffn_dp_quantum, "transport_cfg.ffn_dp_quantum", min_val=1)
+        min_w: Optional[int] = None
+        max_w: Optional[int] = None
+        if self.ffn_dp_min_width is not None:
+            min_w = _validate_int_scalar(self.ffn_dp_min_width, "transport_cfg.ffn_dp_min_width", min_val=ffn_dp_q)
+            if min_w % ffn_dp_q != 0:
+                raise ValueError(f"transport_cfg.ffn_dp_min_width={min_w} is not a multiple of ffn_dp_quantum={ffn_dp_q}")
+        if self.ffn_dp_max_width is not None:
+            max_w = _validate_int_scalar(self.ffn_dp_max_width, "transport_cfg.ffn_dp_max_width", min_val=ffn_dp_q)
+            if max_w % ffn_dp_q != 0:
+                raise ValueError(f"transport_cfg.ffn_dp_max_width={max_w} is not a multiple of ffn_dp_quantum={ffn_dp_q}")
+            if min_w is not None and min_w > max_w:
+                raise ValueError(f"transport_cfg.ffn_dp_min_width={min_w} > ffn_dp_max_width={max_w}")
+        if self.ffn_dp_candidate_widths is not None:
+            if (
+                isinstance(self.ffn_dp_candidate_widths, (str, bytes, dict))
+                or not isinstance(self.ffn_dp_candidate_widths, Sequence)
+                or len(self.ffn_dp_candidate_widths) == 0
+            ):
+                raise ValueError("transport_cfg.ffn_dp_candidate_widths must be None or a non-empty sequence of positive ints")
+            seen_cw: set[int] = set()
+            for idx, cw in enumerate(self.ffn_dp_candidate_widths):
+                cw_i = _validate_int_scalar(cw, f"transport_cfg.ffn_dp_candidate_widths[{idx}]", min_val=1)
+                if cw_i % ffn_dp_q != 0:
+                    raise ValueError(
+                        f"transport_cfg.ffn_dp_candidate_widths[{idx}]={cw_i} is not divisible by ffn_dp_quantum={ffn_dp_q}"
+                    )
+                if cw_i in seen_cw:
+                    raise ValueError(f"Duplicate entry {cw_i} in transport_cfg.ffn_dp_candidate_widths")
+                if min_w is not None and cw_i < min_w:
+                    raise ValueError(f"transport_cfg.ffn_dp_candidate_widths[{idx}]={cw_i} < ffn_dp_min_width={min_w}")
+                if max_w is not None and cw_i > max_w:
+                    raise ValueError(f"transport_cfg.ffn_dp_candidate_widths[{idx}]={cw_i} > ffn_dp_max_width={max_w}")
+                seen_cw.add(cw_i)
 
 
 @dataclass
@@ -12909,7 +13084,17 @@ def _compile_atg_transport_v70_impl(
         if hasattr(student_cfg, "resolved_per_layer_ffn_sizes")
         else [int(student_cfg.ffn_size)] * (n_macros * (n_deltas + 1))
     )
+    student_attn_mode = str(getattr(student_cfg, "attn_mode", ""))
+    legacy_deprecation_reasons = _collect_transport_legacy_deprecation_reasons(
+        mode=mode,
+        swiglu_mode=swiglu_mode,
+        attn_mode=student_attn_mode,
+    )
     diagnostics = {
+        "chord_version": CHORD_CANONICAL_VERSION,
+        "legacy_deprecated_versions": list(LEGACY_DEPRECATED_VERSIONS),
+        "legacy_deprecated_mode": bool(legacy_deprecation_reasons),
+        "legacy_deprecation_reasons": legacy_deprecation_reasons,
         "mode": mode,
         "swiglu_compress_mode": swiglu_mode,
         "per_layer_ffn_sizes": resolved_ffn_widths,
@@ -19432,6 +19617,10 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
     pl_73 = res_73_obs.diagnostics["per_layer_ffn_sizes"]
     assert sum(pl_73) == len(pl_73) * int(s_cfg_73.ffn_size), f"R73-5 DP budget drift: {pl_73}"
     assert res_73_obs.diagnostics["ffn_width_dp_allocation"] is not None
+    assert res_73_obs.diagnostics["chord_version"] == CHORD_CANONICAL_VERSION
+    assert res_73_obs.diagnostics["legacy_deprecated_versions"] == list(LEGACY_DEPRECATED_VERSIONS)
+    assert res_73_obs.diagnostics["legacy_deprecated_mode"] is False
+    assert res_73_obs.diagnostics["legacy_deprecation_reasons"] == []
     cert_73_obs = certify_transport_v70(t_noisy, res_73_obs.student, probe_batches[:1], res_73_obs.uq, res_73_obs.lam_width)
     assert cert_73_obs.all_certificates_valid and cert_73_obs.total_violations == 0
 
@@ -19904,6 +20093,8 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
         assert bool(tr_gp["macro_traces"][0]["attn_trace"]["cert"]["all_certified"]), (
             f"R73-8-B10 uncertified grouped_paged trace ({dt_gp})!"
         )
+        assert res_gp_c.diagnostics["chord_version"] == CHORD_CANONICAL_VERSION
+        assert res_gp_c.diagnostics["legacy_deprecated_mode"] is True
 
     return {
         "stage1a_dense_max_logit_err": cert_dense.oscillation_certs["logit_linf_max"],
@@ -19941,8 +20132,62 @@ def _run_stage1_planted_compilation() -> Dict[str, Any]:
     }
 
 
+def _verify_v73_canonical_defaults_and_deprecation_metadata() -> None:
+    """Verify Chord v7.3 canonical TransportConfig.v73_default() & <= v7.2 deprecation metadata."""
+    assert CHORD_CANONICAL_VERSION == "7.3"
+    assert LEGACY_DEPRECATED_VERSIONS == ("v6.7", "v7.0", "v7.2")
+    cfg_v73 = TransportConfig.v73_default()
+    assert cfg_v73.mode == "s2_atg_full"
+    assert cfg_v73.swiglu_compress_mode == "obs_hybrid"
+    assert cfg_v73.enable_nonuniform_ffn_dp is True
+    assert cfg_v73.use_downstream_metric is True
+    cfg_ovr = TransportConfig.v73_default(ffn_dp_quantum=8, enable_nonuniform_ffn_dp=False)
+    assert cfg_ovr.ffn_dp_quantum == 8 and cfg_ovr.enable_nonuniform_ffn_dp is False
+    assert _collect_transport_legacy_deprecation_reasons(
+        mode="s2_atg_full", swiglu_mode="obs_hybrid", attn_mode="grouped_paged"
+    ) == []
+    assert len(
+        _collect_transport_legacy_deprecation_reasons(
+            mode="s2_atg_full", swiglu_mode="ward_legacy", attn_mode="paged_secant"
+        )
+    ) == 2
+    assert len(
+        _collect_transport_legacy_deprecation_reasons(
+            mode="weight_only_pca", swiglu_mode="obs_hybrid", attn_mode="anchor_exact"
+        )
+    ) == 1
+    # Strict upfront validation in TransportConfig.v73_default(**overrides) (reject non-bool strings/ints & invalid bounds!)
+    for bad_kw in (
+        {"use_downstream_metric": "False"},
+        {"optimize_clos_gauge": 1},
+        {"enable_nonuniform_ffn_dp": "false"},
+        {"use_megakernel": "True"},
+        {"gpu_fast_compile": 0},
+        {"mode": "invalid_mode"},
+        {"swiglu_compress_mode": "invalid_swiglu"},
+        {"obs_damping_alpha": 0.0},
+        {"obs_damping_alpha": "0.03"},
+        {"obs_damping_alpha": float("nan")},
+        {"obs_damping_grid": ()},
+        {"obs_damping_grid": "0.03"},
+        {"ffn_dp_quantum": 0},
+        {"ffn_dp_quantum": True},
+        {"ffn_dp_quantum": 8, "ffn_dp_min_width": 10},
+        {"ffn_dp_quantum": 8, "ffn_dp_min_width": 32, "ffn_dp_max_width": 16},
+        {"ffn_dp_quantum": 8, "ffn_dp_candidate_widths": (16, 16)},
+        {"solver_dtype": "fp16"},
+    ):
+        rejected = False
+        try:
+            TransportConfig.v73_default(**bad_kw)
+        except (TypeError, ValueError):
+            rejected = True
+        assert rejected, f"TransportConfig.v73_default({bad_kw!r}) must fail closed!"
+
+
 def run_self_test(*, stage0_only: bool = False) -> None:
     """Execute Stage 0 (FP64 algebraic witnesses & regressions) and Stage 1 (128 -> 64 compilation)."""
+    _verify_v73_canonical_defaults_and_deprecation_metadata()
     s0 = _run_stage0_witnesses()
     print(
         f"[PASS] Stage 0 FP64 algebraic witnesses, lower bounds & B1-B13 regressions: "
@@ -19980,7 +20225,9 @@ def run_self_test(*, stage0_only: bool = False) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Chord v7.0 ATG Weight-Transport Compiler")
+    parser = argparse.ArgumentParser(
+        description="Chord v7.3 Canonical ATG Weight-Transport Compiler (<= v7.2 legacy paths deprecated)"
+    )
     parser.add_argument("--self-test", action="store_true", help="Run Stage 0 + Stage 1 verification")
     parser.add_argument("--stage0-only", action="store_true", help="Run Stage 0 FP64 witnesses only")
     args = parser.parse_args()

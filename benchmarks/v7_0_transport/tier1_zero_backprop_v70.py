@@ -3,30 +3,45 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 
-"""Tier-1 Zero-Backprop Alignment & Sublayer Drift Diagnostics for Chord v7.0.
+"""Tier-1 Zero-Backprop Alignment & Sublayer Drift Diagnostics (Chord v7.3 Canonical; <= v7.2 Legacy Deprecated).
 
 Implements the mathematically certified zero-backprop alignment pipeline formalized
-in ``Chord/ZeroBackpropAlignmentV70.lean`` with strict zero-backpropagation
-verification (``torch.no_grad()``, all teacher & student ``p.grad`` untouched),
-SM 7.5 ``cuda_v70_megakernel`` forward acceleration on CUDA (keeping
+in ``Chord/ZeroBackpropAlignmentV70.lean`` and extended for **Chord v7.3** with strict
+zero-backpropagation verification (``torch.no_grad()``, all teacher & student ``p.grad``
+untouched), SM 7.5+ ``cuda_v70_megakernel`` forward acceleration on CUDA (keeping
 ``return_trace=False`` so zero ``S_states`` are materialized), and bounded VRAM
-streaming across ``V = 248,320`` vocabularies:
+streaming across ``V = 248,320`` vocabularies.
 
+Canonical Chord v7.3 Standard vs. Deprecated <= v7.2 Legacy Paths:
+  - **Canonical v7.3 (`Tier1AlignmentConfig.v73_default()`):** enables single-Cholesky
+    2-RHS adaptive drift ``eta*`` (``adaptive_drift_eta=True``), terminal
+    ``final_norm.weight`` Newton-CG (``fit_terminal_norm_gamma=True``), restricted
+    Variable-Projection gate/up LM (``enable_varproj_gate_lm=True``), and Track C
+    ``grouped_paged`` 2x2 log-MGF calibration + shared-KV ``W_V`` proximal ridge
+    (``fit_grouped_paged_calib=True``, ``fit_attn_v_proj_ridge=True``).
+  - **DEPRECATED (<= v7.2 archival/ablation only):** Legacy versions ``v6.7``, ``v7.0``,
+    ``v7.2``, fixed-``eta`` sequential ridge (``adaptive_drift_eta=False``), and
+    ``attn_mode="paged_secant"`` are retained strictly for archival reproduction/ablation
+    controls and tagged via ``Tier1AlignmentResult.diagnostics["legacy_deprecated_mode"]``.
+
+Core stages:
   1. **Sequential Proximal Layerwise Output Ridge:**
      Walks macro-blocks ``m = 0..M-1`` and sublayers sequentially, accumulating
      only ``[d_in, d_in]`` FP64 Gram matrices (never storing ``[N, d_in]``
      activations) against drift-shrunk teacher targets
-     ``Y_eta = lam * dH_T @ UQ + eta * (lam * H_T @ UQ - H_S)``.
+     ``Y_eta = lam * dH_T @ UQ + eta * (lam * H_T @ UQ - H_S)`` (with Chord v7.3
+     closed-form adaptive ``eta*``).
      Supports both dense ``nn.Linear`` and ``Clos3LinearV70`` (exact block-diagonal
      ``B3`` output ridge). Auto-selects ridge ``mu`` on a held-out calibration
      split and keeps ``W_atg`` bit-identical if no post-cast candidate strictly
      improves held-out calibration MSE.
-  2. **Closed-Form ``d_S x d_T`` LM-Head Feature-Lift Ridge:**
+  2. **Closed-Form ``d_S x d_T`` LM-Head Feature-Lift Ridge & Terminal Gamma Newton-CG:**
      Solves ``B* = (X^T X + mu I)^{-1} (X^T H_T + mu B_0)`` in ``d_S x d_T``
      feature space (zero ``[N, V]`` memory), verifies strict improvement in BOTH
      held-out feature MSE and exact full-vocab logit MSE (via chunked
-     ``G_TT = W_H^T^T W_H^T``), and streams ``W_H^{S,*} = W_H^T (B*)^T`` in
-     ``vocab_chunk_size`` chunks.
+     ``G_TT = W_H^T^T W_H^T``), streams ``W_H^{S,*} = W_H^T (B*)^T`` in
+     ``vocab_chunk_size`` chunks, and optimizes tied ``final_norm.weight`` via convex
+     Newton-CG.
   3. **Exact 1-D Convex Forward-KL Temperature ``beta*`` + Marginal Prior ``b_v``:**
      Streams over ``vocab_chunk_size`` chunks (zero ``[B, T, V]`` OOM) to solve
      strictly convex ``min_{beta > 0} KL(p_T || softmax(beta z_S))`` via
@@ -59,8 +74,31 @@ import torch.nn.functional as F
 
 
 # =============================================================================
-# 0. Internal Validation, Autocast Guards & Module Import Helpers
+# 0. Canonical Version / Legacy Deprecation Metadata & Internal Guards
 # =============================================================================
+
+CHORD_CANONICAL_VERSION: str = "7.3"
+LEGACY_DEPRECATED_VERSIONS: Tuple[str, ...] = ("v6.7", "v7.0", "v7.2")
+LEGACY_DEPRECATED_ATTN_MODES: frozenset[str] = frozenset({"paged_secant"})
+
+
+def _collect_tier1_legacy_deprecation_reasons(
+    *,
+    cfg: "Tier1AlignmentConfig",
+    student_attn_mode: str,
+) -> List[str]:
+    """Return human-readable deprecation reasons for any active <= v7.2 Tier-1 alignment path."""
+    reasons: List[str] = []
+    if cfg.enable_sequential_ridge and not cfg.adaptive_drift_eta:
+        reasons.append(
+            "fixed-eta Tier-1 sequential ridge (adaptive_drift_eta=False) is deprecated (<=v7.2); "
+            "canonical Chord v7.3 uses adaptive_drift_eta=True"
+        )
+    if student_attn_mode in LEGACY_DEPRECATED_ATTN_MODES:
+        reasons.append(
+            "student attn_mode='paged_secant' is deprecated (<=v7.2); canonical Chord v7.3 default is 'grouped_paged'"
+        )
+    return reasons
 
 
 def _clear_autocast_cache() -> None:
@@ -535,7 +573,14 @@ def _is_clos3_module(mod: nn.Module) -> bool:
 
 @dataclass
 class Tier1AlignmentConfig:
-    """Configuration for Tier-1 Zero-Backprop Alignment (``ZeroBackpropAlignmentV70.lean``)."""
+    """Configuration for Tier-1 Zero-Backprop Alignment (``ZeroBackpropAlignmentV70.lean`` + Chord v7.3).
+
+    Use :meth:`Tier1AlignmentConfig.v73_default` for canonical **Chord v7.3** Tier-1 alignment
+    (adaptive drift ``eta*``, terminal ``gamma`` Newton-CG, VarProj gate/up LM, and Track C
+    ``grouped_paged`` calibration + ``W_V`` ridge). Bare ``Tier1AlignmentConfig()`` preserves
+    legacy ``<= v7.2`` fixed-``eta`` field defaults (DEPRECATED) solely for archival unit test
+    and ablation compatibility.
+    """
 
     enable_sequential_ridge: bool = True
     drift_eta: float = 0.15
@@ -547,7 +592,8 @@ class Tier1AlignmentConfig:
     prior_eps: float = 1e-3
     vocab_chunk_size: int = 16384
     val_split_frac: float = 0.15
-    # Chord v7.3 opt-in compile-optimality extensions (default False for 100% backwards compatibility)
+    # Chord v7.3 compile-optimality fields; bare False defaults are retained (DEPRECATED <=v7.2) for archival
+    # unit-test compatibility—call Tier1AlignmentConfig.v73_default() for canonical Chord v7.3!
     adaptive_drift_eta: bool = False
     fit_terminal_norm_gamma: bool = False
     terminal_gamma_ridge: float = 1e-2
@@ -560,13 +606,33 @@ class Tier1AlignmentConfig:
     varproj_pcg_iters: int = 6
     varproj_lm_damping_grid: Tuple[float, ...] = (0.1, 0.5)
     varproj_gate_rms_trust: float = 0.08
-    # Chord v7.3 Track C opt-in grouped_paged & shared-KV W_V alignment (default False for 100% backwards compatibility)
+    # Chord v7.3 Track C grouped_paged & shared-KV W_V alignment (enabled in Tier1AlignmentConfig.v73_default())
     fit_grouped_paged_calib: bool = False
     grouped_paged_calib_ridge: float = 1e-2
     grouped_paged_calib_beta_bounds: Tuple[float, float] = (0.25, 4.0)
     grouped_paged_calib_bias_max: float = 8.0
     fit_attn_v_proj_ridge: bool = False
     attn_v_proj_ridge_grid: Optional[Tuple[float, ...]] = None
+
+    @classmethod
+    def v73_default(cls, **overrides: Any) -> "Tier1AlignmentConfig":
+        """Return the canonical Chord v7.3 ``Tier1AlignmentConfig`` (adaptive drift ``eta*`` +
+        terminal ``gamma`` Newton-CG + VarProj gate/up LM + Track C ``grouped_paged`` calib & ``W_V`` ridge)."""
+        defaults: Dict[str, Any] = {
+            "enable_sequential_ridge": True,
+            "enable_lm_head_lift": True,
+            "enable_logit_temp": True,
+            "enable_prior_bias": True,
+            "adaptive_drift_eta": True,
+            "fit_terminal_norm_gamma": True,
+            "enable_varproj_gate_lm": True,
+            "fit_grouped_paged_calib": True,
+            "fit_attn_v_proj_ridge": True,
+        }
+        defaults.update(overrides)
+        inst = cls(**defaults)
+        inst.validate()
+        return inst
 
     def validate(self) -> None:
         _validate_finite_scalar(self.drift_eta, "drift_eta", min_val=0.0, max_val=1.0)
@@ -584,6 +650,10 @@ class Tier1AlignmentConfig:
             self.val_split_frac, "val_split_frac", min_val=0.0, max_val=1.0, strict_min=True, strict_max=True
         )
         for bname in (
+            "enable_sequential_ridge",
+            "enable_lm_head_lift",
+            "enable_logit_temp",
+            "enable_prior_bias",
             "adaptive_drift_eta",
             "fit_terminal_norm_gamma",
             "enable_varproj_gate_lm",
@@ -7419,6 +7489,12 @@ def apply_tier1_zero_backprop_alignment(
     n_varproj_accepted = sum(1 for r in layer_reports if r.get("varproj_gate_lm", {}).get("accepted", False))
     wall_time_s = float(time.perf_counter() - t_start)
 
+    student_attn_mode = str(getattr(getattr(student, "cfg", None), "attn_mode", ""))
+    legacy_deprecation_reasons = _collect_tier1_legacy_deprecation_reasons(
+        cfg=cfg,
+        student_attn_mode=student_attn_mode,
+    )
+
     return Tier1AlignmentResult(
         student=student,
         beta_star=float(beta_star),
@@ -7429,6 +7505,10 @@ def apply_tier1_zero_backprop_alignment(
         zero_backprop_verified=zero_bp_ok,
         wall_time_s=wall_time_s,
         diagnostics={
+            "chord_version": CHORD_CANONICAL_VERSION,
+            "legacy_deprecated_versions": list(LEGACY_DEPRECATED_VERSIONS),
+            "legacy_deprecated_mode": bool(legacy_deprecation_reasons),
+            "legacy_deprecation_reasons": legacy_deprecation_reasons,
             "wall_time_s": wall_time_s,
             "megakernel_active": bool(mk_info["active"]),
             "calib_split": {
@@ -11061,6 +11141,41 @@ def _run_self_test() -> Dict[str, Any]:
             assert bool(torch.isfinite(z_post_b9).all().item()), (
                 f"Test 23h R3-B9 (seq={seq_flag_b9}) post-alignment FP16 logits nonfinite on batch {bi_b9}!"
             )
+        assert res_b9.diagnostics["chord_version"] == CHORD_CANONICAL_VERSION
+        assert res_b9.diagnostics["legacy_deprecated_versions"] == list(LEGACY_DEPRECATED_VERSIONS)
+        assert res_b9.diagnostics["legacy_deprecated_mode"] is bool(seq_flag_b9)
+
+    # Test 24 (#722): Verify canonical Chord v7.3 Tier1AlignmentConfig.v73_default() & <= v7.2 deprecation metadata
+    assert CHORD_CANONICAL_VERSION == "7.3"
+    assert LEGACY_DEPRECATED_VERSIONS == ("v6.7", "v7.0", "v7.2")
+    cfg_v73_def = Tier1AlignmentConfig.v73_default()
+    assert (
+        cfg_v73_def.adaptive_drift_eta is True
+        and cfg_v73_def.fit_terminal_norm_gamma is True
+        and cfg_v73_def.enable_varproj_gate_lm is True
+        and cfg_v73_def.fit_grouped_paged_calib is True
+        and cfg_v73_def.fit_attn_v_proj_ridge is True
+    )
+    assert _collect_tier1_legacy_deprecation_reasons(cfg=cfg_v73_def, student_attn_mode="grouped_paged") == []
+    assert len(_collect_tier1_legacy_deprecation_reasons(cfg=Tier1AlignmentConfig(), student_attn_mode="paged_secant")) == 2
+    assert len(_collect_tier1_legacy_deprecation_reasons(cfg=cfg_v73_def, student_attn_mode="paged_secant")) == 1
+    # Strict upfront boolean & bound validation in Tier1AlignmentConfig.v73_default(**overrides)
+    for bad_t1_kw in (
+        {"enable_sequential_ridge": "False"},
+        {"enable_lm_head_lift": 1},
+        {"enable_logit_temp": "false"},
+        {"enable_prior_bias": 0},
+        {"adaptive_drift_eta": "False"},
+        {"fit_grouped_paged_calib": 1},
+        {"drift_eta": -0.1},
+        {"vocab_chunk_size": True},
+    ):
+        rejected_t1 = False
+        try:
+            Tier1AlignmentConfig.v73_default(**bad_t1_kw)
+        except (TypeError, ValueError):
+            rejected_t1 = True
+        assert rejected_t1, f"Tier1AlignmentConfig.v73_default({bad_t1_kw!r}) must fail closed!"
 
     return {
         "proximal_ne_err": ne_err,
@@ -11088,7 +11203,9 @@ def _run_self_test() -> Dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Chord v7.0/v7.3 Tier-1 Zero-Backprop Alignment")
+    parser = argparse.ArgumentParser(
+        description="Chord v7.3 Canonical Tier-1 Zero-Backprop Alignment (<= v7.2 legacy fixed-eta deprecated)"
+    )
     parser.add_argument("--self-test", action="store_true", help="Run comprehensive Tier-1 mathematical & fail-safe self-test")
     args = parser.parse_args()
     if args.self_test:

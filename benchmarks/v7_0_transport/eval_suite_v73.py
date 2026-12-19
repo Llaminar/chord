@@ -569,6 +569,7 @@ def build_provenance_metadata(
     v70_dir = this_file.parent
     dep_candidates: Dict[str, Path] = {
         "eval_suite_v73.py": this_file,
+        "chord_v70_macroblock.py": (v70_dir / "chord_v70_macroblock.py").resolve(),
         "vocab_compression_v73.py": v70_dir / "vocab_compression_v73.py",
         "subquadratic_grouped_paged_v73.py": v70_dir / "subquadratic_grouped_paged_v73.py",
         "pilot_qwen35_0p8b_v70.py": v70_dir / "pilot_qwen35_0p8b_v70.py",
@@ -578,6 +579,10 @@ def build_provenance_metadata(
         "cuda_v73_dyadic_flash.py": v70_dir / "cuda_v73_dyadic_flash.py",
         "attn_to_delta_transport_v73.py": v70_dir / "attn_to_delta_transport_v73.py",
     }
+    macroblock_pkg_dir = v70_dir / "macroblock_v73"
+    if macroblock_pkg_dir.is_dir():
+        for mp in sorted(macroblock_pkg_dir.glob("*.py")):
+            dep_candidates[f"macroblock_v73/{mp.name}"] = mp.resolve()
     for ep in extra_dependency_files:
         p = Path(ep).resolve()
         if not p.is_file():
@@ -4192,6 +4197,9 @@ def run_self_test() -> Dict[str, Any]:
     assert isinstance(prov["evaluation_config"]["teacher_config_sha256"], str)
     assert len(prov["evaluation_config"]["teacher_config_sha256"]) == 64
     assert "eval_suite_v73.py" in prov["dependency_sha256"]
+    assert "chord_v70_macroblock.py" in prov["dependency_sha256"]
+    for _mb_sub in ("__init__.py", "config_and_norms.py", "delta_net.py", "grouped_paged.py", "model.py", "selftest.py"):
+        assert f"macroblock_v73/{_mb_sub}" in prov["dependency_sha256"]
     assert_strict_rfc8259_json(prov)
     with tempfile.TemporaryDirectory() as tmpd:
         out_p = Path(tmpd) / "prov.json"
