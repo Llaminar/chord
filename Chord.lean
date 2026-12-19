@@ -42,3 +42,10 @@ import Chord.NemoChonkNanoTransportV73
 import Chord.DeepSeekV41OneShotBoundsV73
 import Chord.Qwen38FlashNextTransportV73
 import Chord.UnifiedRepresentationAndSkillTransportV73
+import Chord.UniversalParetoHubV80
+import Chord.OutOfCoreStreamingTranspilerV80
+import Chord.MinimaxVocabCoverageV80
+import Chord.AdaptiveDyadicRetrievalV80
+import Chord.ZeroShotFailureTaxonomyAndIterationV80
+import Chord.CalibrationCoverageV80
+import Chord.DenseToHybridRecipeV80

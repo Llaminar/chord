@@ -110,6 +110,32 @@ jobs:
             script: benchmarks/v7_0_transport/nemochonk_nano_transpiler_v73.py
             run_smoke: true
             torch_flavor: std
+          - name: oneshot_kld_tuner_v73
+            script: benchmarks/v7_0_transport/oneshot_kld_tuner_v73.py
+            torch_flavor: std
+          - name: unified_skill_porting_v73
+            script: benchmarks/v7_0_transport/unified_skill_porting_v73.py
+            torch_flavor: std
+          - name: real_code_skill_porting_v73
+            script: benchmarks/v7_0_transport/real_code_skill_porting_v73.py
+            torch_flavor: std
+          - name: streaming_ooc_transpiler_v80
+            script: benchmarks/v7_0_transport/streaming_ooc_transpiler_v80.py
+            torch_flavor: std
+          - name: minimax_vocab_coverage_v80
+            script: benchmarks/v7_0_transport/minimax_vocab_coverage_v80.py
+            torch_flavor: std
+          - name: adaptive_dyadic_retrieval_v80
+            script: benchmarks/v7_0_transport/adaptive_dyadic_retrieval_v80.py
+            torch_flavor: std
+          - name: dense_to_hybrid_recipe_v80
+            script: benchmarks/v7_0_transport/dense_to_hybrid_recipe_v80.py
+            extra_pip: transformers
+            torch_flavor: std
+          - name: universal_calibration_builder_v80
+            script: benchmarks/v7_0_transport/universal_calibration_builder_v80.py
+            extra_args: --seed 42
+            torch_flavor: std
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Set up Python 3.12
@@ -128,9 +154,9 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           if [ "${{ matrix.torch_flavor }}" = "std" ]; then
-            python3 -m pip install --no-cache-dir torch numpy
+            python3 -m pip install --no-cache-dir torch numpy ${{ matrix.extra_pip }}
           else
-            python3 -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch numpy
+            python3 -m pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch numpy ${{ matrix.extra_pip }}
           fi
           python3 -c "import torch, numpy; print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'numpy:', numpy.__version__)"
       - name: Run ${{ matrix.name }} --self-test

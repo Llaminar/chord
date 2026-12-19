@@ -1,0 +1,1445 @@
+/-
+Copyright (c) 2026 David Sanftenberg. All rights reserved.
+Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+SPDX-License-Identifier: AGPL-3.0-or-later
+Source: https://github.com/Llaminar/chord
+-/
+
+import Lean
+import Lake
+
+open Lean
+
+/-!
+# Chord v8.0 Lean-to-Python Certified Specification Exporter (`chord_export_specs`)
+
+Loads the compiled `Chord` environment at `trustLevel = 0` (`loadExts = false`) without pulling
+Mathlib C object compilations into the executable, **mechanically verifies source-to-`.olean.trace`
+build provenance (`B01`)**, extracts authoritative ledger values directly from compiled kernel
+theorem types and computable `Chord.*` definitions via `Lean.Kernel.whnf` (`B02`, zero independently
+maintained ledger formulas), aligns canonical adaptive defaults with production (`B07`), and emits
+deterministic strict RFC-8259 JSON (`schema_version = "chord.v8_0.lean_certified_specs.v1"`).
+-/
+
+namespace ChordExportSpecs
+
+/-! ## §1. Pure-Lean FIPS 180-4 SHA-256 -/
+
+private def sha256K : Array UInt32 := #[
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+private def rotr32 (x : UInt32) (n : UInt32) : UInt32 :=
+  (x >>> n) ||| (x <<< (32 - n))
+
+private def hexDigit (n : UInt32) : Char :=
+  let v := (n &&& 0xf).toNat
+  if v < 10 then Char.ofNat ('0'.toNat + v)
+  else Char.ofNat ('a'.toNat + (v - 10))
+
+private def u32ToHex (x : UInt32) : String :=
+  String.ofList [
+    hexDigit (x >>> 28), hexDigit (x >>> 24), hexDigit (x >>> 20), hexDigit (x >>> 16),
+    hexDigit (x >>> 12), hexDigit (x >>> 8), hexDigit (x >>> 4), hexDigit x
+  ]
+
+private def sha256Hex (data : ByteArray) : String := Id.run do
+  let bitLen : UInt64 := data.size.toUInt64 * 8
+  let rem := (data.size + 1) % 64
+  let padZeros := if rem <= 56 then 56 - rem else 64 + 56 - rem
+  let totalLen := data.size + 1 + padZeros + 8
+  let mut padded := ByteArray.emptyWithCapacity totalLen
+  padded := padded ++ data
+  padded := padded.push 0x80
+  for _ in [:padZeros] do
+    padded := padded.push 0x00
+  for shift in [56, 48, 40, 32, 24, 16, 8, 0] do
+    padded := padded.push ((bitLen >>> shift.toUInt64).toUInt8)
+
+  let mut h0 : UInt32 := 0x6a09e667
+  let mut h1 : UInt32 := 0xbb67ae85
+  let mut h2 : UInt32 := 0x3c6ef372
+  let mut h3 : UInt32 := 0xa54ff53a
+  let mut h4 : UInt32 := 0x510e527f
+  let mut h5 : UInt32 := 0x9b05688c
+  let mut h6 : UInt32 := 0x1f83d9ab
+  let mut h7 : UInt32 := 0x5be0cd19
+
+  let numBlocks := padded.size / 64
+  for blk in [:numBlocks] do
+    let base := blk * 64
+    let mut w : Array UInt32 := Array.replicate 64 0
+    for i in [:16] do
+      let idx := base + i * 4
+      let b0 := (padded.get! idx).toUInt32
+      let b1 := (padded.get! (idx + 1)).toUInt32
+      let b2 := (padded.get! (idx + 2)).toUInt32
+      let b3 := (padded.get! (idx + 3)).toUInt32
+      w := w.set! i ((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3)
+    for i in [16:64] do
+      let w15 := w[i - 15]!
+      let w2 := w[i - 2]!
+      let s0 := (rotr32 w15 7) ^^^ (rotr32 w15 18) ^^^ (w15 >>> 3)
+      let s1 := (rotr32 w2 17) ^^^ (rotr32 w2 19) ^^^ (w2 >>> 10)
+      w := w.set! i (w[i - 16]! + s0 + w[i - 7]! + s1)
+
+    let mut a := h0
+    let mut b := h1
+    let mut c := h2
+    let mut d := h3
+    let mut e := h4
+    let mut f := h5
+    let mut g := h6
+    let mut h := h7
+
+    for i in [:64] do
+      let s1 := (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
+      let temp1 := h + s1 + ch + sha256K[i]! + w[i]!
+      let s0 := (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+      let temp2 := s0 + maj
+      h := g
+      g := f
+      f := e
+      e := d + temp1
+      d := c
+      c := b
+      b := a
+      a := temp1 + temp2
+
+    h0 := h0 + a
+    h1 := h1 + b
+    h2 := h2 + c
+    h3 := h3 + d
+    h4 := h4 + e
+    h5 := h5 + f
+    h6 := h6 + g
+    h7 := h7 + h
+
+  return u32ToHex h0 ++ u32ToHex h1 ++ u32ToHex h2 ++ u32ToHex h3 ++
+    u32ToHex h4 ++ u32ToHex h5 ++ u32ToHex h6 ++ u32ToHex h7
+
+/-! ## §2. Deterministic JSON & Trusted Kernel (`Kernel.whnf`) Helpers -/
+
+private def jNat (n : Nat) : Json := Json.num n
+private def jBool (b : Bool) : Json := Json.bool b
+private def jStr (s : String) : Json := Json.str s
+private def jArr (xs : List Json) : Json := Json.arr xs.toArray
+private def jNatList (xs : List Nat) : Json := Json.arr (xs.map jNat).toArray
+
+private partial def canonicalizeJson : Json → Json
+  | .obj m =>
+    let pairs := m.toList.mergeSort (fun a b => a.1 ≤ b.1)
+    Json.mkObj (pairs.map fun (k, v) => (k, canonicalizeJson v))
+  | .arr xs => Json.arr (xs.map canonicalizeJson)
+  | other => other
+
+private def litNat (n : Nat) : Expr := Expr.lit (.natVal n)
+
+private def litBool (b : Bool) : Expr :=
+  if b then mkConst ``Bool.true else mkConst ``Bool.false
+
+private def kWhnf (env : Environment) (e : Expr) : Except String Expr :=
+  match Kernel.whnf env {} e with
+  | .ok v => .ok v
+  | .error _ => .error s!"kernel reduction failed for `{e}`"
+
+private partial def kNat (env : Environment) (e : Expr) : Except String Nat := do
+  let v ← kWhnf env e
+  match v with
+  | .lit (.natVal n) => .ok n
+  | .const ``Nat.zero _ => .ok 0
+  | .app (.const ``Nat.succ _) k => return (← kNat env k) + 1
+  | other => .error s!"expected kernel Nat literal, got `{other}`"
+
+private def kBool (env : Environment) (e : Expr) : Except String Bool := do
+  let v ← kWhnf env e
+  match v with
+  | .const ``Bool.true _ => .ok true
+  | .const ``Bool.false _ => .ok false
+  | other => .error s!"expected kernel Bool, got `{other}`"
+
+private def kPair {α β : Type} (env : Environment)
+    (fa : Expr → Except String α) (fb : Expr → Except String β) (e : Expr) :
+    Except String (α × β) := do
+  let v ← kWhnf env e
+  if v.isAppOfArity ``Prod.mk 4 then
+    let args := v.getAppArgs
+    return (← fa args[2]!, ← fb args[3]!)
+  else
+    .error s!"expected Prod.mk, got `{v}`"
+
+private partial def kList {α : Type} (env : Environment)
+    (elemFn : Expr → Except String α) (e : Expr) : Except String (List α) := do
+  let v ← kWhnf env e
+  if v.isAppOfArity ``List.nil 1 then
+    .ok []
+  else if v.isAppOfArity ``List.cons 3 then
+    let args := v.getAppArgs
+    let hd ← elemFn args[1]!
+    let tl ← kList env elemFn args[2]!
+    .ok (hd :: tl)
+  else
+    .error s!"expected List constructor, got `{v}`"
+
+private def kNatConst (env : Environment) (nm : Name) : Except String Nat :=
+  kNat env (mkConst nm)
+
+private def kAppNat (env : Environment) (nm : Name) (args : Array Expr) : Except String Nat :=
+  kNat env (mkAppN (mkConst nm) args)
+
+private def kAppBool (env : Environment) (nm : Name) (args : Array Expr) : Except String Bool :=
+  kBool env (mkAppN (mkConst nm) args)
+
+/-! ## §3. Direct Theorem-Type Extraction Helpers (`B02` Zero-Duplicate-Formula Guarantee) -/
+
+/-- Unfold outer `let` bindings and split `And` conjuncts of a kernel-verified theorem type. -/
+private partial def collectConj (e : Expr) : List Expr :=
+  match e with
+  | .letE _ _ v b _ => collectConj (b.instantiate1 v)
+  | _ =>
+    if e.isAppOfArity ``And 2 then
+      let a := e.getAppArgs
+      collectConj a[0]! ++ collectConj a[1]!
+    else [e]
+
+private def thmConjuncts (env : Environment) (nm : Name) : Except String (Array Expr) :=
+  match env.find? nm with
+  | some (.thmInfo v) => .ok (collectConj v.type).toArray
+  | some _ => .error s!"declaration `{nm}` is not a theorem"
+  | none => .error s!"missing theorem `{nm}` in compiled environment"
+
+private def getConj (cs : Array Expr) (nm : Name) (idx : Nat) : Except String Expr :=
+  if h : idx < cs.size then .ok cs[idx]
+  else .error s!"theorem `{nm}` has {cs.size} conjuncts, expected index {idx}"
+
+/-- Extract `(lhs, rhs)` of a kernel-checked `Eq` conjunct `idx` in theorem `nm`. -/
+private def thmEqSides (env : Environment) (nm : Name) (idx : Nat) : Except String (Expr × Expr) := do
+  let cs ← thmConjuncts env nm
+  let c ← getConj cs nm idx
+  if c.isAppOfArity ``Eq 3 then
+    let a := c.getAppArgs
+    .ok (a[1]!, a[2]!)
+  else
+    .error s!"theorem `{nm}` conjunct [{idx}] is not an `Eq`: `{c}`"
+
+/-- Extract and cross-verify a `Nat` equality `lhs = rhs` directly from theorem `nm` conjunct `idx`. -/
+private def thmEqNat (env : Environment) (nm : Name) (idx : Nat) : Except String Nat := do
+  let (lhs, rhs) ← thmEqSides env nm idx
+  let lv ← kNat env lhs
+  let rv ← kNat env rhs
+  if lv != rv then
+    throw s!"theorem `{nm}` conjunct [{idx}] Nat mismatch: lhs={lv} != rhs={rv}"
+  return lv
+
+/-- Extract and cross-verify a `List Nat` equality `lhs = rhs` directly from theorem `nm` conjunct `idx`. -/
+private def thmEqNatList (env : Environment) (nm : Name) (idx : Nat) : Except String (List Nat) := do
+  let (lhs, rhs) ← thmEqSides env nm idx
+  let lv ← kList env (kNat env) lhs
+  let rv ← kList env (kNat env) rhs
+  if lv != rv then
+    throw s!"theorem `{nm}` conjunct [{idx}] List Nat mismatch: lhs={lv} != rhs={rv}"
+  return lv
+
+/-- Extract left-associated `HAdd.hAdd` / `Nat.add` summands from an expression (used to pull exact
+cluster/head/tail/rank vectors directly from `MV45`/`MV46` without repeating literals). -/
+private partial def extractAddTerms (env : Environment) (e : Expr) : Except String (List Nat) := do
+  if e.isAppOfArity ``HAdd.hAdd 6 then
+    let a := e.getAppArgs
+    return (← extractAddTerms env a[4]!) ++ (← extractAddTerms env a[5]!)
+  else if e.isAppOfArity ``Nat.add 2 then
+    let a := e.getAppArgs
+    return (← extractAddTerms env a[0]!) ++ (← extractAddTerms env a[1]!)
+  else
+    return [← kNat env e]
+
+/-- Extract the exact `HAdd` summands from the LHS of `nm` conjunct `idx` and verify their sum equals RHS. -/
+private def thmAddTerms (env : Environment) (nm : Name) (idx : Nat) : Except String (List Nat × Nat) := do
+  let (lhs, rhs) ← thmEqSides env nm idx
+  let terms ← extractAddTerms env lhs
+  let total ← kNat env rhs
+  if terms.foldl (· + ·) 0 != total then
+    throw s!"theorem `{nm}` conjunct [{idx}] summand sum != rhs ({total})"
+  return (terms, total)
+
+/-- Extract the two factors `(a, b)` from a `HMul.hMul` expression `a * b`. -/
+private def extractMulPair (env : Environment) (e : Expr) : Except String (Nat × Nat) := do
+  if e.isAppOfArity ``HMul.hMul 6 then
+    let a := e.getAppArgs
+    return (← kNat env a[4]!, ← kNat env a[5]!)
+  else if e.isAppOfArity ``Nat.mul 2 then
+    let a := e.getAppArgs
+    return (← kNat env a[0]!, ← kNat env a[1]!)
+  else
+    .error s!"expected multiplication expression, got `{e}`"
+
+/-- Extract exact `q35` / `flash` family bridge numbers directly from `Chord.V80.ParetoHub.laneBridge`
+without hardcoding model arguments (`B02`). -/
+private def extractLaneBridgeQwen4B (env : Environment) : Except String Nat := do
+  let (lhs1, _) ← thmEqSides env `Chord.V80.ParetoHub.laneBridge 1
+  let summands ← extractAddTerms env lhs1
+  match summands with
+  | q4b :: _ => pure q4b
+  | [] => throw "unexpected empty LHS in `laneBridge` conjunct [1]"
+
+/-- Extract ordered `(head, tail, localRank, residualRank)` rows directly from the compiled body of
+`Chord.V80.MinimaxVocab.multi08` instantiated at `uExpr` (`B02`). -/
+private partial def collectBlock08Calls (env : Environment) (e : Expr) :
+    Except String (List (Nat × Nat × Nat × Nat)) := do
+  if e.isAppOfArity ``HAdd.hAdd 6 then
+    let a := e.getAppArgs
+    return (← collectBlock08Calls env a[4]!) ++ (← collectBlock08Calls env a[5]!)
+  else if e.isAppOfArity `Chord.V80.MinimaxVocab.block08 4 then
+    let a := e.getAppArgs
+    return [(← kNat env a[0]!, ← kNat env a[1]!, ← kNat env a[2]!, ← kNat env a[3]!)]
+  else
+    throw s!"expected `block08` summand in `multi08`, got `{e}`"
+
+private def extractMulti08Rows (env : Environment) (uExpr : Expr) :
+    Except String (List (Nat × Nat × Nat × Nat)) := do
+  match env.find? `Chord.V80.MinimaxVocab.multi08 with
+  | some (.defnInfo v) =>
+    match v.value with
+    | .lam _ _ body _ => collectBlock08Calls env (body.instantiate1 uExpr)
+    | other => throw s!"expected lambda body for `multi08`, got `{other}`"
+  | _ => throw "missing definition `Chord.V80.MinimaxVocab.multi08`"
+
+/-- Extract the `host_cache_cap_bytes` (`ramCap - h`) expression directly from the 10th element
+(`reads w 1 (ramCap - h)`) of the compiled definition body of `Chord.V80.OutOfCoreStreaming.record`
+instantiated with the exact arguments from `OOC36`..`OOC41` (`B02`). -/
+private partial def unfoldLets (e : Expr) : Expr :=
+  match e with
+  | .letE _ _ v b _ => unfoldLets (b.instantiate1 v)
+  | other => other
+
+private partial def listExprNth (e : Expr) : Nat → Except String Expr
+  | 0 =>
+    if e.isAppOfArity ``List.cons 3 then .ok e.getAppArgs[1]!
+    else .error s!"expected List.cons at index 0, got `{e}`"
+  | n + 1 =>
+    if e.isAppOfArity ``List.cons 3 then listExprNth e.getAppArgs[2]! n
+    else .error s!"expected List.cons at index {n + 1}, got `{e}`"
+
+private def extractRecordCacheCap (env : Environment) (paramsE pE dE railsE : Expr) :
+    Except String Nat := do
+  match env.find? `Chord.V80.OutOfCoreStreaming.record with
+  | some (.defnInfo v) =>
+    let body := v.value.beta #[paramsE, pE, dE, railsE]
+    let listE := unfoldLets body
+    let readsCall ← listExprNth listE 9
+    if readsCall.isAppOfArity `Chord.V80.OutOfCoreStreaming.reads 3 then
+      kNat env readsCall.getAppArgs[2]!
+    else
+      throw s!"expected `OutOfCoreStreaming.reads` as 10th element of `record`, got `{readsCall}`"
+  | _ => throw "missing definition `Chord.V80.OutOfCoreStreaming.record`"
+
+/-- Verify a kernel-proved `LE.le` conjunct `idx` in theorem `nm` matches expected `(lhsVal, rhsVal)`. -/
+private def verifyThmLeNat (env : Environment) (nm : Name) (idx : Nat)
+    (expectLhs expectRhs : Nat) : Except String Bool := do
+  let cs ← thmConjuncts env nm
+  let c ← getConj cs nm idx
+  if c.isAppOfArity ``LE.le 4 then
+    let a := c.getAppArgs
+    let lv ← kNat env a[2]!
+    let rv ← kNat env a[3]!
+    if lv != expectLhs || rv != expectRhs then
+      throw s!"theorem `{nm}` LE conjunct [{idx}] mismatch: ({lv} ≤ {rv}) != ({expectLhs} ≤ {expectRhs})"
+    return true
+  else
+    throw s!"theorem `{nm}` conjunct [{idx}] is not `LE.le`: `{c}`"
+
+/-- Extract `(sinkTokens, windowSize, pageSize)` directly from the compiled definition bodies of
+`Chord.V73.GroupedPaged.Subquadratic.sinks` and `Chord.V73.GroupedPaged.Subquadratic.pages` (`B02`). -/
+private def extractSubquadraticGeometry (env : Environment) : Except String (Nat × Nat × Nat) := do
+  let (sinkTokens, windowSize) ←
+    match env.find? `Chord.V73.GroupedPaged.Subquadratic.sinks with
+    | some (.defnInfo v) =>
+      match v.value with
+      | .lam _ _ body _ =>
+        -- `Min.min Nat instMinNat 4 (HSub m 256)`
+        if body.isAppOfArity ``Min.min 4 then
+          let ma := body.getAppArgs
+          let sVal ← kNat env ma[2]!
+          let subE := ma[3]!
+          if subE.isAppOfArity ``HSub.hSub 6 then
+            let wVal ← kNat env subE.getAppArgs[5]!
+            pure (sVal, wVal)
+          else
+            throw s!"unexpected `HSub` inside `Subquadratic.sinks`: `{subE}`"
+        else
+          throw s!"unexpected body of `Subquadratic.sinks`: `{body}`"
+      | other => throw s!"expected lambda for `Subquadratic.sinks`, got `{other}`"
+    | _ => throw "missing definition `Chord.V73.GroupedPaged.Subquadratic.sinks`"
+  let (cutoff, pageSize) ←
+    match env.find? `Chord.V73.GroupedPaged.Subquadratic.pages with
+    | some (.defnInfo v) =>
+      match v.value with
+      | .lam _ _ body _ =>
+        -- `HDiv (HSub m 260) 16`
+        if body.isAppOfArity ``HDiv.hDiv 6 then
+          let da := body.getAppArgs
+          let subE := da[4]!
+          let pVal ← kNat env da[5]!
+          if subE.isAppOfArity ``HSub.hSub 6 then
+            let cVal ← kNat env subE.getAppArgs[5]!
+            pure (cVal, pVal)
+          else
+            throw s!"unexpected `HSub` inside `Subquadratic.pages`: `{subE}`"
+        else
+          throw s!"unexpected body of `Subquadratic.pages`: `{body}`"
+      | other => throw s!"expected lambda for `Subquadratic.pages`, got `{other}`"
+    | _ => throw "missing definition `Chord.V73.GroupedPaged.Subquadratic.pages`"
+  if cutoff != windowSize + sinkTokens then
+    throw s!"Subquadratic cutoff {cutoff} != windowSize ({windowSize}) + sinkTokens ({sinkTokens})"
+  return (sinkTokens, windowSize, pageSize)
+
+/-- Extract level width for level `ℓ` directly from the RHS of theorem
+`Chord.V73.GroupedPaged.Subquadratic.dyadicBlock_card` (`16 * 2^ℓ`) (`B02`). -/
+private def extractDyadicWidth (env : Environment) (ell : Nat) : Except String Nat := do
+  match env.find? `Chord.V73.GroupedPaged.Subquadratic.dyadicBlock_card with
+  | some (.thmInfo v) =>
+    match v.type with
+    | .forallE _ _ (.forallE _ _ (.forallE _ _ eqE _) _) _ =>
+      if eqE.isAppOfArity ``Eq 3 then
+        let rhs := eqE.getAppArgs[2]!
+        -- Bound variables: #0 = j, #1 = ℓ, #2 = base
+        let inst := rhs.instantiateRev #[litNat 0, litNat ell, litNat 0]
+        kNat env inst
+      else
+        throw s!"expected `Eq` in `dyadicBlock_card`, got `{eqE}`"
+    | other => throw s!"unexpected `dyadicBlock_card` type: `{other}`"
+  | _ => throw "missing theorem `Chord.V73.GroupedPaged.Subquadratic.dyadicBlock_card`"
+
+/-- Extract `full_quota_opens` directly from `Chord.V80.AdaptiveRetrieval.fullQuota_opens`,
+verifying both premises (`1 ≤ b` and `avail n L = 0`) and reducing both LHS & RHS in the kernel (`B02`). -/
+private def extractFullQuotaOpens (env : Environment) (n B b L : Nat) : Except String Nat := do
+  if b < 1 then
+    throw s!"`fullQuota_opens` requires `1 ≤ b`, got b={b}"
+  let avL ← kAppNat env `Chord.V80.AdaptiveRetrieval.avail #[litNat n, litNat L]
+  if avL != 0 then
+    throw s!"`fullQuota_opens` requires `avail {n} {L} = 0`, got {avL}"
+  match env.find? `Chord.V80.AdaptiveRetrieval.fullQuota_opens with
+  | some (.thmInfo v) =>
+    match v.type with
+    | .forallE _ _ (.forallE _ _ (.forallE _ _ (.forallE _ _ (.forallE _ _ (.forallE _ _ eqE _) _) _) _) _) _ =>
+      if eqE.isAppOfArity ``Eq 3 then
+        -- Bound vars (outermost to innermost): n, B, b, L, hb, hL
+        let dummyProof := litNat 0
+        let args := #[litNat n, litNat B, litNat b, litNat L, dummyProof, dummyProof]
+        let lhs := (eqE.getAppArgs[1]!).instantiateRev args
+        let rhs := (eqE.getAppArgs[2]!).instantiateRev args
+        let lv ← kNat env lhs
+        let rv ← kNat env rhs
+        if lv != rv then
+          throw s!"`fullQuota_opens` kernel mismatch: lhs={lv} != rhs={rv}"
+        return lv
+      else
+        throw s!"expected `Eq` in `fullQuota_opens`, got `{eqE}`"
+    | other => throw s!"unexpected `fullQuota_opens` type: `{other}`"
+  | _ => throw "missing theorem `Chord.V80.AdaptiveRetrieval.fullQuota_opens`"
+
+/-! ## §4. HubSpec Serialization (`Chord.V80.ParetoHub`) -/
+
+private def kPath (env : Environment) (e : Expr) : Except String String := do
+  let v ← kWhnf env e
+  match v with
+  | .const `Chord.V80.ParetoHub.Path.full _ => .ok "full"
+  | .const `Chord.V80.ParetoHub.Path.dsa _ => .ok "dsa"
+  | .const `Chord.V80.ParetoHub.Path.ced _ => .ok "ced"
+  | .const `Chord.V80.ParetoHub.Path.qsa _ => .ok "qsa"
+  | .const `Chord.V80.ParetoHub.Path.dyadic _ => .ok "dyadic"
+  | other => .error s!"expected ParetoHub.Path, got `{other}`"
+
+private def kOpJson (env : Environment) (e : Expr) : Except String Json := do
+  let v ← kWhnf env e
+  if v.isAppOfArity `Chord.V80.ParetoHub.Op.delta 4 then
+    let a := v.getAppArgs
+    return Json.mkObj [
+      ("dk", jNat (← kNat env a[2]!)),
+      ("dv", jNat (← kNat env a[3]!)),
+      ("heads", jNat (← kNat env a[1]!)),
+      ("kind", jStr "delta"),
+      ("p", jNat (← kNat env a[0]!))
+    ]
+  else if v.isAppOfArity `Chord.V80.ParetoHub.Op.readKV 1 then
+    let a := v.getAppArgs
+    return Json.mkObj [
+      ("kind", jStr "readKV"),
+      ("path", jStr (← kPath env a[0]!))
+    ]
+  else if v.isAppOfArity `Chord.V80.ParetoHub.Op.feature 1 then
+    let bank ← kWhnf env v.getAppArgs[0]!
+    if bank.isAppOfArity `Chord.V80.ParetoHub.Bank.mk 6 then
+      let b := bank.getAppArgs
+      return Json.mkObj [
+        ("experts", jNat (← kNat env b[0]!)),
+        ("kind", jStr "feature"),
+        ("latent", jNat (← kNat env b[3]!)),
+        ("live", jNat (← kNat env b[1]!)),
+        ("shared", jNat (← kNat env b[2]!)),
+        ("square", jBool (← kBool env b[5]!)),
+        ("width", jNat (← kNat env b[4]!))
+      ]
+    else
+      .error s!"expected Bank.mk, got `{bank}`"
+  else
+    .error s!"expected ParetoHub.Op, got `{v}`"
+
+private def kTableJson (env : Environment) (e : Expr) : Except String Json := do
+  let v ← kWhnf env e
+  if v.isAppOfArity `Chord.V80.ParetoHub.Table.mk 5 then
+    let a := v.getAppArgs
+    return Json.mkObj [
+      ("hot", jNat (← kNat env a[4]!)),
+      ("layer", jNat (← kNat env a[0]!)),
+      ("rows", jNat (← kNat env a[1]!)),
+      ("shards", jNat (← kNat env a[3]!)),
+      ("width", jNat (← kNat env a[2]!))
+    ]
+  else
+    .error s!"expected Table.mk, got `{v}`"
+
+private def kHubSpecJson (env : Environment) (hExpr : Expr) : Except String Json := do
+  let v ← kWhnf env hExpr
+  if !v.isAppOfArity `Chord.V80.ParetoHub.HubSpec.mk 12 then
+    throw s!"expected HubSpec.mk, got `{v}`"
+  let a := v.getAppArgs
+  let rails ← kNat env a[0]!
+  let d ← kNat env a[1]!
+  let vocab ← kNat env a[2]!
+  let banks ← kNat env a[3]!
+  let opsJson ← kList env (kOpJson env) a[4]!
+  let tablesJson ← kList env (kTableJson env) a[5]!
+  let tied ← kBool env a[6]!
+  let head ← kNat env a[7]!
+  let tails ← kList env (kPair env (kNat env) (kNat env)) a[8]!
+  let draft ← kNat env a[9]!
+  let chunk ← kNat env a[10]!
+  let o6 ← kBool env a[11]!
+  let ready ← kAppBool env `Chord.V80.ParetoHub.ready #[hExpr]
+  let fixedOps ← kAppNat env `Chord.V80.ParetoHub.fixedOps #[hExpr]
+  let nr ← kAppNat env `Chord.V80.ParetoHub.nr #[hExpr]
+  let nt ← kAppNat env `Chord.V80.ParetoHub.nt #[hExpr]
+  let stateBytes ← kAppNat env `Chord.V80.ParetoHub.state #[hExpr]
+  let tableParams ← kAppNat env `Chord.V80.ParetoHub.tableParams #[hExpr]
+  let shape ← kList env (kNat env) (mkApp (mkConst `Chord.V80.ParetoHub.shape) hExpr)
+  let privTot ← kAppNat env `Chord.V80.ParetoHub.privateFF #[hExpr, litBool false]
+  let privAct ← kAppNat env `Chord.V80.ParetoHub.privateFF #[hExpr, litBool true]
+  let ranksOk ← kAppBool env `Chord.V80.ParetoHub.ranksOK #[a[1]!, a[8]!]
+  return Json.mkObj [
+    ("banks", jNat banks),
+    ("chunk", jNat chunk),
+    ("d", jNat d),
+    ("draft", jNat draft),
+    ("fixed_ops", jNat fixedOps),
+    ("head", jNat head),
+    ("nr", jNat nr),
+    ("nt", jNat nt),
+    ("o6", jBool o6),
+    ("ops", jArr opsJson),
+    ("ops_length", jNat opsJson.length),
+    ("private_ff_active", jNat privAct),
+    ("private_ff_total", jNat privTot),
+    ("rails", jNat rails),
+    ("ranks_ok", jBool ranksOk),
+    ("ready", jBool ready),
+    ("shape", jNatList shape),
+    ("state_bytes", jNat stateBytes),
+    ("table_params", jNat tableParams),
+    ("tables", jArr tablesJson),
+    ("tails", jArr (tails.map fun (cnt, r) => jNatList [cnt, r])),
+    ("tied", jBool tied),
+    ("vocab", jNat vocab)
+  ]
+
+private def exportHubSpecs (env : Environment) : Except String Json := do
+  let c0 := mkConst `Chord.V80.ParetoHub.v80ParetoHubCanonical
+  let canonicalSpecs : List (String × Expr) := [
+    ("hubDeepSeekV41", mkConst `Chord.V80.ParetoHub.hubDeepSeekV41),
+    ("hubNemoChonk95B", mkConst `Chord.V80.ParetoHub.hubNemoChonk95B),
+    ("hubQwen2505B", mkConst `Chord.V80.ParetoHub.hubQwen2505B),
+    ("hubQwen3508B", mkConst `Chord.V80.ParetoHub.hubQwen3508B),
+    ("hubQwen354B", mkConst `Chord.V80.ParetoHub.hubQwen354B),
+    ("hubQwen38Flash180B", mkConst `Chord.V80.ParetoHub.hubQwen38Flash180B),
+    ("v80ParetoHubCanonical", c0)
+  ]
+  let ablationSpecs : List (String × Expr) := [
+    ("ablateAdamW", mkApp (mkConst `Chord.V80.ParetoHub.ablateAdamW) c0),
+    ("ablateDenseAttn", mkApp (mkConst `Chord.V80.ParetoHub.ablateDenseAttn) c0),
+    ("ablateDenseFFN", mkApp (mkConst `Chord.V80.ParetoHub.ablateDenseFFN) c0),
+    ("ablateNoRetrieval", mkApp (mkConst `Chord.V80.ParetoHub.ablateNoRetrieval) c0),
+    ("ablateRank1", mkApp (mkConst `Chord.V80.ParetoHub.ablateRank1) c0),
+    ("ablateTiedVocab", mkApp (mkConst `Chord.V80.ParetoHub.ablateTiedVocab) c0)
+  ]
+  let canonPairs ← canonicalSpecs.mapM fun (k, e) => do pure (k, ← kHubSpecJson env e)
+  let ablatPairs ← ablationSpecs.mapM fun (k, e) => do pure (k, ← kHubSpecJson env e)
+
+  -- Extract canonical ops coefficients directly from `Chord.V80.ParetoHub.canonicalOpsWitness`
+  let cow := `Chord.V80.ParetoHub.canonicalOpsWitness
+  let fixedC0 ← thmEqNat env cow 0
+  let prefillCoeff ← thmEqNat env cow 1
+  let prefillLogCoeff ← thmEqNat env cow 2
+  let decodeCoeff ← thmEqNat env cow 3
+  let decodeLogCoeff ← thmEqNat env cow 4
+  -- Extract crossover context `Nat.pow 2 16` from conjunct [5] RHS `48 * 24576 * Nat.pow 2 16`
+  let cowConj ← thmConjuncts env cow
+  let c5 ← getConj cowConj cow 5
+  let crossoverPow ←
+    if c5.isAppOfArity ``LT.lt 4 then
+      let rhs := c5.getAppArgs[3]!
+      let (_, p2) ← extractMulPair env rhs
+      pure p2
+    else
+      throw s!"expected LT.lt in `{cow}` conjunct [5]"
+
+  let tiers4 ← kList env (kPair env (kNat env) (kNat env)) (mkConst `Chord.V80.ParetoHub.tiers4)
+  -- Extract ALL family bridge numbers directly from `Chord.V80.ParetoHub.laneBridge` (`B02`)
+  let lb := `Chord.V80.ParetoHub.laneBridge
+  let q35_08 ← thmEqNat env lb 0
+  let q35_4b ← extractLaneBridgeQwen4B env
+  let q4A ← thmEqNat env lb 2
+  let q25_05 ← thmEqNat env lb 5
+  let nemoTot ← thmEqNat env lb 9
+  let nemoAct ← thmEqNat env lb 10
+  let flashTot ← thmEqNat env lb 17
+  let flashAct ← thmEqNat env lb 18
+
+  return Json.mkObj [
+    ("ablations", Json.mkObj ablatPairs),
+    ("canonical", Json.mkObj canonPairs),
+    ("canonical_ops_witness", Json.mkObj [
+      ("canonical_tiers4", jArr (tiers4.map fun (cnt, r) => jNatList [cnt, r])),
+      ("crossover_context_pow2_16", jNat crossoverPow),
+      ("decode_base_coeff", jNat decodeCoeff),
+      ("decode_log_coeff", jNat decodeLogCoeff),
+      ("fixed_ops_canonical", jNat fixedC0),
+      ("prefill_base_coeff", jNat prefillCoeff),
+      ("prefill_log_coeff", jNat prefillLogCoeff)
+    ]),
+    ("family_bridges", Json.mkObj [
+      ("flash_active", jNat flashAct),
+      ("flash_total", jNat flashTot),
+      ("nemo_active", jNat nemoAct),
+      ("nemo_total", jNat nemoTot),
+      ("q25_0p5b", jNat q25_05),
+      ("q35_0p8b_teacher", jNat q35_08),
+      ("q35_4b_cand_4a", jNat q4A),
+      ("q35_4b_teacher", jNat q35_4b)
+    ])
+  ]
+
+/-! ## §5. Out-of-Core Streaming Ledgers (`Chord.V80.OutOfCoreStreaming` `OOC05`/`OOC18`/`OOC35`–`OOC43`/`OOC63`) -/
+
+/-- Extract a complete model ledger directly from its authoritative theorem `OOC36`..`OOC41`
+(extracting `tile_bytes`, `record`, and `(d, rails)` directly from the theorem's `record` call). -/
+private def oocModelFromTheorem (env : Environment) (thmLabel : String) (thmName : Name)
+    (hasDenseExtra : Bool) (gpuCap ramCap : Nat) : Except String Json := do
+  let tileBytes ← thmEqNatList env thmName 0
+  let (recIdx, extraFields) ←
+    if hasDenseExtra then do
+      let blk ← thmEqNat env thmName 1
+      let ffn2p ← thmEqNat env thmName 2
+      pure (3, [("dense_block_bytes", jNat blk), ("ffn_2pass_bytes", jNat ffn2p)])
+    else
+      pure (1, [])
+  let (recLhs, _) ← thmEqSides env thmName recIdx
+  let recVec ← thmEqNatList env thmName recIdx
+  if !recLhs.isAppOfArity `Chord.V80.OutOfCoreStreaming.record 4 then
+    throw s!"expected `record` call on LHS of `{thmName}` conjunct [{recIdx}]"
+  let ra := recLhs.getAppArgs
+  let d ← kNat env ra[2]!
+  let rails ← kNat env ra[3]!
+  if recVec.length == 10 then
+    let recArr := recVec.toArray
+    let params := recArr[0]!
+    let wIn := recArr[1]!
+    let twoW := recArr[2]!
+    let diskFree := recArr[3]!
+    let diskDef := recArr[4]!
+    let pSlot := recArr[5]!
+    let pinnedBytes := recArr[6]!
+    let hostRes := recArr[7]!
+    let vramBytes := recArr[8]!
+    let twoPassReads := recArr[9]!
+    -- B02: Extract `host_cache_cap_bytes` directly from `record`'s compiled kernel body (`reads w 1 (ramCap - h)`)
+    let cacheCap ← extractRecordCacheCap env ra[0]! ra[1]! ra[2]! ra[3]!
+    let readsCheck ← kAppNat env `Chord.V80.OutOfCoreStreaming.reads #[litNat wIn, litNat 1, litNat cacheCap]
+    if readsCheck != twoPassReads then
+      throw s!"OOC `{thmName}` kernel `reads` mismatch: {readsCheck} != {twoPassReads}"
+    -- B02: Verify `fits_colab_ram` & `fits_l4_vram` directly from the theorem's kernel-proved `≤` conjuncts!
+    let fitsRam ← verifyThmLeNat env thmName (recIdx + 1) hostRes ramCap
+    let fitsVram ← verifyThmLeNat env thmName (recIdx + 2) vramBytes gpuCap
+    let fitsRaw ← kAppBool env ``Nat.ble #[litNat wIn, mkConst `Chord.V80.OutOfCoreStreaming.diskCap]
+    if fitsRaw != (diskDef == 0) then
+      throw s!"OOC `{thmName}` raw-disk fit predicate disagrees with `disk_deficit_bytes={diskDef}`"
+    return Json.mkObj ([
+      ("bf16_w_in_bytes", jNat wIn),
+      ("disk_deficit_bytes", jNat diskDef),
+      ("disk_free_bytes", jNat diskFree),
+      ("exact_params", jNat params),
+      ("fits_colab_235gib_raw", jBool fitsRaw),
+      ("fits_colab_ram", jBool fitsRam),
+      ("fits_l4_vram", jBool fitsVram),
+      ("hidden_dim", jNat d),
+      ("host_cache_cap_bytes", jNat cacheCap),
+      ("host_res_bytes", jNat hostRes),
+      ("peak_gpu_bytes", jNat vramBytes),
+      ("pinned_ram_bytes", jNat pinnedBytes),
+      ("rails", jNat rails),
+      ("record", jNatList recVec),
+      ("slot_p_bytes", jNat pSlot),
+      ("theorem", jStr thmLabel),
+      ("tile_bytes", jNatList tileBytes),
+      ("two_pass_ssd_reads_bytes", jNat twoPassReads),
+      ("two_x_w_in_bytes", jNat twoW)
+    ] ++ extraFields)
+  else
+    throw s!"expected 10-element `record` in `{thmName}`, got {recVec.length}"
+
+private def exportOOCLedgers (env : Environment) : Except String Json := do
+  let gib ← kNatConst env `Chord.V80.OutOfCoreStreaming.GiB
+  let gpuCap ← thmEqNat env `Chord.V80.OutOfCoreStreaming.OOC35 0
+  let ramCap ← thmEqNat env `Chord.V80.OutOfCoreStreaming.OOC35 1
+  let diskCap ← thmEqNat env `Chord.V80.OutOfCoreStreaming.OOC35 2
+
+  let m14 ← oocModelFromTheorem env "OOC36" `Chord.V80.OutOfCoreStreaming.OOC36 true gpuCap ramCap
+  let m32 ← oocModelFromTheorem env "OOC37" `Chord.V80.OutOfCoreStreaming.OOC37 true gpuCap ramCap
+  let m72 ← oocModelFromTheorem env "OOC38" `Chord.V80.OutOfCoreStreaming.OOC38 true gpuCap ramCap
+  let mNano ← oocModelFromTheorem env "OOC39" `Chord.V80.OutOfCoreStreaming.OOC39 false gpuCap ramCap
+  let mFlash ← oocModelFromTheorem env "OOC40" `Chord.V80.OutOfCoreStreaming.OOC40 false gpuCap ramCap
+  let mDS ← oocModelFromTheorem env "OOC41" `Chord.V80.OutOfCoreStreaming.OOC41 false gpuCap ramCap
+
+  -- Extract all OOC42 cross-lane values directly from `OOC42`'s 8 equality conjuncts
+  let o42 := `Chord.V80.OutOfCoreStreaming.OOC42
+  let q38Bf16Plus ← thmEqNat env o42 0
+  let nemoQuant ← thmEqNat env o42 1
+  let dsVocabBf16 ← thmEqNat env o42 2
+  let dsMoeParams ← thmEqNat env o42 3
+  let dsEngramParams ← thmEqNat env o42 4
+  let dsFourBank ← thmEqNat env o42 5
+  let denseFisher ← thmEqNat env o42 6
+  let combinedCap ← thmEqNat env o42 7
+
+  -- Extract all OOC43 L4 ridge ceilings directly from `OOC43`'s 4 equality conjuncts
+  let o43 := `Chord.V80.OutOfCoreStreaming.OOC43
+  let bw1 ← thmEqNat env o43 0
+  let bw5 ← thmEqNat env o43 1
+  let bw16 ← thmEqNat env o43 2
+  let bw32 ← thmEqNat env o43 3
+
+  -- Extract reference witnesses directly from `OOC05`, `OOC18`, `OOC63`
+  let ooc05 ← thmEqNat env `Chord.V80.OutOfCoreStreaming.OOC05 0
+  let ooc18 ← thmEqNat env `Chord.V80.OutOfCoreStreaming.OOC18 0
+  let o63 := `Chord.V80.OutOfCoreStreaming.OOC63
+  let rInp1 ← thmEqNat env o63 0
+  let rInp2 ← thmEqNat env o63 1
+  let rOut1 ← thmEqNat env o63 2
+  let rOut2 ← thmEqNat env o63 3
+
+  return Json.mkObj [
+    ("capacities", Json.mkObj [
+      ("combined_cap_bytes", jNat combinedCap),
+      ("disk_cap_bytes", jNat diskCap),
+      ("gib", jNat gib),
+      ("gpu_cap_bytes", jNat gpuCap),
+      ("ram_cap_bytes", jNat ramCap)
+    ]),
+    ("cross_lane_ooc42", Json.mkObj [
+      ("combined_three_tier_cap_bytes", jNat combinedCap),
+      ("deepseek_engram_params", jNat dsEngramParams),
+      ("deepseek_four_bank_memory_1m_384", jNat dsFourBank),
+      ("deepseek_moe_params", jNat dsMoeParams),
+      ("deepseek_vocab_bf16_bytes", jNat dsVocabBf16),
+      ("dense_fisher_fp64_4096_5120_bytes", jNat denseFisher),
+      ("nemochonk_quantized_storage_bytes", jNat nemoQuant),
+      ("qwen38_bf16_plus_35_f64", jNat q38Bf16Plus)
+    ]),
+    ("l4_ridge_ceilings_ooc43", Json.mkObj [
+      ("bw_16_gbs", jNat bw16),
+      ("bw_1_gbs", jNat bw1),
+      ("bw_32_gbs", jNat bw32),
+      ("bw_5_gbs", jNat bw5)
+    ]),
+    ("models", Json.mkObj [
+      ("DeepSeek-v4.1-748B", mDS),
+      ("NemoChonk-Nano-95B", mNano),
+      ("Qwen2.5-14B", m14),
+      ("Qwen2.5-32B", m32),
+      ("Qwen2.5-72B", m72),
+      ("Qwen3.8-Flash-Next-180B", mFlash)
+    ]),
+    ("reference_witnesses", Json.mkObj [
+      ("ooc05_reads_10_1_4", jNat ooc05),
+      ("ooc18_nonuniform_makespan", jNat ooc18),
+      ("ooc63_input_backpressure_run", jNat rInp1),
+      ("ooc63_input_backpressure_run2", jNat rInp2),
+      ("ooc63_output_backpressure_run", jNat rOut1),
+      ("ooc63_output_backpressure_run2", jNat rOut2)
+    ])
+  ]
+
+/-! ## §6. Minimax Vocabulary Coverage Ledgers (`Chord.V80.MinimaxVocab` `MV44`–`MV46`) -/
+
+private def exportMinimaxVocabLedgers (env : Environment) : Except String Json := do
+  -- Extract every MV44 quantity directly from `Chord.V80.MinimaxVocab.MV44`
+  let mv44 := `Chord.V80.MinimaxVocab.MV44
+  let (vocabMulLhs, _) ← thmEqSides env mv44 0
+  let (vocabSize, hiddenSize) ← extractMulPair env vocabMulLhs
+  let teacherVocab ← thmEqNat env mv44 0
+  let (tCoreAdd, teacherTotal) ← thmAddTerms env mv44 1
+  let teacherCore ←
+    match tCoreAdd with
+    | [c, _] => pure c
+    | _ => throw "unexpected MV44 conjunct [1] sum shape"
+  let candACore ← thmEqNat env mv44 2
+  let candAVocab ← thmEqNat env mv44 3
+  let candATotal ← thmEqNat env mv44 4
+  let candACut ← thmEqNat env mv44 5
+  let cap80 ← thmEqNat env `Chord.V73.OneShotQwen35.budget08 4
+
+  -- Extract every MV45 cluster/head/tail/M1/M2 quantity directly from `Chord.V80.MinimaxVocab.MV45`
+  let mv45 := `Chord.V80.MinimaxVocab.MV45
+  let (headSizes, headTotal) ← thmAddTerms env mv45 0
+  let (tailSizes, tailTotal) ← thmAddTerms env mv45 1
+  let (clusterSizes, _) ← thmAddTerms env mv45 2
+  let (m1VocabLhs, _) ← thmEqSides env mv45 4
+  let m1Vocab ← thmEqNat env mv45 4
+  let (m2VocabLhs, _) ← thmEqSides env mv45 5
+  let m2Vocab ← thmEqNat env mv45 5
+  let (m2ResLhs, _) ← thmEqSides env mv45 6
+  let (_, m2ResRank) ← extractMulPair env m2ResLhs
+  let m2ResParams ← thmEqNat env mv45 6
+  let (savTerms, _) ← thmAddTerms env mv45 7
+  let vocabSavings ←
+    match savTerms with
+    | [_, s] => pure s
+    | _ => throw "unexpected MV45 conjunct [7] sum shape"
+  let (m1TotLhs, _) ← thmEqSides env mv45 8
+  let m1Total ← thmEqNat env mv45 8
+  -- B02: Derive M2 total directly from `MV45` conjunct [8] (`484744000 + multi08 0 = 601662784`)
+  -- with `multi08 16` from `MV45` conjunct [5] (`multi08 16 = multi08 0`) reduced in the kernel!
+  let m2Total ←
+    if m1TotLhs.isAppOfArity ``HAdd.hAdd 6 then
+      let a := m1TotLhs.getAppArgs
+      let m2SumE := mkApp6 (mkConst ``HAdd.hAdd m1TotLhs.getAppFn.constLevels!) a[0]! a[1]! a[2]! a[3]! a[4]! m2VocabLhs
+      let v ← kNat env m2SumE
+      if v != m1Total then
+        throw s!"MV45 kernel M2 total ({v}) != M1 total ({m1Total})"
+      pure v
+    else
+      throw s!"unexpected `MV45` conjunct [8] LHS shape: `{m1TotLhs}`"
+
+  -- B02: Extract EXACT ordered M1 & M2 per-cluster rank vectors directly from `multi08`'s kernel body
+  -- instantiated at the exact `u` arguments of `MV45` conjuncts [4] (`multi08 0`) & [5] (`multi08 16`)!
+  if !m1VocabLhs.isAppOfArity `Chord.V80.MinimaxVocab.multi08 1 then
+    throw s!"expected `multi08` application in `MV45` conjunct [4], got `{m1VocabLhs}`"
+  if !m2VocabLhs.isAppOfArity `Chord.V80.MinimaxVocab.multi08 1 then
+    throw s!"expected `multi08` application in `MV45` conjunct [5], got `{m2VocabLhs}`"
+  let m1Rows ← extractMulti08Rows env m1VocabLhs.getAppArgs[0]!
+  let m2Rows ← extractMulti08Rows env m2VocabLhs.getAppArgs[0]!
+  let m1RanksFromDef := m1Rows.map fun (_, _, r, _) => r
+  let m2Ranks := m2Rows.map fun (_, _, r, _) => r
+  let m1HeadsFromDef := m1Rows.map fun (h, _, _, _) => h
+  let m1TailsFromDef := m1Rows.map fun (_, t, _, _) => t
+  if m1HeadsFromDef != headSizes || m1TailsFromDef != tailSizes then
+    throw "multi08 head/tail rows disagree with MV45 conjuncts [0..1]"
+  for (_, _, _, uVal) in m2Rows do
+    if uVal != m2ResRank then
+      throw s!"multi08 residual rank {uVal} != MV45 conjunct [6] residual rank {m2ResRank}"
+
+  -- Extract every MV46 rank/illustration quantity directly from `Chord.V80.MinimaxVocab.MV46`
+  let mv46 := `Chord.V80.MinimaxVocab.MV46
+  let (m1Ranks, m1SumRanks) ← thmAddTerms env mv46 0
+  if m1Ranks != m1RanksFromDef then
+    throw "MV46 conjunct [0] M1 ranks disagree with `multi08 0` definition"
+  let m2SumRanks ← thmEqNat env mv46 1
+  if m2Ranks.foldl (· + ·) 0 != m2SumRanks then
+    throw s!"MV46 M2 rank sum mismatch"
+  let maxPooledNoBias ← thmEqNat env mv46 2
+  let maxPooledWithBias ← thmEqNat env mv46 3
+  let illusMulti ← thmEqNat env mv46 7
+  let illusPooled ← thmEqNat env mv46 8
+  let illusCap ← thmEqNat env mv46 9
+
+  return Json.mkObj [
+    ("qwen35_0p8b_m1_m2_mv45_mv46", Json.mkObj [
+      ("cluster_sizes", jNatList clusterSizes),
+      ("head_sizes", jNatList headSizes),
+      ("head_total", jNat headTotal),
+      ("illustration_200k_multi_params", jNat illusMulti),
+      ("illustration_200k_pooled_params", jNat illusPooled),
+      ("illustration_200k_pooled_rank_cap", jNat illusCap),
+      ("m1_sum_tied_ranks", jNat m1SumRanks),
+      ("m1_tied_ranks", jNatList m1Ranks),
+      ("m1_total_params", jNat m1Total),
+      ("m1_vocab_params", jNat m1Vocab),
+      ("m2_residual_params", jNat m2ResParams),
+      ("m2_residual_rank_per_cluster", jNat m2ResRank),
+      ("m2_sum_tied_ranks", jNat m2SumRanks),
+      ("m2_tied_ranks", jNatList m2Ranks),
+      ("m2_total_params", jNat m2Total),
+      ("m2_vocab_params", jNat m2Vocab),
+      ("max_pooled_rank_no_bias", jNat maxPooledNoBias),
+      ("max_pooled_rank_with_bias", jNat maxPooledWithBias),
+      ("tail_sizes", jNatList tailSizes),
+      ("tail_total", jNat tailTotal),
+      ("vocab_savings_vs_cand_a", jNat vocabSavings)
+    ]),
+    ("qwen35_0p8b_mv44", Json.mkObj [
+      ("cand_a_core_params", jNat candACore),
+      ("cand_a_cut_params", jNat candACut),
+      ("cand_a_total_params", jNat candATotal),
+      ("cand_a_vocab_params", jNat candAVocab),
+      ("cap_80pct_params", jNat cap80),
+      ("hidden_size", jNat hiddenSize),
+      ("teacher_core_params", jNat teacherCore),
+      ("teacher_total_params", jNat teacherTotal),
+      ("teacher_vocab_params", jNat teacherVocab),
+      ("vocab_size", jNat vocabSize)
+    ])
+  ]
+
+/-! ## §7. Adaptive Dyadic Retrieval Specs (`Chord.V80.AdaptiveRetrieval`, `B07` Aligned Defaults) -/
+
+private def countActiveLevels (env : Environment) (n : Nat) : Except String Nat := do
+  let mut cur := n
+  let mut lvls := 0
+  while cur > 0 do
+    lvls := lvls + 1
+    let nxt ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.older #[litNat cur]
+    if nxt ≥ cur then
+      throw s!"non-decreasing `older` step at {cur}"
+    cur := nxt
+  return lvls
+
+private def exportAdaptiveRetrievalSpecs (env : Environment) : Except String Json := do
+  -- B02: Extract canonical Subquadratic geometry `(sinkTokens=4, windowSize=256, pageSize=16)`
+  -- directly from the compiled definition bodies of `Subquadratic.sinks` & `Subquadratic.pages`!
+  let (sinkTokens, windowSize, pageSize) ← extractSubquadraticGeometry env
+  -- Parametric reference-grid query configuration pinned to production `AdaptiveDyadicConfigV80`
+  -- (`B=8, b=2`; `AdaptiveRetrieval` theorems quantify over all `B : ℕ, 1 ≤ b`, cross-checked via `quota` & `fullQuota_opens`).
+  let defaultBudget := 8
+  let defaultBeam := 2
+  let q0Check ← kAppNat env `Chord.V80.AdaptiveRetrieval.quota #[litNat defaultBudget, litNat defaultBeam, litNat 0]
+  if q0Check != defaultBudget then
+    throw s!"kernel `quota {defaultBudget} {defaultBeam} 0` = {q0Check} != {defaultBudget}"
+
+  -- Verify `Subquadratic.witnesses` directly from kernel theorem type
+  let sw := `Chord.V73.GroupedPaged.Subquadratic.witnesses
+  let g2048 ← thmEqNat env sw 0
+  let g8192 ← thmEqNat env sw 1
+  let g32768 ← thmEqNat env sw 2
+  let g65536 ← thmEqNat env sw 3
+
+  let quotaConfigs : List (Nat × Nat) :=
+    [(0, 2), (1, 2), (4, 2), (8, 2), (16, 2), (32, 2), (64, 2), (16, 1), (16, 4)]
+  let quotaVectors ← quotaConfigs.mapM fun (B, b) => do
+    let qs ← (List.range 12).mapM fun j =>
+      kAppNat env `Chord.V80.AdaptiveRetrieval.quota #[litNat B, litNat b, litNat j]
+    return Json.mkObj [
+      ("beam_width", jNat b),
+      ("extra_page_budget", jNat B),
+      ("quotas_j0_to_j11", jNatList qs)
+    ]
+  let splitCounts : List Nat := [0, 1, 2, 16, 100, 495, 2048, 8175]
+  let splitVectors ← splitCounts.mapM fun n => do
+    return Json.mkObj [
+      ("levels", jNat (← kAppNat env `Chord.V80.AdaptiveRetrieval.levels #[litNat n])),
+      ("n_pages", jNat n),
+      ("split_cap_B16_b2", jNat (← kAppNat env `Chord.V80.AdaptiveRetrieval.splitCap #[litNat n, litNat 16, litNat 2])),
+      ("split_cap_B4_b2", jNat (← kAppNat env `Chord.V80.AdaptiveRetrieval.splitCap #[litNat n, litNat 4, litNat 2])),
+      ("split_cap_B64_b2", jNat (← kAppNat env `Chord.V80.AdaptiveRetrieval.splitCap #[litNat n, litNat 64, litNat 2])),
+      ("split_cap_B8_b2", jNat (← kAppNat env `Chord.V80.AdaptiveRetrieval.splitCap #[litNat n, litNat 8, litNat 2]))
+    ]
+  let seqLens : List Nat := [0, 16, 256, 260, 276, 512, 1024, 2048, 4096, 8192, 32768, 65536, 131072]
+  let layouts ← seqLens.mapM fun seqlen => do
+    let p ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.pages #[litNat seqlen]
+    let nLevels ← countActiveLevels env p
+    let lvls := List.range nLevels
+    let basePages := seqlen / pageSize
+    -- B02: Extract `level_widths` directly from `Subquadratic.dyadicBlock_card` (`16 * 2^ℓ`)!
+    let widths ← lvls.mapM fun j => extractDyadicWidth env j
+    -- B02: Extract `level_offsets` & `level_caps` directly from `Subquadratic.slots` (proven by `Subquadratic.slots_sum`)!
+    let offsets ← lvls.mapM fun j =>
+      kAppNat env `Chord.V73.GroupedPaged.Subquadratic.slots #[litNat j, litNat basePages]
+    let caps ← lvls.mapM fun j => do
+      let sNext ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.slots #[litNat (j + 1), litNat basePages]
+      let sCur ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.slots #[litNat j, litNat basePages]
+      return sNext - sCur
+    let totalSlots ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.slots
+      #[litNat nLevels, litNat basePages]
+    if caps.foldl (· + ·) 0 != totalSlots then
+      throw s!"slot-sum mismatch at seqlen={seqlen}"
+    let quotas ← lvls.mapM fun j =>
+      kAppNat env `Chord.V80.AdaptiveRetrieval.quota #[litNat defaultBudget, litNat defaultBeam, litNat j]
+    let avails ← lvls.mapM fun j =>
+      kAppNat env `Chord.V80.AdaptiveRetrieval.avail #[litNat p, litNat j]
+    -- B02: Extract & cross-verify `full_quota_opens` directly from `AdaptiveRetrieval.fullQuota_opens`!
+    let opens ← extractFullQuotaOpens env p defaultBudget defaultBeam nLevels
+    let d ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.depth #[litNat seqlen]
+    let gVal ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.G #[litNat seqlen]
+    let nVal ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.nodes #[litNat d, litNat p]
+    let sVal ← kAppNat env `Chord.V73.GroupedPaged.Subquadratic.slots #[litNat d, litNat p]
+    let ruVal ← kAppNat env `Chord.V80.AdaptiveRetrieval.rowUnits
+      #[litNat seqlen, litNat defaultBudget, litNat defaultBeam]
+    let lvlBound ← kAppNat env `Chord.V80.AdaptiveRetrieval.levels #[litNat p]
+    let scVal ← kAppNat env `Chord.V80.AdaptiveRetrieval.splitCap
+      #[litNat p, litNat defaultBudget, litNat defaultBeam]
+    return Json.mkObj [
+      ("avail_per_level", jNatList avails),
+      ("beam_width", jNat defaultBeam),
+      ("extra_page_budget", jNat defaultBudget),
+      ("full_quota_opens", jNat opens),
+      ("lean_G", jNat gVal),
+      ("lean_depth", jNat d),
+      ("lean_nodes", jNat nVal),
+      ("lean_pages", jNat p),
+      ("lean_row_units", jNat ruVal),
+      ("lean_slots_remote", jNat sVal),
+      ("level_caps", jNatList caps),
+      ("level_offsets", jNatList offsets),
+      ("level_quotas", jNatList quotas),
+      ("level_widths", jNatList widths),
+      ("levels_log_bound", jNat lvlBound),
+      ("n_levels", jNat nLevels),
+      ("n_pages_max", jNat p),
+      ("page_size", jNat pageSize),
+      ("seqlen", jNat seqlen),
+      ("sink_tokens", jNat sinkTokens),
+      ("split_cap", jNat scVal),
+      ("total_slots", jNat totalSlots),
+      ("window_size", jNat windowSize)
+    ]
+  return Json.mkObj [
+    ("canonical_constants", Json.mkObj [
+      ("default_beam_width", jNat defaultBeam),
+      ("default_extra_page_budget", jNat defaultBudget),
+      ("page_size", jNat pageSize),
+      ("sink_tokens", jNat sinkTokens),
+      ("window_size", jNat windowSize)
+    ]),
+    ("layout_reference_vectors", jArr layouts),
+    ("quota_reference_vectors", jArr quotaVectors),
+    ("split_cap_reference_vectors", jArr splitVectors),
+    ("subquadratic_G_witnesses", Json.mkObj [
+      ("G_2048", jNat g2048),
+      ("G_32768", jNat g32768),
+      ("G_65536", jNat g65536),
+      ("G_8192", jNat g8192)
+    ])
+  ]
+
+/-! ## §8. Five-Lane Ledgers (100% Extracted From Authoritative Lean Theorems) -/
+
+private def exportFiveLaneLedgers (env : Environment) : Except String Json := do
+  -- `OneShotQwen35.budget08`
+  let b08 := `Chord.V73.OneShotQwen35.budget08
+  let teacher08 ← thmEqNat env b08 0
+  let twoTier08 ← thmEqNat env b08 1
+  let flagship08 ← thmEqNat env b08 2
+  let candA08 ← thmEqNat env b08 3
+  let cap08 ← thmEqNat env b08 4
+  let slack08 ← thmEqNat env b08 5
+  let v08 ← thmEqNat env `Chord.V80.MinimaxVocab.MV44 3
+
+  -- `OneShotQwen35.budget4` + `ParetoHub.laneBridge` (`B02`: zero hardcoded `32, 9216`)
+  let b4 := `Chord.V73.OneShotQwen35.budget4
+  let v4 ← thmEqNat env b4 0
+  let cand4A ← thmEqNat env b4 1
+  let cand4B ← thmEqNat env b4 2
+  let cap4 ← thmEqNat env b4 3
+  let slack4 ← thmEqNat env b4 4
+  let teacher4 ← extractLaneBridgeQwen4B env
+
+  -- `OneShotQwen25Dense.dense_ledger`, `tier_budget`, `cache_ledger`
+  let dl := `Chord.V73.OneShotQwen25Dense.dense_ledger
+  let p05 ← thmEqNat env dl 0
+  let p15 ← thmEqNat env dl 1
+  let p3 ← thmEqNat env dl 2
+  let p7 ← thmEqNat env dl 3
+  let tb := `Chord.V73.OneShotQwen25Dense.tier_budget
+  let tierCost ← thmEqNat env tb 1
+  let parity411 ← thmEqNat env tb 4
+  let cut395 ← thmEqNat env tb 5
+  let above104 ← kAppNat env `Chord.V73.OneShotQwen25Dense.student #[litNat 104]
+  let cl := `Chord.V73.OneShotQwen25Dense.cache_ledger
+  let g8192 ← thmEqNat env cl 0
+  let pages8192 ← thmEqNat env cl 1
+  let nodes8192 ← thmEqNat env cl 2
+  let dense8192 ← thmEqNat env cl 3
+  let live18 ← thmEqNat env cl 4
+  let db26 ← kAppNat env `Chord.V73.OneShotQwen25Dense.deltaBytes #[litNat 26]
+  let db32 ← kAppNat env `Chord.V73.OneShotQwen25Dense.deltaBytes #[litNat 32]
+
+  -- `UnifiedRep.fiveLaneLedger` + `ParetoHub.laneBridge`
+  let fl := `Chord.V73.UnifiedRep.fiveLaneLedger
+  let nemo512 ← thmEqNat env fl 6
+  let nemo10 ← thmEqNat env fl 7
+  let (dsNomTerms, dsNomTotal) ← thmAddTerms env fl 8
+  let (dsNomEnc, dsNomDec) ←
+    match dsNomTerms with
+    | [e, d] => pure (e, d)
+    | _ => throw "unexpected fiveLaneLedger conjunct [8] sum shape"
+  let dsEngram ← thmEqNat env fl 9
+  let dsFourBank ← thmEqNat env fl 10
+  let q38Total ← thmEqNat env fl 11
+  let q38Active ← thmEqNat env fl 12
+  let nemoFull ← thmEqNat env `Chord.V80.ParetoHub.laneBridge 11
+  let nemoQuant ← thmEqNat env `Chord.V80.OutOfCoreStreaming.OOC42 1
+
+  return Json.mkObj [
+    ("deepseek_v41", Json.mkObj [
+      ("engram_params", jNat dsEngram),
+      ("four_bank_memory_1m_384", jNat dsFourBank),
+      ("nominal_decoder_b", jNat dsNomDec),
+      ("nominal_encoder_b", jNat dsNomEnc),
+      ("nominal_total_b", jNat dsNomTotal)
+    ]),
+    ("nemochonk_nano", Json.mkObj [
+      ("full_model_total", jNat nemoFull),
+      ("quantized_storage_bytes", jNat nemoQuant),
+      ("text_active_10", jNat nemo10),
+      ("text_total_512", jNat nemo512)
+    ]),
+    ("qwen25_dense", Json.mkObj [
+      ("above_80pct_104_groups", jNat above104),
+      ("cache_8192_G", jNat g8192),
+      ("cache_8192_d18_live_bytes", jNat live18),
+      ("cache_8192_dense_bytes", jNat dense8192),
+      ("cache_8192_nodes", jNat nodes8192),
+      ("cache_8192_pages", jNat pages8192),
+      ("cut_20pct_395m", jNat cut395),
+      ("delta_bytes_w26", jNat db26),
+      ("delta_bytes_w32", jNat db32),
+      ("params_0p5b", jNat p05),
+      ("params_1p5b", jNat p15),
+      ("params_3b", jNat p3),
+      ("params_7b", jNat p7),
+      ("parity_411m", jNat parity411),
+      ("tier_cost_0p5b", jNat tierCost)
+    ]),
+    ("qwen35_budget08", Json.mkObj [
+      ("cand_a_total", jNat candA08),
+      ("cand_a_vocab", jNat v08),
+      ("cap_80pct", jNat cap08),
+      ("earlier_flagship", jNat flagship08),
+      ("slack", jNat slack08),
+      ("teacher_total", jNat teacher08),
+      ("two_tier_20pct", jNat twoTier08)
+    ]),
+    ("qwen35_budget4", Json.mkObj [
+      ("cand_4a_total", jNat cand4A),
+      ("cand_4b_total", jNat cand4B),
+      ("cap_80pct", jNat cap4),
+      ("four_tier_vocab", jNat v4),
+      ("slack", jNat slack4),
+      ("teacher_total", jNat teacher4)
+    ]),
+    ("qwen38_flash_next", Json.mkObj [
+      ("active_params", jNat q38Active),
+      ("total_params", jNat q38Total)
+    ])
+  ]
+
+/-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
+
+private def isChordModule (modName : Name) : Bool :=
+  modName == `Chord || modName.getRoot == `Chord
+
+private def modNameToRelBase (modName : Name) : Except String String :=
+  let comps := modName.components.map (·.toString)
+  if comps.isEmpty then .error "empty module name"
+  else .ok (String.intercalate "/" comps)
+
+/-- Parse Lake's `Module.leanArgs: #[arg1, arg2, ...]` string into exact trimmed argument tokens. -/
+private def parseLeanArgsTokens (label : String) : Except String (List String) :=
+  let pref := "Module.leanArgs: #["
+  if !(label.startsWith pref && label.endsWith "]") then
+    .error s!"malformed `Module.leanArgs` trace entry `{label}`"
+  else
+    let inner := ((label.drop pref.length).dropEnd 1).toString.trimAscii.toString
+    if inner.isEmpty then .ok []
+    else .ok ((inner.splitOn ",").map fun s => s.trimAscii.toString)
+
+private def isForbiddenKernelFlag (flag : String) : Bool :=
+  flag == "-Ddebug.skipKernelTC=true" ||
+  flag == "-Ddebug.proofAsSorry=true" ||
+  flag == "-Ddebug.byAsSorry=true" ||
+  flag == "-DwarningAsError=false" ||
+  flag == "-Dwarn.sorry=false"
+
+private def verifyModuleTrace (repoRoot : System.FilePath) (env : Environment) (modName : Name) : IO Unit := do
+  let relBase ← IO.ofExcept (modNameToRelBase modName)
+  let relLean := relBase ++ ".lean"
+  let srcPath := repoRoot / relLean
+  let oleanPath := repoRoot / ".lake" / "build" / "lib" / "lean" / (relBase ++ ".olean")
+  let tracePath := repoRoot / ".lake" / "build" / "lib" / "lean" / (relBase ++ ".trace")
+  if !(← srcPath.pathExists) then
+    throw <| IO.userError s!"Provenance check failed: missing source `{srcPath}`"
+  if !(← oleanPath.pathExists) then
+    throw <| IO.userError s!"Provenance check failed: missing compiled `.olean` `{oleanPath}`"
+  if !(← tracePath.pathExists) then
+    throw <| IO.userError s!"Provenance check failed: missing Lake `.trace` `{tracePath}`"
+
+  let traceRaw ← IO.FS.readFile tracePath
+  let traceJson ← match Json.parse traceRaw with
+    | .ok j => pure j
+    | .error e => throw <| IO.userError s!"Invalid JSON in `{tracePath}`: {e}"
+
+  -- 0. Reject synthetic traces
+  if (← IO.ofExcept (traceJson.getObjValAs? Bool "synthetic")) then
+    throw <| IO.userError s!"Provenance check failed: synthetic Lake trace `{tracePath}`"
+
+  -- 1. Verify compiled `.olean` binary hash matches `trace.outputs.o[0]`
+  let outputsObj ← IO.ofExcept (traceJson.getObjVal? "outputs")
+  let oArrJson ← IO.ofExcept (outputsObj.getObjVal? "o")
+  let oArr ← IO.ofExcept oArrJson.getArr?
+  if oArr.isEmpty then
+    throw <| IO.userError s!"Provenance check failed: empty `outputs.o` in `{tracePath}`"
+  let expectedOleanName ← IO.ofExcept oArr[0]!.getStr?
+  let actualBinHash ← Lake.computeBinFileHash oleanPath
+  let actualOleanName := actualBinHash.hex ++ ".olean"
+  if actualOleanName != expectedOleanName then
+    throw <| IO.userError
+      s!"Stale `.olean` provenance for `{modName}`: disk `{actualOleanName}` != trace `{expectedOleanName}`"
+
+  -- 2. Verify `.lean` source text hash, module identity, non-conflicting `--trust=0`,
+  -- kernel-safety compiler flags, AND direct `Chord.*` import completeness in `trace.inputs` (`B01`).
+  let inputsJson ← IO.ofExcept (traceJson.getObjVal? "inputs")
+  let inputsArr ← IO.ofExcept inputsJson.getArr?
+  let actualTextHash ← Lake.computeTextFileHash srcPath
+  let expectedModLabel := s!"Module.name: {modName}"
+  let mut foundSource := false
+  let mut foundModName := false
+  let mut foundTrust0 := false
+  let mut foundNoSkipKernel := false
+  let mut foundNoProofAsSorry := false
+  let mut foundNoByAsSorry := false
+  let mut foundWarnSorry := false
+  let mut foundWarnAsErr := false
+  let mut traceImportArts : Std.HashSet String := {}
+  for entry in inputsArr do
+    match entry.getArr? with
+    | .ok pair =>
+      if h : pair.size = 2 then
+        match pair[0].getStr? with
+        | .ok label =>
+          if label == expectedModLabel then
+            foundModName := true
+          if label == "deps" then
+            if let .ok depsArr := pair[1].getArr? then
+              for depEntry in depsArr do
+                if let .ok depPair := depEntry.getArr? then
+                  if hDep : depPair.size = 2 then
+                    if let .ok "imports" := depPair[0].getStr? then
+                      if let .ok impArr := depPair[1].getArr? then
+                        for impEntry in impArr do
+                          if let .ok impPair := impEntry.getArr? then
+                            if hImp : impPair.size = 2 then
+                              if let .ok impLabel := impPair[0].getStr? then
+                                traceImportArts := traceImportArts.insert impLabel
+          if label == "options" then
+            if let .ok optArr := pair[1].getArr? then
+              for optEntry in optArr do
+                if let .ok optPair := optEntry.getArr? then
+                  if hOpt : optPair.size = 2 then
+                    if let .ok flag := optPair[0].getStr? then
+                      if isForbiddenKernelFlag flag then
+                        throw <| IO.userError s!"Provenance check failed: forbidden compiler flag `{flag}` in `{tracePath}`"
+                      if flag == "-Ddebug.skipKernelTC=false" then foundNoSkipKernel := true
+                      if flag == "-Ddebug.proofAsSorry=false" then foundNoProofAsSorry := true
+                      if flag == "-Ddebug.byAsSorry=false" then foundNoByAsSorry := true
+                      if flag == "-Dwarn.sorry=true" then foundWarnSorry := true
+                      if flag == "-DwarningAsError=true" then foundWarnAsErr := true
+          if let .ok hashHex := pair[1].getStr? then
+            if label == relLean || label.endsWith ("/" ++ relLean) then
+              if hashHex != actualTextHash.hex then
+                throw <| IO.userError
+                  s!"Stale source provenance for `{relLean}`: disk Lake text hash `{actualTextHash.hex}` != trace `{hashHex}` (rebuild with `lake build`)"
+              foundSource := true
+            if label.startsWith "Module.leanArgs:" then
+              let toks ← IO.ofExcept (parseLeanArgsTokens label)
+              for tok in toks do
+                if isForbiddenKernelFlag tok then
+                  throw <| IO.userError s!"Provenance check failed: forbidden arg `{tok}` in `Module.leanArgs` of `{tracePath}`"
+                if tok == "--trust=0" then
+                  foundTrust0 := true
+                else if tok.startsWith "--trust=" || tok == "--trust" || tok.startsWith "-t" then
+                  throw <| IO.userError s!"Provenance check failed: conflicting trust arg `{tok}` in `Module.leanArgs` of `{tracePath}`"
+        | .error _ => pure ()
+    | .error _ => pure ()
+  if !foundSource then
+    throw <| IO.userError s!"Provenance check failed: `{relLean}` input hash entry missing from `{tracePath}`"
+  if !foundModName then
+    throw <| IO.userError s!"Provenance check failed: `{expectedModLabel}` missing from `{tracePath}`"
+  if !foundTrust0 then
+    throw <| IO.userError s!"Provenance check failed: `--trust=0` missing from `Module.leanArgs` in `{tracePath}`"
+  if !(foundNoSkipKernel && foundNoProofAsSorry && foundNoByAsSorry && foundWarnSorry && foundWarnAsErr) then
+    throw <| IO.userError s!"Provenance check failed: required kernel-soundness flags missing from `{tracePath}`"
+  -- 3. Verify every direct `Chord.*` import recorded in `env.header.moduleData` is present in `trace.inputs.deps.imports`!
+  if let some modIdx := env.getModuleIdx? modName then
+    if hIdx : modIdx.toNat < env.header.moduleData.size then
+      for imp in env.header.moduleData[modIdx.toNat].imports do
+        if isChordModule imp.module then
+          let key := s!"{imp.module}:importAllArts"
+          if !traceImportArts.contains key then
+            throw <| IO.userError s!"Provenance check failed: missing `{key}` in `{tracePath}`"
+
+private partial def collectDiskModules (dir : System.FilePath) (relPrefix : String) (modPrefix : Name) :
+    IO (Array (System.FilePath × String × Name)) := do
+  let entries ← dir.readDir
+  let mut mods : Array (System.FilePath × String × Name) := #[]
+  for entry in entries do
+    let path := entry.path
+    let fname := entry.fileName
+    let relPath := if relPrefix.isEmpty then fname else s!"{relPrefix}/{fname}"
+    if ← path.isDir then
+      mods := mods ++ (← collectDiskModules path relPath (Name.mkStr modPrefix fname))
+    else if fname.endsWith ".lean" then
+      let stem := (fname.dropEnd 5).toString
+      mods := mods.push (path, relPath, Name.mkStr modPrefix stem)
+  return mods
+
+private def buildCatalogAndHashes (repoRoot : System.FilePath) (env : Environment)
+    (strictDisk : Bool) :
+    IO (Nat × Nat × Array String × Array String × Array String × List (String × Json)) := do
+  let chordRootFile := repoRoot / "Chord.lean"
+  let chordDir := repoRoot / "Chord"
+  if !(← chordRootFile.pathExists) then
+    throw <| IO.userError s!"Missing `Chord.lean` at `{chordRootFile}`"
+  if !(← chordDir.isDir) then
+    throw <| IO.userError s!"Missing `Chord/` directory at `{chordDir}`"
+
+  let loadedMods := env.header.moduleNames
+  if strictDisk then
+    let diskMods := (← collectDiskModules chordDir "Chord" `Chord).qsort fun a b => a.2.1 < b.2.1
+    for (path, _, modName) in diskMods do
+      if !loadedMods.contains modName then
+        throw <| IO.userError s!"Disk module `{modName}` at `{path}` is not imported by `Chord.lean`"
+
+  let mut importedSubMods : Array Name := #[]
+  for modName in loadedMods do
+    if modName != `Chord && modName.getRoot == `Chord then
+      importedSubMods := importedSubMods.push modName
+  let sortedSubMods := importedSubMods.qsort fun a b => a.toString < b.toString
+
+  -- B01: Verify source-to-`.olean.trace` build provenance & direct import completeness for `Chord` AND every `Chord.*` module!
+  verifyModuleTrace repoRoot env `Chord
+  for modName in sortedSubMods do
+    verifyModuleTrace repoRoot env modName
+
+  let mut hashes : Array (String × Json) := #[]
+  let rootBytes ← IO.FS.readBinFile chordRootFile
+  hashes := hashes.push ("Chord.lean", jStr (sha256Hex rootBytes))
+  let mut modNames : Array String := #[]
+  for modName in sortedSubMods do
+    let relBase ← IO.ofExcept (modNameToRelBase modName)
+    let relPath := relBase ++ ".lean"
+    let fullPath := repoRoot / relPath
+    let bytes ← IO.FS.readBinFile fullPath
+    hashes := hashes.push (relPath, jStr (sha256Hex bytes))
+    modNames := modNames.push modName.toString
+  let sortedHashes := (hashes.qsort fun a b => a.1 < b.1).toList
+  let sortedMods := modNames.qsort (· < ·)
+
+  let mut totalDecls : Nat := 0
+  let mut thms : Array String := #[]
+  let mut defs : Array String := #[]
+  for (name, cinfo) in env.constants.map₁.toList do
+    if let some modIdx := env.getModuleIdxFor? name then
+      if h : modIdx.toNat < loadedMods.size then
+        let modName := loadedMods[modIdx.toNat]
+        if isChordModule modName then
+          totalDecls := totalDecls + 1
+          if !isPrivateName name && !name.isInternal then
+            match cinfo with
+            | ConstantInfo.thmInfo _ => thms := thms.push name.toString
+            | ConstantInfo.defnInfo _ | ConstantInfo.inductInfo _ | ConstantInfo.ctorInfo _ =>
+              defs := defs.push name.toString
+            | _ => pure ()
+
+  return (sortedSubMods.size, totalDecls, sortedMods, thms.qsort (· < ·), defs.qsort (· < ·), sortedHashes)
+
+/-! ## §10. CLI Entrypoint -/
+
+private structure CliArgs where
+  outPath : Option System.FilePath := none
+  repoRoot : Option System.FilePath := none
+  strictDisk : Bool := false
+
+private def parseArgs : List String → Except String CliArgs
+  | [] => .ok {}
+  | "--out" :: p :: rest => do
+    let cfg ← parseArgs rest
+    if cfg.outPath.isSome then
+      .error "Duplicate `--out` flag"
+    else
+      .ok { cfg with outPath := some p }
+  | ["--out"] => .error "Missing path argument after `--out`"
+  | "--repo-root" :: p :: rest => do
+    let cfg ← parseArgs rest
+    if cfg.repoRoot.isSome then
+      .error "Duplicate `--repo-root` flag"
+    else
+      .ok { cfg with repoRoot := some p }
+  | ["--repo-root"] => .error "Missing directory argument after `--repo-root`"
+  | "--strict-disk-modules" :: rest => do
+    let cfg ← parseArgs rest
+    .ok { cfg with strictDisk := true }
+  | bad :: _ => .error s!"Unrecognized CLI argument `{bad}` (supported: --out <path>, --repo-root <dir>, --strict-disk-modules)"
+
+end ChordExportSpecs
+
+def main (args : List String) : IO UInt32 := do
+  let cfg ← match ChordExportSpecs.parseArgs args with
+    | .ok c => pure c
+    | .error msg =>
+      IO.eprintln s!"chord_export_specs error: {msg}"
+      return 1
+  try
+    initSearchPath (← findSysroot)
+    let env ← importModules #[{ module := `Chord }] {} (trustLevel := 0) (loadExts := false)
+    let repoRoot := cfg.repoRoot.getD "."
+    let (modCount, totalDecls, modNames, thms, defs, hashes) ←
+      ChordExportSpecs.buildCatalogAndHashes repoRoot env cfg.strictDisk
+    let hubJson ← IO.ofExcept (ChordExportSpecs.exportHubSpecs env)
+    let oocJson ← IO.ofExcept (ChordExportSpecs.exportOOCLedgers env)
+    let mvJson ← IO.ofExcept (ChordExportSpecs.exportMinimaxVocabLedgers env)
+    let adaptJson ← IO.ofExcept (ChordExportSpecs.exportAdaptiveRetrievalSpecs env)
+    let fiveJson ← IO.ofExcept (ChordExportSpecs.exportFiveLaneLedgers env)
+    let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
+      ("adaptive_retrieval_specs", adaptJson),
+      ("chord_file_sha256", Json.mkObj hashes),
+      ("chord_modules", Json.arr (modNames.map Json.str)),
+      ("declared_constants_count", Json.num totalDecls),
+      ("declared_definitions", Json.arr (defs.map Json.str)),
+      ("declared_theorems", Json.arr (thms.map Json.str)),
+      ("five_lane_ledgers", fiveJson),
+      ("hub_specs", hubJson),
+      ("lean_version", Json.str Lean.versionString),
+      ("minimax_vocab_ledgers", mvJson),
+      ("module_count", Json.num modCount),
+      ("ooc_ledgers", oocJson),
+      ("provenance_traces_verified", Json.bool true),
+      ("schema_version", Json.str "chord.v8_0.lean_certified_specs.v1")
+    ]
+    let rendered := payload.pretty 80 ++ "\n"
+    match cfg.outPath with
+    | some p =>
+      if let some parent := p.parent then
+        IO.FS.createDirAll parent
+      IO.FS.writeFile p rendered
+    | none =>
+      IO.print rendered
+    return 0
+  catch e =>
+    IO.eprintln s!"chord_export_specs error: {e}"
+    return 1

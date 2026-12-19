@@ -5,24 +5,31 @@
 # Source: https://github.com/Llaminar/chord
 #
 # Pre-commit hook validating:
-#   1. Staged README.md for GFM table integrity, zero raw LaTeX, and valid local links.
-#   2. Staged source files (.lean, .py, .cpp, .cu, .h, .sh, .yml) for AGPL-3.0-or-later headers.
+#   1. Exact 4-line AGPL-3.0-or-later copyright headers on staged git index blobs AND full repository.
+#   2. Staged Markdown docs (README.md, docs/formal_proofs.md, docs/historical_versions.md,
+#      scripts/reproduce/README.md) for GFM table integrity, zero raw LaTeX, and valid local links.
+#   3. All repository unit tests (Lean 4 build/audit, Lean<->Python bridge, and all Python test suites).
 # Activate locally with: git config core.hooksPath .githooks
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
-if git diff --cached --name-only --diff-filter=ACMR | grep -qx "README.md"; then
-  git show :README.md | python3 -B -Werror \
-    "$REPO_ROOT/scripts/check_readme_markdown.py" \
-    --stdin --label "README.md (staged)" --repo-root "$REPO_ROOT"
-fi
+# 1. License headers: check BOTH staged git index blobs (immune to partial staging) AND full repo.
+python3 -B -Werror "$REPO_ROOT/scripts/check_license_headers.py" --staged
+python3 -B -Werror "$REPO_ROOT/scripts/check_license_headers.py"
 
-STAGED_SRCS=()
-while IFS= read -r f; do
-  [ -n "$f" ] && STAGED_SRCS+=("$REPO_ROOT/$f")
-done < <(git diff --cached --name-only --diff-filter=ACMR)
+# 2. Markdown integrity on staged documentation files.
+for doc in "README.md" "docs/formal_proofs.md" "docs/historical_versions.md" "scripts/reproduce/README.md"; do
+  if git diff --cached --name-only --diff-filter=ACMR | grep -qx "$doc"; then
+    git show ":$doc" | python3 -B -Werror \
+      "$REPO_ROOT/scripts/check_readme_markdown.py" \
+      --stdin --label "$doc (staged)" --repo-root "$REPO_ROOT"
+  fi
+done
 
-if [ "${#STAGED_SRCS[@]}" -gt 0 ]; then
-  python3 -B -Werror "$REPO_ROOT/scripts/check_license_headers.py" "${STAGED_SRCS[@]}"
+# 3. Full repository unit test suite (enforce --require-lean whenever lake is installed).
+LEAN_ARGS=()
+if command -v lake >/dev/null 2>&1 || [ -x "$HOME/.elan/bin/lake" ]; then
+  LEAN_ARGS+=("--require-lean")
 fi
+python3 -B -Werror "$REPO_ROOT/scripts/run_all_unit_tests.py" "${LEAN_ARGS[@]}"

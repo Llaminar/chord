@@ -1,0 +1,4724 @@
+{
+  "chat_gsm8k_scored_spans_32": {
+    "answer_span": {
+      "kl_t_to_s": 0.195349,
+      "n_tokens": 163,
+      "rel_ppl_delta_pct": -5.0147,
+      "student_nll": 1.410238,
+      "student_ppl": 4.09693,
+      "teacher_nll": 1.461686,
+      "teacher_ppl": 4.31323,
+      "top1_agreement": 0.687117
+    },
+    "n_problems": 32,
+    "overall_completion": {
+      "kl_t_to_s": 0.093134,
+      "n_tokens": 3883,
+      "rel_ppl_delta_pct": -4.1645,
+      "student_nll": 0.976496,
+      "student_ppl": 2.65514,
+      "teacher_nll": 1.019033,
+      "teacher_ppl": 2.77051,
+      "top1_agreement": 0.914499
+    },
+    "per_problem_ci95": {
+      "answer_kl": {
+        "ci95_hi": 0.228912,
+        "ci95_lo": 0.175684,
+        "mean": 0.202298,
+        "n": 32,
+        "std": 0.072765
+      },
+      "answer_top1": {
+        "ci95_hi": 0.730956,
+        "ci95_lo": 0.620606,
+        "mean": 0.675781,
+        "n": 32,
+        "std": 0.150854
+      },
+      "final_answer_kl": {
+        "ci95_hi": 0.285981,
+        "ci95_lo": 0.212952,
+        "mean": 0.249466,
+        "n": 32,
+        "std": 0.099834
+      },
+      "final_answer_student_nll": {
+        "ci95_hi": 0.756826,
+        "ci95_lo": 0.638084,
+        "mean": 0.697455,
+        "n": 32,
+        "std": 0.162326
+      },
+      "final_answer_teacher_nll": {
+        "ci95_hi": 0.920515,
+        "ci95_lo": 0.776329,
+        "mean": 0.848422,
+        "n": 32,
+        "std": 0.19711
+      },
+      "final_answer_top1": {
+        "ci95_hi": 0.662703,
+        "ci95_lo": 0.51691,
+        "mean": 0.589807,
+        "n": 32,
+        "std": 0.199306
+      },
+      "think_kl": {
+        "ci95_hi": 0.098915,
+        "ci95_lo": 0.072404,
+        "mean": 0.08566,
+        "n": 32,
+        "std": 0.036242
+      },
+      "think_top1": {
+        "ci95_hi": 0.940677,
+        "ci95_lo": 0.911504,
+        "mean": 0.926091,
+        "n": 32,
+        "std": 0.03988
+      }
+    },
+    "problem_indices": [
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47
+    ],
+    "scored_final_answer_span": {
+      "kl_t_to_s": 0.236963,
+      "n_tokens": 131,
+      "rel_ppl_delta_pct": -14.4142,
+      "student_nll": 0.672622,
+      "student_ppl": 1.95937,
+      "teacher_nll": 0.828273,
+      "teacher_ppl": 2.28936,
+      "top1_agreement": 0.610687
+    },
+    "teacher_forced_exact_final_answer_match": {
+      "student_ci95": [
+        0.00554,
+        0.15744
+      ],
+      "student_n": 1,
+      "student_rate": 0.03125,
+      "teacher_ci95": [
+        0.0,
+        0.10718
+      ],
+      "teacher_n": 0,
+      "teacher_rate": 0.0
+    },
+    "think_span": {
+      "kl_t_to_s": 0.084173,
+      "n_tokens": 3688,
+      "rel_ppl_delta_pct": -2.3184,
+      "student_nll": 0.949376,
+      "student_ppl": 2.5841,
+      "teacher_nll": 0.972834,
+      "teacher_ppl": 2.64543,
+      "top1_agreement": 0.930586
+    }
+  },
+  "d3_hard_protection_floors": {
+    "0": 9216,
+    "1": 7680,
+    "2": 7680,
+    "23": 8448,
+    "26": 8192,
+    "3": 9216,
+    "31": 8832,
+    "4": 7680,
+    "5": 7680,
+    "8": 7680
+  },
+  "deployed_20pct_params": 3363952640,
+  "exact_module32_budget4_match": true,
+  "forecast_vs_observed": {
+    "delta_vs_i4": {
+      "ans": -0.024753,
+      "overall": -0.069656,
+      "think": -0.082798,
+      "wt2_std": -0.116779
+    },
+    "observed_iter5": {
+      "ans": 0.027837,
+      "ctx1024": 0.254225,
+      "div16": 0.277945,
+      "gsm8k_32_overall": 0.093134,
+      "gsm8k_32_top1": 0.914499,
+      "overall": 0.168088,
+      "think": 0.069406,
+      "wt2_std": 0.298911
+    },
+    "preregistered_targets_1212": {
+      "ans": [
+        0.028,
+        0.038
+      ],
+      "ctx1024": [
+        0.25,
+        0.29
+      ],
+      "div16": [
+        0.255,
+        0.295
+      ],
+      "gsm8k_32_overall_max": 0.135,
+      "gsm8k_32_top1_min": 0.9,
+      "overall": [
+        0.165,
+        0.188
+      ],
+      "think": [
+        0.065,
+        0.08
+      ],
+      "wt2_std": [
+        0.33,
+        0.385
+      ]
+    },
+    "reduction_vs_b0_pct": {
+      "ans": 95.294,
+      "overall": 68.57,
+      "think": 79.935,
+      "wt2_std": 63.975
+    }
+  },
+  "gpu_name": "NVIDIA L4",
+  "gradient_steps": 0,
+  "iter5a_3span_anchors": {
+    "anchor_widths": [
+      6144,
+      7168,
+      8192,
+      9216
+    ],
+    "layers": [
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.061958,
+            "kl_ans": 0.20301,
+            "kl_prose": 0.010001,
+            "kl_think": 0.022349
+          },
+          "7168": {
+            "c_combined": 0.058802,
+            "kl_ans": 0.201502,
+            "kl_prose": 0.006382,
+            "kl_think": 0.018515
+          },
+          "8192": {
+            "c_combined": 0.073897,
+            "kl_ans": 0.271156,
+            "kl_prose": 0.003461,
+            "kl_think": 0.015169
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 0
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.033863,
+            "kl_ans": 0.068985,
+            "kl_prose": 0.013839,
+            "kl_think": 0.034631
+          },
+          "7168": {
+            "c_combined": 0.011876,
+            "kl_ans": 0.020595,
+            "kl_prose": 0.008717,
+            "kl_think": 0.009348
+          },
+          "8192": {
+            "c_combined": 0.006939,
+            "kl_ans": 0.012424,
+            "kl_prose": 0.004103,
+            "kl_think": 0.006623
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 1
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.036765,
+            "kl_ans": 0.069563,
+            "kl_prose": 0.031317,
+            "kl_think": 0.017606
+          },
+          "7168": {
+            "c_combined": 0.025871,
+            "kl_ans": 0.056044,
+            "kl_prose": 0.017169,
+            "kl_think": 0.013782
+          },
+          "8192": {
+            "c_combined": 0.009763,
+            "kl_ans": 0.016718,
+            "kl_prose": 0.009615,
+            "kl_think": 0.004191
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 2
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.051634,
+            "kl_ans": 0.152358,
+            "kl_prose": 0.020183,
+            "kl_think": 0.014874
+          },
+          "7168": {
+            "c_combined": 0.035634,
+            "kl_ans": 0.103083,
+            "kl_prose": 0.013688,
+            "kl_think": 0.012346
+          },
+          "8192": {
+            "c_combined": 0.009169,
+            "kl_ans": 0.01831,
+            "kl_prose": 0.007161,
+            "kl_think": 0.004565
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 3
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.029791,
+            "kl_ans": 0.069657,
+            "kl_prose": 0.019081,
+            "kl_think": 0.012635
+          },
+          "7168": {
+            "c_combined": 0.021222,
+            "kl_ans": 0.052826,
+            "kl_prose": 0.012276,
+            "kl_think": 0.008304
+          },
+          "8192": {
+            "c_combined": 0.011973,
+            "kl_ans": 0.033382,
+            "kl_prose": 0.005428,
+            "kl_think": 0.003951
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 4
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.031162,
+            "kl_ans": 0.064616,
+            "kl_prose": 0.023407,
+            "kl_think": 0.014914
+          },
+          "7168": {
+            "c_combined": 0.029771,
+            "kl_ans": 0.08068,
+            "kl_prose": 0.01415,
+            "kl_think": 0.010777
+          },
+          "8192": {
+            "c_combined": 0.007517,
+            "kl_ans": 0.01276,
+            "kl_prose": 0.005834,
+            "kl_think": 0.005671
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 5
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.034737,
+            "kl_ans": 0.069251,
+            "kl_prose": 0.02969,
+            "kl_think": 0.013547
+          },
+          "7168": {
+            "c_combined": 0.020387,
+            "kl_ans": 0.037492,
+            "kl_prose": 0.017495,
+            "kl_think": 0.010472
+          },
+          "8192": {
+            "c_combined": 0.009628,
+            "kl_ans": 0.016036,
+            "kl_prose": 0.009183,
+            "kl_think": 0.004955
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 6
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.018329,
+            "kl_ans": 0.027379,
+            "kl_prose": 0.018141,
+            "kl_think": 0.011071
+          },
+          "7168": {
+            "c_combined": 0.011573,
+            "kl_ans": 0.016913,
+            "kl_prose": 0.011507,
+            "kl_think": 0.007221
+          },
+          "8192": {
+            "c_combined": 0.006826,
+            "kl_ans": 0.011597,
+            "kl_prose": 0.00608,
+            "kl_think": 0.003971
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 7
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.020147,
+            "kl_ans": 0.03468,
+            "kl_prose": 0.016168,
+            "kl_think": 0.014006
+          },
+          "7168": {
+            "c_combined": 0.015496,
+            "kl_ans": 0.029447,
+            "kl_prose": 0.011222,
+            "kl_think": 0.010283
+          },
+          "8192": {
+            "c_combined": 0.007195,
+            "kl_ans": 0.008513,
+            "kl_prose": 0.005607,
+            "kl_think": 0.008478
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 8
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.014319,
+            "kl_ans": 0.022712,
+            "kl_prose": 0.014019,
+            "kl_think": 0.007774
+          },
+          "7168": {
+            "c_combined": 0.008148,
+            "kl_ans": 0.010187,
+            "kl_prose": 0.008794,
+            "kl_think": 0.005479
+          },
+          "8192": {
+            "c_combined": 0.004672,
+            "kl_ans": 0.006461,
+            "kl_prose": 0.004829,
+            "kl_think": 0.002945
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 9
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.011946,
+            "kl_ans": 0.020212,
+            "kl_prose": 0.009555,
+            "kl_think": 0.008645
+          },
+          "7168": {
+            "c_combined": 0.007931,
+            "kl_ans": 0.013473,
+            "kl_prose": 0.006674,
+            "kl_think": 0.005197
+          },
+          "8192": {
+            "c_combined": 0.004301,
+            "kl_ans": 0.007407,
+            "kl_prose": 0.003692,
+            "kl_think": 0.002626
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 10
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.010597,
+            "kl_ans": 0.020614,
+            "kl_prose": 0.007009,
+            "kl_think": 0.007633
+          },
+          "7168": {
+            "c_combined": 0.007801,
+            "kl_ans": 0.016901,
+            "kl_prose": 0.004678,
+            "kl_think": 0.004902
+          },
+          "8192": {
+            "c_combined": 0.004184,
+            "kl_ans": 0.008606,
+            "kl_prose": 0.00262,
+            "kl_think": 0.002844
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 11
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.009211,
+            "kl_ans": 0.017346,
+            "kl_prose": 0.005281,
+            "kl_think": 0.008325
+          },
+          "7168": {
+            "c_combined": 0.005975,
+            "kl_ans": 0.010816,
+            "kl_prose": 0.003611,
+            "kl_think": 0.005487
+          },
+          "8192": {
+            "c_combined": 0.003917,
+            "kl_ans": 0.008313,
+            "kl_prose": 0.002121,
+            "kl_think": 0.002947
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 12
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.010728,
+            "kl_ans": 0.02476,
+            "kl_prose": 0.004882,
+            "kl_think": 0.007805
+          },
+          "7168": {
+            "c_combined": 0.007313,
+            "kl_ans": 0.017707,
+            "kl_prose": 0.003206,
+            "kl_think": 0.004811
+          },
+          "8192": {
+            "c_combined": 0.005071,
+            "kl_ans": 0.013902,
+            "kl_prose": 0.001966,
+            "kl_think": 0.002368
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 13
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.007361,
+            "kl_ans": 0.013853,
+            "kl_prose": 0.004407,
+            "kl_think": 0.006382
+          },
+          "7168": {
+            "c_combined": 0.004811,
+            "kl_ans": 0.008587,
+            "kl_prose": 0.00295,
+            "kl_think": 0.004458
+          },
+          "8192": {
+            "c_combined": 0.002615,
+            "kl_ans": 0.004527,
+            "kl_prose": 0.001711,
+            "kl_think": 0.002377
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 14
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.006235,
+            "kl_ans": 0.010163,
+            "kl_prose": 0.003847,
+            "kl_think": 0.006544
+          },
+          "7168": {
+            "c_combined": 0.004648,
+            "kl_ans": 0.008549,
+            "kl_prose": 0.002644,
+            "kl_think": 0.004405
+          },
+          "8192": {
+            "c_combined": 0.002695,
+            "kl_ans": 0.00521,
+            "kl_prose": 0.001609,
+            "kl_think": 0.002229
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 15
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.006796,
+            "kl_ans": 0.010872,
+            "kl_prose": 0.004357,
+            "kl_think": 0.007057
+          },
+          "7168": {
+            "c_combined": 0.004435,
+            "kl_ans": 0.007603,
+            "kl_prose": 0.002806,
+            "kl_think": 0.00424
+          },
+          "8192": {
+            "c_combined": 0.002366,
+            "kl_ans": 0.003519,
+            "kl_prose": 0.001601,
+            "kl_think": 0.002552
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 16
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.006,
+            "kl_ans": 0.00889,
+            "kl_prose": 0.004431,
+            "kl_think": 0.005947
+          },
+          "7168": {
+            "c_combined": 0.004159,
+            "kl_ans": 0.006387,
+            "kl_prose": 0.003023,
+            "kl_think": 0.004005
+          },
+          "8192": {
+            "c_combined": 0.002155,
+            "kl_ans": 0.002965,
+            "kl_prose": 0.001775,
+            "kl_think": 0.00205
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 17
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.008216,
+            "kl_ans": 0.012702,
+            "kl_prose": 0.005472,
+            "kl_think": 0.008595
+          },
+          "7168": {
+            "c_combined": 0.006336,
+            "kl_ans": 0.013369,
+            "kl_prose": 0.003524,
+            "kl_think": 0.004691
+          },
+          "8192": {
+            "c_combined": 0.003644,
+            "kl_ans": 0.008086,
+            "kl_prose": 0.001953,
+            "kl_think": 0.00248
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 18
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.009379,
+            "kl_ans": 0.012219,
+            "kl_prose": 0.007693,
+            "kl_think": 0.00954
+          },
+          "7168": {
+            "c_combined": 0.006751,
+            "kl_ans": 0.009245,
+            "kl_prose": 0.005267,
+            "kl_think": 0.006898
+          },
+          "8192": {
+            "c_combined": 0.003572,
+            "kl_ans": 0.006065,
+            "kl_prose": 0.002725,
+            "kl_think": 0.002766
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 19
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.00853,
+            "kl_ans": 0.007907,
+            "kl_prose": 0.009595,
+            "kl_think": 0.007451
+          },
+          "7168": {
+            "c_combined": 0.005237,
+            "kl_ans": 0.004355,
+            "kl_prose": 0.006077,
+            "kl_think": 0.004713
+          },
+          "8192": {
+            "c_combined": 0.00285,
+            "kl_ans": 0.002929,
+            "kl_prose": 0.00318,
+            "kl_think": 0.002289
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 20
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.008126,
+            "kl_ans": 0.006251,
+            "kl_prose": 0.009588,
+            "kl_think": 0.007494
+          },
+          "7168": {
+            "c_combined": 0.00529,
+            "kl_ans": 0.004746,
+            "kl_prose": 0.006122,
+            "kl_think": 0.004494
+          },
+          "8192": {
+            "c_combined": 0.002776,
+            "kl_ans": 0.002914,
+            "kl_prose": 0.002929,
+            "kl_think": 0.002433
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 21
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.013369,
+            "kl_ans": 0.014947,
+            "kl_prose": 0.015016,
+            "kl_think": 0.009583
+          },
+          "7168": {
+            "c_combined": 0.007343,
+            "kl_ans": 0.007547,
+            "kl_prose": 0.008095,
+            "kl_think": 0.006046
+          },
+          "8192": {
+            "c_combined": 0.003116,
+            "kl_ans": 0.002876,
+            "kl_prose": 0.003658,
+            "kl_think": 0.002502
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 22
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.021451,
+            "kl_ans": 0.0045,
+            "kl_prose": 0.029619,
+            "kl_think": 0.023323
+          },
+          "7168": {
+            "c_combined": 0.011753,
+            "kl_ans": 0.003353,
+            "kl_prose": 0.014722,
+            "kl_think": 0.0143
+          },
+          "8192": {
+            "c_combined": 0.006515,
+            "kl_ans": 0.002685,
+            "kl_prose": 0.009706,
+            "kl_think": 0.00492
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 23
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.013533,
+            "kl_ans": 0.002573,
+            "kl_prose": 0.022388,
+            "kl_think": 0.009384
+          },
+          "7168": {
+            "c_combined": 0.007812,
+            "kl_ans": 0.002,
+            "kl_prose": 0.013054,
+            "kl_think": 0.004792
+          },
+          "8192": {
+            "c_combined": 0.003488,
+            "kl_ans": 0.000958,
+            "kl_prose": 0.00569,
+            "kl_think": 0.002293
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 24
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.012167,
+            "kl_ans": 0.002843,
+            "kl_prose": 0.020857,
+            "kl_think": 0.006901
+          },
+          "7168": {
+            "c_combined": 0.008175,
+            "kl_ans": 0.002227,
+            "kl_prose": 0.013998,
+            "kl_think": 0.004398
+          },
+          "8192": {
+            "c_combined": 0.004266,
+            "kl_ans": 0.001833,
+            "kl_prose": 0.007166,
+            "kl_think": 0.001943
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 25
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.015995,
+            "kl_ans": 0.001498,
+            "kl_prose": 0.026574,
+            "kl_think": 0.012206
+          },
+          "7168": {
+            "c_combined": 0.009319,
+            "kl_ans": 0.001148,
+            "kl_prose": 0.015169,
+            "kl_think": 0.007353
+          },
+          "8192": {
+            "c_combined": 0.005559,
+            "kl_ans": 0.000836,
+            "kl_prose": 0.008373,
+            "kl_think": 0.005273
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 26
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.012796,
+            "kl_ans": 0.001496,
+            "kl_prose": 0.024934,
+            "kl_think": 0.004004
+          },
+          "7168": {
+            "c_combined": 0.008313,
+            "kl_ans": 0.001036,
+            "kl_prose": 0.016427,
+            "kl_think": 0.002205
+          },
+          "8192": {
+            "c_combined": 0.004658,
+            "kl_ans": 0.000826,
+            "kl_prose": 0.008845,
+            "kl_think": 0.00157
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 27
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.012251,
+            "kl_ans": 0.003618,
+            "kl_prose": 0.022597,
+            "kl_think": 0.003927
+          },
+          "7168": {
+            "c_combined": 0.007876,
+            "kl_ans": 0.003353,
+            "kl_prose": 0.013591,
+            "kl_think": 0.003072
+          },
+          "8192": {
+            "c_combined": 0.004571,
+            "kl_ans": 0.003183,
+            "kl_prose": 0.006865,
+            "kl_think": 0.002288
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 28
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.009521,
+            "kl_ans": 0.001215,
+            "kl_prose": 0.017752,
+            "kl_think": 0.004096
+          },
+          "7168": {
+            "c_combined": 0.006213,
+            "kl_ans": 0.0009,
+            "kl_prose": 0.011265,
+            "kl_think": 0.003061
+          },
+          "8192": {
+            "c_combined": 0.003336,
+            "kl_ans": 0.000518,
+            "kl_prose": 0.005843,
+            "kl_think": 0.001923
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 29
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.014308,
+            "kl_ans": 0.002711,
+            "kl_prose": 0.024724,
+            "kl_think": 0.008348
+          },
+          "7168": {
+            "c_combined": 0.008952,
+            "kl_ans": 0.002226,
+            "kl_prose": 0.014734,
+            "kl_think": 0.005883
+          },
+          "8192": {
+            "c_combined": 0.005673,
+            "kl_ans": 0.00134,
+            "kl_prose": 0.008384,
+            "kl_think": 0.005219
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "delta",
+        "layer": 30
+      },
+      {
+        "anchors": {
+          "6144": {
+            "c_combined": 0.046341,
+            "kl_ans": 0.03063,
+            "kl_prose": 0.064747,
+            "kl_think": 0.031824
+          },
+          "7168": {
+            "c_combined": 0.033184,
+            "kl_ans": 0.018823,
+            "kl_prose": 0.050056,
+            "kl_think": 0.019843
+          },
+          "8192": {
+            "c_combined": 0.011858,
+            "kl_ans": 0.006971,
+            "kl_prose": 0.014517,
+            "kl_think": 0.011942
+          },
+          "9216": {
+            "c_combined": 0.0,
+            "kl_ans": 0.0,
+            "kl_prose": 0.0,
+            "kl_think": 0.0
+          }
+        },
+        "kind": "attn",
+        "layer": 31
+      }
+    ],
+    "wall_s": 545.75,
+    "weights": {
+      "ans": 0.25,
+      "prose": 0.45,
+      "think": 0.3
+    }
+  },
+  "iter5a_ab_scores": {
+    "4B_attn8_489g": 0.299619,
+    "pure_ffn_509g": 0.333745
+  },
+  "iter5a_winner_mode": "4B_attn8_489g",
+  "iter5b_tier1_diag": {
+    "bias_coupled_ok": true,
+    "eta_grid": [
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "kl_train_final": 0.014294,
+    "kl_val_final": 0.128037,
+    "layer_diags": [
+      {
+        "ans_mse_va_after": 0.0,
+        "ans_mse_va_before": 0.0,
+        "best_eta": 0.0,
+        "best_mu": 0.0,
+        "ffn_accepted": false,
+        "kind": "delta",
+        "layer": 0,
+        "mse_va_after": 2e-06,
+        "mse_va_before": 2e-06,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 0.0,
+        "ans_mse_va_before": 0.0,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 1,
+        "mse_va_after": 3e-06,
+        "mse_va_before": 3e-06,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 0.0,
+        "ans_mse_va_before": 0.0,
+        "best_eta": 0.0,
+        "best_mu": 0.0,
+        "ffn_accepted": false,
+        "kind": "delta",
+        "layer": 2,
+        "mse_va_after": 5e-06,
+        "mse_va_before": 5e-06,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 4e-06,
+        "ans_mse_va_before": 5e-06,
+        "best_eta": 0.75,
+        "best_mu": 30.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 3,
+        "mse_va_after": 2.5e-05,
+        "mse_va_before": 2.7e-05,
+        "oproj_accepted": true,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 6e-06,
+        "ans_mse_va_before": 7e-06,
+        "best_eta": 0.5,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 4,
+        "mse_va_after": 3.4e-05,
+        "mse_va_before": 3.4e-05,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 9e-06,
+        "ans_mse_va_before": 9e-06,
+        "best_eta": 0.25,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 5,
+        "mse_va_after": 4e-05,
+        "mse_va_before": 4e-05,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 1.1e-05,
+        "ans_mse_va_before": 1.2e-05,
+        "best_eta": 0.25,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 6,
+        "mse_va_after": 4.5e-05,
+        "mse_va_before": 4.5e-05,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 8.7e-05,
+        "ans_mse_va_before": 0.000519,
+        "best_eta": 1.0,
+        "best_mu": 30.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 7,
+        "mse_va_after": 0.000433,
+        "mse_va_before": 0.000801,
+        "oproj_accepted": true,
+        "width_s": 7168
+      },
+      {
+        "ans_mse_va_after": 7.7e-05,
+        "ans_mse_va_before": 8.3e-05,
+        "best_eta": 0.75,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 8,
+        "mse_va_after": 0.00037,
+        "mse_va_before": 0.000378,
+        "oproj_accepted": false,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 0.000147,
+        "ans_mse_va_before": 0.000527,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 9,
+        "mse_va_after": 0.000677,
+        "mse_va_before": 0.000991,
+        "oproj_accepted": false,
+        "width_s": 7168
+      },
+      {
+        "ans_mse_va_after": 0.000229,
+        "ans_mse_va_before": 0.000909,
+        "best_eta": 1.0,
+        "best_mu": 30.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 10,
+        "mse_va_after": 0.0011,
+        "mse_va_before": 0.001569,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.000358,
+        "ans_mse_va_before": 0.001007,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 11,
+        "mse_va_after": 0.001506,
+        "mse_va_before": 0.001938,
+        "oproj_accepted": true,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.000457,
+        "ans_mse_va_before": 0.001309,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 12,
+        "mse_va_after": 0.001781,
+        "mse_va_before": 0.002221,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.000596,
+        "ans_mse_va_before": 0.001403,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 13,
+        "mse_va_after": 0.002166,
+        "mse_va_before": 0.002574,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.000754,
+        "ans_mse_va_before": 0.001602,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 14,
+        "mse_va_after": 0.002517,
+        "mse_va_before": 0.002859,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.001062,
+        "ans_mse_va_before": 0.001906,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 15,
+        "mse_va_after": 0.002999,
+        "mse_va_before": 0.003358,
+        "oproj_accepted": true,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.001317,
+        "ans_mse_va_before": 0.002597,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 16,
+        "mse_va_after": 0.003445,
+        "mse_va_before": 0.003973,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.001487,
+        "ans_mse_va_before": 0.002911,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 17,
+        "mse_va_after": 0.003654,
+        "mse_va_before": 0.00424,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.002042,
+        "ans_mse_va_before": 0.00427,
+        "best_eta": 1.0,
+        "best_mu": 100.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 18,
+        "mse_va_after": 0.004628,
+        "mse_va_before": 0.005573,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.003321,
+        "ans_mse_va_before": 0.006638,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 19,
+        "mse_va_after": 0.006599,
+        "mse_va_before": 0.008288,
+        "oproj_accepted": true,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.004345,
+        "ans_mse_va_before": 0.007688,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 20,
+        "mse_va_after": 0.008294,
+        "mse_va_before": 0.01038,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.006006,
+        "ans_mse_va_before": 0.010869,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 21,
+        "mse_va_after": 0.010644,
+        "mse_va_before": 0.012939,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.007574,
+        "ans_mse_va_before": 0.012491,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 22,
+        "mse_va_after": 0.013167,
+        "mse_va_before": 0.014972,
+        "oproj_accepted": false,
+        "width_s": 7040
+      },
+      {
+        "ans_mse_va_after": 0.008949,
+        "ans_mse_va_before": 0.00915,
+        "best_eta": 0.5,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 23,
+        "mse_va_after": 0.014789,
+        "mse_va_before": 0.014946,
+        "oproj_accepted": true,
+        "width_s": 9216
+      },
+      {
+        "ans_mse_va_after": 0.011084,
+        "ans_mse_va_before": 0.015617,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 24,
+        "mse_va_after": 0.018494,
+        "mse_va_before": 0.021602,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.013251,
+        "ans_mse_va_before": 0.017907,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 25,
+        "mse_va_after": 0.022157,
+        "mse_va_before": 0.025405,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.015701,
+        "ans_mse_va_before": 0.017254,
+        "best_eta": 1.0,
+        "best_mu": 1000.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 26,
+        "mse_va_after": 0.025768,
+        "mse_va_before": 0.02713,
+        "oproj_accepted": false,
+        "width_s": 8192
+      },
+      {
+        "ans_mse_va_after": 0.020063,
+        "ans_mse_va_before": 0.023884,
+        "best_eta": 1.0,
+        "best_mu": 300.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 27,
+        "mse_va_after": 0.032934,
+        "mse_va_before": 0.035999,
+        "oproj_accepted": true,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.027327,
+        "ans_mse_va_before": 0.031517,
+        "best_eta": 1.0,
+        "best_mu": 1000.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 28,
+        "mse_va_after": 0.042575,
+        "mse_va_before": 0.04644,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.034719,
+        "ans_mse_va_before": 0.039245,
+        "best_eta": 1.0,
+        "best_mu": 1000.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 29,
+        "mse_va_after": 0.055053,
+        "mse_va_before": 0.059777,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.046502,
+        "ans_mse_va_before": 0.052846,
+        "best_eta": 1.0,
+        "best_mu": 1000.0,
+        "ffn_accepted": true,
+        "kind": "delta",
+        "layer": 30,
+        "mse_va_after": 0.072941,
+        "mse_va_before": 0.078827,
+        "oproj_accepted": false,
+        "width_s": 6144
+      },
+      {
+        "ans_mse_va_after": 0.06986,
+        "ans_mse_va_before": 0.070732,
+        "best_eta": 1.0,
+        "best_mu": 3000.0,
+        "ffn_accepted": true,
+        "kind": "attn",
+        "layer": 31,
+        "mse_va_after": 0.106317,
+        "mse_va_before": 0.108016,
+        "oproj_accepted": true,
+        "width_s": 9216
+      }
+    ],
+    "mm_coupled_ok": false,
+    "mu_grid": [
+      10.0,
+      30.0,
+      100.0,
+      300.0,
+      1000.0,
+      3000.0
+    ],
+    "n_accepted_ffn": 30,
+    "n_accepted_oproj": 8,
+    "n_train_tokens": 32768,
+    "n_val_tokens": 4096,
+    "post_core_mm_scale": {
+      "kl_train_after": 0.01394889551261961,
+      "kl_train_before": 0.01394889551261961,
+      "kl_val_after": 0.1276849791512363,
+      "kl_val_before": 0.1276849791512363,
+      "outer_history": [
+        {
+          "kl_after": 0.013617218840938848,
+          "kl_before": 0.01394889551261961,
+          "majorizer_delta": -0.0003284813849341081,
+          "step_accepted": 1.0
+        }
+      ],
+      "rolled_back": true,
+      "zero_backprop_verified": true
+    },
+    "post_core_tail_bias": {
+      "kl_train_after": 0.01394889551261961,
+      "kl_train_before": 0.015483621940184154,
+      "kl_val_after": 0.1276849791512363,
+      "kl_val_before": 0.12777925267327392,
+      "rolled_back": false,
+      "step_history": [
+        {
+          "actual_drop": 0.0015295432587409188,
+          "certified_min_drop_dkl_agg": 0.0015053192129150564,
+          "certified_min_drop_realized": 0.0015053192129150564,
+          "kl_after": 0.013954078681443235,
+          "kl_before": 0.015483621940184154,
+          "proposed_theoretical_dkl_agg": 0.001505942032971064,
+          "step_accepted": true
+        },
+        {
+          "actual_drop": 5.183168823625836e-06,
+          "certified_min_drop_dkl_agg": 3.9512352626569475e-06,
+          "certified_min_drop_realized": 3.9512352626569475e-06,
+          "kl_after": 0.01394889551261961,
+          "kl_before": 0.013954078681443235,
+          "proposed_theoretical_dkl_agg": 4.10838668194045e-06,
+          "step_accepted": true
+        }
+      ],
+      "zero_backprop_verified": true
+    },
+    "rms_coupled_ok": false,
+    "rmsnorm_newton_cg": {
+      "accepted": true,
+      "kl_val_after": 0.1278446372347263,
+      "kl_val_before": 0.1279379269590601,
+      "kl_val_drop": 9.32897243337838e-05
+    },
+    "val_after_bias": {
+      "ans": 0.05501032870755855,
+      "overall": 0.12803747844357885,
+      "prose": 0.16510335396900033,
+      "think": 0.09088967676573123
+    },
+    "val_after_mm": {
+      "ans": 0.05501032870755855,
+      "overall": 0.12803747844357885,
+      "prose": 0.16510335396900033,
+      "think": 0.09088967676573123
+    },
+    "val_after_rms": {
+      "ans": 0.05561126126647885,
+      "overall": 0.128136858751276,
+      "prose": 0.16512576049545358,
+      "think": 0.09140205044677821
+    },
+    "val_before_rms": {
+      "ans": 0.05561126126647885,
+      "overall": 0.128136858751276,
+      "prose": 0.16512576049545358,
+      "think": 0.09140205044677821
+    },
+    "val_over_train_ratio": 8.957,
+    "wall_s": 1464.61
+  },
+  "module32_certificates": {
+    "terminal_certificate_combined_overall": {
+      "kl_exact_fp64": 0.1680577249282866,
+      "max_logit_oscillation_R": 33.5078125,
+      "n_tokens": 7459,
+      "sandwich_valid": true,
+      "sharp_range_upper": 9.18179952580253,
+      "sharp_sandwich_fisher_upper": 752311459.7264986,
+      "sharp_sandwich_lower": 0.02046341388686078,
+      "terminal_certificate_tight_upper": 7.99416970012271
+    },
+    "terminal_certificate_wt2_std_2048": {
+      "kl_exact_fp64": 0.2989167180321104,
+      "max_logit_oscillation_R": 26.869140625,
+      "n_tokens": 2032,
+      "sandwich_valid": true,
+      "sharp_range_upper": 9.63348161142179,
+      "sharp_sandwich_fisher_upper": 1565304.349755744,
+      "sharp_sandwich_lower": 0.03206902805713853,
+      "terminal_certificate_tight_upper": 9.433129217483888
+    }
+  },
+  "peak_vram_gib": 9.441,
+  "provenance": {
+    "dependency_sha256": {
+      "atg_transport_v70.py": "43b968dda39117e7f779f44041eb87239588a0c2c78b576a7857dbb7cd0ebba9",
+      "attn_to_delta_transport_v73.py": "91f256c1c0aecc33de85ad3dd25555c5ad1c904d3608b05cabf17e9d2fbe7e29",
+      "chord_v70_macroblock.py": "b18826f765dabc1e4fdca8750f070e36350a5ca7e615d78b70fc6370d89ff28f",
+      "cuda_v73_dyadic_flash.py": "bee8e8e377350c1a91f3a0f3f297993d8484700d89c05da603174a882d37626f",
+      "cuda_v73_persistent_megakernel.py": "2672b313f774aeaf249ad9c1a995c6fb082290e07ab3c94100fe2a8ee7c903d2",
+      "eval_suite_v73.py": "bac2d81e80bf9636416c0f86d8a170c81e32b6360889b5c3806e89a10be507d0",
+      "macroblock_v73/__init__.py": "2bffecacb2ae316ee6271a0a04522bbdfd90b62f9e59b1413e26640fa41b495b",
+      "macroblock_v73/config_and_norms.py": "bba8d8d2321653a2c57dc5be6441e8d1bebba95206bc579b015c10107579a41b",
+      "macroblock_v73/delta_net.py": "637c0f3bfaf3a09aaf70257c77f77fb140dd9930ccb9eee455d43448cca2c1bd",
+      "macroblock_v73/grouped_paged.py": "2c42b2e4a4e4648cba98f8774f433da788ba1e02ca0ec88ec283161f6fce7c26",
+      "macroblock_v73/model.py": "e2bcad70c28d2b9beefaf6c262d5ee31de0acfbdf2a3726ffefdda5c62d5c6f7",
+      "macroblock_v73/selftest.py": "950bbc3bb07776cea282ccc60c822d54c6c30e1c144e8cad026d8f4429814026",
+      "pilot_qwen35_0p8b_v70.py": "e18696dc63287a72718cce04fdb450e25642b9c9968001b5ed2aaca7779d055a",
+      "subquadratic_grouped_paged_v73.py": "d4425bed15095f9827aab19014643a52e52c5a8e2bd334b250bdf156529abced",
+      "tier1_zero_backprop_v70.py": "3a0839f5e073d992b95173adf9364f8a6cfc39398c6044e00972e562fddd2aae",
+      "vocab_compression_v73.py": "6c6a45d78fe72375c128d78eac89db91a843f2362f6405ffc6eb25ffdd6986c7"
+    },
+    "evaluation_config": {
+      "datasets": [
+        {
+          "domain": "prose",
+          "n_docs": 128,
+          "name": "Salesforce/wikitext:wikitext-2-raw-v1",
+          "sha256": null,
+          "split": "train_disjoint_cal+val_4k+std+div16+ctx1024",
+          "token_count": 36736,
+          "version": null
+        },
+        {
+          "domain": "math",
+          "n_docs": 128,
+          "name": "openai/gsm8k:main",
+          "sha256": null,
+          "split": "train_disjoint_cal+test_16+test_24_cached_direct_and_think768+test_32_scored",
+          "token_count": 32768,
+          "version": null
+        }
+      ],
+      "seeds": {
+        "seed": 20260730
+      },
+      "student_config_fingerprint_scope": "canonical_json",
+      "student_config_sha256": "aecc51164b374e9896058b2122c7397d45482864a02c9833a67c10f9463ee915",
+      "student_path_label": "I5_proof_driven_20pct_dense",
+      "teacher_config_fingerprint_scope": "canonical_json",
+      "teacher_config_sha256": "0b2ffbe10c7d866d3dac65d4f3d095ed01511773111cb44abdbf596f5ec15c7a",
+      "total_declared_dataset_tokens": 69504
+    },
+    "git": {
+      "available": false,
+      "branch": null,
+      "commit_sha": null,
+      "dirty_file_count": null,
+      "is_dirty": null,
+      "status_error": "fatal: not a git repository (or any of the parent directories): .git"
+    },
+    "hardware": {
+      "compute_capability": "8.9",
+      "cuda_allow_tf32_matmul": false,
+      "cuda_available": true,
+      "cudnn_benchmark": false,
+      "cudnn_deterministic": false,
+      "device": "cuda",
+      "gpu_name": "NVIDIA L4",
+      "ozaki_fp64_env": {
+        "CUBLAS_EMULATE_DOUBLE_PRECISION": "1",
+        "CUBLAS_EMULATION_STRATEGY": "performant",
+        "CUBLAS_WORKSPACE_CONFIG": null,
+        "TORCH_COMPILE_DISABLE": null
+      },
+      "total_vram_mb": 22563.125
+    },
+    "notes": {
+      "closed_loop_iter": 5,
+      "gpu_only_compliant_666": true,
+      "gradient_steps": 0,
+      "ozaki_fp64": true
+    },
+    "runtime": {
+      "cuda_version": "13.0",
+      "cudnn_version": 92400,
+      "datasets_version": "5.0.1",
+      "lm_eval_version": null,
+      "numpy_version": "2.4.6",
+      "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+      "python_version": "3.13.18",
+      "torch_deterministic_algorithms": false,
+      "torch_num_threads": 6,
+      "torch_version": "2.14.1+cu130",
+      "transformers_version": "5.24.1"
+    },
+    "schema_version": "chord.v7_3.eval_suite.v1",
+    "timestamp_utc": "2026-12-19T21:10:13.418680+00:00"
+  },
+  "rungs": {
+    "I5_proof_driven_20pct_dense": {
+      "dp_widths": [
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        7168,
+        9216,
+        7168,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        7040,
+        9216,
+        6144,
+        6144,
+        8192,
+        6144,
+        6144,
+        6144,
+        6144,
+        9216
+      ],
+      "mode": "4B_attn8_489g",
+      "params": 3363952640,
+      "per_domain": {
+        "answer_span": {
+          "ce_t_to_s": 0.6669035919154219,
+          "delta_nll": 0.14088494389676276,
+          "domain": "answer_span",
+          "kl_t_to_s": 0.02783700816303179,
+          "n_batches": 16,
+          "n_tokens": 89,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dense",
+          "rel_ppl_delta_pct": 15.12921771725096,
+          "student_head_type": "indexed_callable",
+          "student_nll": 3.362217265453731,
+          "student_ppl": 28.853094977614127,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.6292134831460674,
+          "teacher_entropy": 0.6390665837523902,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 3.221332321556968,
+          "teacher_ppl": 25.061487908721176,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6292134831460674,
+          "top1_acc_delta": 0.0,
+          "top1_agreement": 0.9438202247191011
+        },
+        "overall": {
+          "ce_t_to_s": 1.6526470602973102,
+          "delta_nll": 0.16485227741087582,
+          "domain": "overall",
+          "kl_t_to_s": 0.1680875992801266,
+          "n_batches": 24,
+          "n_tokens": 7459,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dense",
+          "rel_ppl_delta_pct": 17.92189085740024,
+          "student_head_type": "indexed_callable",
+          "student_nll": 1.9553426100895912,
+          "student_ppl": 7.066339608265455,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5992760423649283,
+          "teacher_entropy": 1.484559461017183,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 1.7904903326787154,
+          "teacher_ppl": 5.992390010783145,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6282343477677973,
+          "top1_acc_delta": -0.028958305402869033,
+          "top1_agreement": 0.8498458238369755
+        },
+        "think_span": {
+          "ce_t_to_s": 0.5832678016969022,
+          "delta_nll": 0.035427446006663255,
+          "domain": "think_span",
+          "kl_t_to_s": 0.06940617961016543,
+          "n_batches": 16,
+          "n_tokens": 2205,
+          "passes_5pct_ppl_gate": true,
+          "path_label": "I5_proof_driven_20pct_dense",
+          "rel_ppl_delta_pct": 3.6062474931137336,
+          "student_head_type": "indexed_callable",
+          "student_nll": 0.9606544165708764,
+          "student_ppl": 2.6134061702393727,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.7950113378684808,
+          "teacher_entropy": 0.5138616220867369,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 0.9252269705642131,
+          "teacher_ppl": 2.5224407151828125,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.8058956916099773,
+          "top1_acc_delta": -0.010884353741496544,
+          "top1_agreement": 0.9356009070294785
+        },
+        "wt2_ctx1024": {
+          "ce_t_to_s": 2.0511936531132973,
+          "delta_nll": 0.23289333600506668,
+          "domain": "wt2_ctx1024",
+          "kl_t_to_s": 0.2542250276859637,
+          "n_batches": 4,
+          "n_tokens": 4091,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dense",
+          "rel_ppl_delta_pct": 26.224683585647934,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.236626766131322,
+          "student_ppl": 9.361698766145125,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.533854803226595,
+          "teacher_entropy": 1.7969686254273334,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.0037334301262555,
+          "teacher_ppl": 7.416694183901741,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5666096308970912,
+          "top1_acc_delta": -0.0327548276704962,
+          "top1_agreement": 0.8098264483011489
+        },
+        "wt2_div16_8192": {
+          "ce_t_to_s": 2.7268738519485267,
+          "delta_nll": 0.2883985620549683,
+          "domain": "wt2_div16_8192",
+          "kl_t_to_s": 0.27794516960322907,
+          "n_batches": 64,
+          "n_tokens": 8128,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dense",
+          "rel_ppl_delta_pct": 33.42889951242355,
+          "student_head_type": "indexed_callable",
+          "student_nll": 3.0244682065933044,
+          "student_ppl": 20.583055866792822,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.4269192913385827,
+          "teacher_entropy": 2.4489286823452967,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.736069644538336,
+          "teacher_ppl": 15.426235202424296,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.46825787401574803,
+          "top1_acc_delta": -0.041338582677165336,
+          "top1_agreement": 0.7794045275590551
+        },
+        "wt2_std_2048": {
+          "ce_t_to_s": 2.6467102902052706,
+          "delta_nll": 0.316101520960665,
+          "domain": "wt2_std_2048",
+          "kl_t_to_s": 0.2989106459413974,
+          "n_batches": 16,
+          "n_tokens": 2032,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dense",
+          "rel_ppl_delta_pct": 37.17695119158677,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.846090730937409,
+          "student_ppl": 17.220331177153913,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.4655511811023622,
+          "teacher_entropy": 2.347799644263874,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.529989209976744,
+          "teacher_ppl": 12.553370684775839,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5103346456692913,
+          "top1_acc_delta": -0.04478346456692911,
+          "top1_agreement": 0.7874015748031497
+        }
+      }
+    },
+    "I5_proof_driven_20pct_dyadic_k9_uncal": {
+      "dp_widths": [
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        7168,
+        9216,
+        7168,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        7040,
+        9216,
+        6144,
+        6144,
+        8192,
+        6144,
+        6144,
+        6144,
+        6144,
+        9216
+      ],
+      "mode": "4B_attn8_489g",
+      "params": 3363952640,
+      "per_domain": {
+        "answer_span": {
+          "ce_t_to_s": 0.6668118074731283,
+          "delta_nll": 0.14235623279192566,
+          "domain": "answer_span",
+          "kl_t_to_s": 0.027745223720738045,
+          "n_batches": 16,
+          "n_tokens": 89,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dyadic_k9_uncal",
+          "rel_ppl_delta_pct": 15.298730727513327,
+          "student_head_type": "indexed_callable",
+          "student_nll": 3.3636885543488937,
+          "student_ppl": 28.89557746018474,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.6292134831460674,
+          "teacher_entropy": 0.6390665837523902,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 3.221332321556968,
+          "teacher_ppl": 25.061487908721176,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6292134831460674,
+          "top1_acc_delta": 0.0,
+          "top1_agreement": 0.9550561797752809
+        },
+        "overall": {
+          "ce_t_to_s": 1.65734727786262,
+          "delta_nll": 0.16914452418172887,
+          "domain": "overall",
+          "kl_t_to_s": 0.17278781684543776,
+          "n_batches": 24,
+          "n_tokens": 7459,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dyadic_k9_uncal",
+          "rel_ppl_delta_pct": 18.429128528521204,
+          "student_head_type": "indexed_callable",
+          "student_nll": 1.9596348568604443,
+          "student_ppl": 7.0967352678006375,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5987397774500604,
+          "teacher_entropy": 1.484559461017183,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 1.7904903326787154,
+          "teacher_ppl": 5.992390010783145,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6282343477677973,
+          "top1_acc_delta": -0.029494570317736946,
+          "top1_agreement": 0.8491754926933905
+        },
+        "think_span": {
+          "ce_t_to_s": 0.5829366792416087,
+          "delta_nll": 0.035314335345449255,
+          "domain": "think_span",
+          "kl_t_to_s": 0.06907505715487187,
+          "n_batches": 16,
+          "n_tokens": 2205,
+          "passes_5pct_ppl_gate": true,
+          "path_label": "I5_proof_driven_20pct_dyadic_k9_uncal",
+          "rel_ppl_delta_pct": 3.5945291846991863,
+          "student_head_type": "indexed_callable",
+          "student_nll": 0.9605413059096624,
+          "student_ppl": 2.6131105828567933,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.7945578231292517,
+          "teacher_entropy": 0.5138616220867369,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 0.9252269705642131,
+          "teacher_ppl": 2.5224407151828125,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.8058956916099773,
+          "top1_acc_delta": -0.0113378684807256,
+          "top1_agreement": 0.9360544217687075
+        },
+        "wt2_ctx1024": {
+          "ce_t_to_s": 2.1006611922783285,
+          "delta_nll": 0.2792099477383565,
+          "domain": "wt2_ctx1024",
+          "kl_t_to_s": 0.303692566850995,
+          "n_batches": 4,
+          "n_tokens": 4091,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dyadic_k9_uncal",
+          "rel_ppl_delta_pct": 32.20848834653133,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.282943377864612,
+          "student_ppl": 9.8054992658216,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5245661207528721,
+          "teacher_entropy": 1.7969686254273334,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.0037334301262555,
+          "teacher_ppl": 7.416694183901741,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5666096308970912,
+          "top1_acc_delta": -0.04204351014421903,
+          "top1_agreement": 0.7880713761916401
+        },
+        "wt2_div16_8192": {
+          "ce_t_to_s": 2.726612026513216,
+          "delta_nll": 0.2877306908974586,
+          "domain": "wt2_div16_8192",
+          "kl_t_to_s": 0.2776833441679187,
+          "n_batches": 64,
+          "n_tokens": 8128,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dyadic_k9_uncal",
+          "rel_ppl_delta_pct": 33.33981595034313,
+          "student_head_type": "indexed_callable",
+          "student_nll": 3.0238003354357947,
+          "student_ppl": 20.569313626979596,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.4260580708661417,
+          "teacher_entropy": 2.4489286823452967,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.736069644538336,
+          "teacher_ppl": 15.426235202424296,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.46825787401574803,
+          "top1_acc_delta": -0.04219980314960631,
+          "top1_agreement": 0.7784202755905512
+        },
+        "wt2_std_2048": {
+          "ce_t_to_s": 2.646529809556852,
+          "delta_nll": 0.3151338446528995,
+          "domain": "wt2_std_2048",
+          "kl_t_to_s": 0.2987301652929779,
+          "n_batches": 16,
+          "n_tokens": 2032,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5_proof_driven_20pct_dyadic_k9_uncal",
+          "rel_ppl_delta_pct": 37.04427251130822,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.8451230546296435,
+          "student_ppl": 17.20367553059888,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.46505905511811024,
+          "teacher_entropy": 2.347799644263874,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.529989209976744,
+          "teacher_ppl": 12.553370684775839,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5103346456692913,
+          "top1_acc_delta": -0.04527559055118108,
+          "top1_agreement": 0.781988188976378
+        }
+      }
+    },
+    "I5a_3span_4B_attn8_489g": {
+      "dp_sum_c": 0.211077,
+      "dp_widths": [
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        7168,
+        9216,
+        7168,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        7040,
+        9216,
+        6144,
+        6144,
+        8192,
+        6144,
+        6144,
+        6144,
+        6144,
+        9216
+      ],
+      "mixer_meta": {
+        "mean_rel_tail_attn": 0.00091,
+        "mean_rel_tail_delta": 0.0,
+        "rel_tails_attn": [
+          0.000547,
+          0.000923,
+          0.000945,
+          0.001,
+          0.001223,
+          0.001168,
+          0.000799,
+          0.000672
+        ],
+        "rel_tails_delta": [],
+        "saved_attn_params": 19660800,
+        "saved_delta_params": 0,
+        "total_saved_mixer_params": 19660800
+      },
+      "params": 3363952640,
+      "per_domain": {
+        "answer_span": {
+          "ce_t_to_s": 0.8817159650782186,
+          "delta_nll": -0.6964198828089727,
+          "domain": "answer_span",
+          "kl_t_to_s": 0.2426493813258283,
+          "n_batches": 16,
+          "n_tokens": 89,
+          "passes_5pct_ppl_gate": true,
+          "path_label": "I5a_3span_4B_attn8_489g",
+          "rel_ppl_delta_pct": -50.163367639816755,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.5249124387479953,
+          "student_ppl": 12.489801593061147,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.6179775280898876,
+          "teacher_entropy": 0.6390665837523902,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 3.221332321556968,
+          "teacher_ppl": 25.061487908721176,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6292134831460674,
+          "top1_acc_delta": -0.011235955056179803,
+          "top1_agreement": 0.8876404494382022
+        },
+        "overall": {
+          "ce_t_to_s": 1.7578810139852612,
+          "delta_nll": 0.2252613109808821,
+          "domain": "overall",
+          "kl_t_to_s": 0.2733215529680783,
+          "n_batches": 24,
+          "n_tokens": 7459,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_4B_attn8_489g",
+          "rel_ppl_delta_pct": 25.265000462938232,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.0157516436595975,
+          "student_ppl": 7.506367374748572,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5850650221209277,
+          "teacher_entropy": 1.484559461017183,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 1.7904903326787154,
+          "teacher_ppl": 5.992390010783145,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6282343477677973,
+          "top1_acc_delta": -0.043169325646869594,
+          "top1_agreement": 0.8006435178978415
+        },
+        "think_span": {
+          "ce_t_to_s": 0.7156057101661863,
+          "delta_nll": 0.07506606993801057,
+          "domain": "think_span",
+          "kl_t_to_s": 0.20174408807944963,
+          "n_batches": 16,
+          "n_tokens": 2205,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_4B_attn8_489g",
+          "rel_ppl_delta_pct": 7.79553689763246,
+          "student_head_type": "indexed_callable",
+          "student_nll": 1.0002930405022237,
+          "student_ppl": 2.7190785118557925,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.781859410430839,
+          "teacher_entropy": 0.5138616220867369,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 0.9252269705642131,
+          "teacher_ppl": 2.5224407151828125,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.8058956916099773,
+          "top1_acc_delta": -0.024036281179138363,
+          "top1_agreement": 0.8766439909297052
+        },
+        "wt2_ctx1024": {
+          "ce_t_to_s": 2.127931416329152,
+          "delta_nll": 0.27833012225641696,
+          "domain": "wt2_ctx1024",
+          "kl_t_to_s": 0.33096279090181874,
+          "n_batches": 4,
+          "n_tokens": 4091,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_4B_attn8_489g",
+          "rel_ppl_delta_pct": 32.09221910537618,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.2820635523826724,
+          "student_ppl": 9.796875931775178,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5328770471767295,
+          "teacher_entropy": 1.7969686254273334,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.0037334301262555,
+          "teacher_ppl": 7.416694183901741,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5666096308970912,
+          "top1_acc_delta": -0.0337325837203617,
+          "top1_agreement": 0.7763383035932535
+        },
+        "wt2_div16_8192": {
+          "ce_t_to_s": 2.7613168115503037,
+          "delta_nll": 0.3026144571430369,
+          "domain": "wt2_div16_8192",
+          "kl_t_to_s": 0.3123881292050056,
+          "n_batches": 64,
+          "n_tokens": 8128,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_4B_attn8_489g",
+          "rel_ppl_delta_pct": 35.33925730038064,
+          "student_head_type": "indexed_callable",
+          "student_nll": 3.038684101681373,
+          "student_ppl": 20.877752152370913,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.421751968503937,
+          "teacher_entropy": 2.4489286823452967,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.736069644538336,
+          "teacher_ppl": 15.426235202424296,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.46825787401574803,
+          "top1_acc_delta": -0.04650590551181105,
+          "top1_agreement": 0.7534448818897638
+        },
+        "wt2_std_2048": {
+          "ce_t_to_s": 2.7443178385348115,
+          "delta_nll": 0.4227620373837562,
+          "domain": "wt2_std_2048",
+          "kl_t_to_s": 0.3965181942709376,
+          "n_batches": 16,
+          "n_tokens": 2032,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_4B_attn8_489g",
+          "rel_ppl_delta_pct": 52.61710810890978,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.9527512473605,
+          "student_ppl": 19.15859130929653,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.46013779527559057,
+          "teacher_entropy": 2.347799644263874,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.529989209976744,
+          "teacher_ppl": 12.553370684775839,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5103346456692913,
+          "top1_acc_delta": -0.050196850393700754,
+          "top1_agreement": 0.7426181102362205
+        }
+      }
+    },
+    "I5a_3span_pure_ffn_509g": {
+      "dp_sum_c": 0.226529,
+      "dp_widths": [
+        9216,
+        7680,
+        9216,
+        9216,
+        9216,
+        9216,
+        9216,
+        7168,
+        9216,
+        7040,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        6144,
+        9216,
+        6144,
+        6144,
+        8192,
+        6144,
+        6144,
+        6144,
+        6144,
+        9216
+      ],
+      "params": 3363952640,
+      "per_domain": {
+        "answer_span": {
+          "ce_t_to_s": 1.0108243138605384,
+          "delta_nll": -0.675811607868706,
+          "domain": "answer_span",
+          "kl_t_to_s": 0.37175773010814794,
+          "n_batches": 16,
+          "n_tokens": 89,
+          "passes_5pct_ppl_gate": true,
+          "path_label": "I5a_3span_pure_ffn_509g",
+          "rel_ppl_delta_pct": -49.125664710264196,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.545520713688262,
+          "student_ppl": 12.749865387279408,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5730337078651685,
+          "teacher_entropy": 0.6390665837523902,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 3.221332321556968,
+          "teacher_ppl": 25.061487908721176,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6292134831460674,
+          "top1_acc_delta": -0.0561797752808989,
+          "top1_agreement": 0.8539325842696629
+        },
+        "overall": {
+          "ce_t_to_s": 1.7631538155316613,
+          "delta_nll": 0.22983771906500872,
+          "domain": "overall",
+          "kl_t_to_s": 0.27859435451447817,
+          "n_batches": 24,
+          "n_tokens": 7459,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_pure_ffn_509g",
+          "rel_ppl_delta_pct": 25.839577971486978,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.020328051743724,
+          "student_ppl": 7.540798299975053,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5842606247486258,
+          "teacher_entropy": 1.484559461017183,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 1.7904903326787154,
+          "teacher_ppl": 5.992390010783145,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.6282343477677973,
+          "top1_acc_delta": -0.04397372301917146,
+          "top1_agreement": 0.7968896634937659
+        },
+        "think_span": {
+          "ce_t_to_s": 0.7232274606455512,
+          "delta_nll": 0.07158388440768859,
+          "domain": "think_span",
+          "kl_t_to_s": 0.20936583855881433,
+          "n_batches": 16,
+          "n_tokens": 2205,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_pure_ffn_509g",
+          "rel_ppl_delta_pct": 7.420825624534527,
+          "student_head_type": "indexed_callable",
+          "student_nll": 0.9968108549719017,
+          "student_ppl": 2.7096266421387907,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.781859410430839,
+          "teacher_entropy": 0.5138616220867369,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 0.9252269705642131,
+          "teacher_ppl": 2.5224407151828125,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.8058956916099773,
+          "top1_acc_delta": -0.024036281179138363,
+          "top1_agreement": 0.8671201814058956
+        },
+        "wt2_ctx1024": {
+          "ce_t_to_s": 2.123265533608991,
+          "delta_nll": 0.2916212721656004,
+          "domain": "wt2_ctx1024",
+          "kl_t_to_s": 0.3262969081816577,
+          "n_batches": 4,
+          "n_tokens": 4091,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_pure_ffn_509g",
+          "rel_ppl_delta_pct": 33.85959580782308,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.295354702291856,
+          "student_ppl": 9.927956856873193,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.5301882180395991,
+          "teacher_entropy": 1.7969686254273334,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.0037334301262555,
+          "teacher_ppl": 7.416694183901741,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5666096308970912,
+          "top1_acc_delta": -0.03642141285749201,
+          "top1_agreement": 0.7721828403813249
+        },
+        "wt2_div16_8192": {
+          "ce_t_to_s": 2.7652956585337054,
+          "delta_nll": 0.30934954561665196,
+          "domain": "wt2_div16_8192",
+          "kl_t_to_s": 0.3163669761884083,
+          "n_batches": 64,
+          "n_tokens": 8128,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_pure_ffn_509g",
+          "rel_ppl_delta_pct": 36.25385566541804,
+          "student_head_type": "indexed_callable",
+          "student_nll": 3.045419190154988,
+          "student_ppl": 21.01884024731911,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.4235974409448819,
+          "teacher_entropy": 2.4489286823452967,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.736069644538336,
+          "teacher_ppl": 15.426235202424296,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.46825787401574803,
+          "top1_acc_delta": -0.044660433070866146,
+          "top1_agreement": 0.7552903543307087
+        },
+        "wt2_std_2048": {
+          "ce_t_to_s": 2.7433460610603633,
+          "delta_nll": 0.4233277006547076,
+          "domain": "wt2_std_2048",
+          "kl_t_to_s": 0.39554641679648905,
+          "n_batches": 16,
+          "n_tokens": 2032,
+          "passes_5pct_ppl_gate": false,
+          "path_label": "I5a_3span_pure_ffn_509g",
+          "rel_ppl_delta_pct": 52.703462422915074,
+          "student_head_type": "indexed_callable",
+          "student_nll": 2.9533169106314516,
+          "student_ppl": 19.16943168643591,
+          "student_ppl_overflow": false,
+          "student_top1_acc": 0.45866141732283466,
+          "teacher_entropy": 2.347799644263874,
+          "teacher_head_type": "dense_tensor",
+          "teacher_nll": 2.529989209976744,
+          "teacher_ppl": 12.553370684775839,
+          "teacher_ppl_overflow": false,
+          "teacher_top1_acc": 0.5103346456692913,
+          "top1_acc_delta": -0.05167322834645666,
+          "top1_agreement": 0.7416338582677166
+        }
+      }
+    }
+  },
+  "schema_version": "chord_v80_qwen35_4b_oneshot_kld_iter5_proof_driven_v1",
+  "student_gsm8k_direct_24": {
+    "coherence_rate": 0.0,
+    "coherence_rate_ci95": [
+      0.0,
+      0.13798
+    ],
+    "exact_answer_accuracy": 0.375,
+    "exact_answer_accuracy_ci95": [
+      0.21159,
+      0.5729
+    ],
+    "max_new_tokens": 256,
+    "mcnemar_discordant_t_only_vs_s_only": [
+      6,
+      0
+    ],
+    "mcnemar_exact_p": 0.03125,
+    "mean_decode_tok_s": 67.36,
+    "mean_gen_tokens": 209.0,
+    "n_closed_think": 0,
+    "n_coherent": 0,
+    "n_correct": 9,
+    "n_prompts": 24,
+    "n_teacher_student_agree": 10,
+    "rows": [
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "230",
+        "id": "gsm8k_test_16",
+        "n_gen_tokens": 150,
+        "predicted": "230",
+        "sample_tail": "stance = 150 miles.\n\n**Step 3: Calculate the total distance for both days.**\nTotal Distance = Distance on Day 1 + Distance on Day 2\nTotal Distance = 80 + 150 = 230 miles.\n\n#### 230"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "57500",
+        "id": "gsm8k_test_17",
+        "n_gen_tokens": 211,
+        "predicted": "5750",
+        "sample_tail": "nings:**\n    Total weekly pay: $700 + \\$450 = \\$1150$\n\n4.  **Calculate the annual salary:**\n    Jill works 50 weeks a year.\n    Annual salary: $1150 \\times 50 = \\$5,750$\n\n#### 5750"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_18",
+        "n_gen_tokens": 232,
+        "predicted": "7",
+        "sample_tail": "} = 84 \\text{ eggs}$\n\n4.  **Convert the total number of eggs to dozens:**\n    There are 12 eggs in a dozen.\n    $84 \\text{ eggs} / 12 \\text{ eggs/dozen} = 7 \\text{ dozens}$\n\n#### 7"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "6",
+        "id": "gsm8k_test_19",
+        "n_gen_tokens": 256,
+        "predicted": "5",
+        "sample_tail": "ur, the total time for the entire hike must be 4 hours.\n    *   Remaining time: $4 - 2 = 2$ hours.\n\n5.  **Calculate the required speed for the remaining distance:**\n    *   Speed ="
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "15",
+        "id": "gsm8k_test_20",
+        "n_gen_tokens": 256,
+        "predicted": "0.6",
+        "sample_tail": " liters.\n\n4.  **Calculate the initial amount of water in the pineapple drink:**\n    The pineapple drink is 15 liters, and three-fifths of it is water.\n    $15 \\times \\frac{3}{5} = "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "14",
+        "id": "gsm8k_test_21",
+        "n_gen_tokens": 256,
+        "predicted": "31",
+        "sample_tail": "th year - Son's birth year\n    Years ago = 25 - 2 = 23 years ago.\n\nAlternatively, we can subtract the son's birth year from the current year:\nCurrent year - Son's birth year = 31 -"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_22",
+        "n_gen_tokens": 130,
+        "predicted": "7",
+        "sample_tail": "**Next 2 customers:** Each buys 2 DVDs.\n    $2 \\times 2 = 4$ DVDs.\n3.  **Last 3 customers:** Each buys 0 DVDs.\n    $3 \\times 0 = 0$ DVDs.\n\nTotal DVDs sold: $3 + 4 + 0 = 7$.\n\n#### 7"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "8",
+        "id": "gsm8k_test_23",
+        "n_gen_tokens": 164,
+        "predicted": "8",
+        "sample_tail": "alculate the total shrinkage:**\n    Total shrinkage = Melting rate \u00d7 Total time\n    Total shrinkage = 2 cm/hour \u00d7 4 hours = 8 cm.\n\nThe candle will be 8 centimeters shorter.\n\n#### 8"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "26",
+        "id": "gsm8k_test_24",
+        "n_gen_tokens": 256,
+        "predicted": "19.5",
+        "sample_tail": " the original price:\n$19.50 * 4 = $78.00\n\n**Step 4: Verify.**\nOriginal Price = $78.00\nDiscount = 25% of $78.00 = 0.25 * 78 = $19.50\nDiscounted Price = $78.00 - $19.50 = $19.50\n\nThe"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_25",
+        "n_gen_tokens": 250,
+        "predicted": "1.6",
+        "sample_tail": "\n    $50 - $38 = $12$\n\n7.  **Number of pizza boxes:**\n    Divide the cost of the pizza boxes by the cost per box:\n    $12 / $8.50 = 1.6\n\nMarie ordered 1.6 boxes of pizza.\n\n#### 1.6"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "243",
+        "id": "gsm8k_test_26",
+        "n_gen_tokens": 249,
+        "predicted": "225.5",
+        "sample_tail": " of pairs: 3\n    *   Total for shoes: $42.00 \\times 3 = 126.00$\n\n4.  **Total Cost:**\n    *   Add the totals for all three categories: $49.50 + 67.50 + 126.00 = 225.50$\n\n#### 225.50"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "16",
+        "id": "gsm8k_test_27",
+        "n_gen_tokens": 160,
+        "predicted": "16",
+        "sample_tail": "tons = 60 servings / 15 servings/carton = 4 cartons.\n\n3.  **Calculate the total cost:**\n    Each carton costs $4.00.\n    Total cost = 4 cartons \u00d7 $4.00/carton = $16.00.\n\n#### 16.00"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "25",
+        "id": "gsm8k_test_28",
+        "n_gen_tokens": 194,
+        "predicted": "25",
+        "sample_tail": "Calculate the distance traveled between the stops:**\n    Subtract the distance of the first stop from the distance of the second stop.\n    Difference = 45 - 20 = 25 miles.\n\n#### 25"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "104",
+        "id": "gsm8k_test_29",
+        "n_gen_tokens": 208,
+        "predicted": "94",
+        "sample_tail": "re five dollars less than the two pairs of heels combined.\n    Difference = $99 - $5 = $94.\n\n5.  **Calculate the cost of the boots:**\n    The boots cost $94.\n\nFinal Answer:\n#### 94"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "109",
+        "id": "gsm8k_test_30",
+        "n_gen_tokens": 197,
+        "predicted": "208",
+        "sample_tail": "times 18 = 126$.\n\n**Step 2: Calculate Allen's age 10 years from now.**\nAllen's current age = 198.\nAllen's age 10 years from now = $198 + 10 = 208$.\n\n**Final Answer:**\n208\n\n#### 208"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "80",
+        "id": "gsm8k_test_31",
+        "n_gen_tokens": 256,
+        "predicted": "240",
+        "sample_tail": "guess is $100$.\n\n4.  **Calculate the average:**\n    To find the average, add all three guesses together and divide by the number of guesses.\n    Total guesses: $80 + 60 + 100 = 240"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "35",
+        "id": "gsm8k_test_32",
+        "n_gen_tokens": 133,
+        "predicted": "35",
+        "sample_tail": "gs} = 5 \\text{ hours/day}$\n\n2.  **Calculate the weekly time:**\n    There are 7 days in a week.\n    $5 \\text{ hours/day} \\times 7 \\text{ days/week} = 35 \\text{ hours/week}$\n\n#### 35"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "70",
+        "id": "gsm8k_test_33",
+        "n_gen_tokens": 256,
+        "predicted": "30",
+        "sample_tail": " = 80$$\n    Divide by 2:\n    $$s = 40$$\n\n5.  **Find the number of gold coins ($g$):**\n    Since there are 30 more gold coins than silver coins, add 30 to the number of silver coins"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "23",
+        "id": "gsm8k_test_34",
+        "n_gen_tokens": 127,
+        "predicted": "23",
+        "sample_tail": ".\nAaron has 5 more jewels than half of Raymond's jewels.\n$20 + 5 = 25$.\n\nStep 4: Determine Siobhan's jewels.\nSiobhan has 2 fewer jewels than Aaron.\n$25 - 2 = 23$.\n\nFinal Answer: 23"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "9",
+        "id": "gsm8k_test_35",
+        "n_gen_tokens": 147,
+        "predicted": "9",
+        "sample_tail": " the second period = 4 + 1 = 5.\n\nStep 3: Calculate the total points scored.\nTotal points = Points from first period + Points from second period = 4 + 5 = 9.\n\nFinal Answer: 9\n#### 9"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "75",
+        "id": "gsm8k_test_36",
+        "n_gen_tokens": 159,
+        "predicted": "15",
+        "sample_tail": " cost for one day.\nTotal cost per day = 2 yogurts/day * $1.25/yogurt = $2.50.\n\nStep 4: Calculate the total cost over 30 days.\nTotal cost = 30 days * $2.50/day = $15.00.\n\n#### 15.00"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_37",
+        "n_gen_tokens": 256,
+        "predicted": "5",
+        "sample_tail": "games for $20 each and has $5 left.\" This implies he spent $160 on games and had $5 left over from his initial earnings.\nThe question asks \"How many lego sets does he still have?\"\n"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "10",
+        "id": "gsm8k_test_38",
+        "n_gen_tokens": 256,
+        "predicted": "6",
+        "sample_tail": "on Day 1 + Time on Days 2 and 3.\n    Total time = 3 hours + (4.5 hours * 2) = 3 + 9 = 12 hours.\n\n5.  **Calculate the speed:**\n    Speed = Total Distance / Total Time.\n    Speed = 6"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "18",
+        "id": "gsm8k_test_39",
+        "n_gen_tokens": 256,
+        "predicted": "12",
+        "sample_tail": "= 4 \\text{ hours}.\n\n**Step 4: Calculate the distance traveled.**\nDistance running = Speed of running $\\times$ Time running = $6 \\text{ mph} \\times 2 \\text{ hours} = 12 \\text{ miles"
+      }
+    ],
+    "teacher_student_answer_agreement": 0.4166666666666667,
+    "teacher_student_answer_agreement_ci95": [
+      0.24468,
+      0.61165
+    ],
+    "wall_s": 74.45
+  },
+  "student_gsm8k_think768_24": {
+    "coherence_rate": 0.375,
+    "coherence_rate_ci95": [
+      0.21159,
+      0.5729
+    ],
+    "exact_answer_accuracy": 0.375,
+    "exact_answer_accuracy_ci95": [
+      0.21159,
+      0.5729
+    ],
+    "max_new_tokens": 768,
+    "mcnemar_discordant_t_only_vs_s_only": [
+      9,
+      0
+    ],
+    "mcnemar_exact_p": 0.003906,
+    "mean_decode_tok_s": 72.87,
+    "mean_gen_tokens": 652.0,
+    "n_closed_think": 9,
+    "n_coherent": 9,
+    "n_correct": 9,
+    "n_prompts": 24,
+    "n_teacher_student_agree": 10,
+    "rows": [
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 4,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "230",
+        "id": "gsm8k_test_16",
+        "n_gen_tokens": 768,
+        "predicted": "230",
+        "sample_tail": "veling westward\". \"Both traveling for 80 miles.\" \"The next day, they travel northwards\".\n    *   This implies the total distance is the same for both trains.\n    *   Total distance"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "57500",
+        "id": "gsm8k_test_17",
+        "n_gen_tokens": 768,
+        "predicted": "15",
+        "sample_tail": "ually, \"works 50 weeks a year\" implies she works 50 weeks.\nShe works 35 hours as a teacher and 15 hours as a coach.\nSo she works 35 hours for teaching and 15 hours for coaching per"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 254,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 578
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_18",
+        "n_gen_tokens": 303,
+        "predicted": "7",
+        "sample_tail": "week = 21 eggs.\n2. Calculate the total number of eggs over 4 weeks: 21 eggs/week * 4 weeks = 84 eggs.\n3. Calculate the number of dozens: 84 eggs / 12 eggs/dozen = 7 dozens.\n\n#### 7"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "6",
+        "id": "gsm8k_test_19",
+        "n_gen_tokens": 768,
+        "predicted": "3",
+        "sample_tail": "lked = 6 miles.\nTime for first part = 1 hour.\nTime for second part = 1 hour.\nTotal time walked = 2 hours.\nAverage speed = 4 mph.\nTotal time = 12 / 4 = 3 hours.\nRemaining time = 3 -"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "15",
+        "id": "gsm8k_test_20",
+        "n_gen_tokens": 768,
+        "predicted": "15",
+        "sample_tail": "20/3 + 9 = 6.666... + 9 = 15.\nWait, 20/3 is 6.666...\nRemaining Orange = 9 liters.\nWater in remaining Orange = 2/3 * 9 = 6 liters.\nTotal water = 6 + 9 = 15 liters.\n\nSo the answer is"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 4,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "14",
+        "id": "gsm8k_test_21",
+        "n_gen_tokens": 768,
+        "predicted": "2",
+        "sample_tail": "f Samantha the variable? No, Samantha is 31.\n    *   Let's re-calculate:\n    *   Samantha's age = 31.\n    *   Raymond's age = 31 - 6 = 25.\n    *   Raymond's birth year = 31 - 6 = 2"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 4,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 2297
+        },
+        "correct": false,
+        "expected": "7",
+        "id": "gsm8k_test_22",
+        "n_gen_tokens": 768,
+        "predicted": null,
+        "sample_tail": "rite it out.\n    3 customers * 1 DVD = 3 DVDs.\n    2 customers * 2 DVDs = 4 DVDs.\n    3 customers * 0 DVDs = 0 DVDs.\n    Total = 3 + 4 + 0 = 7.\n\n    Final Answer: 7.\n</think>\n\nStep"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 372,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 761
+        },
+        "correct": true,
+        "expected": "8",
+        "id": "gsm8k_test_23",
+        "n_gen_tokens": 382,
+        "predicted": "8",
+        "sample_tail": "*Calculate the total melting:**\n    Total melting = 4 hours * 2 centimeters/hour = 8 centimeters.\n4.  **Calculate the difference:**\n    The candle is 8 centimeters shorter.\n\n#### 8"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 556,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 511
+        },
+        "correct": false,
+        "expected": "26",
+        "id": "gsm8k_test_24",
+        "n_gen_tokens": 350,
+        "predicted": "78",
+        "sample_tail": "\n3.  **Solve for the original price:**\n    Multiply both sides by 4 to find the original price:\n    $19.50 \\times 4 = 78.00$\n\nThe original price of the book was $78.00.\n\n#### 78.00"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_25",
+        "n_gen_tokens": 768,
+        "predicted": "12",
+        "sample_tail": "*   So, 1.666... boxes.\n    *   Is it possible the problem implies integer boxes? Usually, yes.\n    *   Let's check the calculation again.\n    *   12 / 8.5 = 12 / (8.5).\n    *   12"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 314,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 610
+        },
+        "correct": false,
+        "expected": "243",
+        "id": "gsm8k_test_26",
+        "n_gen_tokens": 427,
+        "predicted": "245",
+        "sample_tail": "rs * $16.50/pair = $51.50\n2.  **Pants:** 3 pairs * $22.50/pair = $67.50\n3.  **Shoes:** 3 pairs * $42.00/pair = $126.00\n\nTotal cost: $51.50 + $67.50 + $126.00 = $245.00\n\n#### 245.00"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 16,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "16",
+        "id": "gsm8k_test_27",
+        "n_gen_tokens": 768,
+        "predicted": "16",
+        "sample_tail": "t per serving fixed? No.\n    Is the cost per carton fixed? Yes.\n    Is the cost per serving fixed? No.\n    Is the cost per carton fixed? Yes.\n    Is the cost per serving fixed? No."
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "25",
+        "id": "gsm8k_test_28",
+        "n_gen_tokens": 768,
+        "predicted": "15",
+        "sample_tail": "n:\n60 - 20 = 40 (Remaining after stop 1).\n60 - 15 = 45 (Location of stop 2).\n45 - 20 = 25.\n\nWait, is there any ambiguity? \"His second stop was 15 miles before the end of the trip.\""
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 488,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 1180
+        },
+        "correct": true,
+        "expected": "104",
+        "id": "gsm8k_test_29",
+        "n_gen_tokens": 583,
+        "predicted": "104",
+        "sample_tail": "he cost of the boots based on the information that the heels cost five dollars less than the boots.\nBoots Cost = Total Heels Cost + 5\n$99 + 5 = 104$\n\nThe boots cost $104.\n\n#### 104"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "109",
+        "id": "gsm8k_test_30",
+        "n_gen_tokens": 768,
+        "predicted": "11",
+        "sample_tail": "ice versa.\nContext: \"Darrell and Allen's ages are in the ratio of 7:11\". Usually, the order of names implies the ratio order.\nIf Darrell is 7 and Allen is 11, then Allen is older.\n"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 4,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "80",
+        "id": "gsm8k_test_31",
+        "n_gen_tokens": 768,
+        "predicted": "25",
+        "sample_tail": "ond guess: 20 more than half of 80. Half of 80 is 40. 20 + 40 = 60.\nThird guess: 25% more than the first one. 25% of 80 is 20. 80 + 20 = 100.\nWait, is \"25% more than the first one\""
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 243,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 443
+        },
+        "correct": true,
+        "expected": "35",
+        "id": "gsm8k_test_32",
+        "n_gen_tokens": 244,
+        "predicted": "35",
+        "sample_tail": "5 hours a day.\n    10 dogs * 0.5 hours/dog = 5 hours per day.\n\n2.  **Calculate the weekly time:**\n    There are 7 days in a week.\n    5 hours/day * 7 days/week = 35 hours.\n\n#### 35"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 551,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 864
+        },
+        "correct": true,
+        "expected": "70",
+        "id": "gsm8k_test_33",
+        "n_gen_tokens": 601,
+        "predicted": "70",
+        "sample_tail": "uation:** $(S + 30) + S = 110$.\n6.  **Solve for $S$:** $2S + 30 = 110$, which means $2S = 80$, so $S = 40$.\n7.  **Calculate the number of gold coins:** $G = 40 + 30 = 70$.\n\n#### 70"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 341,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 941
+        },
+        "correct": true,
+        "expected": "23",
+        "id": "gsm8k_test_34",
+        "n_gen_tokens": 469,
+        "predicted": "23",
+        "sample_tail": "ls than half of Raymond's jewels, so Aaron has $20 + 5 = 25$ jewels.\n4.  **Find Siobhan's jewels:** Siobhan has 2 fewer jewels than Aaron, so she has $25 - 2 = 23$ jewels.\n\n#### 23"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 10,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "9",
+        "id": "gsm8k_test_35",
+        "n_gen_tokens": 768,
+        "predicted": "1",
+        "sample_tail": "  *   Wait, 4 * 0.25 = 1.\n    *   Wait, 4 * 0.25 = 1.\n    *   Wait, 4 * 0.25 = 1.\n    *   Wait, 4 * 0.25 = 1.\n    *   Wait, 4 * 0.25 = 1.\n    *   Wait, 4 * 0.25 = 1.\n    *   Wait, "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "75",
+        "id": "gsm8k_test_36",
+        "n_gen_tokens": 768,
+        "predicted": "5",
+        "sample_tail": "ts for $5.00\" is a bundle price.\nSo the bundle price is $5.00.\nThe bundle contains 4 yogurts.\nTerry eats 2 yogurts a day.\nHe needs 60 yogurts.\nHe needs 15 bundles.\n15 bundles * $5."
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_37",
+        "n_gen_tokens": 768,
+        "predicted": "195",
+        "sample_tail": "ns to sell all his toys\".\n    *   Okay, let's look at the calculation again.\n    *   Revenue = 13 * 15 = 195.\n    *   Cost of games = 8 * 20 = 160.\n    *   Remaining money = 195 - "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 4,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "10",
+        "id": "gsm8k_test_38",
+        "n_gen_tokens": 768,
+        "predicted": "3",
+        "sample_tail": "uns\".\n    *   Or \"half the amount of distance\".\n    *   If speed is constant, time and distance are proportional.\n    *   Let's assume the speed is constant.\n    *   Day 1: 3 hours"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "18",
+        "id": "gsm8k_test_39",
+        "n_gen_tokens": 768,
+        "predicted": "2",
+        "sample_tail": "So, the total distance is the sum of running distance and walking distance.\n    *   Let's re-verify the speeds.\n    *   Skip speed ($s$) = 3 mph.\n    *   Run speed ($r$) = 2 * Skip"
+      }
+    ],
+    "teacher_student_answer_agreement": 0.4166666666666667,
+    "teacher_student_answer_agreement_ci95": [
+      0.24468,
+      0.61165
+    ],
+    "wall_s": 214.72
+  },
+  "target_20pct_max_params": 3364601036,
+  "teacher_gsm8k_direct_24": {
+    "coherence_rate": 0.0,
+    "coherence_rate_ci95": [
+      0.0,
+      0.13798
+    ],
+    "exact_answer_accuracy": 0.625,
+    "exact_answer_accuracy_ci95": [
+      0.4271,
+      0.78841
+    ],
+    "max_new_tokens": 256,
+    "mean_decode_tok_s": 63.93,
+    "mean_gen_tokens": 208.5,
+    "n_closed_think": 0,
+    "n_coherent": 0,
+    "n_correct": 15,
+    "n_prompts": 24,
+    "rows": [
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "230",
+        "id": "gsm8k_test_16",
+        "n_gen_tokens": 176,
+        "predicted": "230",
+        "sample_tail": "the hypotenuse of a right triangle ($\\sqrt{80^2 + 150^2}$), but the question specifically asks for the \"distance covered,\" which refers to the total path length traveled.\n\n#### 230"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "57500",
+        "id": "gsm8k_test_17",
+        "n_gen_tokens": 220,
+        "predicted": "57500",
+        "sample_tail": " \\times 15 \\times 50 = 22,500$\n\n**Step 3: Calculate total annual salary.**\n*   Total = Teaching Earnings + Cheerleading Earnings\n*   Total = $35,000 + $22,500 = $57,500\n\n#### 57500"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_18",
+        "n_gen_tokens": 178,
+        "predicted": "7",
+        "sample_tail": " 84 \\text{ eggs}$\n\n3.  **Convert the total number of eggs to dozens:**\n    There are 12 eggs in a dozen.\n    $84 \\text{ eggs} \\div 12 \\text{ eggs/dozen} = 7 \\text{ dozens}$\n\n#### 7"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "6",
+        "id": "gsm8k_test_19",
+        "n_gen_tokens": 256,
+        "predicted": "3",
+        "sample_tail": "rage speed of 4 miles per hour over a 12-mile trail, the total time required is:\n$$ \\text{Total time} = \\frac{\\text{Total Distance}}{\\text{Target Average Speed}} = \\frac{12}{4} = 3"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "15",
+        "id": "gsm8k_test_20",
+        "n_gen_tokens": 256,
+        "predicted": "6",
+        "sample_tail": "drink:**\n    Subtract the spilled water from the original water amount.\n    $$ \\text{Water}_{\\text{orange, remaining}} = \\frac{20}{3} - \\frac{2}{3} = \\frac{18}{3} = 6 \\text{ liters"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "14",
+        "id": "gsm8k_test_21",
+        "n_gen_tokens": 179,
+        "predicted": "2",
+        "sample_tail": "Raymond had a son at the age of 23.\n    Since Raymond was born 25 years ago, we subtract 23 years from that time to find when his son was born.\n    $25 - 23 = 2$ years ago.\n\n#### 2"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_22",
+        "n_gen_tokens": 145,
+        "predicted": "7",
+        "sample_tail": "mes 2 = 4$ DVDs.\n3.  **Last 3 customers**: Each buys 0 DVDs.\n    $3 \\times 0 = 0$ DVDs.\n\nNow, sum the totals from each group:\n$3 + 4 + 0 = 7$\n\nBilly sold 7 DVDs on Tuesday.\n\n#### 7"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "8",
+        "id": "gsm8k_test_23",
+        "n_gen_tokens": 145,
+        "predicted": "8",
+        "sample_tail": "imeters per hour.\n    Total melt = Rate $\\times$ Time\n    Total melt = $2 \\text{ cm/hour} \\times 4 \\text{ hours} = 8 \\text{ cm}$.\n\nThe candle will be 8 centimeters shorter.\n\n#### 8"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "26",
+        "id": "gsm8k_test_24",
+        "n_gen_tokens": 250,
+        "predicted": "26",
+        "sample_tail": "5.\n    $$ \\text{Original Price} = \\frac{19.50}{0.75} $$\n\n3.  **Calculate**:\n    $$ \\frac{19.50}{0.75} = \\frac{1950}{75} = 26 $$\n\nThe original price of the book was $26.00.\n\n#### 26"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_25",
+        "n_gen_tokens": 256,
+        "predicted": "8.5",
+        "sample_tail": " of Pizza = Total Paid - Total Known Cost\nCost of Pizza = $50 - $33 = $17$\n\n**Step 6: Calculate the number of pizza boxes.**\nEach box costs $8.50.\nNumber of Boxes = Cost of Pizza /"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "243",
+        "id": "gsm8k_test_26",
+        "n_gen_tokens": 188,
+        "predicted": "243",
+        "sample_tail": "xt{pair} = \\$67.50$\n\n3.  **Cost of shoes**:\n    $3 \\text{ pairs} \\times \\$42.00/\\text{pair} = \\$126.00$\n\n4.  **Total cost**:\n    $\\$49.50 + \\$67.50 + \\$126.00 = \\$243.00$\n\n#### 243"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "16",
+        "id": "gsm8k_test_27",
+        "n_gen_tokens": 198,
+        "predicted": "16",
+        "sample_tail": "{ servings/carton} = 4 \\text{ cartons}$$\n\n3.  **Calculate the total cost:**\n    Each carton costs $4.00.\n    $$4 \\text{ cartons} \\times \\$4.00/\\text{carton} = \\$16.00$$\n\n#### 16.00"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "25",
+        "id": "gsm8k_test_28",
+        "n_gen_tokens": 156,
+        "predicted": "25",
+        "sample_tail": "g\n    *   $60 - 15 = 45$ miles.\n4.  **Distance between stops**: Subtract the location of the first stop from the location of the second stop.\n    *   $45 - 20 = 25$ miles.\n\n#### 25"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "104",
+        "id": "gsm8k_test_29",
+        "n_gen_tokens": 256,
+        "predicted": "99",
+        "sample_tail": " together cost five dollars less than the boots.\nLet $B$ be the cost of the boots.\nEquation: (Total cost of heels) = $B - 5$\n$99 = B - 5$\n\nTo find $B$, add 5 to both sides:\n$B = 99"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "109",
+        "id": "gsm8k_test_30",
+        "n_gen_tokens": 256,
+        "predicted": "11/18",
+        "sample_tail": "the terms:\n    $$ \\frac{7}{11}A + \\frac{11}{11}A = 162 $$\n    $$ \\frac{18}{11}A = 162 $$\n    Multiply both sides by $\\frac{11}{18}$:\n    $$ A = 162 \\times \\frac{11}{18} $$\n    $$ A"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "80",
+        "id": "gsm8k_test_31",
+        "n_gen_tokens": 256,
+        "predicted": "240",
+        "sample_tail": "es 80 = 20$.\n    *   25% more than that: $80 + 20 = 100$.\n    The third friend guesses **100**.\n\n4.  **Calculate the Average**:\n    *   Sum of guesses: $80 + 60 + 100 = 240$.\n    *"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "35",
+        "id": "gsm8k_test_32",
+        "n_gen_tokens": 141,
+        "predicted": "35",
+        "sample_tail": " 5 \\text{ hours per day}$$\n3.  **Calculate weekly hours**: Multiply the daily hours (5) by the number of days in a week (7).\n    $$5 \\times 7 = 35 \\text{ hours per week}$$\n\n#### 35"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "70",
+        "id": "gsm8k_test_33",
+        "n_gen_tokens": 204,
+        "predicted": "70",
+        "sample_tail": "+ 30) + s = 110$\n\n3.  **Solve for $s$:**\n    $2s + 30 = 110$\n    $2s = 80$\n    $s = 40$\n\n4.  **Calculate $g$:**\n    $g = 40 + 30$\n    $g = 70$\n\nGretchen has 70 gold coins.\n\n#### 70"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "23",
+        "id": "gsm8k_test_34",
+        "n_gen_tokens": 195,
+        "predicted": "23",
+        "sample_tail": "   So, Aaron has 25 jewels.\n\n3.  **Calculate the number of jewels Siobhan has:**\n    Siobhan has 2 fewer jewels than Aaron.\n    $$S = 25 - 2 = 23$$\n\nSiobhan has 23 jewels.\n\n#### 23"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "9",
+        "id": "gsm8k_test_35",
+        "n_gen_tokens": 158,
+        "predicted": "9",
+        "sample_tail": "utes:**\n    Add the increase to the original score.\n    $4 + 1 = 5$ points.\n\n4.  **Calculate total points:**\n    Add the points from both intervals.\n    $4 + 5 = 9$ points.\n\n#### 9"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "75",
+        "id": "gsm8k_test_36",
+        "n_gen_tokens": 199,
+        "predicted": "75",
+        "sample_tail": "s}$$\n\n3.  **Calculate the total cost:**\n    Multiply the number of packages by the price per package.\n    $$15 \\text{ packages} \\times \\$5.00/\\text{package} = \\$75.00$$\n\n#### 75.00"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_37",
+        "n_gen_tokens": 256,
+        "predicted": "30",
+        "sample_tail": "te: There is a discrepancy in the problem statement. If he sold 13 sets at $15 each, he would have $195. If he spent $165 total, he would have $30 left over after buying the games,"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "10",
+        "id": "gsm8k_test_38",
+        "n_gen_tokens": 223,
+        "predicted": "10",
+        "sample_tail": "\n\n**Step 3: Calculate the average speed.**\nSpeed = Total Distance / Total Time\nTotal Distance = 60 miles\nTotal Time = 6 hours\nSpeed = $60 / 6 = 10 \\text{ miles per hour}$.\n\n#### 10"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 0,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "18",
+        "id": "gsm8k_test_39",
+        "n_gen_tokens": 256,
+        "predicted": "5",
+        "sample_tail": " Total time = 6 hours.\n    Time running = $\\frac{1}{3}$ of 6 hours = 2 hours.\n    Time walking = $\\frac{2}{3}$ of 6 hours = 4 hours.\n\n5.  **Calculate the distance traveled for each"
+      }
+    ],
+    "wall_s": 78.26
+  },
+  "teacher_gsm8k_think768_24": {
+    "coherence_rate": 0.16666666666666666,
+    "coherence_rate_ci95": [
+      0.06679,
+      0.35853
+    ],
+    "exact_answer_accuracy": 0.75,
+    "exact_answer_accuracy_ci95": [
+      0.55101,
+      0.88001
+    ],
+    "max_new_tokens": 768,
+    "mean_decode_tok_s": 80.58,
+    "mean_gen_tokens": 762.1,
+    "n_closed_think": 4,
+    "n_coherent": 4,
+    "n_correct": 18,
+    "n_prompts": 24,
+    "rows": [
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "230",
+        "id": "gsm8k_test_16",
+        "n_gen_tokens": 768,
+        "predicted": "230",
+        "sample_tail": "But \"distance covered\" usually means total path length.\n    Let's re-read carefully: \"What's the distance covered by each train in the two days?\"\n    Yes, this is total path length"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "57500",
+        "id": "gsm8k_test_17",
+        "n_gen_tokens": 768,
+        "predicted": "1750",
+        "sample_tail": " = \\$57,500$\n\n    Let's write it out clearly.\n\n    Step 1: Calculate total hours worked as a teacher.\n    $35 \\text{ hours/week} \\times 50 \\text{ weeks} = 1,750 \\text{ hours}$\n\n   "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_18",
+        "n_gen_tokens": 768,
+        "predicted": "7",
+        "sample_tail": "mes 3 \\text{ eggs/day} = 84 \\text{ eggs}$\n\n    Step 3: Convert the total eggs into dozens.\n    $84 \\text{ eggs} \\div 12 \\text{ eggs/dozen} = 7 \\text{ dozens}$\n\n    #### 7\n\n    This"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "6",
+        "id": "gsm8k_test_19",
+        "n_gen_tokens": 768,
+        "predicted": "1",
+        "sample_tail": "s.\n        *   Remaining distance: 6 miles.\n        *   Total time allowed for 4 mph average: 12 / 4 = 3 hours.\n        *   Remaining time: 3 - 2 = 1 hour.\n        *   Speed needed"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "15",
+        "id": "gsm8k_test_20",
+        "n_gen_tokens": 768,
+        "predicted": "15",
+        "sample_tail": "= $9 \\times \\frac{2}{3} = 6$ liters.\n    *   Step 3: Water in pineapple drink = $15 \\times \\frac{3}{5} = 9$ liters.\n    *   Step 4: Total water = $6 + 9 = 15$ liters.\n    *   Final"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "14",
+        "id": "gsm8k_test_21",
+        "n_gen_tokens": 768,
+        "predicted": "14",
+        "sample_tail": "ween now and when the son was born.\n    *   Final Answer: 14.\n\n    Let's write it out.\n    1. Samantha is 31.\n    2. Raymond is 6 years older than Samantha, so Raymond is 31 + 6 = "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "7",
+        "id": "gsm8k_test_22",
+        "n_gen_tokens": 768,
+        "predicted": "7",
+        "sample_tail": "   Does the math hold? $3 + 4 = 7$. Yes.\n    *   Is it concise? Yes.\n    *   Is the format correct? Yes.\n\n    *   Wait, one more check on the prompt: \"Put your final numeric answer"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 263,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 1659
+        },
+        "correct": true,
+        "expected": "8",
+        "id": "gsm8k_test_23",
+        "n_gen_tokens": 671,
+        "predicted": "8",
+        "sample_tail": "ation of 4 hours.\n\nStep 2: Calculate the total length lost.\nThe candle melts at a rate of 2 centimeters per hour.\n$4 \\text{ hours} \\times 2 \\text{ cm/hour} = 8 \\text{ cm}$.\n\n#### 8"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "26",
+        "id": "gsm8k_test_24",
+        "n_gen_tokens": 768,
+        "predicted": "0",
+        "sample_tail": "nal price paid. Since there was a 25% discount, Kyle paid 75% of the original price ($100\\% - 25\\% = 75\\%$).\n    *   Step 2: Set up the equation. Let $P$ be the original price. $0."
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "2",
+        "id": "gsm8k_test_25",
+        "n_gen_tokens": 768,
+        "predicted": "2",
+        "sample_tail": " *   Step 3: Calculate cost of apples.\n    *   Step 4: Sum these costs.\n    *   Step 5: Subtract from total paid to find pizza cost.\n    *   Step 6: Divide by price per pizza box.\n"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "243",
+        "id": "gsm8k_test_26",
+        "n_gen_tokens": 768,
+        "predicted": "243",
+        "sample_tail": "er after `####`.\n\n7.  **Final Polish:**\n    *   Shorts: 3 * 16.50 = 49.50\n    *   Pants: 3 * 22.50 = 67.50\n    *   Shoes: 3 * 42 = 126\n    *   Total: 49.50 + 67.50 + 126 = 243\n\n   "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "16",
+        "id": "gsm8k_test_27",
+        "n_gen_tokens": 768,
+        "predicted": "16",
+        "sample_tail": " `#### 16`. Wait, checking the prompt again \"numeric answer\". I will include the dollar sign for clarity as it represents money, but ensure the core number is clear. Let's just put"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 318,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 2151
+        },
+        "correct": true,
+        "expected": "25",
+        "id": "gsm8k_test_28",
+        "n_gen_tokens": 768,
+        "predicted": "25",
+        "sample_tail": "45 \\text{ miles from the start}$$\n\n2.  **Find the distance between the stops:** The first stop was at 20 miles, and the second stop was at 45 miles.\n    $$45 - 20 = 25 \\text{ miles"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "104",
+        "id": "gsm8k_test_29",
+        "n_gen_tokens": 768,
+        "predicted": "104",
+        "sample_tail": "9 + $5 = $104.\n\n    *   Wait, check the wording: \"two pairs of high heels that together cost five dollars less than the boots\".\n    *   Equation: (Heel 1 + Heel 2) = Boots - 5.\n   "
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "109",
+        "id": "gsm8k_test_30",
+        "n_gen_tokens": 768,
+        "predicted": "109",
+        "sample_tail": "efine ages based on ratio.\n    2. Find value of ratio unit.\n    3. Find Allen's current age.\n    4. Add 10 years.\n\n    *Final Polish:*\n    Let Darrell's age be $7x$ and Allen's age"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 101,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 1791
+        },
+        "correct": false,
+        "expected": "80",
+        "id": "gsm8k_test_31",
+        "n_gen_tokens": 768,
+        "predicted": "8",
+        "sample_tail": " Average: (80+60+100)/3 = 240/3 = 80. Correct.\n\n    Ready to write.s\n</think>\n\n1.  **First Guess:** 80\n2.  **Second Guess:** 20 more than half of the first guess.\n    *   Half of 8"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "35",
+        "id": "gsm8k_test_32",
+        "n_gen_tokens": 768,
+        "predicted": "35",
+        "sample_tail": "good.\n\n    Wait, is there any ambiguity about \"week\"? In math word problems, a week is standardly 7 days.\n    Is there any ambiguity about \"taking care of dogs\"? The problem says \""
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "70",
+        "id": "gsm8k_test_33",
+        "n_gen_tokens": 768,
+        "predicted": "70",
+        "sample_tail": "te the solution and end with `#### 70`.\n\n    *   Refining the steps for clarity and brevity.\n    *   Step 1: Let $g$ = gold coins, $s$ = silver coins.\n    *   Step 2: $g + s = 110$"
+      },
+      {
+        "closed_think": true,
+        "coherence": {
+          "answer_chars": 281,
+          "balanced_think_tags": true,
+          "coherent": true,
+          "max_ngram_repeat": 2,
+          "n_close_tags": 1,
+          "n_open_tags": 1,
+          "non_empty_answer": true,
+          "non_empty_think": true,
+          "repetition_loop_detected": false,
+          "think_chars": 1726
+        },
+        "correct": true,
+        "expected": "23",
+        "id": "gsm8k_test_34",
+        "n_gen_tokens": 724,
+        "predicted": "23",
+        "sample_tail": "ore than half of Raymond's jewels.\n   Half of 40 is 20.\n   $20 + 5 = 25$ jewels.\n\n3. **Find Siobhan's jewels:**\n   Siobhan has 2 fewer than Aaron.\n   $25 - 2 = 23$ jewels.\n\n#### 23"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "9",
+        "id": "gsm8k_test_35",
+        "n_gen_tokens": 768,
+        "predicted": "9",
+        "sample_tail": "4) = 5.\n    Step 3: Total points = 4 + 5 = 9.\n    #### 9\n\n    Wait, check the prompt again: \"Put your final numeric answer after ####.\"\n    Okay.\n\n    Let's assemble the final text"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "75",
+        "id": "gsm8k_test_36",
+        "n_gen_tokens": 768,
+        "predicted": "75",
+        "sample_tail": "oes he spend...\" usually expects a currency value. I'll include the dollar sign for clarity but ensure the numeric part is clear. Actually, looking at similar tasks, often just the"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 4,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": true,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "2",
+        "id": "gsm8k_test_37",
+        "n_gen_tokens": 768,
+        "predicted": "13",
+        "sample_tail": "s look at the wording again: \"John plans to sell all his toys... He has 13 lego sets and he sells them...\"\n        *   Usually, in these types of generated problems, there might be"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 3,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": false,
+        "expected": "10",
+        "id": "gsm8k_test_38",
+        "n_gen_tokens": 768,
+        "predicted": "3",
+        "sample_tail": "s.\n    *   Speed: 60 / 6 = 10 mph.\n    *   Does \"half as much\" refer to distance or time? \"He runs 3 hours the first day and half as much the other two days he runs.\" Grammatically"
+      },
+      {
+        "closed_think": false,
+        "coherence": {
+          "answer_chars": 0,
+          "balanced_think_tags": false,
+          "coherent": false,
+          "max_ngram_repeat": 1,
+          "n_close_tags": 0,
+          "n_open_tags": 1,
+          "non_empty_answer": false,
+          "non_empty_think": false,
+          "repetition_loop_detected": false,
+          "think_chars": 0
+        },
+        "correct": true,
+        "expected": "18",
+        "id": "gsm8k_test_39",
+        "n_gen_tokens": 768,
+        "predicted": "18",
+        "sample_tail": "*   Time Run = 2. Time Walk = 4. Correct.\n        *   Dist Run = 6 * 2 = 12. Correct.\n        *   Dist Walk = 1.5 * 4 = 6. Correct.\n        *   Total = 18. Correct.\n    *   Format:"
+      }
+    ],
+    "wall_s": 226.99
+  },
+  "teacher_total_params": 4205751296,
+  "wall_s": 411.9
+}
