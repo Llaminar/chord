@@ -98,6 +98,10 @@ jobs:
             script: benchmarks/v7_0_transport/cuda_v73_dyadic_flash.py
             extra_args: --skip-offline-nvrtc
             torch_flavor: std
+          - name: deepseek_v41_transpiler_v73
+            script: benchmarks/v7_0_transport/deepseek_v41_transpiler_v73.py
+            extra_args: --smoke
+            torch_flavor: std
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Set up Python 3.12

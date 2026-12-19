@@ -36,3 +36,9 @@ import Chord.SubquadraticGroupedPagedV73
 import Chord.VocabCompressionOptimalityV73
 import Chord.AttnToDeltaTransportV73
 import Chord.Sub5PctCompressionOptimalityV73
+import Chord.OneShotKLDBoundsQwen35V73
+import Chord.OneShotKLDBoundsQwen25DenseV73
+import Chord.NemoChonkNanoTransportV73
+import Chord.DeepSeekV41OneShotBoundsV73
+import Chord.Qwen38FlashNextTransportV73
+import Chord.UnifiedRepresentationAndSkillTransportV73
