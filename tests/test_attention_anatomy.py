@@ -681,6 +681,10 @@ def test_corpus_loader_disjointness_self_test_smoke_and_mocked_live_hf(
         monitor_interval_s=0.05,
     )
     assert out_json.is_file() and res_live["synthetic_verification_only"] is False
+    part_json = Path(f"{out_json}.partial.json")
+    assert part_json.is_file()
+    part_obj = json.loads(part_json.read_text(encoding="utf-8"))
+    assert part_obj["partial_checkpoint"] is True and part_obj["completed_microbatches"] == 1
     assert res_live["design_d_mode"] == "realizable_causal_all_remote_O_T"
     assert res_live["run_provenance"]["model_revision"] == "deadbeef" * 5
     assert set(res_live["multidecoy_competition_sweep"].keys()) == {"D0", "D2"}
@@ -1700,8 +1704,22 @@ def test_round3_b02_through_b16_complete_closure_witnesses(tmp_path: Path) -> No
                 r_wy = causal_design_d_smooth_state_gpu_v80(
                     qw_t, kw_t, vw_t, sink_len=4, local_window=12, rank_p=pr_w, key_exclude_mask=ex_arg
                 )
+                r_sc = causal_design_d_smooth_state_gpu_v80(
+                    qw_t, kw_t, vw_t, sink_len=4, local_window=12, rank_p=pr_w, key_exclude_mask=ex_arg,
+                    max_super_chunks=2,
+                )
                 tol_w = 1e-12 if dt_w == torch.float64 else 1e-5
                 assert float((r_ref - r_wy["r_hat"]).abs().max().item()) < tol_w
+                assert float((r_ref - r_sc["r_hat"]).abs().max().item()) < tol_w
+                assert float((r_wy["l_z2"][r_wy["has_rem"]] - r_sc["l_z2"][r_sc["has_rem"]]).abs().max().item()) < 1e-11
+    # Round 13 Witness (`#1586`): full c_sz=64, m_pad=128 for P=2 at T=140 (> 128) matches sequential oracle < 1e-12!
+    g140 = torch.Generator().manual_seed(140)
+    q140 = torch.randn((1, 1, 140, 8), generator=g140, dtype=torch.float64)
+    k140 = torch.randn((1, 1, 140, 8), generator=g140, dtype=torch.float64)
+    v140 = torch.randn((1, 1, 140, 8), generator=g140, dtype=torch.float64)
+    r140_ref = _seq_ref_dp(q140, k140, v140, sink_len=4, local_window=12, rank_p=2)
+    r140_wy = causal_design_d_smooth_state_gpu_v80(q140, k140, v140, sink_len=4, local_window=12, rank_p=2)
+    assert float((r140_ref - r140_wy["r_hat"]).abs().max().item()) < 1e-12
 
     # Verify Stage 1 `dp1_state_norm` reuse is 100% bit-identical to standalone rank_p=1 (ZERO oracle leak!)
     s1_w = analyze_layer_stage1_gpu_v80(
@@ -1710,6 +1728,56 @@ def test_round3_b02_through_b16_complete_closure_witnesses(tmp_path: Path) -> No
     )
     dp1_solo = causal_design_d_smooth_state_gpu_v80(qw_t, kw_t, vw_t, sink_len=4, local_window=12, rank_p=1)
     assert float((s1_w["dp1_state_norm"] - dp1_solo["dp_state_norm"]).abs().max().item()) == 0.0
+
+    # Round 12 Witnesses (`#1568`/`#1569`): Triton KL hook forwarding + `[AA]` stderr progress + atomic `.partial.json`!
+    from chord_v80.attention_anatomy import bridge_error as _be_mod
+    from chord_v80.numerics.chunked_kl import expm1_minus_x_f64, paired_du_f64
+
+    hook_hits = {"p1": 0, "p2": 0}
+
+    def _spy_p1(zt: torch.Tensor, zs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        hook_hits["p1"] += 1
+        mz, ms = zt.amax(dim=-1), zs.amax(dim=-1)
+        ez, es = torch.exp(zt - mz.unsqueeze(-1)), torch.exp(zs - ms.unsqueeze(-1))
+        du = paired_du_f64(zt, zs, mz, ms)
+        return mz, ms, ez.sum(dim=-1), es.sum(dim=-1), (ez * du).sum(dim=-1), du.amin(dim=-1), du.amax(dim=-1)
+
+    def _spy_p2(
+        zt: torch.Tensor, zs: torch.Tensor, mz: torch.Tensor, ms: torch.Tensor, sez: torch.Tensor, mdu: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hook_hits["p2"] += 1
+        pz = torch.exp(zt - mz.unsqueeze(-1)) / sez.unsqueeze(-1).clamp_min(1e-300)
+        dc = paired_du_f64(zt, zs, mz, ms) - mdu.unsqueeze(-1)
+        return (pz * dc * dc).sum(dim=-1), (pz * expm1_minus_x_f64(dc)).sum(dim=-1)
+
+    g_kl = torch.Generator().manual_seed(123)
+    ht_kl = torch.randn((1, 16, 12), generator=g_kl, dtype=torch.float32)
+    hs_kl = ht_kl + 0.1 * torch.randn((1, 16, 12), generator=g_kl, dtype=torch.float32)
+    lm_kl = nn.Linear(12, 48, bias=False)
+    ref_kl = compute_streamed_terminal_kl_v80(ht_kl, hs_kl, lm_kl, chunk_v=16, token_chunk=8)
+    orig_mk_hooks = _be_mod.make_triton_kl_tile_hooks_v80
+    _be_mod.make_triton_kl_tile_hooks_v80 = lambda _dev: (_spy_p1, _spy_p2)  # type: ignore[assignment]
+    try:
+        spy_kl = compute_streamed_terminal_kl_v80(ht_kl, hs_kl, lm_kl, chunk_v=16, token_chunk=8)
+    finally:
+        _be_mod.make_triton_kl_tile_hooks_v80 = orig_mk_hooks  # type: ignore[assignment]
+    assert hook_hits["p1"] >= 6 and hook_hits["p2"] >= 6
+    assert abs(float(spy_kl["kl_mean"].item()) - float(ref_kl["kl_mean"].item())) < 1e-13
+
+    # Verify flushed `[AA]` stderr progress + atomic `.partial.json` checkpoint (and zero stdout pollution)!
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    buf_err, buf_out = io.StringIO(), io.StringIO()
+    with redirect_stderr(buf_err), redirect_stdout(buf_out):
+        _ = run_attention_anatomy_observatory_v80(
+            mini, dom_b, sink_len=4, local_window=8, local_windows=(8,), sink_lens=(4,), tau_peaks=(0.01,),
+            topk_grid=(1, 8), dp_ranks=(1,), chunk_v=32, run_stage3=True, progress_label="mb=1/2",
+        )
+    err_txt = buf_err.getvalue()
+    assert buf_out.getvalue() == ""
+    assert "[AA] mb=1/2 stage=stage1_prose" in err_txt and "[AA] mb=1/2 stage=stage2_top16" in err_txt
+    assert "[AA] mb=1/2 stage=stage3_prose" in err_txt
 
     # B16: 4-dtype FakeCUDA at T=32 with DEFAULT W=64, ks=(1,4,8,16,32), AND 7B embed_weight=[152064,3584] -> 0 traps!
     class _ShapeGuard(TorchDispatchMode):
@@ -1756,3 +1824,106 @@ def test_round3_b02_through_b16_complete_closure_witnesses(tmp_path: Path) -> No
                         qf70, kf70, vf70, sink_len=4, local_window=8, rank_p=pr_f, key_exclude_mask=ex70
                     )
         assert sg.hits == [] and sg70.hits == [], f"B16/R11 violation on {dt}: {sg.hits} / {sg70.hits}"
+
+
+def test_round14_b01_b02_memory_small_t_and_gqa_gather_witnesses() -> None:
+    """Round 14 (`#1590`) witnesses: B01 `< 0.6 GiB` @ 7B & 0.5B, B02 `0` `[B,H,T,T]` @ `T=2,8`, GQA gather."""
+    import gc
+    import weakref
+
+    from chord_v80.attention_anatomy.design_d_chunked import causal_design_d_smooth_state_gpu_v80
+
+    class _PeakAndQuadGuard(TorchDispatchMode):
+        def __init__(self, check_t: int, track_peak: bool = False) -> None:
+            self.check_t = check_t
+            self.track_peak = track_peak
+            self.live: dict[int, weakref.ReferenceType[torch.Tensor]] = {}
+            self.peak_bytes = 0
+            self.hits: list[str] = []
+
+        def __torch_dispatch__(self, func: Any, types_: Any, args: Any = (), kwargs: Any = None) -> Any:
+            name = str(func)
+            if any(bad in name for bad in ("_local_scalar_dense", "nonzero", "lift_fresh", "linalg")):
+                self.hits.append(f"trap:{name}")
+            out = func(*args, **(kwargs or {}))
+            for o in (out if isinstance(out, (tuple, list)) else (out,)):
+                if isinstance(o, torch.Tensor):
+                    if o.ndim == 4 and o.shape[-2] == self.check_t and o.shape[-1] == self.check_t:
+                        self.hits.append(f"quad:{name}:{tuple(o.shape)}")
+                    if self.track_peak:
+                        self.live[id(o)] = weakref.ref(o)
+            if self.track_peak:
+                seen: set[int] = set()
+                cur = 0
+                dead: list[int] = []
+                for tid, ref in self.live.items():
+                    t_obj = ref()
+                    if t_obj is None:
+                        dead.append(tid)
+                        continue
+                    st = t_obj.untyped_storage()
+                    sid = id(st)
+                    if sid not in seen:
+                        seen.add(sid)
+                        cur += int(st.nbytes())
+                for tid in dead:
+                    self.live.pop(tid, None)
+                if cur > self.peak_bytes:
+                    self.peak_bytes = cur
+            return out
+
+    # B02: 4-dtype FakeCUDA at T in (2, 8) across P in (1, 2, 3) for both B=1,H=1 and GQA B=2,H=4,H_kv=2 -> 0 hits!
+    for dt in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+        for t_s in (2, 8):
+            for b_s, h_q, h_kv in ((1, 1, 1), (2, 4, 2)):
+                with FakeTensorMode(), torch.device("cuda"):
+                    qf = torch.empty((b_s, h_q, t_s, 16), device="cuda", dtype=dt)
+                    kf = torch.empty((b_s, h_kv, t_s, 16), device="cuda", dtype=dt)
+                    vf = torch.empty((b_s, h_kv, t_s, 16), device="cuda", dtype=dt)
+                    pkf = torch.zeros((b_s, h_q, t_s, 4), device="cuda", dtype=torch.int64)
+                    exf = torch.zeros((b_s, h_q, t_s), device="cuda", dtype=torch.bool)
+                    with _PeakAndQuadGuard(check_t=t_s, track_peak=False) as gd:
+                        for pr in (1, 2, 3):
+                            _ = causal_design_d_smooth_state_gpu_v80(
+                                qf, kf, vf, sink_len=0, local_window=0, rank_p=pr, query_peak_indices=pkf
+                            )
+                            _ = causal_design_d_smooth_state_gpu_v80(
+                                qf, kf, vf, sink_len=0, local_window=0, rank_p=pr, key_exclude_mask=exf
+                            )
+                assert gd.hits == [], f"B02 violation dt={dt} T={t_s} ({b_s},{h_q},{h_kv}): {gd.hits}"
+
+    # B01: Alias-deduplicated FakeCUDA live storage < 0.60 GiB on Qwen2.5-7B & Qwen2.5-0.5B with K=8 peak downdate!
+    for b_s, h_q, h_kv, d_h in ((1, 28, 4, 128), (8, 14, 2, 64)):
+        gc.collect()
+        with FakeTensorMode(), torch.device("cuda"):
+            q_b = torch.empty((b_s, h_q, 4096, d_h), device="cuda", dtype=torch.bfloat16)
+            k_b = torch.empty((b_s, h_kv, 4096, d_h), device="cuda", dtype=torch.bfloat16)
+            v_b = torch.empty((b_s, h_kv, 4096, d_h), device="cuda", dtype=torch.bfloat16)
+            pk_b = torch.zeros((b_s, h_q, 4096, 8), device="cuda", dtype=torch.int64)
+            with _PeakAndQuadGuard(check_t=4096, track_peak=True) as gd_m:
+                _ = causal_design_d_smooth_state_gpu_v80(
+                    q_b, k_b, v_b, sink_len=4, local_window=32, rank_p=2, query_peak_indices=pk_b
+                )
+        assert gd_m.hits == [], gd_m.hits
+        assert gd_m.peak_bytes < int(0.60 * (1024**3)), (
+            f"B01 peak exceeded 0.60 GiB: {gd_m.peak_bytes / (1024**3):.3f} GiB"
+        )
+
+    # Compact GQA query_peak_indices gather matches expanded MHA gather bit-for-bit across P in (1, 2, 3)!
+    g_gqa = torch.Generator().manual_seed(2026)
+    q_g = torch.randn((2, 4, 73, 16), generator=g_gqa, dtype=torch.float64)
+    k_g = torch.randn((2, 2, 73, 16), generator=g_gqa, dtype=torch.float64)
+    v_g = torch.randn((2, 2, 73, 16), generator=g_gqa, dtype=torch.float64)
+    pk_g = torch.randint(0, 73, (2, 4, 73, 4), generator=g_gqa)
+    k_exp = k_g.repeat_interleave(2, dim=1)
+    v_exp = v_g.repeat_interleave(2, dim=1)
+    for pr in (1, 2, 3):
+        out_gqa = causal_design_d_smooth_state_gpu_v80(
+            q_g, k_g, v_g, sink_len=4, local_window=12, rank_p=pr, query_peak_indices=pk_g, max_super_chunks=2
+        )
+        out_mha = causal_design_d_smooth_state_gpu_v80(
+            q_g, k_exp, v_exp, sink_len=4, local_window=12, rank_p=pr, query_peak_indices=pk_g, max_super_chunks=2
+        )
+        for key_name in ("r_hat", "l_z0", "l_z2", "dp_state_norm", "dp_state_norm_causal"):
+            assert float((out_gqa[key_name] - out_mha[key_name]).abs().max().item()) == 0.0
+        assert torch.equal(out_gqa["has_rem"], out_mha["has_rem"])

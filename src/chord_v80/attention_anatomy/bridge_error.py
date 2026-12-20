@@ -44,6 +44,7 @@ from chord_v80.attention_anatomy.operator_decomp import (
 from chord_v80.attention_anatomy.triton_anatomy_kernels import attn_anatomy_4way_tiled_v80
 from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
 from chord_v80.numerics.chunked_kl import exact_vocab_tiled_kl_and_ooc29_cert_v80
+from chord_v80.ooc_streaming.triton_ooc_kernels import make_triton_kl_tile_hooks_v80
 
 __all__ = [
     "compute_counterfactual_4way_output_gpu_v80",
@@ -73,12 +74,10 @@ def compute_streamed_terminal_kl_v80(
     t_blk = max(1, min(int(token_chunk), m_tot))
     dev = ht_all.device
 
-    kl_sum = torch.zeros((), dtype=torch.float64, device=dev)
-    lb_sum = torch.zeros((), dtype=torch.float64, device=dev)
-    ub_sum = torch.zeros((), dtype=torch.float64, device=dev)
-    all_fin = torch.ones((), dtype=torch.bool, device=dev)
-    all_sw = torch.ones((), dtype=torch.bool, device=dev)
+    kl_sum, lb_sum, ub_sum = (torch.zeros((), dtype=torch.float64, device=dev) for _ in range(3))
+    all_fin, all_sw = (torch.ones((), dtype=torch.bool, device=dev) for _ in range(2))
     kld_per_tok = torch.zeros((m_tot,), dtype=torch.float64, device=dev) if need_per_token else None
+    p1_hook, p2_hook = make_triton_kl_tile_hooks_v80(dev)
 
     for t0 in range(0, m_tot, t_blk):
         t1 = min(m_tot, t0 + t_blk)
@@ -91,7 +90,8 @@ def compute_streamed_terminal_kl_v80(
             return F.linear(_ht.to(wt.dtype), wt, bt), F.linear(_hs.to(wt.dtype), wt, bt), None
 
         cert = exact_vocab_tiled_kl_and_ooc29_cert_v80(
-            _tile_fn, num_tokens=m_b, vocab_size=v_tot, chunk_v=c_v, device=dev
+            _tile_fn, num_tokens=m_b, vocab_size=v_tot, chunk_v=c_v, device=dev,
+            pass1_tile_fn=p1_hook, pass2_tile_fn=p2_hook,
         )
         kl_sum = kl_sum + cert["kl_ts"] * float(m_b)
         lb_sum = lb_sum + cert["kl_ts_lb"] * float(m_b)

@@ -535,3 +535,117 @@ def test_r2_audit_fixes_b4_b5_b6(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError):
         replay_or_capture_cuda_graph(gcache, 39, lambda a: (a.clone(),), (torch.ones((4,), dtype=torch.float32),))
 
+
+def test_triton_eigh_anorm_deflation_and_multistream_graph_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression witnesses for #1565: scale-invariant anorm deflation & multi-stream isolated CUDAGraph pools."""
+    from chord_v80.numerics.triton_eigh import (
+        replay_or_capture_cuda_graph,
+        triton_householder_eigh_unit_f64,
+    )
+
+    # 1. Rank-deficient n=128 (rank=8), full-rank n=32, zero n=16, and scalar n=1 via Triton interpreter
+    g = torch.Generator().manual_seed(42)
+    x_r8 = torch.randn((8, 128), generator=g, dtype=torch.float64)
+    gram_r8 = x_r8.T @ x_r8
+    gram_r8_u = gram_r8 / gram_r8.abs().amax()
+    ev_r8, vc_r8, ok_r8 = triton_householder_eigh_unit_f64(gram_r8_u, use_interpreter=True)
+    res_r8 = float((gram_r8_u @ vc_r8 - vc_r8 * ev_r8.unsqueeze(0)).norm().item() / gram_r8_u.norm().item())
+    orth_r8 = float((vc_r8.T @ vc_r8 - torch.eye(128, dtype=torch.float64)).norm().item())
+    assert bool(ok_r8.item()) and res_r8 < 1e-13 and orth_r8 < 1e-13
+    assert float(ev_r8[7].item()) > 0.1 and abs(float(ev_r8[8].item())) < 1e-12
+
+    a_32 = torch.randn((32, 32), generator=g, dtype=torch.float64)
+    s_32 = 0.5 * (a_32 + a_32.T)
+    s_32_u = s_32 / s_32.abs().amax()
+    ev_32, vc_32, ok_32 = triton_householder_eigh_unit_f64(s_32_u, use_interpreter=True)
+    res_32 = float((s_32_u @ vc_32 - vc_32 * ev_32.unsqueeze(0)).norm().item() / s_32_u.norm().item())
+    orth_32 = float((vc_32.T @ vc_32 - torch.eye(32, dtype=torch.float64)).norm().item())
+    assert bool(ok_32.item()) and res_32 < 1e-13 and orth_32 < 1e-13
+
+    z16 = torch.zeros((16, 16), dtype=torch.float64)
+    ev_z, vc_z, ok_z = triton_householder_eigh_unit_f64(z16, use_interpreter=True)
+    assert bool(ok_z.item()) and float(ev_z.abs().max().item()) == 0.0
+    assert float((vc_z.T @ vc_z - torch.eye(16, dtype=torch.float64)).norm().item()) < 1e-14
+
+    m1 = torch.tensor([[0.75]], dtype=torch.float64)
+    ev_1, vc_1, ok_1 = triton_householder_eigh_unit_f64(m1, use_interpreter=True)
+    assert bool(ok_1.item()) and abs(float(ev_1[0].item()) - 0.75) < 1e-14 and float(vc_1[0, 0].item()) == 1.0
+
+    # 2. Multi-stream replay_or_capture_cuda_graph must capture with explicit pool=graph_pool_handle() & stream=cur_s
+    class _FakeCUDAInput:
+        def __init__(self, t: torch.Tensor) -> None:
+            self._t = t
+            self.shape = t.shape
+            self.dtype = t.dtype
+            self.device = torch.device("cuda:0")
+
+        def copy_(self, other: _FakeCUDAInput) -> None:
+            self._t.copy_(other._t)
+
+        def clone(self) -> _FakeCUDAInput:
+            return _FakeCUDAInput(self._t.clone())
+
+    class _StubStream:
+        def __init__(self, sid: int) -> None:
+            self.cuda_stream = sid
+
+    class _StubGraph:
+        def __init__(self) -> None:
+            self.replays = 0
+
+        def replay(self) -> None:
+            self.replays += 1
+
+    class _StubGraphCtx:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *a: object) -> None:
+            return None
+
+    pools_created: list[tuple[str, int]] = []
+    graph_calls: list[tuple[object, object]] = []
+    s_def, s0, s1 = _StubStream(0), _StubStream(101), _StubStream(202)
+    cur_s = {"s": s_def}
+
+    def _fake_pool() -> tuple[str, int]:
+        tok = ("pool", len(pools_created) + 1)
+        pools_created.append(tok)
+        return tok
+
+    def _fake_graph_ctx(_g: object, *, pool: object = None, stream: object = None) -> _StubGraphCtx:
+        if stream is not None and getattr(stream, "cuda_stream", None) == 0:
+            raise RuntimeError("CUDA forbids CUDAGraph capture on the default stream (cuda_stream == 0)")
+        graph_calls.append((pool, stream))
+        return _StubGraphCtx()
+
+    orig_empty_like = torch.empty_like
+    monkeypatch.setattr(torch, "empty_like", lambda x: _FakeCUDAInput(orig_empty_like(x._t)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: cur_s["s"])
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda _d=None: s_def)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _StubGraph)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool)
+    monkeypatch.setattr(torch.cuda, "graph", _fake_graph_ctx)
+
+    gcache: dict[object, dict[str, object]] = {}
+    inp = _FakeCUDAInput(torch.ones((4,), dtype=torch.float64))
+    # Default stream (stream_id == 0): MUST pass stream=None + private pool (never stream=s_def!)
+    _ = replay_or_capture_cuda_graph(gcache, "k", lambda a: (a.clone(),), (inp,))  # type: ignore[arg-type]
+    # Non-default worker streams s0, s1: MUST pass stream=s0/s1 + distinct private pools!
+    cur_s["s"] = s0
+    _ = replay_or_capture_cuda_graph(gcache, "k", lambda a: (a.clone(),), (inp,))  # type: ignore[arg-type]
+    cur_s["s"] = s1
+    _ = replay_or_capture_cuda_graph(gcache, "k", lambda a: (a.clone(),), (inp,))  # type: ignore[arg-type]
+    cur_s["s"] = s0
+    _ = replay_or_capture_cuda_graph(gcache, "k", lambda a: (a.clone(),), (inp,))  # type: ignore[arg-type]
+
+    assert pools_created == [("pool", 1), ("pool", 2), ("pool", 3)]
+    assert graph_calls == [(("pool", 1), None), (("pool", 2), s0), (("pool", 3), s1)]
+    assert gcache[("k", 0)]["pool"] == ("pool", 1)
+    assert gcache[("k", 101)]["pool"] == ("pool", 2) and gcache[("k", 202)]["pool"] == ("pool", 3)
+    assert gcache[("k", 0)]["graph"].replays == 1  # type: ignore[attr-defined]
+    assert gcache[("k", 101)]["graph"].replays == 2 and gcache[("k", 202)]["graph"].replays == 1  # type: ignore[attr-defined]
+

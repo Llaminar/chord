@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -52,7 +53,7 @@ from chord_v80.attention_anatomy.operator_decomp import (
 )
 from chord_v80.attention_anatomy.triton_anatomy_kernels import attn_anatomy_4way_tiled_v80
 from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
-from chord_v80.hub.json_strict import dumps_strict_rfc8259
+from chord_v80.hub.json_strict import atomic_write_text, dumps_strict_rfc8259
 from chord_v80.hub.run_provenance import build_run_provenance_v80
 from chord_v80.reasoning_anatomy import GPUMonitorThreadV80
 
@@ -124,8 +125,15 @@ def run_attention_anatomy_observatory_v80(
     run_stage3: bool = True,
     stage3_max_seq_len: int | None = None,
     monitor: Any | None = None,
+    progress_label: str | None = None,
 ) -> dict[str, Any]:
     """Execute complete 7B-safe Stage 1 + Stage 2 (individual-head census) + Stage 3 Observatory."""
+    t_obs0 = time.perf_counter()
+
+    def _log_prog(stage: str) -> None:
+        if progress_label is not None and not _is_fake_mode_active():
+            dt_s = time.perf_counter() - t_obs0
+            print(f"[AA] {progress_label} stage={stage} elapsed={dt_s:.1f}s", file=sys.stderr, flush=True)
     layer_refs = discover_gqa_attention_layers_v80(model)
     lm_head = getattr(model, "lm_head", None)
     if not isinstance(lm_head, nn.Linear):
@@ -138,13 +146,12 @@ def run_attention_anatomy_observatory_v80(
     stage1_out: dict[str, list[dict[str, Any]]] = {}
     stage2_per_dom: dict[str, list[dict[str, Any]]] = {}
     stage3_out: dict[str, Any] = {}
-    fire_rates_by_dom: dict[str, Tensor] = {}
-    msink_loc_by_dom: dict[str, Tensor] = {}
-    msmooth_by_dom: dict[str, Tensor] = {}
-    h1rem_by_dom: dict[str, Tensor] = {}
-    mid_fire_cache: dict[tuple[str, int], Tensor] = {}
-    qg_pred_cache: dict[tuple[str, int], Tensor] = {}
-    h_dense_by_dom: dict[str, Tensor] = {}
+    fire_rates_by_dom, msink_loc_by_dom, msmooth_by_dom, h1rem_by_dom = (
+        dict[str, Tensor](), dict[str, Tensor](), dict[str, Tensor](), dict[str, Tensor]()
+    )
+    mid_fire_cache, qg_pred_cache, h_dense_by_dom = (
+        dict[tuple[str, int], Tensor](), dict[tuple[str, int], Tensor](), dict[str, Tensor]()
+    )
 
     for dom, ids in domain_batches.items():
         t_dom = time.perf_counter()
@@ -300,6 +307,7 @@ def run_attention_anatomy_observatory_v80(
         h1rem_by_dom[dom] = hr_l.reshape(-1)
         if monitor is not None:
             monitor.record_step(f"stage1_stage2_{dom}", time.perf_counter() - t_dom)
+        _log_prog(f"stage1_{dom}")
 
     # B06 + B08 + B15 FIX: Pure-GPU top-16 candidate-head ranking + exact top-8 KL + KL-weighted FN leak!
     t_s2_kl = time.perf_counter()
@@ -360,6 +368,7 @@ def run_attention_anatomy_observatory_v80(
     h_dense_by_dom.clear()
     if monitor is not None:
         monitor.record_step("stage2_top16_individual_head_kl", time.perf_counter() - t_s2_kl)
+    _log_prog("stage2_top16")
 
     fr_cpu = {d: _t2list(fire_rates_by_dom[d]) for d in dom_list}
     sl_cpu = {d: _t2list(msink_loc_by_dom[d]) for d in dom_list}
@@ -375,6 +384,7 @@ def run_attention_anatomy_observatory_v80(
                 ranks=dp_ranks, b_open_grid=b_open_grid, wake_rates=wake_rates,
                 max_pair_sites=max_pair_sites, chunk_v=chunk_v, token_chunk=token_chunk, monitor=monitor,
             )
+            _log_prog(f"stage3_{dom}")
 
     # B12: Optional separated Sweep 4a (competition across D decoys) + Sweep 4b (2-hop associative bridge)
     comp_sweep_out: dict[str, list[dict[str, Any]]] = {}
@@ -522,10 +532,17 @@ def run_live_hf_attention_anatomy_v80(
                 }
                 mb_reports.append(
                     run_attention_anatomy_observatory_v80(
-                        model, mb_batches, retrieval_meta=rm_i,
-                        stage3_max_seq_len=stage3_max_seq_len, monitor=monitor,
+                        model, mb_batches, retrieval_meta=rm_i, stage3_max_seq_len=stage3_max_seq_len,
+                        monitor=monitor, progress_label=f"mb={mb_i + 1}/{len(mb_list)}",
                     )
                 )
+                if output_path is not None:
+                    part = {
+                        **_pool_microbatch_observatory_reports_v80(mb_reports), "partial_checkpoint": True,
+                        "completed_microbatches": len(mb_reports), "total_microbatches": len(mb_list),
+                        "model_id": model_id, "elapsed_s": time.perf_counter() - t0,
+                    }
+                    atomic_write_text(Path(f"{output_path}.partial.json"), dumps_strict_rfc8259(part))
         monitor.record_step("observatory_complete", time.perf_counter() - t0)
     obs = _pool_microbatch_observatory_reports_v80(mb_reports)
     elapsed_s = time.perf_counter() - t0
@@ -533,9 +550,7 @@ def run_live_hf_attention_anatomy_v80(
     facade_path = pkg_dir.parents[2] / "benchmarks" / "v7_0_transport" / "dense_attention_anatomy_v80.py"
     src_paths = sorted(pkg_dir.glob("*.py")) + ([facade_path] if facade_path.is_file() else [])
     prov = build_run_provenance_v80(
-        source_paths=src_paths,
-        model_id=model_id,
-        model_revision=resolved_rev,
+        source_paths=src_paths, model_id=model_id, model_revision=resolved_rev,
         dataset_splits=disj["split_hashes"],
         extra={"requested_model_revision": model_revision, "resolved_commit_hash": resolved_rev},
     )
@@ -550,13 +565,10 @@ def run_live_hf_attention_anatomy_v80(
             "samples": list(monitor.samples), "step_timings": list(monitor.step_timings),
             "stop_and_fix_triggered": bool(monitor.stop_and_fix_triggered),
             "stop_and_fix_alerts": list(monitor.stop_and_fix_alerts),
-        },
-        "run_provenance": prov,
+        }, "run_provenance": prov,
     }
     if output_path is not None:
-        p_out = Path(output_path)
-        p_out.parent.mkdir(parents=True, exist_ok=True)
-        p_out.write_text(dumps_strict_rfc8259(payload), encoding="utf-8")
+        atomic_write_text(Path(output_path), dumps_strict_rfc8259(payload))
     return payload
 
 

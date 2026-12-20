@@ -52,9 +52,11 @@ def replay_or_capture_cuda_graph(
     if inputs and inputs[0].device.type == "cuda" and torch.cuda.is_available():
         if torch.cuda.is_current_stream_capturing():
             return fn(*inputs)
-        stream_id = int(torch.cuda.current_stream(inputs[0].device).cuda_stream)
+        cur_s: Any = torch.cuda.current_stream(inputs[0].device)
+        stream_id = int(cur_s.cuda_stream)
         cache_key: Any = (key, stream_id)
     else:
+        cur_s = None
         cache_key = key
 
     entry = cache.get(cache_key)
@@ -69,9 +71,17 @@ def replay_or_capture_cuda_graph(
         torch.cuda.synchronize(inputs[0].device)
 
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            static_out = fn(*static_in)
-        entry = {"graph": graph, "in": static_in, "out": static_out}
+        if cur_s is not None:
+            pool: Any = torch.cuda.graph_pool_handle()
+            is_default = stream_id == 0 or cur_s == torch.cuda.default_stream(inputs[0].device)
+            cap_s: Any = None if is_default else cur_s
+            with torch.cuda.graph(graph, pool=pool, stream=cap_s):
+                static_out = fn(*static_in)
+            entry = {"graph": graph, "in": static_in, "out": static_out, "pool": pool}
+        else:
+            with torch.cuda.graph(graph):
+                static_out = fn(*static_in)
+            entry = {"graph": graph, "in": static_in, "out": static_out}
         cache[cache_key] = entry
     else:
         cache[cache_key] = cache.pop(cache_key)
@@ -111,6 +121,18 @@ if _HAS_TRITON:
         all Givens rotations ``(k, c, s)`` into a static flat tape for coalesced parallel replay.
         """
         eps = 2.220446049250313e-16
+        anorm = tl.full([], 0.0, tl.float64)
+        i_n = 0
+        while i_n < n:
+            row_sum = tl.abs(tl.load(d_ptr + i_n))
+            if i_n > 0:
+                row_sum = row_sum + tl.abs(tl.load(e_ptr + (i_n - 1)))
+            if i_n < n - 1:
+                row_sum = row_sum + tl.abs(tl.load(e_ptr + i_n))
+            anorm = tl.maximum(anorm, row_sum)
+            i_n = i_n + 1
+        defl_floor = eps * anorm + 1.0e-300
+
         rot_cnt = 0
         ovf = 0
         m = n - 1
@@ -123,7 +145,7 @@ if _HAS_TRITON:
                 dm1 = tl.load(d_ptr + (l_idx - 1))
                 dl = tl.load(d_ptr + l_idx)
                 em1 = tl.load(e_ptr + (l_idx - 1))
-                tol = eps * (tl.abs(dm1) + tl.abs(dl)) + 1.0e-300
+                tol = eps * (tl.abs(dm1) + tl.abs(dl)) + defl_floor
                 if tl.abs(em1) <= tol:
                     tl.store(e_ptr + (l_idx - 1), 0.0)
                     scanning = 0
