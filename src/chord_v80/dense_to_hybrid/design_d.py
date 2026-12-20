@@ -122,6 +122,8 @@ class DesignDRankPParamsV80:
     s_z: Tensor                 # [H_kv, G_rep] partition slope
     b_z: Tensor                 # [H_kv, G_rep] partition bias
     key_norm_eps: float = 1e-6
+    s_z2: Tensor | None = None  # Optional [H_kv, G_rep] >= 0 2nd-order cumulant scale (`DHI04`)
+    include_trace_cumulant: bool = False  # True -> clean B[-1,:] + 4-byte scalar trace tau_t (`DHI05`)
 
 
 def make_default_design_d_params_v80(
@@ -134,6 +136,7 @@ def make_default_design_d_params_v80(
     device: torch.device,
     dtype: torch.dtype = torch.float32,
     key_norm_eps: float = 1e-6,
+    include_trace_cumulant: bool = False,
 ) -> DesignDRankPParamsV80:
     """Construct canonical identity-padded Design-D parameters on ``device`` (ZERO CPU tensors ``#666``)."""
     _validate_int_strict(window_size, "window_size", min_val=0)
@@ -141,6 +144,7 @@ def make_default_design_d_params_v80(
     _validate_int_strict(write_rank, "write_rank", min_val=1, max_val=3)
     work_dt = torch.float64 if dtype == torch.float64 else torch.float32
     lam_init = math.sqrt((2.0**-14) * math.log(2.0))
+    s_z2_init = torch.zeros((h_kv, g_rep), device=device, dtype=work_dt) if include_trace_cumulant else None
     return DesignDRankPParamsV80(
         window_size=window_size,
         sink_tokens=sink_tokens,
@@ -153,6 +157,8 @@ def make_default_design_d_params_v80(
         s_z=torch.ones((h_kv, g_rep), device=device, dtype=work_dt),
         b_z=torch.zeros((h_kv, g_rep), device=device, dtype=work_dt),
         key_norm_eps=key_norm_eps,
+        s_z2=s_z2_init,
+        include_trace_cumulant=bool(include_trace_cumulant),
     )
 
 
@@ -167,15 +173,17 @@ def design_d_rank_p_attention_v80(
     init_state_b: Tensor | None = None,
     init_state_u: Tensor | None = None,
     init_state_j: Tensor | None = None,
+    init_state_tau: Tensor | None = None,
     query_tile: int = 64,
     key_tile: int = 128,
-) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor]]:
+) -> tuple[Tensor, tuple[Tensor, ...]]:
     """Exact pure-GPU Rank-``P`` (``P in {1,2,3}``) WY-fused Design-D attention (§0.3, §1.10, §2.6, ``#666`` pure).
 
     - Preserves incumbent rank-1 Design-D bit-for-bit when ``gamma_extra == 0`` (``Theorem 8``).
     - Supports explicit empty-local ``W=0`` pure-recurrent ablation (``pure_delta``).
     - Isolates document boundaries (``doc_ids``) and nonfinite future keys cleanly on device.
-    - Returns ``(output [B, T, H_q, D], final_state (B_state, U_state, J_state))``.
+    - Returns ``(output [B, T, H_q, D], final_state)`` where ``final_state`` is ``(B, U, J)`` when
+      ``params.include_trace_cumulant=False`` and ``(B, U, J, tau)`` when ``include_trace_cumulant=True`` (``B04``).
     """
     del key_tile  # Retained in signature for API parity with tiled kernels.
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
@@ -211,7 +219,15 @@ def design_d_rank_p_attention_v80(
             if init_state_j is None
             else init_state_j.to(dtype=work_dt)
         )
-        return torch.empty((bsz, 0, h_q, d_k), device=dev, dtype=orig_dt), (b0, u0, j0)
+        empty_out = torch.empty((bsz, 0, h_q, d_k), device=dev, dtype=orig_dt)
+        if bool(params.include_trace_cumulant):
+            tau0 = (
+                torch.zeros((bsz, h_kv, 1), device=dev, dtype=work_dt)
+                if init_state_tau is None
+                else init_state_tau.to(device=dev, dtype=work_dt)
+            )
+            return empty_out, (b0, u0, j0, tau0)
+        return empty_out, (b0, u0, j0)
 
     with _no_autocast_ctx(dev):
         seg_start = compute_doc_starts_device_v80(bsz, t_len, dev, doc_ids)
@@ -227,6 +243,12 @@ def design_d_rank_p_attention_v80(
         s_y = params.s_y.to(device=dev, dtype=work_dt).view(1, h_kv, g_rep, 1, 1)
         s_z = params.s_z.to(device=dev, dtype=work_dt).view(1, h_kv, g_rep, 1)
         b_z = params.b_z.to(device=dev, dtype=work_dt).view(1, h_kv, g_rep, 1)
+        use_cumulant = bool(params.include_trace_cumulant)
+        s_z2 = (
+            torch.zeros((1, h_kv, g_rep), device=dev, dtype=work_dt)
+            if params.s_z2 is None
+            else params.s_z2.to(device=dev, dtype=work_dt).clamp_min(0.0).view(1, h_kv, g_rep)
+        )
 
         q_safe = torch.where(torch.isfinite(q_w), q_w, torch.zeros_like(q_w))
         k_fin = torch.isfinite(k_w).all(dim=-1) & torch.isfinite(v_w).all(dim=-1)
@@ -354,6 +376,11 @@ def design_d_rank_p_attention_v80(
             if init_state_j is None
             else init_state_j.to(device=dev, dtype=work_dt).clone()
         )
+        tau_st = (
+            torch.zeros((bsz, h_kv, 1), device=dev, dtype=work_dt)
+            if init_state_tau is None
+            else init_state_tau.to(device=dev, dtype=work_dt).clone()
+        )
 
         is_new_doc = torch.zeros((bsz, t_len), device=dev, dtype=torch.bool)
         if doc_ids is not None and t_len > 1:
@@ -375,6 +402,8 @@ def design_d_rank_p_attention_v80(
             b_st = torch.where(rst_b, torch.zeros_like(b_st), b_st)
             u_st = torch.where(rst, torch.zeros_like(u_st), u_st)
             j_st = torch.where(rst, torch.zeros_like(j_st), j_st)
+            if use_cumulant:
+                tau_st = torch.where(rst, torch.zeros_like(tau_st), tau_st)
 
             j_ev = t - w_sz
             if j_ev >= 0:
@@ -385,11 +414,15 @@ def design_d_rank_p_attention_v80(
                 kj = k_safe[:, :, j_ev, :]
                 vj = v_safe[:, :, j_ev, :]
                 vbar = torch.cat((vj, ones_col), dim=-1)
-                d_norm = torch.sqrt((kj * kj).sum(dim=-1, keepdim=True) + params.key_norm_eps)
+                k_sq = (kj * kj).sum(dim=-1, keepdim=True)
+                d_norm = torch.sqrt(k_sq + params.key_norm_eps)
                 u0_vec = kj / d_norm
 
                 u_new = a_u * u_st + vbar
                 j_new = a_u * (j_st + u_st)
+                if use_cumulant:
+                    tau_new = a_u * tau_st + k_sq
+                    b_mom_new = a_u * b_st[:, :, -1, :] + kj
                 bu0 = torch.einsum("bhmd,bhd->bhm", b_st, u0_vec)
                 b_step0 = a_b * (
                     b_st - b0_u.unsqueeze(-1) * torch.einsum("bhm,bhd->bhmd", bu0, u0_vec)
@@ -421,6 +454,10 @@ def design_d_rank_p_attention_v80(
                 else:
                     b_step_p = b_step0
 
+                if use_cumulant:
+                    # Keep moment channel B[-1, :] strictly linear EMA so kBar = B[-1,:]/c satisfies DHI05!
+                    b_step_p = torch.cat((b_step_p[:, :, :-1, :], b_mom_new.unsqueeze(-2)), dim=-2)
+                    tau_st = torch.where(do_u, tau_new, tau_st)
                 b_st = torch.where(do_b, b_step_p, b_st)
                 u_st = torch.where(do_u, u_new, u_st)
                 j_st = torch.where(do_u, j_new, j_st)
@@ -441,6 +478,12 @@ def design_d_rank_p_attention_v80(
                 + b_z.squeeze(-1)
                 + s_z.squeeze(-1) * g_1.squeeze(-1)
             )
+            if use_cumulant:
+                k_bar = b_st[:, :, -1, :] / c_safe
+                sigma_k_sq = (tau_st / c_safe - (k_bar * k_bar).sum(dim=-1, keepdim=True)).clamp_min(0.0)
+                q_scaled_sq = (qt * qt).sum(dim=-1)
+                var_logit_iso = (sigma_k_sq / float(d_k)) * q_scaled_sq
+                l_rem = l_rem + 0.5 * s_z2 * var_logit_iso
             r_hat_all[:, :, :, t, :] = torch.where(has_r.unsqueeze(2), r_hat, torch.zeros_like(r_hat))
             l_rem_all[:, :, :, t] = torch.where(has_r, l_rem, torch.full_like(l_rem, float("-inf")))
             has_rem_all[:, :, :, t] = has_r
@@ -458,4 +501,6 @@ def design_d_rank_p_attention_v80(
             y_comb = torch.where(hr_g.unsqueeze(-1), r_hat_all, torch.zeros_like(r_hat_all))
 
         out = y_comb.reshape(bsz, h_q, t_len, d_k).transpose(1, 2).contiguous().to(dtype=orig_dt)
+        if use_cumulant:
+            return out, (b_st, u_st, j_st, tau_st)
         return out, (b_st, u_st, j_st)

@@ -29,6 +29,9 @@ from chord_v80.dense_to_hybrid.design_d import (
     wy_fused_physical_delta_step_v80,
 )
 from chord_v80.dense_to_hybrid.design_d_cal import (
+    ITER2_BETA0_GRID,
+    ITER2_DECAY_GRID,
+    ITER2_GAMMA_EXTRA_GRID,
     calibrate_design_d_rank_p_group_v80,
     select_design_d_params_for_grid_v80,
 )
@@ -36,6 +39,12 @@ from chord_v80.dense_to_hybrid.diagnostics import (
     run_frozen_mixer_counterfactuals_v80,
     run_three_probe_diagnostic_gpu_v80,
     run_three_probe_diagnostic_suite_v80,
+)
+from chord_v80.dense_to_hybrid.het_window_dp import (
+    build_iter2_track_routing_plan_v80,
+    plan_iter2_track_gpu_v80,
+    solve_heterogeneous_window_dp_gpu_v80,
+    solve_wired_pairwise_retained_selection_gpu_v80,
 )
 from chord_v80.dense_to_hybrid.hf_wrapper import (
     IntraLayerSplitHFAttentionWrapperV80,
@@ -50,6 +59,21 @@ from chord_v80.dense_to_hybrid.hf_wrapper import (
     patch_hf_model_dense_to_hybrid_v80,
     unpatch_hf_model_dense_to_hybrid_v80,
 )
+from chord_v80.dense_to_hybrid.iter2_cal_bank import (
+    build_diverse_disjoint_calibration_batches_v80,
+    calibrate_iter2_design_d_bank_v80,
+    verify_batch_disjointness_v80,
+)
+from chord_v80.dense_to_hybrid.iter2_ledgers import (
+    ITER2_CANDIDATE_WINDOWS,
+    Iter2TrackSpecV80,
+    build_iter2_preregistered_tracks_v80,
+    design_d_group_bytes_iter2_v80,
+    iter2_exact_streaming_cache_ledger_v80,
+    iter2_track_exact_bytes_v80,
+    verify_affine_window_conservation_v80,
+)
+from chord_v80.dense_to_hybrid.iter2_pipeline import run_iter2_dense_to_hybrid_pipeline_v80
 from chord_v80.dense_to_hybrid.kl_interactions import (
     compute_control_a_four_arm_shapley_v80,
     compute_signed_pairwise_interaction_matrix_v80,
@@ -91,7 +115,17 @@ from chord_v80.dense_to_hybrid.post_conversion import (
 )
 from chord_v80.dense_to_hybrid.retrieval_eval import (
     build_multi_depth_retrieval_probe_batch_v80,
+    evaluate_protected_em_gpu_v80,
     evaluate_protected_retrieval_em_v80,
+)
+from chord_v80.dense_to_hybrid.seq_ridge import (
+    LayerTeacherTargetsV80,
+    build_protected_subspace_b_gpu_v80,
+    capture_teacher_layer_targets_v80,
+    restore_two_stage_ridge_weights_v80,
+    run_sequential_two_stage_protected_ridge_gpu_v80,
+    run_sequential_two_stage_protected_ridge_v80,
+    snapshot_two_stage_ridge_weights_v80,
 )
 from chord_v80.dense_to_hybrid.solvers import (
     _pure_spd_cg_solve_device_f64,
@@ -126,6 +160,10 @@ from chord_v80.dense_to_hybrid.validators import (
 )
 
 __all__ = [
+    "ITER2_BETA0_GRID",
+    "ITER2_CANDIDATE_WINDOWS",
+    "ITER2_DECAY_GRID",
+    "ITER2_GAMMA_EXTRA_GRID",
     "QWEN25_0P5B_FFN_DIM",
     "QWEN25_0P5B_FFN_GROUP_SIZE",
     "QWEN25_0P5B_HEAD_DIM",
@@ -144,6 +182,8 @@ __all__ = [
     "GroupOperatorModeV80",
     "GroupRoutingSpecV80",
     "IntraLayerSplitHFAttentionWrapperV80",
+    "Iter2TrackSpecV80",
+    "LayerTeacherTargetsV80",
     "_DEFAULT_ANATOMY_WINDOWS",
     "_DEFAULT_BETA_GRID",
     "_DEFAULT_CANDIDATE_WINDOWS",
@@ -179,40 +219,60 @@ __all__ = [
     "adaptive_tree_levels_v80",
     "adaptive_tree_slots_v80",
     "assert_strict_rfc8259_json_v80",
+    "build_diverse_disjoint_calibration_batches_v80",
+    "build_iter2_preregistered_tracks_v80",
+    "build_iter2_track_routing_plan_v80",
     "build_matched_byte_split_plan_gpu_v80",
     "build_matched_byte_split_plan_v80",
     "build_multi_depth_retrieval_probe_batch_v80",
+    "build_protected_subspace_b_gpu_v80",
     "calibrate_design_d_rank_p_group_v80",
+    "calibrate_iter2_design_d_bank_v80",
+    "capture_teacher_layer_targets_v80",
     "compute_control_a_four_arm_shapley_v80",
     "compute_doc_starts_device_v80",
     "compute_exact_gcd_byte_bins_v80",
     "compute_group_storage_bytes_v80",
     "compute_signed_pairwise_interaction_matrix_v80",
     "coupled_protected_rollback_gate_v80",
+    "design_d_group_bytes_iter2_v80",
     "design_d_group_bytes_v80",
     "design_d_rank_p_attention_v80",
     "dyadic_frontier_live_nodes_v80",
+    "evaluate_protected_em_gpu_v80",
     "evaluate_protected_retrieval_em_v80",
     "exact_streaming_cache_ledger_v80",
     "gpu_attention_anatomy_probe_v80",
     "gpu_joint_bellman_dp_certified_v80",
     "gpu_pairwise_interaction_bellman_dp_v80",
     "intra_layer_group_split_attention_v80",
+    "iter2_exact_streaming_cache_ledger_v80",
+    "iter2_track_exact_bytes_v80",
     "make_default_design_d_params_v80",
     "patch_hf_model_dense_to_hybrid_v80",
+    "plan_iter2_track_gpu_v80",
     "plan_out_of_core_14b_residency_v80",
     "qwen25_0p5b_parameter_ledger_v80",
     "qwen25_dense_params_exact_v80",
     "qwen25_four_tier_vocab_params_exact_v80",
+    "restore_two_stage_ridge_weights_v80",
     "run_frozen_mixer_counterfactuals_v80",
+    "run_iter2_dense_to_hybrid_pipeline_v80",
+    "run_sequential_two_stage_protected_ridge_gpu_v80",
+    "run_sequential_two_stage_protected_ridge_v80",
     "run_three_probe_diagnostic_gpu_v80",
     "run_three_probe_diagnostic_suite_v80",
     "scale_preserving_suffix_ffn_scores_v80",
     "select_design_d_params_for_grid_v80",
     "sequential_eta_adaptive_protected_ridge_v80",
+    "snapshot_two_stage_ridge_weights_v80",
+    "solve_heterogeneous_window_dp_gpu_v80",
+    "solve_wired_pairwise_retained_selection_gpu_v80",
     "static_dyadic_group_bytes_v80",
     "streamed_terminal_kl_from_hidden_v80",
     "streamed_terminal_rmsnorm_newton_cg_v80",
     "unpatch_hf_model_dense_to_hybrid_v80",
+    "verify_affine_window_conservation_v80",
+    "verify_batch_disjointness_v80",
     "wy_fused_physical_delta_step_v80",
 ]

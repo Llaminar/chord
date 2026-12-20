@@ -1149,6 +1149,149 @@ private def exportFiveLaneLedgers (env : Environment) : Except String Json := do
     ])
   ]
 
+/-! ## §8b. Dense-to-Hybrid Iteration-2 Ledgers & 7-Architecture Bundle (`Chord.V80.DenseToHybridIteration2`, `DHI14`–`DHI17`) -/
+
+private def thmLtSides (env : Environment) (nm : Name) (idx : Nat) : Except String (Expr × Expr) := do
+  let cs ← thmConjuncts env nm
+  let c ← getConj cs nm idx
+  if c.isAppOfArity ``LT.lt 4 then
+    let a := c.getAppArgs
+    .ok (a[2]!, a[3]!)
+  else
+    .error s!"theorem `{nm}` conjunct [{idx}] is not `LT.lt`: `{c}`"
+
+private partial def extractConstList (e : Expr) : Except String (List Name) := do
+  if e.isAppOfArity ``List.nil 1 then
+    .ok []
+  else if e.isAppOfArity ``List.cons 3 then
+    let a := e.getAppArgs
+    match a[1]! with
+    | .const nm _ => return nm :: (← extractConstList a[2]!)
+    | other => .error s!"expected constant in `List.cons`, got `{other}`"
+  else
+    .error s!"expected `List.nil`/`List.cons`, got `{e}`"
+
+private def exportDenseToHybridIter2Ledgers (env : Environment) : Except String Json := do
+  -- Extract all `DHI16` (`iter2_cache8`) exact O(1) cache byte identities directly from kernel theorem type
+  let c8 := `Chord.V80.DenseToHybridIteration2.iter2_cache8
+  let affineWinSum ← thmEqNat env c8 0
+  let bounded4Het ← thmEqNat env c8 1
+  let adaptSlots4_512 ← thmEqNat env c8 2
+  let adapt512_4_1 ← thmEqNat env c8 3
+  let bounded6Mixed ← thmEqNat env c8 4
+  let (_, dense8192) ← thmLtSides env c8 6
+  let dense8192Val ← kNat env dense8192
+  let bounded4D18Beat ← thmEqNat env c8 7
+  let (d18BeatLhs, d18CacheRhs) ← thmLtSides env c8 8
+  let d18BeatCheck ← kNat env d18BeatLhs
+  let d18HybridCache ← kNat env d18CacheRhs
+  if d18BeatCheck != bounded4D18Beat || !(bounded4D18Beat < d18HybridCache) then
+    throw s!"`iter2_cache8` conjunct [8] mismatch: {d18BeatCheck} vs {d18HybridCache}"
+  let bounded6Full ← thmEqNat env c8 10
+  let split12Ab1024 ← thmEqNat env c8 12
+  let split12V2Het ← thmEqNat env c8 13
+
+  -- Extract all `DHI17` (`iter2_cache128`) extrapolated 128K lower-bound ratios directly from kernel theorem type
+  let c128 := `Chord.V80.DenseToHybridIteration2.iter2_cache128
+  let extractRatio := fun (idx : Nat) (expectedBytes : Nat) => do
+    let (lhs, rhs) ← thmLtSides env c128 idx
+    let (ratio, bytesVal) ← extractMulPair env lhs
+    let denseVal ← kNat env rhs
+    if bytesVal != expectedBytes then
+      throw s!"`iter2_cache128` conjunct [{idx}] bytes {bytesVal} != expected {expectedBytes}"
+    return (ratio, denseVal)
+  let (ratioD18Beat, dense131072) ← extractRatio 0 bounded4D18Beat
+  let (ratioB6Mixed, d128_1) ← extractRatio 1 bounded6Mixed
+  let (ratioB4Het, d128_2) ← extractRatio 2 bounded4Het
+  let (ratioB6Full, d128_3) ← extractRatio 3 bounded6Full
+  let (ratioSplit12V2, d128_4) ← extractRatio 4 split12V2Het
+  if !(d128_1 == dense131072 && d128_2 == dense131072 && d128_3 == dense131072 && d128_4 == dense131072) then
+    throw "`iter2_cache128` dense 128K byte total mismatch across conjuncts"
+
+  -- Extract 7-architecture transitive bundle (`DHI14` `seven` + `DHI11`–`DHI13` + `DHI15` `qwen25_iter2_bridge`)
+  for reqThm in [
+    `Chord.V80.DenseToHybridIteration2.inheritReady,
+    `Chord.V80.DenseToHybridIteration2.bundle_iff,
+    `Chord.V80.DenseToHybridIteration2.family,
+    `Chord.V80.DenseToHybridIteration2.seven,
+    `Chord.V80.DenseToHybridIteration2.qwen25_iter2_bridge
+  ] do
+    match env.find? reqThm with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #45 theorem `{reqThm}`"
+
+  let (sevenNames, bundlePredName) ←
+    match env.find? `Chord.V80.DenseToHybridIteration2.seven with
+    | some (.thmInfo v) =>
+      match v.type with
+      | .forallE _ _ (.forallE _ memTy concl _) _ =>
+        if !memTy.isAppOfArity ``Membership.mem 5 then
+          throw s!"unexpected membership hypothesis in `DenseToHybridIteration2.seven`: `{memTy}`"
+        let archNames ← extractConstList memTy.getAppArgs[3]!
+        let predNm ←
+          if concl.isApp then
+            match concl.getAppFn with
+            | .const nm _ => pure nm
+            | other => throw s!"unexpected conclusion head in `DenseToHybridIteration2.seven`: `{other}`"
+          else
+            throw s!"unexpected conclusion in `DenseToHybridIteration2.seven`: `{concl}`"
+        pure (archNames, predNm)
+      | other => throw s!"unexpected type for `DenseToHybridIteration2.seven`: `{other}`"
+    | _ => throw "missing theorem `Chord.V80.DenseToHybridIteration2.seven`"
+
+  if sevenNames.length != 7 then
+    throw s!"expected 7 architectures in `DenseToHybridIteration2.seven`, got {sevenNames.length}"
+  let mut archShortNames : List String := []
+  for nm in sevenNames do
+    let isReady ← kAppBool env `Chord.V80.ParetoHub.ready #[mkConst nm]
+    if !isReady then
+      throw s!"architecture `{nm}` in `DenseToHybridIteration2.seven` is not `ParetoHub.ready`"
+    let shortNm := match nm with
+      | .str _ s => s
+      | other => other.toString
+    archShortNames := archShortNames ++ [shortNm]
+
+  -- Cross-check `DHI15` (`qwen25_iter2_bridge`) byte conjuncts `[1,2,3,5,6]` match `iter2_cache8`!
+  let qb := `Chord.V80.DenseToHybridIteration2.qwen25_iter2_bridge
+  let qb1 ← thmEqNat env qb 1
+  let qb2 ← thmEqNat env qb 2
+  let qb3 ← thmEqNat env qb 3
+  let qb5 ← thmEqNat env qb 5
+  let qb6 ← thmEqNat env qb 6
+  if !(qb1 == bounded4Het && qb2 == bounded6Mixed && qb3 == bounded4D18Beat &&
+       qb5 == bounded6Full && qb6 == split12V2Het) then
+    throw "`qwen25_iter2_bridge` byte conjuncts disagree with `iter2_cache8`"
+
+  return Json.mkObj [
+    ("iter2_cache128_dhi17", Json.mkObj [
+      ("bounded4_d18_beat_min_ratio", jNat ratioD18Beat),
+      ("bounded4_het_min_ratio", jNat ratioB4Het),
+      ("bounded6_full_cap_min_ratio", jNat ratioB6Full),
+      ("bounded6_mixed_cap_min_ratio", jNat ratioB6Mixed),
+      ("dense_131072_bytes", jNat dense131072),
+      ("split12_v2_het_min_ratio", jNat ratioSplit12V2)
+    ]),
+    ("iter2_cache8_dhi16", Json.mkObj [
+      ("adaptive_512_4_1_bytes", jNat adapt512_4_1),
+      ("adaptive_slots_4_512", jNat adaptSlots4_512),
+      ("affine_window_sum_44_w64", jNat affineWinSum),
+      ("bounded4_d18_beat_bytes", jNat bounded4D18Beat),
+      ("bounded4_het_bytes", jNat bounded4Het),
+      ("bounded6_full_cap_bytes", jNat bounded6Full),
+      ("bounded6_mixed_cap_bytes", jNat bounded6Mixed),
+      ("d18_hybrid_cache_8192_bytes", jNat d18HybridCache),
+      ("dense_8192_bytes", jNat dense8192Val),
+      ("split12_ab1024_bytes", jNat split12Ab1024),
+      ("split12_v2_het_bytes", jNat split12V2Het)
+    ]),
+    ("seven_arch_bundle_dhi14", Json.mkObj [
+      ("all_ready_verified", jBool true),
+      ("bundle_predicate", jStr bundlePredName.toString),
+      ("qwen25_bridge_verified", jBool true),
+      ("seven_architectures", jArr (archShortNames.map jStr))
+    ])
+  ]
+
 /-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
 
 private def isChordModule (modName : Name) : Bool :=
@@ -1415,6 +1558,7 @@ def main (args : List String) : IO UInt32 := do
     let mvJson ← IO.ofExcept (ChordExportSpecs.exportMinimaxVocabLedgers env)
     let adaptJson ← IO.ofExcept (ChordExportSpecs.exportAdaptiveRetrievalSpecs env)
     let fiveJson ← IO.ofExcept (ChordExportSpecs.exportFiveLaneLedgers env)
+    let dhi2Json ← IO.ofExcept (ChordExportSpecs.exportDenseToHybridIter2Ledgers env)
     let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
       ("adaptive_retrieval_specs", adaptJson),
       ("chord_file_sha256", Json.mkObj hashes),
@@ -1422,6 +1566,7 @@ def main (args : List String) : IO UInt32 := do
       ("declared_constants_count", Json.num totalDecls),
       ("declared_definitions", Json.arr (defs.map Json.str)),
       ("declared_theorems", Json.arr (thms.map Json.str)),
+      ("dense_to_hybrid_iter2_ledgers", dhi2Json),
       ("five_lane_ledgers", fiveJson),
       ("hub_specs", hubJson),
       ("lean_version", Json.str Lean.versionString),

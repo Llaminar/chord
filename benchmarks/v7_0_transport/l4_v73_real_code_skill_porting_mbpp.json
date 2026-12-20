@@ -1,0 +1,1000 @@
+{
+  "cuda_cc": [
+    8,
+    9
+  ],
+  "deployment_dtype": "torch.bfloat16",
+  "directions": {
+    "qwen25_coder_1p5b_to_qwen35_0p8b": {
+      "certificate_valid": true,
+      "deployment_dtype": "torch.bfloat16",
+      "dimensions": {
+        "d_source": 1536,
+        "d_target": 1024,
+        "v_source": 151936,
+        "v_target": 248320
+      },
+      "direction_name": "qwen25_coder_1p5b_to_qwen35_0p8b",
+      "functional_mbpp_random_control": {
+        "base_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 40.0,
+          "passed": 20,
+          "syntax_valid": 47,
+          "syntax_valid_pct": 94.0,
+          "timeouts": 0
+        },
+        "delta_pass_at_1_pct": 2.0,
+        "flip_table": {
+          "base_fail_ported_pass": 3,
+          "base_pass_ported_fail": 2,
+          "both_fail": 27,
+          "both_pass": 18,
+          "gained_problems": [
+            {
+              "base_code_head": "\"\"\"Write a function to flatten a list and sum all of its elements.\"\"\"\n# Example: assert recursive_list_sum(([1, 2, [3,4],[5,6]]))==21\ndef recursive_list_sum(data_list):\n    \"\"\"\n   ",
+              "base_error": "TypeError",
+              "ported_code_head": "\"\"\"Write a function to flatten a list and sum all of its elements.\"\"\"\n# Example: assert recursive_list_sum(([1, 2, [3,4],[5,6]]))==21\ndef recursive_list_sum(data_list):\n    if isin",
+              "task_id": 65
+            },
+            {
+              "base_code_head": "\"\"\"Write a python function to check whether the given number can be represented as the difference of two squares or not.\"\"\"\n# Example: assert dif_Square(5) == True\ndef dif_Square(n",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a python function to check whether the given number can be represented as the difference of two squares or not.\"\"\"\n# Example: assert dif_Square(5) == True\ndef dif_Square(n",
+              "task_id": 72
+            },
+            {
+              "base_code_head": "\"\"\"Given a list of tuples, write a function that returns the first value of the tuple with the smallest second value.\"\"\"\n# Example: assert index_minimum([('Rash', 143), ('Manjeet',",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Given a list of tuples, write a function that returns the first value of the tuple with the smallest second value.\"\"\"\n# Example: assert index_minimum([('Rash', 143), ('Manjeet',",
+              "task_id": 94
+            }
+          ],
+          "regressed_problems": [
+            {
+              "base_code_head": "\"\"\"Write a python function to find the number of divisors of a given integer.\"\"\"\n# Example: assert divisor(15) == 4\ndef divisor(n):\n    count = 0\n    for i in range(1, n + 1):\n    ",
+              "ported_code_head": "\"\"\"Write a python function to find the number of divisors of a given integer.\"\"\"\n# Example: assert divisor(15) == 4\ndef divisor(n):\n    if n < 0:\n        raise ValueError(\"n must b",
+              "ported_error": "AssertionError",
+              "task_id": 96
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to find frequency of each element in a flattened list of lists, returned in a dictionary.\"\"\"\n# Example: assert frequency_lists([[1, 2, 3, 2], [4, 5, 6, 2], [7, ",
+              "ported_code_head": "\"\"\"Write a function to find frequency of each element in a flattened list of lists, returned in a dictionary.\"\"\"\n# Example: assert frequency_lists([[1, 2, 3, 2], [4, 5, 6, 2], [7, ",
+              "ported_error": "AssertionError",
+              "task_id": 97
+            }
+          ]
+        },
+        "ported_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 42.0,
+          "passed": 21,
+          "syntax_valid": 44,
+          "syntax_valid_pct": 88.0,
+          "timeouts": 0
+        },
+        "source_teacher": {
+          "num_problems": 50,
+          "pass_at_1_pct": 60.0,
+          "passed": 30,
+          "syntax_valid": 49,
+          "syntax_valid_pct": 98.0,
+          "timeouts": 1
+        }
+      },
+      "functional_mbpp_real_transfer": {
+        "base_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 40.0,
+          "passed": 20,
+          "syntax_valid": 47,
+          "syntax_valid_pct": 94.0,
+          "timeouts": 0
+        },
+        "delta_pass_at_1_pct": 4.0,
+        "flip_table": {
+          "base_fail_ported_pass": 4,
+          "base_pass_ported_fail": 2,
+          "both_fail": 26,
+          "both_pass": 18,
+          "gained_problems": [
+            {
+              "base_code_head": "\"\"\"Write a python function to count the number of substrings with the sum of digits equal to their length.\"\"\"\n# Example: assert count_Substrings('112112') == 6\ndef count_Substrings",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a python function to count the number of substrings with the sum of digits equal to their length.\"\"\"\n# Example: assert count_Substrings('112112') == 6\ndef count_Substrings",
+              "task_id": 61
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to flatten a list and sum all of its elements.\"\"\"\n# Example: assert recursive_list_sum(([1, 2, [3,4],[5,6]]))==21\ndef recursive_list_sum(data_list):\n    \"\"\"\n   ",
+              "base_error": "TypeError",
+              "ported_code_head": "\"\"\"Write a function to flatten a list and sum all of its elements.\"\"\"\n# Example: assert recursive_list_sum(([1, 2, [3,4],[5,6]]))==21\ndef recursive_list_sum(data_list):\n    if isin",
+              "task_id": 65
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to find the nth tetrahedral number.\"\"\"\n# Example: assert tetrahedral_number(5) == 35\ndef tetrahedral_number(n):\n    \"\"\"\n    Find the nth tetrahedral number.\n   ",
+              "base_error": "SyntaxError",
+              "ported_code_head": "\"\"\"Write a function to find the nth tetrahedral number.\"\"\"\n# Example: assert tetrahedral_number(5) == 35\ndef tetrahedral_number(n):\n    \"\"\"\n    Find the nth tetrahedral number.\n   ",
+              "task_id": 80
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to find the volume of a sphere.\"\"\"\n# Example: assert math.isclose(volume_sphere(10), 4188.790204786391, rel_tol=0.001)\ndef volume_sphere(r):\n    \"\"\"\n    Calcula",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a function to find the volume of a sphere.\"\"\"\n# Example: assert math.isclose(volume_sphere(10), 4188.790204786391, rel_tol=0.001)\ndef volume_sphere(r):\n    \"\"\"\n    Calcula",
+              "task_id": 82
+            }
+          ],
+          "regressed_problems": [
+            {
+              "base_code_head": "\"\"\"Write a function to sort a given matrix in ascending order according to the sum of its rows.\"\"\"\n# Example: assert sort_matrix([[1, 2, 3], [2, 4, 5], [1, 1, 1]])==[[1, 1, 1], [1,",
+              "ported_code_head": "\"\"\"Write a function to sort a given matrix in ascending order according to the sum of its rows.\"\"\"\n# Example: assert sort_matrix([[1, 2, 3], [2, 4, 5], [1, 1, 1]])==[[1, 1, 1], [1,",
+              "ported_error": "SyntaxError",
+              "task_id": 12
+            },
+            {
+              "base_code_head": "\"\"\"Write a python function to find the number of divisors of a given integer.\"\"\"\n# Example: assert divisor(15) == 4\ndef divisor(n):\n    count = 0\n    for i in range(1, n + 1):\n    ",
+              "ported_code_head": "\"\"\"Write a python function to find the number of divisors of a given integer.\"\"\"\n# Example: assert divisor(15) == 4\ndef divisor(n):\n    if n < 0:\n        raise ValueError(\"n must b",
+              "ported_error": "AssertionError",
+              "task_id": 96
+            }
+          ]
+        },
+        "ported_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 44.0,
+          "passed": 22,
+          "syntax_valid": 43,
+          "syntax_valid_pct": 86.0,
+          "timeouts": 0
+        },
+        "source_teacher": {
+          "num_problems": 50,
+          "pass_at_1_pct": 60.0,
+          "passed": 30,
+          "syntax_valid": 49,
+          "syntax_valid_pct": 98.0,
+          "timeouts": 1
+        }
+      },
+      "matched_norm_random_subspace_control_spec": {
+        "stage1_layers": [
+          {
+            "effective_rank": 1024,
+            "layer_idx": 20,
+            "rand_frob_norm": 1.5343061603965114,
+            "real_frob_norm": 1.5343061603965114,
+            "rel_norm_diff": 0.0
+          },
+          {
+            "effective_rank": 1024,
+            "layer_idx": 22,
+            "rand_frob_norm": 2.658432218223229,
+            "real_frob_norm": 2.658432218223229,
+            "rel_norm_diff": 0.0
+          }
+        ],
+        "stage2_adapter_k_tokens": 1024,
+        "stage2_adapter_rank": 32,
+        "stage2_rand_frob_norm": 0.0,
+        "stage2_real_frob_norm": 0.0,
+        "stage2_rel_norm_diff": 0.0
+      },
+      "peak_vram_gib": 5.0447,
+      "predicted_vs_observed_kl": {
+        "random_control_base": {
+          "abs_pred_vs_obs_err": 0.0,
+          "kl_observed": 0.0,
+          "kl_quadratic_predicted": 0.0,
+          "sandwich_lower": 0.0,
+          "sandwich_upper": 0.0,
+          "sandwich_valid": true
+        },
+        "real_transfer_base": {
+          "abs_pred_vs_obs_err": 0.0,
+          "kl_observed": 0.0,
+          "kl_quadratic_predicted": 0.0,
+          "sandwich_lower": 0.0,
+          "sandwich_upper": 0.0,
+          "sandwich_valid": true
+        }
+      },
+      "revisions": {
+        "source_model_revision": null,
+        "source_tokenizer_revision": null,
+        "target_model_revision": null,
+        "target_tokenizer_revision": null
+      },
+      "shared_vocab_bijection": {
+        "bijection_sha256": "fbb2fc518f980e6a1ea1a8643692ee320ee270677d1596278adaf5aa8daa0374",
+        "bijection_verified_exact": true,
+        "corpus_covered_tokens": 1024,
+        "n_selected": 1024,
+        "n_shared_total": 129353
+      },
+      "source_hf": "Qwen/Qwen2.5-Coder-1.5B",
+      "splits": {
+        "code_ppl_source": "google-research-datasets/mbpp:test+sanitized + iamtarun/python_code_instructions_18k_alpaca[10000:14000]",
+        "code_tokens_evaluated": 32768,
+        "evaluated_mbpp_task_ids": [
+          11,
+          12,
+          14,
+          16,
+          17,
+          18,
+          19,
+          20,
+          56,
+          57,
+          58,
+          59,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71,
+          72,
+          74,
+          75,
+          77,
+          79,
+          80,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89,
+          90,
+          91,
+          92,
+          93,
+          94,
+          95,
+          96,
+          97,
+          98,
+          99,
+          100,
+          101,
+          102
+        ],
+        "fit_prompts_sha256": "64452a390abe53601f2cb150bc52369b02909ddbe764d33ffd8cabb67f2e4be9",
+        "n_mbpp_eval": 50,
+        "n_skill_fit": 128,
+        "n_skill_test": 64,
+        "n_skill_val": 64,
+        "prose_tokens_evaluated": 32768,
+        "test_prompts_sha256": "a18da3daea8a884f09f9ae084e34d21746f695c3db6fb20b119d416d2b542a3a",
+        "val_prompts_sha256": "c99b9ba90db484b3b5ae4750692697cfbcc57f364d3176c409b7f04bbf067171"
+      },
+      "stage1_multilayer_ffn_graft": {
+        "baseline_ok": true,
+        "final_val_base_ppl": 20.77411383441081,
+        "final_val_code_kl": 0.1278934836850366,
+        "layer_reports": [
+          {
+            "accepted": true,
+            "align_ok": true,
+            "align_residual": 2.1827872842550278e-11,
+            "best_alpha": 0.25,
+            "best_base_lambda": 1.0,
+            "device": "cuda:0",
+            "ffn_skill_mse": 6.058355698318633e-08,
+            "source_layer": 23,
+            "target_layer": 20,
+            "val_base_kl_vs_orig": 0.0003085128838951712,
+            "val_base_ppl_after": 20.67292000257804,
+            "val_base_ppl_before": 20.67235021739614,
+            "val_code_kl_after": 0.1361810563319988,
+            "val_code_kl_before": 0.13744961981197623
+          },
+          {
+            "accepted": false,
+            "align_ok": true,
+            "align_residual": 3.637978807091713e-11,
+            "best_alpha": null,
+            "best_base_lambda": null,
+            "device": "cuda:0",
+            "ffn_skill_mse": null,
+            "source_layer": 25,
+            "target_layer": 21,
+            "val_base_kl_vs_orig": null,
+            "val_base_ppl_after": 20.67292000257804,
+            "val_base_ppl_before": 20.67292000257804,
+            "val_code_kl_after": 0.1361810563319988,
+            "val_code_kl_before": 0.1361810563319988
+          },
+          {
+            "accepted": true,
+            "align_ok": true,
+            "align_residual": 1.0186340659856796e-10,
+            "best_alpha": 0.5,
+            "best_base_lambda": 100.0,
+            "device": "cuda:0",
+            "ffn_skill_mse": 1.1453472579800256e-07,
+            "source_layer": 26,
+            "target_layer": 22,
+            "val_base_kl_vs_orig": 0.0015159246001130227,
+            "val_base_ppl_after": 20.77411383441081,
+            "val_base_ppl_before": 20.67292000257804,
+            "val_code_kl_after": 0.1278934836850366,
+            "val_code_kl_before": 0.1361810563319988
+          },
+          {
+            "accepted": false,
+            "align_ok": true,
+            "align_residual": 7.639755494892597e-11,
+            "best_alpha": null,
+            "best_base_lambda": null,
+            "device": "cuda:0",
+            "ffn_skill_mse": null,
+            "source_layer": 27,
+            "target_layer": 23,
+            "val_base_kl_vs_orig": null,
+            "val_base_ppl_after": 20.77411383441081,
+            "val_base_ppl_before": 20.77411383441081,
+            "val_code_kl_after": 0.1278934836850366,
+            "val_code_kl_before": 0.1278934836850366
+          }
+        ],
+        "layers_accepted": 2,
+        "layers_attempted": 4,
+        "orig_val_base_ppl": 20.67235021739614
+      },
+      "stage2_shared_code_adapter": {
+        "accepted": 0.0,
+        "adapter_params": 65536,
+        "align_ok": 1.0,
+        "all_metrics_finite": true,
+        "certificate_valid": true,
+        "deployed_dtype": "torch.bfloat16",
+        "event_ids_valid": 1.0,
+        "ker_b_strict_verified": 0.0,
+        "nullspace_ok": 1.0,
+        "pareto_all_ok": 1.0,
+        "selected_candidate_idx": 0.0,
+        "selected_candidate_name": "incumbent_zero_rollback",
+        "solver_residual": 7.566995918750763e-10,
+        "test_base_kl_post": 0.0,
+        "test_base_lower": 0.0,
+        "test_base_upper": 0.0,
+        "test_skill_kl_post": 0.11407746063604002,
+        "test_skill_kl_pre": 0.11407746063604002,
+        "test_skill_lower": 0.05104419414006721,
+        "test_skill_upper": 13.602456292730546,
+        "ur12_verified": true,
+        "val_base_kl_post": 0.0,
+        "val_base_lower": 0.0,
+        "val_base_shift_equivalent": 1.0,
+        "val_base_upper": 0.0,
+        "val_skill_kl_post": 0.1278934836850366,
+        "val_skill_kl_pre": 0.1278934836850366,
+        "val_skill_lower": 0.05247718110086305,
+        "val_skill_upper": 13.406823688374075
+      },
+      "target_hf": "Qwen/Qwen3.5-0.8B",
+      "three_arm_comparison": {
+        "arm1_before_transfer": {
+          "code_ppl": 6.41116983971304,
+          "mbpp_n_passed": 20,
+          "mbpp_pass_at_1_pct": 40.0,
+          "mbpp_syntax_valid_pct": 94.0,
+          "prose_ppl": 28.730393936399153,
+          "test_base_event_kl": 0.0,
+          "test_skill_event_kl": 0.11407746063604002
+        },
+        "arm2_after_real_code_skill_transfer": {
+          "code_ppl": 6.484341758983899,
+          "code_ppl_delta": 0.07317191927085975,
+          "mbpp_delta_pass_at_1_pct": 4.0,
+          "mbpp_flips_fail_to_pass": 4,
+          "mbpp_flips_pass_to_fail": 2,
+          "mbpp_n_passed": 22,
+          "mbpp_pass_at_1_pct": 44.0,
+          "mbpp_syntax_valid_pct": 86.0,
+          "prose_ppl": 28.86148678725616,
+          "prose_ppl_delta": 0.13109285085700506,
+          "test_base_event_kl": 0.0,
+          "test_skill_event_kl": 0.11407746063604002,
+          "test_skill_kl_drop": 0.0,
+          "ur12_full_vocab_base_kl": 0.0
+        },
+        "arm3_after_matched_norm_random_subspace_control": {
+          "code_ppl": 6.466187876204155,
+          "code_ppl_delta": 0.055018036491115474,
+          "mbpp_delta_pass_at_1_pct": 2.0,
+          "mbpp_flips_fail_to_pass": 3,
+          "mbpp_flips_pass_to_fail": 2,
+          "mbpp_n_passed": 21,
+          "mbpp_pass_at_1_pct": 42.0,
+          "mbpp_syntax_valid_pct": 88.0,
+          "prose_ppl": 28.79053881172332,
+          "prose_ppl_delta": 0.060144875324166236,
+          "test_base_event_kl": 0.0007366170765834462,
+          "test_skill_event_kl": 0.12406768585059268,
+          "test_skill_kl_drop": -0.009990225214552659,
+          "ur12_full_vocab_base_kl": 0.0
+        },
+        "source_teacher_ceiling": {
+          "mbpp_n_passed": 30,
+          "mbpp_n_total": 50,
+          "mbpp_pass_at_1_pct": 60.0
+        }
+      },
+      "timings_sec": {
+        "baseline_eval": 905.28,
+        "load": 12.68,
+        "post_eval": 909.1,
+        "random_control": 1023.53,
+        "stage1_ffn_graft": 1104.81,
+        "stage2_code_adapter": 74.53
+      },
+      "ur12_full_vocab_verification": {
+        "abs_diff": 0.0,
+        "random_control_full_vocab_base_kl": 0.0,
+        "real_transfer_event_base_kl": 0.0,
+        "real_transfer_full_vocab_base_kl": 0.0,
+        "ur12_tol": 1e-05,
+        "ur12_verified": true
+      },
+      "vram_bytes": {
+        "peak_allocated": 5416730112,
+        "peak_reserved": 5515509760
+      }
+    },
+    "qwen35_0p8b_to_qwen25_0p5b": {
+      "certificate_valid": true,
+      "deployment_dtype": "torch.bfloat16",
+      "dimensions": {
+        "d_source": 1024,
+        "d_target": 896,
+        "v_source": 248320,
+        "v_target": 151936
+      },
+      "direction_name": "qwen35_0p8b_to_qwen25_0p5b",
+      "functional_mbpp_random_control": {
+        "base_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 42.0,
+          "passed": 21,
+          "syntax_valid": 48,
+          "syntax_valid_pct": 96.0,
+          "timeouts": 0
+        },
+        "delta_pass_at_1_pct": 0.0,
+        "flip_table": {
+          "base_fail_ported_pass": 2,
+          "base_pass_ported_fail": 2,
+          "both_fail": 27,
+          "both_pass": 19,
+          "gained_problems": [
+            {
+              "base_code_head": "\"\"\"Write a python function to remove first and last occurrence of a given character from the string.\"\"\"\n# Example: assert remove_Occ(\"hello\",\"l\") == \"heo\"\ndef remove_Occ(s, ch):\n  ",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a python function to remove first and last occurrence of a given character from the string.\"\"\"\n# Example: assert remove_Occ(\"hello\",\"l\") == \"heo\"\ndef remove_Occ(s, ch):\n  ",
+              "task_id": 11
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to sort a given matrix in ascending order according to the sum of its rows.\"\"\"\n# Example: assert sort_matrix([[1, 2, 3], [2, 4, 5], [1, 1, 1]])==[[1, 1, 1], [1,",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a function to sort a given matrix in ascending order according to the sum of its rows.\"\"\"\n# Example: assert sort_matrix([[1, 2, 3], [2, 4, 5], [1, 1, 1]])==[[1, 1, 1], [1,",
+              "task_id": 12
+            }
+          ],
+          "regressed_problems": [
+            {
+              "base_code_head": "\"\"\"Write a python function to find the volume of a triangular prism.\"\"\"\n# Example: assert find_Volume(10,8,6) == 240\ndef find_Volume(l, b, h):\n    return (l * b * h) / 2\n\n",
+              "ported_code_head": "\"\"\"Write a python function to find the volume of a triangular prism.\"\"\"\n# Example: assert find_Volume(10,8,6) == 240\ndef find_Volume(l, b, h):\n    return l * b * h\n\n",
+              "ported_error": "AssertionError",
+              "task_id": 14
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to find frequency of each element in a flattened list of lists, returned in a dictionary.\"\"\"\n# Example: assert frequency_lists([[1, 2, 3, 2], [4, 5, 6, 2], [7, ",
+              "ported_code_head": "\"\"\"Write a function to find frequency of each element in a flattened list of lists, returned in a dictionary.\"\"\"\n# Example: assert frequency_lists([[1, 2, 3, 2], [4, 5, 6, 2], [7, ",
+              "ported_error": "TypeError",
+              "task_id": 97
+            }
+          ]
+        },
+        "ported_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 42.0,
+          "passed": 21,
+          "syntax_valid": 47,
+          "syntax_valid_pct": 94.0,
+          "timeouts": 0
+        },
+        "source_teacher": {
+          "num_problems": 50,
+          "pass_at_1_pct": 40.0,
+          "passed": 20,
+          "syntax_valid": 47,
+          "syntax_valid_pct": 94.0,
+          "timeouts": 0
+        }
+      },
+      "functional_mbpp_real_transfer": {
+        "base_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 42.0,
+          "passed": 21,
+          "syntax_valid": 48,
+          "syntax_valid_pct": 96.0,
+          "timeouts": 0
+        },
+        "delta_pass_at_1_pct": -4.0,
+        "flip_table": {
+          "base_fail_ported_pass": 2,
+          "base_pass_ported_fail": 4,
+          "both_fail": 27,
+          "both_pass": 17,
+          "gained_problems": [
+            {
+              "base_code_head": "\"\"\"Write a function to that returns true if the input string contains sequences of lowercase letters joined with an underscore and false otherwise.\"\"\"\n# Example: assert text_lowerc",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a function to that returns true if the input string contains sequences of lowercase letters joined with an underscore and false otherwise.\"\"\"\n# Example: assert text_lowerc",
+              "task_id": 16
+            },
+            {
+              "base_code_head": "\"\"\"Write a python function to check whether the given number can be represented as the difference of two squares or not.\"\"\"\n# Example: assert dif_Square(5) == True\ndef dif_Square(n",
+              "base_error": "AssertionError",
+              "ported_code_head": "\"\"\"Write a python function to check whether the given number can be represented as the difference of two squares or not.\"\"\"\n# Example: assert dif_Square(5) == True\ndef dif_Square(n",
+              "task_id": 72
+            }
+          ],
+          "regressed_problems": [
+            {
+              "base_code_head": "\"\"\"Write a python function to find the volume of a triangular prism.\"\"\"\n# Example: assert find_Volume(10,8,6) == 240\ndef find_Volume(l, b, h):\n    return (l * b * h) / 2\n\n",
+              "ported_code_head": "\"\"\"Write a python function to find the volume of a triangular prism.\"\"\"\n# Example: assert find_Volume(10,8,6) == 240\ndef find_Volume(l, b, h):\n    return (l * b * h) / 3\n\n",
+              "ported_error": "AssertionError",
+              "task_id": 14
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to find whether a given array of integers contains any duplicate element.\"\"\"\n# Example: assert test_duplicate(([1,2,3,4,5]))==False\ndef test_duplicate(arraynums",
+              "ported_code_head": "\"\"\"Write a function to find whether a given array of integers contains any duplicate element.\"\"\"\n# Example: assert test_duplicate(([1,2,3,4,5]))==False\ndef test_duplicate(arraynums",
+              "ported_error": "AssertionError",
+              "task_id": 19
+            },
+            {
+              "base_code_head": "\"\"\"Write a python function to find the length of the smallest list in a list of lists.\"\"\"\n# Example: assert Find_Min_Length([[1],[1,2]]) == 1\ndef Find_Min_Length(lst):\n    min_len ",
+              "ported_code_head": "\"\"\"Write a python function to find the length of the smallest list in a list of lists.\"\"\"\n# Example: assert Find_Min_Length([[1],[1,2]]) == 1\ndef Find_Min_Length(lst):\n    if len(l",
+              "ported_error": "AssertionError",
+              "task_id": 95
+            },
+            {
+              "base_code_head": "\"\"\"Write a function to convert the given decimal number to its binary equivalent, represented as a string with no leading zeros.\"\"\"\n# Example: assert decimal_to_binary(8) == '1000'",
+              "ported_code_head": "\"\"\"Write a function to convert the given decimal number to its binary equivalent, represented as a string with no leading zeros.\"\"\"\n# Example: assert decimal_to_binary(8) == '1000'",
+              "ported_error": "AssertionError",
+              "task_id": 99
+            }
+          ]
+        },
+        "ported_target": {
+          "num_problems": 50,
+          "pass_at_1_pct": 38.0,
+          "passed": 19,
+          "syntax_valid": 49,
+          "syntax_valid_pct": 98.0,
+          "timeouts": 0
+        },
+        "source_teacher": {
+          "num_problems": 50,
+          "pass_at_1_pct": 40.0,
+          "passed": 20,
+          "syntax_valid": 47,
+          "syntax_valid_pct": 94.0,
+          "timeouts": 0
+        }
+      },
+      "matched_norm_random_subspace_control_spec": {
+        "stage1_layers": [
+          {
+            "effective_rank": 896,
+            "layer_idx": 20,
+            "rand_frob_norm": 3.5544505836867293,
+            "real_frob_norm": 3.5544505836867293,
+            "rel_norm_diff": 0.0
+          },
+          {
+            "effective_rank": 896,
+            "layer_idx": 22,
+            "rand_frob_norm": 4.020469376502812,
+            "real_frob_norm": 4.020469376502813,
+            "rel_norm_diff": 2.2091411139480015e-16
+          }
+        ],
+        "stage2_adapter_k_tokens": 1024,
+        "stage2_adapter_rank": 32,
+        "stage2_rand_frob_norm": 0.5594416733359466,
+        "stage2_real_frob_norm": 0.5594317622050662,
+        "stage2_rel_norm_diff": 1.7716425040617673e-05
+      },
+      "peak_vram_gib": 3.596,
+      "predicted_vs_observed_kl": {
+        "random_control_base": {
+          "abs_pred_vs_obs_err": 4.3191010948453665e-05,
+          "kl_observed": 0.0058699968545967915,
+          "kl_quadratic_predicted": 0.005913187865545245,
+          "sandwich_lower": 0.004210508974945194,
+          "sandwich_upper": 0.009440102209149542,
+          "sandwich_valid": true
+        },
+        "real_transfer_base": {
+          "abs_pred_vs_obs_err": 4.8505705920643294e-06,
+          "kl_observed": 0.0001845723615776307,
+          "kl_quadratic_predicted": 0.00017972179098556636,
+          "sandwich_lower": 0.00012799891720813154,
+          "sandwich_upper": 0.0004540832968053723,
+          "sandwich_valid": true
+        }
+      },
+      "revisions": {
+        "source_model_revision": null,
+        "source_tokenizer_revision": null,
+        "target_model_revision": null,
+        "target_tokenizer_revision": null
+      },
+      "shared_vocab_bijection": {
+        "bijection_sha256": "bc1f43b5e02bc4270c260a70ccd1e9ddb504184af8390958f58d985e21350e6e",
+        "bijection_verified_exact": true,
+        "corpus_covered_tokens": 1024,
+        "n_selected": 1024,
+        "n_shared_total": 129353
+      },
+      "source_hf": "Qwen/Qwen3.5-0.8B",
+      "splits": {
+        "code_ppl_source": "google-research-datasets/mbpp:test+sanitized + iamtarun/python_code_instructions_18k_alpaca[10000:14000]",
+        "code_tokens_evaluated": 32768,
+        "evaluated_mbpp_task_ids": [
+          11,
+          12,
+          14,
+          16,
+          17,
+          18,
+          19,
+          20,
+          56,
+          57,
+          58,
+          59,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71,
+          72,
+          74,
+          75,
+          77,
+          79,
+          80,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89,
+          90,
+          91,
+          92,
+          93,
+          94,
+          95,
+          96,
+          97,
+          98,
+          99,
+          100,
+          101,
+          102
+        ],
+        "fit_prompts_sha256": "11506d601ac4f0409ed34f70503d54ceefbe8ac329bd109e28d12870572cb3b1",
+        "n_mbpp_eval": 50,
+        "n_skill_fit": 128,
+        "n_skill_test": 64,
+        "n_skill_val": 64,
+        "prose_tokens_evaluated": 32768,
+        "test_prompts_sha256": "ab2f1c3c1e39f84b0ba7f6e46e1473aa1d82d59499ea71eb62b5e60b34f726c4",
+        "val_prompts_sha256": "c8f78e438df2e4a5fb9e075cd47777e0faf41fc6a53e46ae0b58b016396e32d6"
+      },
+      "stage1_multilayer_ffn_graft": {
+        "baseline_ok": true,
+        "final_val_base_ppl": 15.58821706736156,
+        "final_val_code_kl": 0.11300368798986948,
+        "layer_reports": [
+          {
+            "accepted": true,
+            "align_ok": true,
+            "align_residual": 7.275957614183426e-12,
+            "best_alpha": 0.5,
+            "best_base_lambda": 10.0,
+            "device": "cuda:0",
+            "ffn_skill_mse": 4.407645450475714e-06,
+            "source_layer": 20,
+            "target_layer": 20,
+            "val_base_kl_vs_orig": 0.00047317478091286354,
+            "val_base_ppl_after": 15.553668028215657,
+            "val_base_ppl_before": 15.522714501092082,
+            "val_code_kl_after": 0.1258559359993135,
+            "val_code_kl_before": 0.1343710550551791
+          },
+          {
+            "accepted": false,
+            "align_ok": true,
+            "align_residual": 9.094947017729282e-12,
+            "best_alpha": null,
+            "best_base_lambda": null,
+            "device": "cuda:0",
+            "ffn_skill_mse": null,
+            "source_layer": 21,
+            "target_layer": 21,
+            "val_base_kl_vs_orig": null,
+            "val_base_ppl_after": 15.553668028215657,
+            "val_base_ppl_before": 15.553668028215657,
+            "val_code_kl_after": 0.1258559359993135,
+            "val_code_kl_before": 0.1258559359993135
+          },
+          {
+            "accepted": true,
+            "align_ok": true,
+            "align_residual": 1.000444171950221e-11,
+            "best_alpha": 0.5,
+            "best_base_lambda": 1.0,
+            "device": "cuda:0",
+            "ffn_skill_mse": 6.36217572788332e-06,
+            "source_layer": 22,
+            "target_layer": 22,
+            "val_base_kl_vs_orig": 0.0011525480264156507,
+            "val_base_ppl_after": 15.58821706736156,
+            "val_base_ppl_before": 15.553668028215657,
+            "val_code_kl_after": 0.11300368798986948,
+            "val_code_kl_before": 0.1258559359993135
+          },
+          {
+            "accepted": false,
+            "align_ok": true,
+            "align_residual": 2.1827872842550278e-11,
+            "best_alpha": null,
+            "best_base_lambda": null,
+            "device": "cuda:0",
+            "ffn_skill_mse": null,
+            "source_layer": 23,
+            "target_layer": 23,
+            "val_base_kl_vs_orig": null,
+            "val_base_ppl_after": 15.58821706736156,
+            "val_base_ppl_before": 15.58821706736156,
+            "val_code_kl_after": 0.11300368798986948,
+            "val_code_kl_before": 0.11300368798986948
+          }
+        ],
+        "layers_accepted": 2,
+        "layers_attempted": 4,
+        "orig_val_base_ppl": 15.522714501092082
+      },
+      "stage2_shared_code_adapter": {
+        "accepted": 1.0,
+        "adapter_params": 61440,
+        "align_ok": 1.0,
+        "all_metrics_finite": true,
+        "certificate_valid": true,
+        "deployed_dtype": "torch.bfloat16",
+        "event_ids_valid": 1.0,
+        "ker_b_strict_verified": 0.0,
+        "nullspace_ok": 1.0,
+        "pareto_all_ok": 1.0,
+        "selected_candidate_idx": 7.0,
+        "selected_candidate_name": "pareto_lam_1000",
+        "solver_residual": 1.1059455573558807e-09,
+        "test_base_kl_post": 0.00018340367835956666,
+        "test_base_lower": 0.0001276000287339158,
+        "test_base_upper": 0.00044798070541933563,
+        "test_skill_kl_post": 0.07213867506253391,
+        "test_skill_kl_pre": 0.07926486240613898,
+        "test_skill_lower": 0.033641825603413,
+        "test_skill_upper": 10.697407310408497,
+        "ur12_verified": true,
+        "val_base_kl_post": 0.00016206190768710405,
+        "val_base_lower": 9.38116060577592e-05,
+        "val_base_shift_equivalent": 0.0,
+        "val_base_upper": 0.00038535316586447977,
+        "val_skill_kl_post": 0.10843719046394114,
+        "val_skill_kl_pre": 0.11300368798986948,
+        "val_skill_lower": 0.05959465231396079,
+        "val_skill_upper": 10.198292081091513
+      },
+      "target_hf": "Qwen/Qwen2.5-0.5B",
+      "three_arm_comparison": {
+        "arm1_before_transfer": {
+          "code_ppl": 4.7623686131809375,
+          "mbpp_n_passed": 21,
+          "mbpp_pass_at_1_pct": 42.0,
+          "mbpp_syntax_valid_pct": 96.0,
+          "prose_ppl": 20.991556845099474,
+          "test_base_event_kl": 0.0,
+          "test_skill_event_kl": 0.07926486240613898
+        },
+        "arm2_after_real_code_skill_transfer": {
+          "code_ppl": 5.247246682313417,
+          "code_ppl_delta": 0.48487806913247944,
+          "mbpp_delta_pass_at_1_pct": -4.0,
+          "mbpp_flips_fail_to_pass": 2,
+          "mbpp_flips_pass_to_fail": 4,
+          "mbpp_n_passed": 19,
+          "mbpp_pass_at_1_pct": 38.0,
+          "mbpp_syntax_valid_pct": 98.0,
+          "prose_ppl": 21.097957502251788,
+          "prose_ppl_delta": 0.10640065715231373,
+          "test_base_event_kl": 0.00018340367835956666,
+          "test_skill_event_kl": 0.07213867506253391,
+          "test_skill_kl_drop": 0.007126187343605067,
+          "ur12_full_vocab_base_kl": 0.00018457721250921254
+        },
+        "arm3_after_matched_norm_random_subspace_control": {
+          "code_ppl": 4.812187014035259,
+          "code_ppl_delta": 0.04981840085432143,
+          "mbpp_delta_pass_at_1_pct": 0.0,
+          "mbpp_flips_fail_to_pass": 2,
+          "mbpp_flips_pass_to_fail": 2,
+          "mbpp_n_passed": 21,
+          "mbpp_pass_at_1_pct": 42.0,
+          "mbpp_syntax_valid_pct": 94.0,
+          "prose_ppl": 21.18964206852435,
+          "prose_ppl_delta": 0.19808522342487578,
+          "test_base_event_kl": 0.00630455119838367,
+          "test_skill_event_kl": 0.0717482943881515,
+          "test_skill_kl_drop": 0.007516568017987474,
+          "ur12_full_vocab_base_kl": 0.0058700000642771845
+        },
+        "source_teacher_ceiling": {
+          "mbpp_n_passed": 20,
+          "mbpp_n_total": 50,
+          "mbpp_pass_at_1_pct": 40.0
+        }
+      },
+      "timings_sec": {
+        "baseline_eval": 856.1,
+        "load": 18.74,
+        "post_eval": 293.18,
+        "random_control": 328.09,
+        "stage1_ffn_graft": 611.85,
+        "stage2_code_adapter": 59.42
+      },
+      "ur12_full_vocab_verification": {
+        "abs_diff": 1.1735341496458846e-06,
+        "random_control_full_vocab_base_kl": 0.0058700000642771845,
+        "real_transfer_event_base_kl": 0.00018340367835956666,
+        "real_transfer_full_vocab_base_kl": 0.00018457721250921254,
+        "ur12_tol": 1e-05,
+        "ur12_verified": true
+      },
+      "vram_bytes": {
+        "peak_allocated": 3861213696,
+        "peak_reserved": 3969908736
+      }
+    }
+  },
+  "gpu_name": "NVIDIA L4",
+  "provenance": {
+    "dependency_sha256": {
+      "UnifiedRepresentationAndSkillTransportV73.lean": "a58033638a4f12bc5499b56568b09ae17ec10be5501e2419e17876904746be68",
+      "atg_transport_v70.py": "43b968dda39117e7f779f44041eb87239588a0c2c78b576a7857dbb7cd0ebba9",
+      "attn_to_delta_transport_v73.py": "91f256c1c0aecc33de85ad3dd25555c5ad1c904d3608b05cabf17e9d2fbe7e29",
+      "chord_v70_macroblock.py": "b18826f765dabc1e4fdca8750f070e36350a5ca7e615d78b70fc6370d89ff28f",
+      "cuda_v73_dyadic_flash.py": "bee8e8e377350c1a91f3a0f3f297993d8484700d89c05da603174a882d37626f",
+      "cuda_v73_persistent_megakernel.py": "2672b313f774aeaf249ad9c1a995c6fb082290e07ab3c94100fe2a8ee7c903d2",
+      "eval_suite_v73.py": "bac2d81e80bf9636416c0f86d8a170c81e32b6360889b5c3806e89a10be507d0",
+      "macroblock_v73/__init__.py": "2bffecacb2ae316ee6271a0a04522bbdfd90b62f9e59b1413e26640fa41b495b",
+      "macroblock_v73/config_and_norms.py": "bba8d8d2321653a2c57dc5be6441e8d1bebba95206bc579b015c10107579a41b",
+      "macroblock_v73/delta_net.py": "637c0f3bfaf3a09aaf70257c77f77fb140dd9930ccb9eee455d43448cca2c1bd",
+      "macroblock_v73/grouped_paged.py": "2c42b2e4a4e4648cba98f8774f433da788ba1e02ca0ec88ec283161f6fce7c26",
+      "macroblock_v73/model.py": "e2bcad70c28d2b9beefaf6c262d5ee31de0acfbdf2a3726ffefdda5c62d5c6f7",
+      "macroblock_v73/selftest.py": "950bbc3bb07776cea282ccc60c822d54c6c30e1c144e8cad026d8f4429814026",
+      "pilot_qwen35_0p8b_v70.py": "e18696dc63287a72718cce04fdb450e25642b9c9968001b5ed2aaca7779d055a",
+      "real_code_skill_porting_v73.py": "c4c856653daf9aad9edbf6c27c73e7ea8756126c8cc0f3e236f8e7f8c583702a",
+      "subquadratic_grouped_paged_v73.py": "d4425bed15095f9827aab19014643a52e52c5a8e2bd334b250bdf156529abced",
+      "tier1_zero_backprop_v70.py": "3a0839f5e073d992b95173adf9364f8a6cfc39398c6044e00972e562fddd2aae",
+      "unified_skill_porting_v73.py": "512f0546253de9524bda5d88c5b68c2804d978f73d0ecf50ed04b1bf5845c6c9",
+      "vocab_compression_v73.py": "6c6a45d78fe72375c128d78eac89db91a843f2362f6405ffc6eb25ffdd6986c7"
+    },
+    "evaluation_config": {
+      "datasets": [
+        {
+          "domain": "code",
+          "n_docs": 974,
+          "name": "google-research-datasets/mbpp",
+          "sha256": null,
+          "split": "full(train+val+test)+sanitized(test)",
+          "token_count": 32768,
+          "version": null
+        },
+        {
+          "domain": "prose",
+          "n_docs": 731,
+          "name": "Salesforce/wikitext:wikitext-2-raw-v1",
+          "sha256": null,
+          "split": "train+validation+test",
+          "token_count": 32768,
+          "version": null
+        }
+      ],
+      "seeds": {
+        "dir1": 20260703,
+        "dir2": 20260704
+      },
+      "student_config_fingerprint_scope": "canonical_json",
+      "student_config_sha256": "dcccf9843dbd8e5960f95bc4cef92cee38ecb8521bcb72abcc08e4830223a62e",
+      "student_path_label": "real_code_skill_porting_mbpp_3arm_v73",
+      "teacher_config_fingerprint_scope": "canonical_json",
+      "teacher_config_sha256": "283e00610f7519f878cd987bab6c658b75fcbf23beccc4f14bcc64e4f1668f6b",
+      "total_declared_dataset_tokens": 65536
+    },
+    "git": {
+      "available": true,
+      "branch": "main",
+      "commit_sha": "6676ec1fc248ad591040135360003eade61b30b3",
+      "dirty_file_count": 3,
+      "is_dirty": true,
+      "status_error": null
+    },
+    "hardware": {
+      "compute_capability": "8.9",
+      "cuda_allow_tf32_matmul": false,
+      "cuda_available": true,
+      "cudnn_benchmark": false,
+      "cudnn_deterministic": false,
+      "device": "cuda",
+      "gpu_name": "NVIDIA L4",
+      "ozaki_fp64_env": {
+        "CUBLAS_EMULATE_DOUBLE_PRECISION": "1",
+        "CUBLAS_EMULATION_STRATEGY": "performant",
+        "CUBLAS_WORKSPACE_CONFIG": null,
+        "TORCH_COMPILE_DISABLE": null
+      },
+      "total_vram_mb": 22563.125
+    },
+    "notes": {
+      "cuda_cc": [
+        8,
+        9
+      ],
+      "deploy_dtype": "torch.bfloat16",
+      "gpu_name": "NVIDIA L4",
+      "total_wall_s": 6319.79
+    },
+    "runtime": {
+      "cuda_version": "13.0",
+      "cudnn_version": 92400,
+      "datasets_version": "5.0.1",
+      "lm_eval_version": null,
+      "numpy_version": "2.4.6",
+      "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+      "python_version": "3.13.18",
+      "torch_deterministic_algorithms": false,
+      "torch_num_threads": 6,
+      "torch_version": "2.14.1+cu130",
+      "transformers_version": "5.24.1"
+    },
+    "schema_version": "chord.v7_3.eval_suite.v1",
+    "timestamp_utc": "2026-12-20T00:45:26.986080+00:00"
+  },
+  "schema_version": "chord_v73_real_code_skill_porting_mbpp_3arm_v1",
+  "total_wall_s": 6319.82,
+  "zero_backprop_verified": true
+}

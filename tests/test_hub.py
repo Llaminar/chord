@@ -592,6 +592,15 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["adaptive_retrieval_specs"].__setitem__("quota_reference_vectors", []),
         lambda d: d["adaptive_retrieval_specs"].__setitem__("split_cap_reference_vectors", []),
         lambda d: d["adaptive_retrieval_specs"].__setitem__("layout_reference_vectors", []),
+        lambda d: d["dense_to_hybrid_iter2_ledgers"]["seven_arch_bundle_dhi14"].__setitem__(
+            "all_ready_verified", False
+        ),
+        lambda d: d["dense_to_hybrid_iter2_ledgers"]["seven_arch_bundle_dhi14"].__setitem__(
+            "qwen25_bridge_verified", False
+        ),
+        lambda d: d["dense_to_hybrid_iter2_ledgers"]["seven_arch_bundle_dhi14"].__setitem__(
+            "seven_architectures", ["hubQwen2505B"]
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)

@@ -18,7 +18,60 @@ from chord_v80.dense_to_hybrid.hf_wrapper import (
     _shift_target_mask_to_pred_positions_v80,
 )
 from chord_v80.dense_to_hybrid.kl_interactions import streamed_terminal_kl_from_hidden_v80
-from chord_v80.dense_to_hybrid.validators import _validate_int_strict, _validate_seed_strict
+from chord_v80.dense_to_hybrid.validators import _no_autocast_ctx, _validate_int_strict, _validate_seed_strict
+
+
+def _pred_mask_to_token_mask_v80(pred_mask: Tensor) -> Tensor:
+    """Convert causal prediction-position mask ``[B, T]`` (pos ``t-1``) to target-token mask (pos ``t``)."""
+    tok_m = torch.zeros_like(pred_mask, dtype=torch.bool)
+    if int(pred_mask.size(1)) > 1:
+        tok_m[:, 1:] = pred_mask[:, :-1].to(dtype=torch.bool)
+    return tok_m
+
+
+@torch.no_grad()
+def evaluate_protected_em_gpu_v80(
+    model: nn.Module,
+    input_ids: Tensor,
+    protected_pred_mask: Tensor,
+    *,
+    h_teacher: Tensor,
+    vocab_chunk_size: int = 8192,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Pure-GPU chunked-vocab protected `(token_em, span_em, protected_kl)` with ZERO host syncs (``B08``/``B12``)."""
+    bsz, t_len = int(input_ids.size(0)), int(input_ids.size(1))
+    dev = input_ids.device
+    lm_head_w = model.get_output_embeddings().weight.detach()
+    v_size = int(lm_head_w.size(0))
+    v_chk_raw = _validate_int_strict(vocab_chunk_size, "vocab_chunk_size", min_val=1)
+    v_chk = min(v_chk_raw, max(1, v_size - 1)) if v_size > 1 else 1
+    with _no_autocast_ctx(dev):
+        h_s = _extract_model_final_hidden_v80(model, input_ids)
+        pm_full = protected_pred_mask.reshape(-1).to(device=dev, dtype=torch.float64)
+        kl_p, _ = streamed_terminal_kl_from_hidden_v80(
+            h_teacher, h_s, lm_head_w, vocab_chunk_size=v_chk, token_weights=pm_full
+        )
+        tok_mask = _pred_mask_to_token_mask_v80(protected_pred_mask)
+        h_pred = h_s.view(bsz, t_len, -1)[:, :-1, :].reshape(-1, int(h_s.size(-1))).to(dtype=torch.float64)
+        tgt_ids = input_ids[:, 1:].reshape(-1)
+        p_mask = tok_mask[:, 1:].to(device=dev, dtype=torch.bool).reshape(-1)
+        n_pred = int(h_pred.size(0))
+        best_val = torch.full((n_pred,), float("-inf"), device=dev, dtype=torch.float64)
+        best_tok = torch.zeros((n_pred,), device=dev, dtype=torch.int64)
+        for v0 in range(0, v_size, v_chk):
+            v1 = min(v_size, v0 + v_chk)
+            logits_b = h_pred @ lm_head_w[v0:v1].to(dtype=torch.float64).t()
+            blk_max, blk_arg = logits_b.max(dim=-1)
+            upd = blk_max > best_val
+            best_val = torch.where(upd, blk_max, best_val)
+            best_tok = torch.where(upd, blk_arg + v0, best_tok)
+        p_cnt = p_mask.to(dtype=torch.float64).sum().clamp_min(1.0)
+        tok_em = ((best_tok == tgt_ids) & p_mask).to(dtype=torch.float64).sum() / p_cnt
+        span_hit = ((best_tok == tgt_ids) | (~p_mask)).view(bsz, t_len - 1).all(dim=-1)
+        has_span = p_mask.view(bsz, t_len - 1).any(dim=-1)
+        span_num = (span_hit & has_span).to(dtype=torch.float64).sum()
+        span_em = span_num / has_span.to(dtype=torch.float64).sum().clamp_min(1.0)
+        return tok_em, span_em, kl_p
 
 
 def build_multi_depth_retrieval_probe_batch_v80(

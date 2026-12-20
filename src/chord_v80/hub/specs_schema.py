@@ -209,6 +209,56 @@ def _validate_adaptive_section(ar: Mapping[str, Any]) -> None:
             validate_int_list(im.get(lk), f"layout_reference_vectors[{idx}].{lk}", min_val=0, exact_len=n_lvls)
 
 
+def _validate_d2h_iter2_section(dhi2: Mapping[str, Any]) -> None:
+    _validate_exact_keys_int(
+        dhi2.get("iter2_cache8_dhi16"),
+        "dense_to_hybrid_iter2_ledgers.iter2_cache8_dhi16",
+        (
+            "affine_window_sum_44_w64",
+            "bounded4_het_bytes",
+            "adaptive_slots_4_512",
+            "adaptive_512_4_1_bytes",
+            "bounded6_mixed_cap_bytes",
+            "bounded4_d18_beat_bytes",
+            "d18_hybrid_cache_8192_bytes",
+            "dense_8192_bytes",
+            "bounded6_full_cap_bytes",
+            "split12_ab1024_bytes",
+            "split12_v2_het_bytes",
+        ),
+    )
+    _validate_exact_keys_int(
+        dhi2.get("iter2_cache128_dhi17"),
+        "dense_to_hybrid_iter2_ledgers.iter2_cache128_dhi17",
+        (
+            "dense_131072_bytes",
+            "bounded4_d18_beat_min_ratio",
+            "bounded6_mixed_cap_min_ratio",
+            "bounded4_het_min_ratio",
+            "bounded6_full_cap_min_ratio",
+            "split12_v2_het_min_ratio",
+        ),
+    )
+    bundle = validate_mapping(
+        dhi2.get("seven_arch_bundle_dhi14"),
+        "dense_to_hybrid_iter2_ledgers.seven_arch_bundle_dhi14",
+        non_empty=True,
+    )
+    validate_nonempty_str(bundle.get("bundle_predicate"), "seven_arch_bundle_dhi14.bundle_predicate")
+    if not validate_bool(bundle.get("all_ready_verified"), "seven_arch_bundle_dhi14.all_ready_verified"):
+        raise ValueError("seven_arch_bundle_dhi14.all_ready_verified must be True")
+    if not validate_bool(bundle.get("qwen25_bridge_verified"), "seven_arch_bundle_dhi14.qwen25_bridge_verified"):
+        raise ValueError("seven_arch_bundle_dhi14.qwen25_bridge_verified must be True")
+    archs = bundle.get("seven_architectures")
+    if (
+        not isinstance(archs, list)
+        or len(archs) != 7
+        or not all(isinstance(x, str) and x for x in archs)
+        or len(set(archs)) != 7
+    ):
+        raise ValueError("seven_arch_bundle_dhi14.seven_architectures must be 7 unique non-empty strings")
+
+
 def validate_specs_schema(data: Mapping[str, Any]) -> None:
     """Recursively validate ALL exported sections, required keys, and scalar/vector types."""
     validate_nonempty_str(data.get("lean_version"), "lean_version")
@@ -339,6 +389,13 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
 
     _validate_adaptive_section(
         validate_mapping(data.get("adaptive_retrieval_specs"), "adaptive_retrieval_specs", non_empty=True)
+    )
+    _validate_d2h_iter2_section(
+        validate_mapping(
+            data.get("dense_to_hybrid_iter2_ledgers"),
+            "dense_to_hybrid_iter2_ledgers",
+            non_empty=True,
+        )
     )
 
 

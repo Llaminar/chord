@@ -212,7 +212,7 @@
    "gib": 1073741824,
    "disk_cap_bytes": 252329328640,
    "combined_cap_bytes": 333396836352}},
- "module_count": 44,
+ "module_count": 45,
  "minimax_vocab_ledgers":
  {"qwen35_0p8b_mv44":
   {"vocab_size": 248320,
@@ -4948,6 +4948,38 @@
    "nominal_decoder_b": 196,
    "four_bank_memory_1m_384": 880802304,
    "engram_params": 196613849600}},
+ "dense_to_hybrid_iter2_ledgers":
+ {"seven_arch_bundle_dhi14":
+  {"seven_architectures":
+   ["hubQwen3508B",
+    "hubQwen354B",
+    "hubQwen2505B",
+    "hubNemoChonk95B",
+    "hubDeepSeekV41",
+    "hubQwen38Flash180B",
+    "v80ParetoHubCanonical"],
+   "qwen25_bridge_verified": true,
+   "bundle_predicate": "Chord.V80.DenseToHybridIteration2.HubIteration2Bundle",
+   "all_ready_verified": true},
+  "iter2_cache8_dhi16":
+  {"split12_v2_het_bytes": 5574368,
+   "split12_ab1024_bytes": 5581536,
+   "dense_8192_bytes": 100663296,
+   "d18_hybrid_cache_8192_bytes": 2577984,
+   "bounded6_mixed_cap_bytes": 3021616,
+   "bounded6_full_cap_bytes": 3354672,
+   "bounded4_het_bytes": 3068064,
+   "bounded4_d18_beat_bytes": 2576544,
+   "affine_window_sum_44_w64": 2816,
+   "adaptive_slots_4_512": 60,
+   "adaptive_512_4_1_bytes": 191568},
+  "iter2_cache128_dhi17":
+  {"split12_v2_het_min_ratio": 288,
+   "dense_131072_bytes": 1610612736,
+   "bounded6_mixed_cap_min_ratio": 533,
+   "bounded6_full_cap_min_ratio": 480,
+   "bounded4_het_min_ratio": 524,
+   "bounded4_d18_beat_min_ratio": 625}},
  "declared_theorems":
  ["Chord.AnchoredLatticeLayer.mk.inj",
   "Chord.AnchoredLatticeLayer.mk.injEq",
@@ -6683,6 +6715,24 @@
   "Chord.V80.CalibrationCoverage.transitionGap",
   "Chord.V80.CalibrationCoverage.universalCoverage",
   "Chord.V80.CalibrationCoverage.whitening",
+  "Chord.V80.DenseToHybridIteration2.affine_window_conservation",
+  "Chord.V80.DenseToHybridIteration2.bundle_iff",
+  "Chord.V80.DenseToHybridIteration2.exp_ge_quad_lower",
+  "Chord.V80.DenseToHybridIteration2.family",
+  "Chord.V80.DenseToHybridIteration2.hasDerivAt_sigmoid",
+  "Chord.V80.DenseToHybridIteration2.heterogeneous_window_dominance",
+  "Chord.V80.DenseToHybridIteration2.inheritReady",
+  "Chord.V80.DenseToHybridIteration2.iter2_cache128",
+  "Chord.V80.DenseToHybridIteration2.iter2_cache8",
+  "Chord.V80.DenseToHybridIteration2.jensen_cumulant_gap",
+  "Chord.V80.DenseToHybridIteration2.output_weighted_decomp",
+  "Chord.V80.DenseToHybridIteration2.pairwise_swap_dominance",
+  "Chord.V80.DenseToHybridIteration2.qwen25_iter2_bridge",
+  "Chord.V80.DenseToHybridIteration2.sequential_compound",
+  "Chord.V80.DenseToHybridIteration2.seven",
+  "Chord.V80.DenseToHybridIteration2.sigmoid_lipschitz",
+  "Chord.V80.DenseToHybridIteration2.trace_variance_identity",
+  "Chord.V80.DenseToHybridIteration2.weighted_ols_optimality",
   "Chord.V80.DenseToHybridRecipe.axis.eq_1",
   "Chord.V80.DenseToHybridRecipe.bellman",
   "Chord.V80.DenseToHybridRecipe.bundle_iff",
@@ -9249,6 +9299,16 @@
   "Chord.V80.CalibrationCoverage.pairs",
   "Chord.V80.CalibrationCoverage.rank95",
   "Chord.V80.CalibrationCoverage.seven",
+  "Chord.V80.DenseToHybridIteration2.AffineWindowLaw",
+  "Chord.V80.DenseToHybridIteration2.HetWindowDominance",
+  "Chord.V80.DenseToHybridIteration2.HubIteration2Bundle",
+  "Chord.V80.DenseToHybridIteration2.JensenCumulantLaw",
+  "Chord.V80.DenseToHybridIteration2.OutputWeightedLaw",
+  "Chord.V80.DenseToHybridIteration2.PairwiseSwapLaw",
+  "Chord.V80.DenseToHybridIteration2.SequentialCompoundLaw",
+  "Chord.V80.DenseToHybridIteration2.TraceVarianceLaw",
+  "Chord.V80.DenseToHybridIteration2.WeightedOLSLaw",
+  "Chord.V80.DenseToHybridIteration2.sigmoid",
   "Chord.V80.DenseToHybridRecipe.Bellman",
   "Chord.V80.DenseToHybridRecipe.CompareKL",
   "Chord.V80.DenseToHybridRecipe.Compensation",
@@ -9902,7 +9962,7 @@
   "Chord.windowAttn",
   "Chord.windowDenom",
   "Chord.windowIndices"],
- "declared_constants_count": 8757,
+ "declared_constants_count": 8814,
  "chord_modules":
  ["Chord.ATGVisionAndUnifiedOptV67",
   "Chord.ATGWeightTransportV70",
@@ -9916,6 +9976,7 @@
   "Chord.CompileTimeSwiGLUOptimalityV73",
   "Chord.DeepSeekAndHealingBoundsV71",
   "Chord.DeepSeekV41OneShotBoundsV73",
+  "Chord.DenseToHybridIteration2V80",
   "Chord.DenseToHybridRecipeV80",
   "Chord.GroupedPagedOptimalityV73",
   "Chord.HeterogeneousRigBounds",
@@ -10013,6 +10074,8 @@
   "88ef47da5dca8312051a37d36280972b1308751e768bdbd911073b49f6f9b685",
   "Chord/DenseToHybridRecipeV80.lean":
   "029a7f5a74bbfea3a4a52e7c5d0e6f2e79bc34108d1d6218040f16e1418bb1c4",
+  "Chord/DenseToHybridIteration2V80.lean":
+  "d66cb71add8b409fa924ecc0b0d140550055a80bf5836f7af96909a4f43a0450",
   "Chord/DeepSeekV41OneShotBoundsV73.lean":
   "7724d4166bf1e5ef5d62bc65d39799843c754a15cb141b19daad44390becf248",
   "Chord/DeepSeekAndHealingBoundsV71.lean":
@@ -10038,7 +10101,7 @@
   "Chord/ATGVisionAndUnifiedOptV67.lean":
   "111d368a8b8a010ffd6037cd8218e30cfecde7a517904d266af1e3eaa8f9296f",
   "Chord.lean":
-  "b465dc7cedd528d3ff88e2b89653cdeaf5685ab18b64f563adfe6fbe5396c272"},
+  "8a958d58dd7a01da30748ec06c36d7755022a57e231939dfb5e69578a19bf867"},
  "adaptive_retrieval_specs":
  {"subquadratic_G_witnesses":
   {"G_8192": 575, "G_65536": 665, "G_32768": 635, "G_2048": 515},

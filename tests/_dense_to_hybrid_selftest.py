@@ -21,13 +21,16 @@ from torch import Tensor
 from chord_v80.dense_to_hybrid import (
     DenseToHybridRecipeConfigV80,
     GroupRoutingSpecV80,
+    Iter2TrackSpecV80,
     _extract_model_final_hidden_v80,
     _import_sibling_module,
     _run_hf_dense_to_hybrid_pipeline_v80,
     adaptive_bounded_archive_attention_v80,
     assert_strict_rfc8259_json_v80,
+    build_iter2_preregistered_tracks_v80,
     build_matched_byte_split_plan_gpu_v80,
     build_matched_byte_split_plan_v80,
+    build_protected_subspace_b_gpu_v80,
     calibrate_design_d_rank_p_group_v80,
     compute_control_a_four_arm_shapley_v80,
     compute_exact_gcd_byte_bins_v80,
@@ -40,8 +43,10 @@ from chord_v80.dense_to_hybrid import (
     gpu_joint_bellman_dp_certified_v80,
     gpu_pairwise_interaction_bellman_dp_v80,
     intra_layer_group_split_attention_v80,
+    iter2_exact_streaming_cache_ledger_v80,
     make_default_design_d_params_v80,
     patch_hf_model_dense_to_hybrid_v80,
+    plan_iter2_track_gpu_v80,
     plan_out_of_core_14b_residency_v80,
     qwen25_0p5b_parameter_ledger_v80,
     run_frozen_mixer_counterfactuals_v80,
@@ -49,9 +54,12 @@ from chord_v80.dense_to_hybrid import (
     run_three_probe_diagnostic_suite_v80,
     scale_preserving_suffix_ffn_scores_v80,
     sequential_eta_adaptive_protected_ridge_v80,
+    solve_heterogeneous_window_dp_gpu_v80,
+    solve_wired_pairwise_retained_selection_gpu_v80,
     streamed_terminal_kl_from_hidden_v80,
     streamed_terminal_rmsnorm_newton_cg_v80,
     unpatch_hf_model_dense_to_hybrid_v80,
+    verify_affine_window_conservation_v80,
     wy_fused_physical_delta_step_v80,
 )
 from chord_v80.numerics.purity_spy import FOUR_DTYPES_V80
@@ -246,6 +254,63 @@ def _run_hardened_fake_cuda_purity_audit_v80() -> dict[str, Any]:
                     eta_grid=(0.0, 1.0),
                     mu_grid=(1e-2,),
                     use_dual=True,
+                )
+                p3_tau = make_default_design_d_params_v80(
+                    h_kv,
+                    h_q // h_kv,
+                    window_size=16,
+                    sink_tokens=4,
+                    write_rank=3,
+                    device=dev,
+                    dtype=dt,
+                    include_trace_cumulant=True,
+                )
+                _ = design_d_rank_p_attention_v80(q, k, v, p3_tau, query_tile=32)
+                _ = calibrate_design_d_rank_p_group_v80(
+                    q[:, :24],
+                    k[:, :24],
+                    v[:, :24],
+                    window_size=8,
+                    sink_tokens=2,
+                    write_rank=3,
+                    decay_grid=(0.0, 1e-2),
+                    beta0_grid=(0.0, 0.25),
+                    gamma_extra_grid=(0.0, 0.15),
+                    query_tile=12,
+                    key_tile=12,
+                    rho_weighted=True,
+                    include_trace_cumulant=True,
+                )
+                _ = solve_wired_pairwise_retained_selection_gpu_v80(
+                    torch.zeros((4, 2), device=dev, dtype=dt),
+                    torch.zeros((4, 2), device=dev, dtype=dt),
+                    (0, 2, 5),
+                    torch.zeros((3, 3), device=dev, dtype=dt),
+                    n_retained_groups=2,
+                )
+                _ = solve_heterogeneous_window_dp_gpu_v80(
+                    torch.zeros((6, 5), device=dev, dtype=dt),
+                    torch.zeros((6, 5), device=dev, dtype=dt),
+                    (16, 32, 64, 128, 256),
+                    256,
+                    head_dim=16,
+                    include_trace_cumulant=True,
+                )
+                _ = plan_iter2_track_gpu_v80(
+                    torch.zeros((4, 2, 3), device=dev, dtype=dt),
+                    torch.zeros((4, 2, 3), device=dev, dtype=dt),
+                    (16, 32, 64),
+                    Iter2TrackSpecV80(
+                        name="FakeAudit", n_ab1024=1, n_ab512=1, window_sum_budget=160, candidate_windows=(16, 32, 64)
+                    ),
+                    risk_site_indices=(0, 2, 5),
+                    interaction_matrix=torch.zeros((3, 3), device=dev, dtype=dt),
+                    head_dim=16,
+                )
+                _ = build_protected_subspace_b_gpu_v80(
+                    torch.zeros((2, 16), device=dev, dtype=torch.int64),
+                    torch.ones((2, 16), device=dev, dtype=torch.bool),
+                    w_lm,
                 )
                 _ = streamed_terminal_rmsnorm_newton_cg_v80(h_t, h_s, g_rms, w_lm, newton_steps=1, cg_iters=4)
             per_dtype_ops[dt_name] = sp.ops
@@ -991,6 +1056,42 @@ def run_self_test_v80() -> dict[str, Any]:
         b06_rejected = True
     _require_v80(b06_rejected, "B06 mismatched W32 params for W26 spec were not rejected upfront")
 
+    # Test 8b: Iteration-2 DHI01-DHI17 Lean ledger & affine conservation witnesses.
+    l2_raw = iter2_exact_streaming_cache_ledger_v80(8192, include_trace_cumulant=False)
+    l2_tau = iter2_exact_streaming_cache_ledger_v80(8192, include_trace_cumulant=True)
+    _require_v80(l2_raw["bounded_cap512_1group_bytes"] == 191_568, "DHI16 AB(512) byte mismatch")
+    _require_v80(
+        l2_raw["tracks"]["Iter2_Bounded4_Het_32p8x"]["raw_affine_bytes"] == 3_068_064,
+        "DHI16 Bounded4_Het raw byte mismatch",
+    )
+    _require_v80(
+        l2_tau["tracks"]["Iter2_Bounded4_Het_32p8x"]["deployed_total_bytes"] == 3_068_240,
+        "DHI16 Bounded4_Het trace-adjusted byte mismatch (+176 B)",
+    )
+    _require_v80(
+        l2_raw["tracks"]["Iter2_Bounded6_MixedCap_33p3x"]["raw_affine_bytes"] == 3_021_616,
+        "DHI16 Bounded6_MixedCap byte mismatch",
+    )
+    _require_v80(
+        l2_raw["tracks"]["Iter2_Bounded4_D18Beat_39p1x"]["raw_affine_bytes"] == 2_576_544,
+        "DHI16 Bounded4_D18Beat byte mismatch",
+    )
+    _require_v80(
+        l2_raw["tracks"]["Iter2_Bounded6_FullCap_30p0x"]["raw_affine_bytes"] == 3_354_672,
+        "DHI16 Bounded6_FullCap byte mismatch",
+    )
+    _require_v80(
+        l2_raw["tracks"]["Iter2_Split12_v2_Het_18p1x"]["raw_affine_bytes"] == 5_574_368,
+        "DHI16 Split12_v2_Het byte mismatch",
+    )
+    aff_chk = verify_affine_window_conservation_v80(
+        [64] * 44,
+        [256] * 4 + [128] * 4 + [64] * 10 + [32] * 14 + [16] * 12,
+        include_trace_cumulant=True,
+    )
+    _require_v80(aff_chk["conserved_equal_bytes"], "DHI01 affine window conservation failed")
+    _require_v80(len(build_iter2_preregistered_tracks_v80(n_layers=28, n_kv_heads=2)) == 5, "1.5B track scaling failed")
+
     purity = _run_hardened_fake_cuda_purity_audit_v80()
 
     res = {
@@ -1010,6 +1111,7 @@ def run_self_test_v80() -> dict[str, Any]:
         "test6_protected_ridge_leak": prot_leak,
         "test6_newton_cg_accepted": bool(acc_n.item()),
         "test7_shapley_identity_residual": shap["identity_residual"],
+        "test8b_iter2_dhi16_ledgers_exact": True,
         "test8_fake_cuda_purity": purity,
     }
     assert_strict_rfc8259_json_v80(res)

@@ -849,6 +849,70 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         cow["canonical_tiers4"],
     )
 
+    # --- 2F. Module #45 Dense-to-Hybrid Iteration-2 Cache Ledgers & 7-Arch Bundle (DHI14-DHI17) ---
+    dhi2 = specs["dense_to_hybrid_iter2_ledgers"]
+    c8 = dhi2["iter2_cache8_dhi16"]
+    c128 = dhi2["iter2_cache128_dhi17"]
+    b7 = dhi2["seven_arch_bundle_dhi14"]
+
+    def _group_d(w: int) -> int:
+        return 4 * 65 * 66 + (w + 4) * 256
+
+    def _adaptive_slots(n: int, t: int) -> int:
+        return sum((t // 16) // (1 << j) for j in range(n))
+
+    def _adaptive_bytes(t: int, n: int, g: int) -> int:
+        return (256 * g + 9) * t + (29 + 901 * g) * _adaptive_slots(n, t) + 88
+
+    ab1024 = _adaptive_bytes(1024, 5, 1)
+    ab512 = _adaptive_bytes(512, 4, 1)
+    b4_het = (
+        4 * ab1024 + 4 * _group_d(256) + 4 * _group_d(128) + 10 * _group_d(64) + 14 * _group_d(32) + 12 * _group_d(16)
+    )
+    b6_mix = 4 * ab1024 + 2 * ab512 + 2 * _group_d(128) + 4 * _group_d(64) + 12 * _group_d(32) + 24 * _group_d(16)
+    b4_d18 = 4 * ab1024 + 2 * _group_d(64) + 6 * _group_d(32) + 36 * _group_d(16)
+    b6_full = 6 * ab1024 + 2 * _group_d(128) + 2 * _group_d(64) + 4 * _group_d(32) + 34 * _group_d(16)
+    s12_ab = 12 * ab1024 + 6 * _group_d(26) + 30 * _group_d(32)
+    s12_het = 12 * ab1024 + 2 * _group_d(128) + 4 * _group_d(64) + 6 * _group_d(32) + 24 * _group_d(16)
+
+    chk("dhi16.affine_window_sum_44_w64", 44 * 64, c8["affine_window_sum_44_w64"])
+    chk("dhi16.bounded4_het_bytes", b4_het, c8["bounded4_het_bytes"])
+    chk("dhi16.adaptive_slots_4_512", _adaptive_slots(4, 512), c8["adaptive_slots_4_512"])
+    chk("dhi16.adaptive_512_4_1_bytes", ab512, c8["adaptive_512_4_1_bytes"])
+    chk("dhi16.bounded6_mixed_cap_bytes", b6_mix, c8["bounded6_mixed_cap_bytes"])
+    chk("dhi16.bounded4_d18_beat_bytes", b4_d18, c8["bounded4_d18_beat_bytes"])
+    chk(
+        "dhi16.d18_hybrid_cache_8192_bytes",
+        fl["qwen25_dense"]["cache_8192_d18_live_bytes"],
+        c8["d18_hybrid_cache_8192_bytes"],
+    )
+    chk("dhi16.dense_8192_bytes", fl["qwen25_dense"]["cache_8192_dense_bytes"], c8["dense_8192_bytes"])
+    chk("dhi16.bounded6_full_cap_bytes", b6_full, c8["bounded6_full_cap_bytes"])
+    chk("dhi16.split12_ab1024_bytes", s12_ab, c8["split12_ab1024_bytes"])
+    chk("dhi16.split12_v2_het_bytes", s12_het, c8["split12_v2_het_bytes"])
+    chk("dhi16.d18_beat_strict_lt_d18", True, c8["bounded4_d18_beat_bytes"] < c8["d18_hybrid_cache_8192_bytes"])
+
+    dense_128k = 16 * fl["qwen25_dense"]["cache_8192_dense_bytes"]
+    chk("dhi17.dense_131072_bytes", dense_128k, c128["dense_131072_bytes"])
+    chk("dhi17.bounded4_d18_beat_min_ratio", dense_128k // b4_d18, c128["bounded4_d18_beat_min_ratio"])
+    chk("dhi17.bounded6_mixed_cap_min_ratio", dense_128k // b6_mix, c128["bounded6_mixed_cap_min_ratio"])
+    chk("dhi17.bounded4_het_min_ratio", dense_128k // b4_het, c128["bounded4_het_min_ratio"])
+    chk("dhi17.bounded6_full_cap_min_ratio", dense_128k // b6_full, c128["bounded6_full_cap_min_ratio"])
+    chk("dhi17.split12_v2_het_min_ratio", dense_128k // s12_het, c128["split12_v2_het_min_ratio"])
+
+    chk(
+        "dhi14.bundle_predicate",
+        "Chord.V80.DenseToHybridIteration2.HubIteration2Bundle",
+        b7["bundle_predicate"],
+    )
+    chk("dhi14.all_ready_verified", True, b7["all_ready_verified"])
+    chk("dhi14.qwen25_bridge_verified", True, b7["qwen25_bridge_verified"])
+    chk(
+        "dhi14.seven_architectures_set",
+        sorted(specs["hub_specs"]["canonical"].keys()),
+        sorted(b7["seven_architectures"]),
+    )
+
     return {
         "passed": True,
         "exact_field_assertions": checks,
