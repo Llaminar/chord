@@ -28,6 +28,14 @@ from chord_v80.adaptive_retrieval.scoring import (
     score_envelopes_device_v80,
     stable_select_topw_device_v80,
 )
+from chord_v80.adaptive_retrieval.triton_adaptive_kernels import (
+    can_use_triton_adaptive_cuda,
+    run_triton_adaptive_decode_step_v80,
+)
+from chord_v80.adaptive_retrieval.triton_fixed_beam_kernels import (
+    can_use_triton_fixed_beam_cuda,
+    run_triton_fixed_beam_decode_step_v80,
+)
 
 
 def decode_step_body_v80(
@@ -121,6 +129,17 @@ def decode_step_body_v80(
 
     q_pos = torch.full((cache.bsz, 1), t_idx, device=dev, dtype=torch.int64)
     ss_q = cache.run_start.unsqueeze(1)
+    if not cache.has_key_mask:
+        if cfg.routing_mode == "adaptive_envelope" and can_use_triton_adaptive_cuda(
+            q_new, cfg, lay, key_valid_mask=None
+        ):
+            env_tree = cache._as_adaptive_tree(ss_q, q_pos + 1, k_new, v_new)
+            return run_triton_adaptive_decode_step_v80(cache, q_new, ss_q, q_pos, env_tree)
+        if (
+            cfg.routing_mode in ("fixed_dyadic_k1", "fixed_dyadic_k9", "beam_mean_k9")
+            and can_use_triton_fixed_beam_cuda(q_new, cfg, key_valid_mask=None)
+        ):
+            return run_triton_fixed_beam_decode_step_v80(cache, q_new, ss_q, q_pos)
     st_idx, st_vis, h_sinks, rem_end = _compute_static_dyadic_roots_for_chunk(ss_q, q_pos, cfg, lay)
 
     m_cur = torch.full((cache.bsz, cache.h_kv, g_rep, 1, 1), float("-inf"), device=dev, dtype=work_dt)

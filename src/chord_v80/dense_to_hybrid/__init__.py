@@ -135,6 +135,22 @@ from chord_v80.dense_to_hybrid.split_planner import (
     build_matched_byte_split_plan_gpu_v80,
     build_matched_byte_split_plan_v80,
 )
+from chord_v80.dense_to_hybrid.triton_archive import (
+    TRITON_ADAPTIVE_BOUNDED_KERNEL_SRC,
+    can_use_triton_adaptive_bounded_v80,
+    triton_adaptive_bounded_v80,
+)
+from chord_v80.dense_to_hybrid.triton_cholesky import (
+    TRITON_CHOLESKY_KERNEL_SRC,
+    can_use_triton_cholesky_v80,
+    triton_blocked_spd_cholesky_solve_f64_v80,
+)
+from chord_v80.dense_to_hybrid.triton_design_d import (
+    TRITON_DESIGN_D_KERNEL_SRC,
+    can_use_triton_design_d_v80,
+    clear_cuda_graph_cache_v80,
+    triton_design_d_recurrence_v80,
+)
 from chord_v80.dense_to_hybrid.validators import (
     _DEFAULT_ANATOMY_WINDOWS,
     _DEFAULT_BETA_GRID,
@@ -174,6 +190,9 @@ __all__ = [
     "QWEN25_0P5B_VOCAB_SIZE",
     "QWEN25_14B_HIDDEN_DIM",
     "QWEN25_14B_PARAMS_EXACT",
+    "TRITON_ADAPTIVE_BOUNDED_KERNEL_SRC",
+    "TRITON_CHOLESKY_KERNEL_SRC",
+    "TRITON_DESIGN_D_KERNEL_SRC",
     "AttentionAnatomyReportV80",
     "BellmanCertificateV80",
     "DenseToHybridRecipeConfigV80",
@@ -228,7 +247,11 @@ __all__ = [
     "build_protected_subspace_b_gpu_v80",
     "calibrate_design_d_rank_p_group_v80",
     "calibrate_iter2_design_d_bank_v80",
+    "can_use_triton_adaptive_bounded_v80",
+    "can_use_triton_cholesky_v80",
+    "can_use_triton_design_d_v80",
     "capture_teacher_layer_targets_v80",
+    "clear_cuda_graph_cache_v80",
     "compute_control_a_four_arm_shapley_v80",
     "compute_doc_starts_device_v80",
     "compute_exact_gcd_byte_bins_v80",
@@ -271,6 +294,9 @@ __all__ = [
     "static_dyadic_group_bytes_v80",
     "streamed_terminal_kl_from_hidden_v80",
     "streamed_terminal_rmsnorm_newton_cg_v80",
+    "triton_adaptive_bounded_v80",
+    "triton_blocked_spd_cholesky_solve_f64_v80",
+    "triton_design_d_recurrence_v80",
     "unpatch_hf_model_dense_to_hybrid_v80",
     "verify_affine_window_conservation_v80",
     "verify_batch_disjointness_v80",

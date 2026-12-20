@@ -112,7 +112,6 @@ from chord_v80.calibration.reporting import (
 )
 from chord_v80.calibration.selection import (
     _seed_mandatory_cell_rows_gpu_v80,
-    _select_exposure_floor_flags_host_v80,
     _select_exposure_floor_records_gpu_v80,
     greedy_d_optimal_select_gpu_v80,
     hedge_catalog_v80,
@@ -131,6 +130,11 @@ from chord_v80.calibration.synthetic import (
     _build_synthetic_records_v80,
     _run_smoke,
     _TinyDeterministicTokenizerV80,
+)
+from chord_v80.calibration.triton_selection import (
+    clear_selection_graph_caches,
+    triton_dopt_downdate_argmax_f64,
+    triton_dopt_downdate_f64,
 )
 from chord_v80.calibration.types import (
     CalibrationCoverageAuditV80,
@@ -196,6 +200,7 @@ __all__ = [
     "build_canonical_111_axes_v80",
     "build_universal_calibration_v80",
     "canonical_text_v80",
+    "clear_selection_graph_caches",
     "evaluate_code_retention_v80",
     "evaluate_local_execution_certificate_v80",
     "evaluate_student_prob_floors_tiled_v80",
@@ -209,5 +214,7 @@ __all__ = [
     "sample_next_token_tiled_gpu_v80",
     "sha256_fields_v80",
     "summarize_functional_retention_v80",
+    "triton_dopt_downdate_argmax_f64",
+    "triton_dopt_downdate_f64",
     "validate_axes_catalogue_v80",
 ]

@@ -13,8 +13,9 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from chord_v80.calibration.constants import _canonicalize_device_v80, _check_int
+from chord_v80.calibration.constants import _canonicalize_device_v80, _check_int, _is_fake_tensor_v80
 from chord_v80.calibration.types import CalibrationTokenBatchV80, StageFeatureProviderV80
+from chord_v80.numerics.triton_eigh import can_use_cuda_triton
 
 
 def _resolve_hf_text_backbone_v80(model: Any) -> tuple[Any, Any]:
@@ -67,14 +68,20 @@ def _chord_v80_tiled_causal_attention_fn(
         k_exp = key
         v_exp = value
 
+    has_2d_mask = attention_mask is not None and attention_mask.ndim == 2
+    scale_f = float(scaling)
+    if can_use_cuda_triton(query) and orig_dt != torch.float64 and (not has_2d_mask) and t_q == t_k:
+        sdpa_out = torch.nn.functional.scaled_dot_product_attention(
+            query, k_exp, v_exp, attn_mask=None, dropout_p=0.0, is_causal=True, scale=scale_f
+        )
+        return sdpa_out.transpose(1, 2).contiguous(), None
+
     # Strict sub-quadratic tile widths (`< T` whenever `T > 1`, `#786` / `B17`)
     q_tile = min(32, max(1, t_q - 1)) if t_q > 1 else 1
     k_tile = min(32, max(1, t_k - 1)) if t_k > 1 else 1
 
-    has_2d_mask = attention_mask is not None and attention_mask.ndim == 2
     mask_2d = attention_mask.to(device=dev, dtype=torch.bool) if has_2d_mask else None
     out = torch.empty((bsz, n_q, t_q, head_dim), device=dev, dtype=orig_dt)
-    scale_f = float(scaling)
 
     for q0 in range(0, t_q, q_tile):
         q1 = min(q0 + q_tile, t_q)
@@ -130,6 +137,7 @@ def _build_hf_causal_lm_feature_provider_v80(
     stage_ids: Sequence[int],
     *,
     device: torch.device,
+    cache_budget_bytes: int = 512 * 1024 * 1024,
 ) -> StageFeatureProviderV80:
     """Real HF text-backbone feature provider (`§4.23`, `B16`, `B17`):
     - Runs ONLY the unwrapped base text backbone (NEVER `lm_head` -> ZERO `[B, T, V]` logits!),
@@ -162,6 +170,19 @@ def _build_hf_causal_lm_feature_provider_v80(
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
     ALL_ATTENTION_FUNCTIONS[_CHORD_V80_TILED_ATTN_NAME] = _chord_v80_tiled_causal_attention_fn
+    ordered_stages = sorted(allowed_stages)
+    stage_pos = {s: idx for idx, s in enumerate(ordered_stages)}
+    cap_bytes = max(0, int(cache_budget_bytes))
+    stage_cache: dict[tuple[int, int], Tensor] = {}
+    cache_order: list[tuple[int, int]] = []
+    cache_used_bytes = [0]
+
+    def _evict_to_budget() -> None:
+        while cache_order and cache_used_bytes[0] > cap_bytes:
+            old_k = cache_order.pop(0)
+            old_t = stage_cache.pop(old_k, None)
+            if old_t is not None:
+                cache_used_bytes[0] -= int(old_t.numel()) * int(old_t.element_size())
 
     @torch.no_grad()
     def _provider(stage_id: int, batch: CalibrationTokenBatchV80) -> Tensor:
@@ -170,7 +191,26 @@ def _build_hf_causal_lm_feature_provider_v80(
             raise ValueError(
                 f"Requested stage_id={si} was not registered in validated stage_ids={sorted(allowed_stages)}"
             )
-        captured: dict[str, Tensor] = {}
+        in_ids = batch.input_ids.to(device=dev)
+        use_cache = (cap_bytes > 0) and (not _is_fake_tensor_v80(in_ids))
+        batch_key = id(batch)
+        if use_cache:
+            hit = stage_cache.get((batch_key, si))
+            if hit is not None:
+                return hit
+
+        if use_cache:
+            hid_est = int(getattr(getattr(backbone, "config", None), "hidden_size", 1024) or 1024)
+            est_stage_bytes = max(1, int(in_ids.numel()) * hid_est * 2)
+            group_cap = max(1, min(len(ordered_stages), cap_bytes // max(est_stage_bytes, 1)))
+            pos_i = stage_pos[si]
+            group_sids = [
+                s for s in ordered_stages[pos_i : pos_i + group_cap] if (batch_key, s) not in stage_cache
+            ] or [si]
+        else:
+            group_sids = [si]
+
+        captured: dict[int, Tensor] = {}
         handles: list[Any] = []
         saved_impls: list[tuple[Any, Any]] = []
 
@@ -197,32 +237,32 @@ def _build_hf_causal_lm_feature_provider_v80(
                     saved_impls.append((sa_cfg, getattr(sa_cfg, "_attn_implementation", None)))
                     sa_cfg._attn_implementation = _CHORD_V80_TILED_ATTN_NAME
 
-            if si == 0:
+            for gs in group_sids:
+                if gs == 0:
 
-                def _pre_l0(_mod: Any, args: Any, kwargs: Any = None) -> None:
-                    if args and isinstance(args[0], Tensor):
-                        captured["feat"] = args[0]
-                    elif isinstance(kwargs, Mapping) and isinstance(kwargs.get("hidden_states"), Tensor):
-                        captured["feat"] = kwargs["hidden_states"]
+                    def _pre_l0(_mod: Any, args: Any, kwargs: Any = None, _gs: int = gs) -> None:
+                        if args and isinstance(args[0], Tensor):
+                            captured[_gs] = args[0]
+                        elif isinstance(kwargs, Mapping) and isinstance(kwargs.get("hidden_states"), Tensor):
+                            captured[_gs] = kwargs["hidden_states"]
 
-                handles.append(layers[0].register_forward_pre_hook(_pre_l0, with_kwargs=True))
-            elif si % 2 == 1:
-                l_idx = (si - 1) // 2
-                target_mod = getattr(layers[l_idx], "post_attention_layernorm", None) or layers[l_idx].mlp
+                    handles.append(layers[0].register_forward_pre_hook(_pre_l0, with_kwargs=True))
+                elif gs % 2 == 1:
+                    l_idx = (gs - 1) // 2
+                    target_mod = getattr(layers[l_idx], "post_attention_layernorm", None) or layers[l_idx].mlp
 
-                def _pre_ffn(_mod: Any, args: Any) -> None:
-                    captured["feat"] = _unwrap_tensor(args)
+                    def _pre_ffn(_mod: Any, args: Any, _gs: int = gs) -> None:
+                        captured[_gs] = _unwrap_tensor(args)
 
-                handles.append(target_mod.register_forward_pre_hook(_pre_ffn))
-            else:
-                l_idx = (si // 2) - 1
+                    handles.append(target_mod.register_forward_pre_hook(_pre_ffn))
+                else:
+                    l_idx = (gs // 2) - 1
 
-                def _post_layer(_mod: Any, _inp: Any, out: Any) -> None:
-                    captured["feat"] = _unwrap_tensor(out)
+                    def _post_layer(_mod: Any, _inp: Any, out: Any, _gs: int = gs) -> None:
+                        captured[_gs] = _unwrap_tensor(out)
 
-                handles.append(layers[l_idx].register_forward_hook(_post_layer))
+                    handles.append(layers[l_idx].register_forward_hook(_post_layer))
 
-            in_ids = batch.input_ids.to(device=dev)
             att_2d = batch.attention_mask.to(device=dev, dtype=torch.bool) if batch.has_padding else None
             # ZERO host syncs (`B17`): bypass HF's `[B, 1, T, T]` `create_causal_mask` completely!
             b_cfg = getattr(backbone, "config", None)
@@ -248,7 +288,7 @@ def _build_hf_causal_lm_feature_provider_v80(
                 t_len = int(in_ids.shape[1])
                 pos_ids = torch.arange(t_len, device=dev, dtype=torch.int64).unsqueeze(0)
                 pos_emb = backbone.rotary_emb(hidden, pos_ids)
-                stop_layer = 0 if si == 0 else ((si - 1) // 2)
+                stop_layer = max(0 if gs == 0 else ((gs - 1) // 2) for gs in group_sids)
                 for l_i in range(stop_layer + 1):
                     out_l = layers[l_i](
                         hidden,
@@ -274,8 +314,20 @@ def _build_hf_causal_lm_feature_provider_v80(
             for c_obj, old_impl in saved_impls:
                 c_obj._attn_implementation = old_impl
 
-        if "feat" not in captured:
+        if si not in captured:
             raise RuntimeError(f"HF backbone hook failed to capture features for stage_id={si}")
-        return captured["feat"].detach().to(device=dev)
+        out_feat = captured[si].detach().to(device=dev)
+        if use_cache:
+            for gs, feat_t in captured.items():
+                det = feat_t.detach().to(device=dev)
+                n_b = int(det.numel()) * int(det.element_size())
+                if n_b <= cap_bytes:
+                    ck = (batch_key, gs)
+                    if ck not in stage_cache:
+                        stage_cache[ck] = det
+                        cache_order.append(ck)
+                        cache_used_bytes[0] += n_b
+            _evict_to_budget()
+        return out_feat
 
     return _provider

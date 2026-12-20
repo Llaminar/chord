@@ -13,6 +13,11 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from chord_v80.dense_to_hybrid.triton_design_d import (
+    _GLOBAL_CUDA_GRAPH_CACHE,
+    can_use_triton_design_d_v80,
+    triton_design_d_recurrence_v80,
+)
 from chord_v80.dense_to_hybrid.validators import (
     _no_autocast_ctx,
     _validate_int_strict,
@@ -174,6 +179,7 @@ def design_d_rank_p_attention_v80(
     init_state_u: Tensor | None = None,
     init_state_j: Tensor | None = None,
     init_state_tau: Tensor | None = None,
+    init_doc_id: Tensor | None = None,
     query_tile: int = 64,
     key_tile: int = 128,
 ) -> tuple[Tensor, tuple[Tensor, ...]]:
@@ -190,8 +196,17 @@ def design_d_rank_p_attention_v80(
         raise ValueError("Expected 4D [B, T, H, D] q, k, v tensors")
     bsz, t_len, h_q, d_k = int(q.size(0)), int(q.size(1)), int(q.size(2)), int(q.size(3))
     h_kv, d_v = int(k.size(2)), int(v.size(3))
-    if int(k.size(0)) != bsz or int(k.size(1)) != t_len or int(v.size(0)) != bsz or int(v.size(1)) != t_len:
-        raise ValueError("Shape mismatch across q, k, v")
+    if (
+        int(k.size(0)) != bsz
+        or int(k.size(1)) != t_len
+        or int(v.size(0)) != bsz
+        or int(v.size(1)) != t_len
+        or k.device != q.device
+        or v.device != q.device
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+    ):
+        raise ValueError("Shape mismatch (or device/dtype mismatch) across q, k, v")
     if int(k.size(3)) != d_k or int(v.size(2)) != h_kv or d_v != d_k or h_q % h_kv != 0:
         raise ValueError("Head geometry mismatch for Design-D attention (requires d_v == d_k and H_q % H_kv == 0)")
     dev = q.device
@@ -202,23 +217,39 @@ def design_d_rank_p_attention_v80(
     s_tok = _validate_int_strict(params.sink_tokens, "sink_tokens", min_val=0)
     p_rank = _validate_int_strict(params.write_rank, "write_rank", min_val=1, max_val=3)
     inv_sqrt_d = 1.0 / math.sqrt(float(d_k))
+    has_init = (
+        init_state_b is not None
+        or init_state_u is not None
+        or init_state_j is not None
+        or init_state_tau is not None
+    )
+    if init_state_b is not None and tuple(init_state_b.shape) != (bsz, h_kv, d_k + 1, d_k):
+        raise ValueError(f"init_state_b shape {tuple(init_state_b.shape)} != ({bsz}, {h_kv}, {d_k + 1}, {d_k})")
+    if init_state_u is not None and tuple(init_state_u.shape) != (bsz, h_kv, d_k + 1):
+        raise ValueError(f"init_state_u shape {tuple(init_state_u.shape)} != ({bsz}, {h_kv}, {d_k + 1})")
+    if init_state_j is not None and tuple(init_state_j.shape) != (bsz, h_kv, d_k + 1):
+        raise ValueError(f"init_state_j shape {tuple(init_state_j.shape)} != ({bsz}, {h_kv}, {d_k + 1})")
+    if init_state_tau is not None and tuple(init_state_tau.shape) != (bsz, h_kv, 1):
+        raise ValueError(f"init_state_tau shape {tuple(init_state_tau.shape)} != ({bsz}, {h_kv}, 1)")
+    if has_init and t_len > 0 and (w_sz > 0 or s_tok > 0):
+        raise ValueError(
+            "Recurrent init_state_* continuation without local/sink KV ring carry requires "
+            f"window_size=0 and sink_tokens=0 (got W={w_sz}, S={s_tok})"
+        )
+    if has_init and t_len > 0 and doc_ids is not None:
+        if init_doc_id is None:
+            raise ValueError(
+                "doc_ids with init_state_* continuation requires init_doc_id [B] to detect chunk-boundary doc resets"
+            )
+        if tuple(init_doc_id.shape) != (bsz,) or init_doc_id.device != dev:
+            raise ValueError(f"init_doc_id shape/device mismatch: {tuple(init_doc_id.shape)} vs ({bsz},)")
 
     if t_len == 0:
-        b0 = (
-            torch.zeros((bsz, h_kv, d_k + 1, d_k), device=dev, dtype=work_dt)
-            if init_state_b is None
-            else init_state_b.to(dtype=work_dt)
-        )
-        u0 = (
-            torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
-            if init_state_u is None
-            else init_state_u.to(dtype=work_dt)
-        )
-        j0 = (
-            torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
-            if init_state_j is None
-            else init_state_j.to(dtype=work_dt)
-        )
+        z_b = torch.zeros((bsz, h_kv, d_k + 1, d_k), device=dev, dtype=work_dt)
+        z_u = torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
+        b0 = z_b if init_state_b is None else init_state_b.to(dtype=work_dt)
+        u0 = z_u if init_state_u is None else init_state_u.to(dtype=work_dt)
+        j0 = z_u.clone() if init_state_j is None else init_state_j.to(dtype=work_dt)
         empty_out = torch.empty((bsz, 0, h_q, d_k), device=dev, dtype=orig_dt)
         if bool(params.include_trace_cumulant):
             tau0 = (
@@ -261,21 +292,30 @@ def design_d_rank_p_attention_v80(
         k_safe = torch.where(k_fin.unsqueeze(-1), k_w, torch.zeros_like(k_w))
         v_safe = torch.where(k_fin.unsqueeze(-1), v_w, torch.zeros_like(v_w))
 
-        # Branch 1: Exact local window + disjoint sinks (tiled O(T*(W+S)), 0 [B,H,T,T] alloc `B16`)
         q_tile_raw = _validate_int_strict(query_tile, "query_tile", min_val=1)
         q_tile_eff = min(q_tile_raw, max(1, t_len - 1)) if t_len > 1 else 1
         has_exact_branch = (w_sz > 0) or (s_tok > 0)
-        y_exact = torch.zeros((bsz, h_kv, g_rep, t_len, d_k), device=dev, dtype=work_dt)
-        log_ze = torch.full((bsz, h_kv, g_rep, t_len), float("-inf"), device=dev, dtype=work_dt)
-        has_ze = torch.zeros((bsz, h_kv, g_rep, t_len), device=dev, dtype=torch.bool)
+        is_new_doc = torch.zeros((bsz, t_len), device=dev, dtype=torch.bool)
+        if doc_ids is not None:
+            if has_init and init_doc_id is not None:
+                is_new_doc[:, 0] = doc_ids[:, 0] != init_doc_id.to(dtype=doc_ids.dtype)
+            if t_len > 1:
+                is_new_doc[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
 
-        if has_exact_branch:
+        def _compute_exact_branch(
+            qs: Tensor, ks_in: Tensor, vs_in: Tensor, kf_in: Tensor, ss_in: Tensor
+        ) -> tuple[Tensor, Tensor, Tensor]:
+            ye = torch.zeros((bsz, h_kv, g_rep, t_len, d_k), device=dev, dtype=work_dt)
+            lze = torch.full((bsz, h_kv, g_rep, t_len), float("-inf"), device=dev, dtype=work_dt)
+            hze = torch.zeros((bsz, h_kv, g_rep, t_len), device=dev, dtype=torch.bool)
+            if not has_exact_branch:
+                return ye, lze, hze
             for q0 in range(0, t_len, q_tile_eff):
                 q1 = min(t_len, q0 + q_tile_eff)
                 ql = q1 - q0
                 q_pos = torch.arange(q0, q1, device=dev, dtype=torch.int64).view(1, 1, 1, ql, 1)
-                ss_q = seg_start[:, q0:q1].view(bsz, 1, 1, ql, 1)
-                q_sub = q_safe[:, :, :, q0:q1, :]
+                ss_q = ss_in[:, q0:q1].view(bsz, 1, 1, ql, 1)
+                q_sub = qs[:, :, :, q0:q1, :]
 
                 m_c = torch.full((bsz, h_kv, g_rep, ql, 1), float("-inf"), device=dev, dtype=work_dt)
                 z_c = torch.zeros((bsz, h_kv, g_rep, ql, 1), device=dev, dtype=work_dt)
@@ -287,13 +327,13 @@ def design_d_rank_p_attention_v80(
                     loc_vis = (loc_pos >= ss_q) & (loc_pos <= q_pos)
                     loc_safe = loc_pos.clamp(min=0, max=t_len - 1).expand(bsz, 1, 1, ql, w_sz)
                     l_flat = loc_safe.reshape(bsz, 1, ql * w_sz, 1)
-                    kl = k_safe.gather(2, l_flat.expand(bsz, h_kv, ql * w_sz, d_k)).view(
+                    kl = ks_in.gather(2, l_flat.expand(bsz, h_kv, ql * w_sz, d_k)).view(
                         bsz, h_kv, 1, ql, w_sz, d_k
                     )
-                    vl = v_safe.gather(2, l_flat.expand(bsz, h_kv, ql * w_sz, d_k)).view(
+                    vl = vs_in.gather(2, l_flat.expand(bsz, h_kv, ql * w_sz, d_k)).view(
                         bsz, h_kv, 1, ql, w_sz, d_k
                     )
-                    kf_l = k_fin.gather(
+                    kf_l = kf_in.gather(
                         2, loc_safe.reshape(bsz, 1, ql * w_sz).expand(bsz, h_kv, ql * w_sz)
                     ).view(bsz, h_kv, 1, ql, w_sz)
                     lv_g = (loc_vis & kf_l).expand(bsz, h_kv, g_rep, ql, w_sz)
@@ -321,13 +361,13 @@ def design_d_rank_p_attention_v80(
                     snk_vis = (snk_pos <= q_pos) & ((q_pos - snk_pos) >= w_sz)
                     snk_safe = snk_pos.clamp(min=0, max=t_len - 1)
                     s_flat = snk_safe.reshape(bsz, 1, ql * s_tok, 1)
-                    ks = k_safe.gather(2, s_flat.expand(bsz, h_kv, ql * s_tok, d_k)).view(
+                    ks = ks_in.gather(2, s_flat.expand(bsz, h_kv, ql * s_tok, d_k)).view(
                         bsz, h_kv, 1, ql, s_tok, d_k
                     )
-                    vs = v_safe.gather(2, s_flat.expand(bsz, h_kv, ql * s_tok, d_k)).view(
+                    vs = vs_in.gather(2, s_flat.expand(bsz, h_kv, ql * s_tok, d_k)).view(
                         bsz, h_kv, 1, ql, s_tok, d_k
                     )
-                    kf_s = k_fin.gather(
+                    kf_s = kf_in.gather(
                         2, snk_safe.reshape(bsz, 1, ql * s_tok).expand(bsz, h_kv, ql * s_tok)
                     ).view(bsz, h_kv, 1, ql, s_tok)
                     sv_g = (snk_vis & kf_s).expand(bsz, h_kv, g_rep, ql, s_tok)
@@ -350,17 +390,79 @@ def design_d_rank_p_attention_v80(
 
                 z_sq = z_c.squeeze(-1)
                 hz = z_sq > 0.0
-                y_exact[:, :, :, q0:q1, :] = torch.where(
+                ye[:, :, :, q0:q1, :] = torch.where(
                     hz.unsqueeze(-1), o_c / z_c.clamp_min(1e-38), torch.zeros_like(o_c)
                 )
-                log_ze[:, :, :, q0:q1] = torch.where(
+                lze[:, :, :, q0:q1] = torch.where(
                     hz,
                     m_c.squeeze(-1) + torch.log(z_sq.clamp_min(1e-38)),
                     torch.full_like(z_sq, float("-inf")),
                 )
-                has_ze[:, :, :, q0:q1] = hz
+                hze[:, :, :, q0:q1] = hz
+            return ye, lze, hze
 
-        # Branch 2: Exact Rank-P WY-Fused Design-D Recurrent State
+        def _combine_branches(
+            ye: Tensor, lze: Tensor, hze: Tensor, rh: Tensor, lr: Tensor, hr: Tensor
+        ) -> Tensor:
+            hr_g = hr.expand(bsz, h_kv, g_rep, t_len)
+            if has_exact_branch:
+                both = hze & hr_g
+                rho_hat = torch.where(
+                    both,
+                    torch.sigmoid(lr - lze),
+                    torch.where(hr_g, torch.ones_like(lr), torch.zeros_like(lr)),
+                )
+                return (1.0 - rho_hat.unsqueeze(-1)) * ye + rho_hat.unsqueeze(-1) * rh
+            return torch.where(hr_g.unsqueeze(-1), rh, torch.zeros_like(rh))
+
+        # Branch 1 + Branch 2: Full-operator 1-replay CUDA Graph on real CUDA (`#1294`)
+        if can_use_triton_design_d_v80(q):
+
+            def _triton_full_step(
+                qs: Tensor, ks_in: Tensor, vs_in: Tensor, kf_in: Tensor, ss_in: Tensor, nd_in: Tensor,
+                lam_in: Tensor, b0_in: Tensor, gam_in: Tensor, tsc_in: Tensor,
+                sy_in: Tensor, sz_in: Tensor, bz_in: Tensor, sz2_in: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+                ye, lze, hze = _compute_exact_branch(qs, ks_in, vs_in, kf_in, ss_in)
+                gv_t, g1_t, mu_t, cc_t, sk_t, bo_t, uo_t, jo_t, to_t = triton_design_d_recurrence_v80(
+                    qs, ks_in, vs_in, kf_in, ss_in, nd_in, lam_in, b0_in, gam_in, tsc_in,
+                    window_size=w_sz, sink_tokens=s_tok, write_rank=p_rank, use_cumulant=use_cumulant,
+                    inv_sqrt_d=inv_sqrt_d, key_norm_eps=params.key_norm_eps,
+                    init_state_b=init_state_b, init_state_u=init_state_u,
+                    init_state_j=init_state_j, init_state_tau=init_state_tau,
+                    save_state=True, use_cuda_graph=has_init,
+                )
+                gv_a, g1_a = gv_t[:, 0], g1_t[:, 0]
+                mu_a, cc_a = mu_t[:, 0].unsqueeze(2), cc_t[:, 0].unsqueeze(2)
+                hr_a = cc_a > 1e-12
+                rh_raw = mu_a + sy_in * (gv_a - mu_a * g1_a.unsqueeze(-1))
+                lr_raw = torch.log(cc_a.clamp_min(1e-12)) + bz_in + sz_in * g1_a
+                if use_cumulant:
+                    q_sq = ((qs * inv_sqrt_d) ** 2).sum(dim=-1)
+                    lr_raw = lr_raw + 0.5 * sz2_in.unsqueeze(-1) * (sk_t[:, 0].unsqueeze(2) / float(d_k)) * q_sq
+                rh_a = torch.where(hr_a.unsqueeze(-1), rh_raw, torch.zeros_like(rh_raw))
+                lr_a = torch.where(hr_a, lr_raw, torch.full_like(lr_raw, float("-inf")))
+                yc = _combine_branches(ye, lze, hze, rh_a, lr_a, hr_a)
+                return yc, bo_t[:, 0], uo_t[:, 0], jo_t[:, 0], to_t[:, 0]
+
+            g_key = (
+                "dd_full", str(dev), bsz, h_kv, g_rep, t_len, d_k, w_sz, s_tok,
+                p_rank, use_cumulant, q_tile_eff, float(inv_sqrt_d), float(params.key_norm_eps),
+            )
+            g_inputs = (
+                q_safe, k_safe, v_safe, k_fin, seg_start, is_new_doc,
+                lam, beta0, gamma_ex, tscale_ex, s_y, s_z, b_z, s_z2,
+            )
+            y_comb, b_st, u_st, j_st, tau_st = _GLOBAL_CUDA_GRAPH_CACHE.run_or_capture(
+                g_key,
+                g_inputs,
+                _triton_full_step,
+                enable_graph=not has_init,
+            )
+            out = y_comb.reshape(bsz, h_q, t_len, d_k).transpose(1, 2).contiguous().to(dtype=orig_dt)
+            return (out, (b_st, u_st, j_st, tau_st)) if use_cumulant else (out, (b_st, u_st, j_st))
+
+        y_exact, log_ze, has_ze = _compute_exact_branch(q_safe, k_safe, v_safe, k_fin, seg_start)
         b_st = (
             torch.zeros((bsz, h_kv, d_k + 1, d_k), device=dev, dtype=work_dt)
             if init_state_b is None
@@ -381,10 +483,6 @@ def design_d_rank_p_attention_v80(
             if init_state_tau is None
             else init_state_tau.to(device=dev, dtype=work_dt).clone()
         )
-
-        is_new_doc = torch.zeros((bsz, t_len), device=dev, dtype=torch.bool)
-        if doc_ids is not None and t_len > 1:
-            is_new_doc[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
 
         ones_col = torch.ones((bsz, h_kv, 1), device=dev, dtype=work_dt)
         r_hat_all = torch.zeros((bsz, h_kv, g_rep, t_len, d_k), device=dev, dtype=work_dt)
@@ -488,19 +586,6 @@ def design_d_rank_p_attention_v80(
             l_rem_all[:, :, :, t] = torch.where(has_r, l_rem, torch.full_like(l_rem, float("-inf")))
             has_rem_all[:, :, :, t] = has_r
 
-        hr_g = has_rem_all.expand(bsz, h_kv, g_rep, t_len)
-        if has_exact_branch:
-            both = has_ze & hr_g
-            rho_hat = torch.where(
-                both,
-                torch.sigmoid(l_rem_all - log_ze),
-                torch.where(hr_g, torch.ones_like(l_rem_all), torch.zeros_like(l_rem_all)),
-            )
-            y_comb = (1.0 - rho_hat.unsqueeze(-1)) * y_exact + rho_hat.unsqueeze(-1) * r_hat_all
-        else:
-            y_comb = torch.where(hr_g.unsqueeze(-1), r_hat_all, torch.zeros_like(r_hat_all))
-
+        y_comb = _combine_branches(y_exact, log_ze, has_ze, r_hat_all, l_rem_all, has_rem_all)
         out = y_comb.reshape(bsz, h_q, t_len, d_k).transpose(1, 2).contiguous().to(dtype=orig_dt)
-        if use_cumulant:
-            return out, (b_st, u_st, j_st, tau_st)
-        return out, (b_st, u_st, j_st)
+        return (out, (b_st, u_st, j_st, tau_st)) if use_cumulant else (out, (b_st, u_st, j_st))

@@ -83,6 +83,18 @@ def build_cli_parser_v73() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-new-tokens", type=int, default=None, help="Max greedy decode tokens per MBPP problem (default: 256)"
     )
+    parser.add_argument(
+        "--trial-v80", action="store_true", help="Run preregistered 9-arm 200+-problem functional trial (v8.0)"
+    )
+    parser.add_argument(
+        "--n-random-seeds", type=int, default=None, help="Matched-norm random control seeds K (default: 5)"
+    )
+    parser.add_argument(
+        "--decode-batch-size", type=int, default=None, help="Batched greedy decode batch size (default: 32)"
+    )
+    parser.add_argument("--n-bootstrap", type=int, default=None, help="Paired bootstrap replicates (default: 10000)")
+    parser.add_argument("--sandbox-workers", type=int, default=None, help="Parallel sandbox workers (default: 8)")
+    parser.add_argument("--recipient-eta", type=float, default=None, help="Arm 4 self-calibration eta (default: 0.25)")
     parser.add_argument("--output-json", type=str, default=None, help="Optional strict RFC-8259 JSON output path")
     parser.add_argument("--seed", type=int, default=20260703, help="Deterministic RNG seed")
     return parser
@@ -113,6 +125,12 @@ def parse_and_validate_cli_v73(
             ("--n-mbpp", args.n_mbpp),
             ("--eval-ppl-tokens", args.eval_ppl_tokens),
             ("--max-new-tokens", args.max_new_tokens),
+            ("--trial-v80", True if args.trial_v80 else None),
+            ("--n-random-seeds", args.n_random_seeds),
+            ("--decode-batch-size", args.decode_batch_size),
+            ("--n-bootstrap", args.n_bootstrap),
+            ("--sandbox-workers", args.sandbox_workers),
+            ("--recipient-eta", args.recipient_eta),
         )
         if v is not None
     ]
@@ -128,7 +146,7 @@ def parse_and_validate_cli_v73(
     n_val = 64 if args.n_val is None else args.n_val
     n_test = 64 if args.n_test is None else args.n_test
     n_mbpp = 50 if args.n_mbpp is None else args.n_mbpp
-    eval_ppl_tokens = 32768 if args.eval_ppl_tokens is None else args.eval_ppl_tokens
+    eval_ppl_tokens = (8192 if args.trial_v80 else 32768) if args.eval_ppl_tokens is None else args.eval_ppl_tokens
     usp73._check_int(n_fit, "n_fit", min_val=4, max_val=10000)
     usp73._check_int(n_val, "n_val", min_val=4, max_val=10000)
     usp73._check_int(n_test, "n_test", min_val=4, max_val=10000)
@@ -140,6 +158,8 @@ def parse_and_validate_cli_v73(
         num_graft_layers=4 if args.num_graft_layers is None else args.num_graft_layers,
         adapter_rank=32 if args.adapter_rank is None else args.adapter_rank,
         adapter_max_base_kl_budget=0.01 if args.max_base_kl is None else args.max_base_kl,
+        vocab_chunk_size=16384 if args.trial_v80 else 4096,
+        context_chunk_size=128 if args.trial_v80 else 32,
         max_new_tokens=256 if args.max_new_tokens is None else args.max_new_tokens,
     )
     cfg.validate()
@@ -153,6 +173,12 @@ def parse_and_validate_cli_v73(
         "n_test": n_test,
         "n_mbpp": n_mbpp,
         "eval_ppl_tokens": eval_ppl_tokens,
+        "trial_v80": bool(args.trial_v80),
+        "n_random_seeds": 5 if args.n_random_seeds is None else int(args.n_random_seeds),
+        "decode_batch_size": 32 if args.decode_batch_size is None else int(args.decode_batch_size),
+        "n_bootstrap": 10000 if args.n_bootstrap is None else int(args.n_bootstrap),
+        "sandbox_workers": 8 if args.sandbox_workers is None else int(args.sandbox_workers),
+        "recipient_eta": 0.25 if args.recipient_eta is None else float(args.recipient_eta),
     }
     return parser, args, cfg, live_params
 

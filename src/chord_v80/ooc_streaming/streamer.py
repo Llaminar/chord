@@ -15,6 +15,7 @@ import torch
 from torch import Tensor
 
 from chord_v80.ooc_streaming.ledger import _is_fake_mode_active, _validate_int
+from chord_v80.ooc_streaming.triton_ooc_kernels import CUDAGraphStageCacheV80
 
 
 class DoubleBufferedGPUStreamerV80:
@@ -75,6 +76,7 @@ class DoubleBufferedGPUStreamerV80:
         self.ev_compute_in_done: list[Any] = [None] * self.slots
         self.ev_compute_out_done: list[Any] = [None] * self.slots
         self.ev_d2h_done: list[Any] = [None] * self.slots
+        self.graph_cache = CUDAGraphStageCacheV80(device)
         self._host_in_h2d_inflight: list[bool] = [False] * self.slots
         self._gpu_in_compute_recorded: list[bool] = [False] * self.slots
         self._gpu_in_unreleased: list[bool] = [False] * self.slots
@@ -178,13 +180,16 @@ class DoubleBufferedGPUStreamerV80:
         nbytes = t_c.numel() * t_c.element_size()
         if nbytes > self.slot_bytes:
             raise ValueError(f"Output tile {nbytes} B exceeds slot_bytes={self.slot_bytes} B")
+        if t_c.is_floating_point() and nbytes > 0 and not _is_fake_mode_active():
+            if not bool(torch.isfinite(t_c).all().item()):
+                raise ValueError("Non-finite floating-point value detected on device before D2H staging (B10)")
         if self._pending_writes[s] is not None:
             if self._use_real_cuda_streams:
                 self.ev_d2h_done[s].synchronize()
             fn = self._pending_writes[s]
             self._pending_writes[s] = None
-            assert fn is not None
-            fn()
+            if fn is not None:
+                fn()
 
         if self._use_real_cuda_streams:
             cur = torch.cuda.current_stream(self.device)
@@ -214,8 +219,8 @@ class DoubleBufferedGPUStreamerV80:
                     self.ev_d2h_done[s].synchronize()
                 fn = self._pending_writes[s]
                 self._pending_writes[s] = None
-                assert fn is not None
-                fn()
+                if fn is not None:
+                    fn()
 
     @contextlib.contextmanager
     def compute_context(self) -> Iterator[None]:

@@ -21,9 +21,11 @@ from chord_v80.hub.provenance import sha256_file
 from chord_v80.ooc_streaming.config import CheckpointSemanticsV80
 from chord_v80.ooc_streaming.kernels import (
     moe_expert_tile_forward_device_v80,
-    tiled_dual_ridge_and_woodbury_obs_v80,
 )
-from chord_v80.ooc_streaming.layer_ops import _run_mixer_microbatched_device_v80
+from chord_v80.ooc_streaming.layer_ops import (
+    _run_mixer_microbatched_device_v80,
+    _scaled_tiled_woodbury_obs_v80,
+)
 from chord_v80.ooc_streaming.planner import ModelProfileV80
 from chord_v80.ooc_streaming.safetensors_reader import LazySafetensorsReaderV80
 from chord_v80.ooc_streaming.safetensors_writer import StreamingSafetensorsWriterV80
@@ -92,6 +94,91 @@ def stream_tensor_to_gpu_v80(
     return out
 
 
+def _run_mixer_graph_or_eager_v80(
+    streamer: DoubleBufferedGPUStreamerV80,
+    h_in: Tensor,
+    in_norm_w: Tensor,
+    wq: Tensor,
+    wk: Tensor,
+    wv: Tensor,
+    wo: Tensor,
+    bq: Tensor | None,
+    bk: Tensor | None,
+    bv: Tensor | None,
+    *,
+    prof: ModelProfileV80,
+    sem: CheckpointSemanticsV80,
+    q_chunk: int,
+    k_chunk: int,
+    microbatch_m: int,
+    doc_ids: Tensor | None,
+) -> Tensor:
+    """Run microbatched mixer captured in ``CUDAGraphStageCacheV80`` across ALL bias/doc_ids variants."""
+    bias_mask = (bq is not None, bk is not None, bv is not None)
+    has_doc = doc_ids is not None
+    g_key = (
+        "mixer",
+        tuple(h_in.shape),
+        str(h_in.dtype),
+        str(wq.dtype),
+        bias_mask,
+        has_doc,
+        str(doc_ids.dtype) if doc_ids is not None else "none",
+        q_chunk,
+        k_chunk,
+        microbatch_m,
+        prof.num_heads,
+        prof.num_kv_heads,
+        prof.head_dim,
+        sem.rms_norm_eps,
+        sem.rope_theta,
+        sem.rope_linear_factor,
+    )
+    base_in: list[Tensor] = [h_in, in_norm_w, wq, wk, wv, wo]
+    for opt_b in (bq, bk, bv):
+        if opt_b is not None:
+            base_in.append(opt_b)
+    if doc_ids is not None:
+        base_in.append(doc_ids)
+
+    def _fn(*xs: Tensor) -> tuple[Tensor, ...]:
+        _h, _nw, _q, _k, _v, _o = xs[0], xs[1], xs[2], xs[3], xs[4], xs[5]
+        idx = 6
+        _bq = xs[idx] if bias_mask[0] else None
+        idx += int(bias_mask[0])
+        _bk = xs[idx] if bias_mask[1] else None
+        idx += int(bias_mask[1])
+        _bv = xs[idx] if bias_mask[2] else None
+        idx += int(bias_mask[2])
+        _doc = xs[idx] if has_doc else None
+        return (
+            _run_mixer_microbatched_device_v80(
+                _h,
+                _nw,
+                _q,
+                _k,
+                _v,
+                _o,
+                _bq,
+                _bk,
+                _bv,
+                num_heads=prof.num_heads,
+                num_kv_heads=prof.num_kv_heads,
+                head_dim=prof.head_dim,
+                rms_eps=sem.rms_norm_eps,
+                rope_theta=sem.rope_theta,
+                rope_linear_factor=sem.rope_linear_factor,
+                q_chunk=q_chunk,
+                k_chunk=k_chunk,
+                microbatch_m=microbatch_m,
+                doc_ids=_doc,
+            ),
+        )
+
+    (out,) = streamer.graph_cache.run(g_key, tuple(base_in), _fn)
+    return out
+
+
 def run_layer_mixer_gpu_v80(
     reader: LazySafetensorsReaderV80,
     streamer: DoubleBufferedGPUStreamerV80,
@@ -133,7 +220,8 @@ def run_layer_mixer_gpu_v80(
     )
 
     with streamer.compute_context():
-        h_mid = _run_mixer_microbatched_device_v80(
+        h_mid = _run_mixer_graph_or_eager_v80(
+            streamer,
             h_in,
             in_norm_w,
             wq,
@@ -143,12 +231,8 @@ def run_layer_mixer_gpu_v80(
             bq,
             bk,
             bv,
-            num_heads=prof.num_heads,
-            num_kv_heads=prof.num_kv_heads,
-            head_dim=prof.head_dim,
-            rms_eps=sem.rms_norm_eps,
-            rope_theta=sem.rope_theta,
-            rope_linear_factor=sem.rope_linear_factor,
+            prof=prof,
+            sem=sem,
             q_chunk=q_chunk,
             k_chunk=k_chunk,
             microbatch_m=microbatch_m,
@@ -189,7 +273,8 @@ def run_student_mixer_from_loaded_v80(
     """Run microbatched student mixer using weights already resident in ``mixer_t``."""
     pfx = f"model.layers.{layer_idx}"
     with streamer.compute_context():
-        return _run_mixer_microbatched_device_v80(
+        return _run_mixer_graph_or_eager_v80(
+            streamer,
             h_stu,
             mixer_t[f"{pfx}.input_layernorm.weight"],
             mixer_t[f"{pfx}.self_attn.q_proj.weight"],
@@ -199,12 +284,8 @@ def run_student_mixer_from_loaded_v80(
             mixer_t.get(f"{pfx}.self_attn.q_proj.bias"),
             mixer_t.get(f"{pfx}.self_attn.k_proj.bias"),
             mixer_t.get(f"{pfx}.self_attn.v_proj.bias"),
-            num_heads=prof.num_heads,
-            num_kv_heads=prof.num_kv_heads,
-            head_dim=prof.head_dim,
-            rms_eps=sem.rms_norm_eps,
-            rope_theta=sem.rope_theta,
-            rope_linear_factor=sem.rope_linear_factor,
+            prof=prof,
+            sem=sem,
             q_chunk=q_chunk,
             k_chunk=k_chunk,
             microbatch_m=microbatch_m,
@@ -254,11 +335,13 @@ def stream_dense_ffn_pass1_obs_v80(
     device: torch.device,
     base_live_gpu: int,
     base_live_host: int,
-) -> tuple[Tensor, Tensor, Tensor]:
+    ridge_rel_floor: float = 5e-4,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Pass 1 tiled dense FFN: strictly ``O(f_tile)`` weight VRAM & exact dual/Woodbury OBS."""
     pfx = f"model.layers.{layer_idx}.mlp"
     n_cal, d = x_mlp_2d.shape
-    x64 = x_mlp_2d.to(torch.float64)
+    gemm_dt = torch.float64 if compute_dtype == torch.float64 else torch.float32
+    x_g = x_mlp_2d.to(gemm_dt)
     y_acc = torch.zeros((n_cal, d), dtype=torch.float64, device=device)
     a_tiles: list[Tensor] = []
     norm_sq_tiles: list[Tensor] = []
@@ -274,39 +357,46 @@ def stream_dense_ffn_pass1_obs_v80(
         hb0 = streamer.acquire_host_in_slot(slot_step)
         h_wg = reader.read_slice_2d_into_buffer(f"{pfx}.gate_proj.weight", f0, nf, 0, d, hb0)
         with streamer.use_input_slot(slot_step, h_wg) as g_wg_v:
-            g_wg = g_wg_v.to(compute_dtype).clone()
+            g_wg = g_wg_v.to(gemm_dt).clone()
         slot_step += 1
 
         hb1 = streamer.acquire_host_in_slot(slot_step)
         h_wu = reader.read_slice_2d_into_buffer(f"{pfx}.up_proj.weight", f0, nf, 0, d, hb1)
         with streamer.use_input_slot(slot_step, h_wu) as g_wu_v:
-            g_wu = g_wu_v.to(compute_dtype).clone()
+            g_wu = g_wu_v.to(gemm_dt).clone()
         slot_step += 1
 
         hb2 = streamer.acquire_host_in_slot(slot_step)
         h_wd = reader.read_slice_2d_into_buffer(f"{pfx}.down_proj.weight", 0, d, f0, nf, hb2)
         with streamer.use_input_slot(slot_step, h_wd) as g_wd_v:
-            g_wd = g_wd_v.to(compute_dtype).clone()
+            g_wd = g_wd_v.to(gemm_dt).clone()
         slot_step += 1
 
         with streamer.compute_context():
-            a_t = F.silu(x64 @ g_wg.to(torch.float64).transpose(0, 1)) * (
-                x64 @ g_wu.to(torch.float64).transpose(0, 1)
+            ffn_key = ("ffn_p1", n_cal, d, nf, str(gemm_dt))
+            a_t_g, y_blk, nsq_blk = streamer.graph_cache.run(
+                ffn_key,
+                (x_g, g_wg, g_wu, g_wd),
+                lambda _x, _wg, _wu, _wd: (
+                    (_a := F.silu(_x @ _wg.transpose(0, 1)) * (_x @ _wu.transpose(0, 1))),
+                    (_a @ _wd.transpose(0, 1)).to(torch.float64),
+                    _wd.to(torch.float64).pow(2).sum(dim=0),
+                ),
             )
-            wd64 = g_wd.to(torch.float64)
-            y_acc = y_acc + a_t @ wd64.transpose(0, 1)
-            a_tiles.append(a_t)
-            norm_sq_tiles.append(wd64.pow(2).sum(dim=0))
+            y_acc = y_acc + y_blk
+            a_tiles.append(a_t_g.to(torch.float64))
+            norm_sq_tiles.append(nsq_blk)
 
-    obs_out = tiled_dual_ridge_and_woodbury_obs_v80(
+    obs_out, mu_eff = _scaled_tiled_woodbury_obs_v80(
         a_tiles,
         y_acc,
         ridge_mu=ridge_mu,
+        ridge_rel_floor=ridge_rel_floor,
         w_down_norm_sq_tiles=norm_sq_tiles,
         compute_w_ridge=False,
     )
     sal_all = torch.cat(obs_out["salience_tiles"], dim=0)
-    return y_acc.to(compute_dtype), sal_all, obs_out["ok"]
+    return y_acc.to(compute_dtype), sal_all, obs_out["ok"], mu_eff
 
 
 def stream_moe_pass1_gpu_v80(
@@ -379,7 +469,8 @@ def stream_1pass_passthrough_ffn_v80(
 ) -> tuple[Tensor, Tensor]:
     """Stream 1-pass passthrough FFN (keep_ratio=1.0) directly from SSD through GPU to staged shards."""
     n_cal = x_mlp_t.shape[0]
-    x_t64, x_s64 = x_mlp_t.to(torch.float64), x_mlp_s.to(torch.float64)
+    gemm_dt = torch.float64 if compute_dtype == torch.float64 else torch.float32
+    x_tg, x_sg = x_mlp_t.to(gemm_dt), x_mlp_s.to(gemm_dt)
     y_t64 = torch.zeros((n_cal, prof.hidden_dim), dtype=torch.float64, device=device)
     y_s64 = torch.zeros((n_cal, prof.hidden_dim), dtype=torch.float64, device=device)
     g_off = u_off = 0
@@ -401,11 +492,22 @@ def stream_1pass_passthrough_ffn_v80(
         with streamer.use_input_slot(sf, h_wd) as gv:
             g_wd = gv.to(compute_dtype).clone()
         sf += 1
-        wg64, wu64, wd64 = g_wg.to(torch.float64), g_wu.to(torch.float64), g_wd.to(torch.float64)
-        act_t = F.silu(x_t64 @ wg64.transpose(0, 1)) * (x_t64 @ wu64.transpose(0, 1))
-        act_s = F.silu(x_s64 @ wg64.transpose(0, 1)) * (x_s64 @ wu64.transpose(0, 1))
-        y_t64 = y_t64 + act_t @ wd64.transpose(0, 1)
-        y_s64 = y_s64 + act_s @ wd64.transpose(0, 1)
+        wgg, wug, wdg = g_wg.to(gemm_dt), g_wu.to(gemm_dt), g_wd.to(gemm_dt)
+        pt_key = ("ffn_pt", n_cal, prof.hidden_dim, nf, str(gemm_dt))
+        yt_blk, ys_blk = streamer.graph_cache.run(
+            pt_key,
+            (x_tg, x_sg, wgg, wug, wdg),
+            lambda _xt, _xs, _wg, _wu, _wd: (
+                ((F.silu(_xt @ _wg.transpose(0, 1)) * (_xt @ _wu.transpose(0, 1))) @ _wd.transpose(0, 1)).to(
+                    torch.float64
+                ),
+                ((F.silu(_xs @ _wg.transpose(0, 1)) * (_xs @ _wu.transpose(0, 1))) @ _wd.transpose(0, 1)).to(
+                    torch.float64
+                ),
+            ),
+        )
+        y_t64 = y_t64 + yt_blk
+        y_s64 = y_s64 + ys_blk
         for ename, gt, ov in (
             (f"{pfx}.mlp.gate_proj.weight", g_wg, g_off),
             (f"{pfx}.mlp.up_proj.weight", g_wu, u_off),
@@ -414,22 +516,24 @@ def stream_1pass_passthrough_ffn_v80(
                 sf,
                 gt,
                 lambda hb, nb, _en=ename, _ov=ov: writer.write_tensor_bytes_from_staging(
-                    _en, hb, nb, byte_offset_in_tensor=_ov
+                    _en, hb, nb, byte_offset_in_tensor=_ov, prevalidated_finite=True
                 ),
             )
             sf += 1
-        eb_d = g_wd.element_size()
-        for r_i in range(prof.hidden_dim):
-            row_slice = g_wd[r_i : r_i + 1, :].contiguous()
-            row_off = (r_i * prof.ffn_dim + f0) * eb_d
-            streamer.enqueue_output_write(
-                sf,
-                row_slice,
-                lambda hb, nb, _ov=row_off: writer.write_tensor_bytes_from_staging(
-                    f"{pfx}.mlp.down_proj.weight", hb, nb, byte_offset_in_tensor=_ov
-                ),
-            )
-            sf += 1
+        streamer.enqueue_output_write(
+            sf,
+            g_wd,
+            lambda hb, _nb, _f0=f0, _nf=nf: writer.write_strided_2d_tile_from_staging(
+                f"{pfx}.mlp.down_proj.weight",
+                hb,
+                rows=prof.hidden_dim,
+                cols=_nf,
+                col_start=_f0,
+                total_cols=prof.ffn_dim,
+                prevalidated_finite=True,
+            ),
+        )
+        sf += 1
         streamer.drain_outputs()
         g_off += g_wg.numel() * g_wg.element_size()
         u_off += g_wu.numel() * g_wu.element_size()

@@ -259,6 +259,163 @@ def _validate_d2h_iter2_section(dhi2: Mapping[str, Any]) -> None:
         raise ValueError("seven_arch_bundle_dhi14.seven_architectures must be 7 unique non-empty strings")
 
 
+def _validate_vas_section(vas: Mapping[str, Any]) -> None:
+    _validate_exact_keys_int(
+        vas.get("qwen35_0p8b_vas09"),
+        "vocab_allocation_sparse_ledgers.qwen35_0p8b_vas09",
+        (
+            "vocab_size",
+            "hidden_size",
+            "dense_total_params",
+            "tied_vocab_params",
+            "core_params",
+            "ffn_group_params",
+            "matched_budget_total_params",
+            "arm_a_core_params",
+            "arm_a_vocab_params",
+            "arm_b_core_params",
+            "arm_b_vocab_params",
+            "arm_c_core_params",
+            "arm_c_vocab_params",
+            "arm_d_core_params",
+            "arm_d_vocab_params",
+            "lrs_csr_r384_bytes",
+            "lrs_csr_r640_bytes",
+            "lrs_hybrid_h32k_r256_bytes",
+            "lrs_hybrid_h64k_r512_bytes",
+        ),
+    )
+    _validate_exact_keys_int(
+        vas.get("qwen35_4b_vas10"),
+        "vocab_allocation_sparse_ledgers.qwen35_4b_vas10",
+        (
+            "vocab_size",
+            "hidden_size",
+            "dense_total_params",
+            "iter5_q4a_total_params",
+            "iter5_four_tier_vocab_params",
+            "tied_vocab_params",
+            "core_params",
+            "ffn_group_params",
+            "balanced_core_params",
+            "balanced_vocab_params",
+            "balanced_total_params",
+            "full_vocab_core_params",
+            "full_vocab_total_params",
+            "lrs_csr_r1920_bytes",
+        ),
+    )
+    bundle = validate_mapping(
+        vas.get("seven_arch_bundle_vas07"),
+        "vocab_allocation_sparse_ledgers.seven_arch_bundle_vas07",
+        non_empty=True,
+    )
+    validate_nonempty_str(bundle.get("bundle_predicate"), "seven_arch_bundle_vas07.bundle_predicate")
+    if not validate_bool(bundle.get("all_ready_verified"), "seven_arch_bundle_vas07.all_ready_verified"):
+        raise ValueError("seven_arch_bundle_vas07.all_ready_verified must be True")
+    if not validate_bool(bundle.get("qwen35_bridge_verified"), "seven_arch_bundle_vas07.qwen35_bridge_verified"):
+        raise ValueError("seven_arch_bundle_vas07.qwen35_bridge_verified must be True")
+    archs = bundle.get("seven_architectures")
+    if (
+        not isinstance(archs, list)
+        or len(archs) != 7
+        or not all(isinstance(x, str) and x for x in archs)
+        or len(set(archs)) != 7
+    ):
+        raise ValueError("seven_arch_bundle_vas07.seven_architectures must be 7 unique non-empty strings")
+
+
+def _validate_derived_ledger_executable_hub_section(dlex: Mapping[str, Any]) -> None:
+    dl01 = validate_mapping(
+        dlex.get("dl01_seven_spec_ledgers"),
+        "derived_ledger_executable_hub_ledgers.dl01_seven_spec_ledgers",
+        non_empty=True,
+    )
+    req_specs = (
+        "v80ParetoHubCanonical",
+        "ablateDenseAttn",
+        "ablateDenseFFN",
+        "ablateAdamW",
+        "ablateRank1",
+        "ablateNoRetrieval",
+        "ablateTiedVocab",
+    )
+    missing_specs = [k for k in req_specs if k not in dl01]
+    if missing_specs:
+        raise ValueError(f"dl01_seven_spec_ledgers missing specs: {missing_specs}")
+    for sname in req_specs:
+        _validate_exact_keys_int(
+            dl01.get(sname),
+            f"dl01_seven_spec_ledgers.{sname}",
+            ("lexicon_params", "core_params", "projection_base", "nt", "full_reads", "tree_banks", "fixed_ops"),
+        )
+
+    iso = validate_mapping(
+        dlex.get("iso_storage_reinvestment"),
+        "derived_ledger_executable_hub_ledgers.iso_storage_reinvestment",
+        non_empty=True,
+    )
+    for fk in (
+        "canonical_lexicon_params",
+        "core_param_gain",
+        "dense_ffn_param_delta_dl06",
+        "invest_c_960_lexicon_params",
+        "lexicon_param_gain",
+        "reinvested_core_params",
+        "reinvested_lexicon_params",
+        "reinvested_nt",
+    ):
+        validate_int(iso.get(fk), f"iso_storage_reinvestment.{fk}", min_val=0)
+    for bk in ("invest_c_960_ready", "reinvested_ready", "reinvested_tied"):
+        if not validate_bool(iso.get(bk), f"iso_storage_reinvestment.{bk}"):
+            raise ValueError(f"iso_storage_reinvestment.{bk} must be True")
+    rtails = iso.get("reinvested_tails")
+    if not isinstance(rtails, list) or len(rtails) != 4:
+        raise ValueError("iso_storage_reinvestment.reinvested_tails must be a 4-element list")
+    for idx, pair in enumerate(rtails):
+        validate_int_list(pair, f"iso_storage_reinvestment.reinvested_tails[{idx}]", min_val=0, exact_len=2)
+
+    wit = validate_mapping(
+        dlex.get("executable_hub_witnesses"),
+        "derived_ledger_executable_hub_ledgers.executable_hub_witnesses",
+        non_empty=True,
+    )
+    if not validate_bool(wit.get("core_theorems_verified"), "executable_hub_witnesses.core_theorems_verified"):
+        raise ValueError("executable_hub_witnesses.core_theorems_verified must be True")
+    _validate_exact_keys_int(
+        wit.get("ex12_complete_cancellation"),
+        "executable_hub_witnesses.ex12_complete_cancellation",
+        ("a_num", "a_den", "b_neg", "var_a", "var_b", "cov_neg", "joint_kl"),
+    )
+    _validate_exact_keys_int(
+        wit.get("partial_cancellation"),
+        "executable_hub_witnesses.partial_cancellation",
+        (
+            "a_num",
+            "a_den",
+            "b_neg_num",
+            "b_neg_den",
+            "var_a",
+            "var_b_num",
+            "var_b_den",
+            "cov_neg_num",
+            "cov_neg_den",
+            "var_joint_num",
+            "var_joint_den",
+        ),
+    )
+    _validate_exact_keys_int(
+        wit.get("provenance_strength_loss"),
+        "executable_hub_witnesses.provenance_strength_loss",
+        ("proved", "measured_hw", "sampled_eval", "analytical_estimate", "unavailable"),
+    )
+    tiny = validate_mapping(wit.get("tiny_spec"), "executable_hub_witnesses.tiny_spec", non_empty=True)
+    for fk in ("d", "vocab", "banks", "draft", "ops_length"):
+        validate_int(tiny.get(fk), f"executable_hub_witnesses.tiny_spec.{fk}", min_val=0)
+    if not validate_bool(tiny.get("ready"), "executable_hub_witnesses.tiny_spec.ready"):
+        raise ValueError("executable_hub_witnesses.tiny_spec.ready must be True")
+
+
 def validate_specs_schema(data: Mapping[str, Any]) -> None:
     """Recursively validate ALL exported sections, required keys, and scalar/vector types."""
     validate_nonempty_str(data.get("lean_version"), "lean_version")
@@ -394,6 +551,20 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
         validate_mapping(
             data.get("dense_to_hybrid_iter2_ledgers"),
             "dense_to_hybrid_iter2_ledgers",
+            non_empty=True,
+        )
+    )
+    _validate_vas_section(
+        validate_mapping(
+            data.get("vocab_allocation_sparse_ledgers"),
+            "vocab_allocation_sparse_ledgers",
+            non_empty=True,
+        )
+    )
+    _validate_derived_ledger_executable_hub_section(
+        validate_mapping(
+            data.get("derived_ledger_executable_hub_ledgers"),
+            "derived_ledger_executable_hub_ledgers",
             non_empty=True,
         )
     )

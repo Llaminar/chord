@@ -20,6 +20,10 @@ from chord_v80.dense_to_hybrid.design_d import (
     make_default_design_d_params_v80,
 )
 from chord_v80.dense_to_hybrid.ledgers import GroupRoutingSpecV80
+from chord_v80.dense_to_hybrid.triton_archive import (
+    can_use_triton_adaptive_bounded_v80,
+    triton_adaptive_bounded_v80,
+)
 from chord_v80.dense_to_hybrid.validators import (
     _import_sibling_module,
     _no_autocast_ctx,
@@ -46,13 +50,27 @@ def adaptive_bounded_archive_attention_v80(
     ``w_eff = min(window_size, cap)`` recent exact tokens, ``s_eff = min(sink_tokens, cap - w_eff)`` exact
     document sinks, and ``rem_cap = max(0, cap - w_eff - s_eff)`` causal evicted-remote archive slots.
     """
-    del query_tile  # Retained in signature for API parity with tiled kernels.
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("Expected 4D [B, T, H, D] q, k, v tensors")
     bsz, t_len, h_q, d_k = int(q.size(0)), int(q.size(1)), int(q.size(2)), int(q.size(3))
     h_kv = int(k.size(2))
-    if h_q % h_kv != 0 or int(v.size(2)) != h_kv or int(k.size(3)) != d_k or int(v.size(3)) != d_k:
-        raise ValueError("Head geometry mismatch for adaptive_bounded_archive_attention_v80")
+    if (
+        int(k.size(0)) != bsz
+        or int(k.size(1)) != t_len
+        or int(v.size(0)) != bsz
+        or int(v.size(1)) != t_len
+        or h_q % h_kv != 0
+        or int(v.size(2)) != h_kv
+        or int(k.size(3)) != d_k
+        or int(v.size(3)) != d_k
+        or k.device != q.device
+        or v.device != q.device
+        or k.dtype != q.dtype
+        or v.dtype != q.dtype
+    ):
+        raise ValueError(
+            "Head geometry mismatch (or seq/device/dtype mismatch) for adaptive_bounded_archive_attention_v80"
+        )
     g_rep = h_q // h_kv
     dev = q.device
     orig_dt = q.dtype
@@ -67,6 +85,9 @@ def adaptive_bounded_archive_attention_v80(
 
     if t_len == 0:
         return torch.empty((bsz, 0, h_q, d_k), device=dev, dtype=orig_dt)
+    if key_valid_mask is not None and (tuple(key_valid_mask.shape) != (bsz, t_len) or key_valid_mask.device != dev):
+        raise ValueError(f"key_valid_mask shape/device mismatch: {tuple(key_valid_mask.shape)} vs ({bsz}, {t_len})")
+    qt_v = _validate_int_strict(query_tile, "query_tile", min_val=1)
 
     with _no_autocast_ctx(dev):
         seg_start = compute_doc_starts_device_v80(bsz, t_len, dev, doc_ids)
@@ -77,13 +98,45 @@ def adaptive_bounded_archive_attention_v80(
         q_safe = torch.where(torch.isfinite(q_w), q_w, torch.zeros_like(q_w))
         k_fin = torch.isfinite(k_w).all(dim=-1) & torch.isfinite(v_w).all(dim=-1)
         if key_valid_mask is not None:
-            if tuple(key_valid_mask.shape) != (bsz, t_len) or key_valid_mask.device != dev:
-                raise ValueError(
-                    f"key_valid_mask shape/device mismatch: {tuple(key_valid_mask.shape)} vs ({bsz}, {t_len})"
-                )
             k_fin = k_fin & key_valid_mask.to(dtype=torch.bool).unsqueeze(1)
         k_safe = torch.where(k_fin.unsqueeze(-1), k_w, torch.zeros_like(k_w))
         v_safe = torch.where(k_fin.unsqueeze(-1), v_w, torch.zeros_like(v_w))
+
+        # Exact mathematical fast-path: when T <= archive_capacity, no valid evicted key can ever be dropped.
+        # Tiled exact causal softmax guarantees 0 [B,H,T,T] allocs + bit-exact NaN/odd-D/doc_ids parity (`B06`).
+        if t_len <= cap:
+            q_tile_eff = min(qt_v, max(1, t_len - 1)) if t_len > 1 else 1
+            k_tile_eff = min(max(64, qt_v), max(1, t_len - 1)) if t_len > 1 else 1
+            out_ex = torch.zeros((bsz, h_kv, g_rep, t_len, d_k), device=dev, dtype=work_dt)
+            for q0 in range(0, t_len, q_tile_eff):
+                q1 = min(t_len, q0 + q_tile_eff)
+                ql = q1 - q0
+                q_sub = q_safe[:, :, :, q0:q1, :] * inv_sqrt_d
+                q_pos = torch.arange(q0, q1, device=dev, dtype=torch.int64).view(1, 1, 1, ql, 1)
+                ss_q = seg_start[:, q0:q1].view(bsz, 1, 1, ql, 1)
+                m_c = torch.full((bsz, h_kv, g_rep, ql, 1), float("-inf"), device=dev, dtype=work_dt)
+                z_c = torch.zeros((bsz, h_kv, g_rep, ql, 1), device=dev, dtype=work_dt)
+                o_c = torch.zeros((bsz, h_kv, g_rep, ql, d_k), device=dev, dtype=work_dt)
+                for k0 in range(0, q1, k_tile_eff):
+                    k1 = min(q1, k0 + k_tile_eff)
+                    kl = k1 - k0
+                    k_pos = torch.arange(k0, k1, device=dev, dtype=torch.int64).view(1, 1, 1, 1, kl)
+                    vis = (k_pos >= ss_q) & (k_pos <= q_pos) & k_fin[:, :, k0:k1].view(bsz, h_kv, 1, 1, kl)
+                    sc = torch.einsum("bhgqd,bhkd->bhgqk", q_sub, k_safe[:, :, k0:k1, :])
+                    ok = vis & torch.isfinite(sc)
+                    sc_n = torch.where(ok, sc, torch.full_like(sc, float("-inf")))
+                    ha = ok.any(dim=-1, keepdim=True)
+                    mb = sc_n.amax(dim=-1, keepdim=True)
+                    has_cur = z_c > 0.0
+                    m_new = torch.where(has_cur & ha, torch.maximum(m_c, mb), torch.where(ha, mb, m_c))
+                    m_new_s = torch.where(torch.isfinite(m_new), m_new, torch.zeros_like(m_new))
+                    ac = torch.where(has_cur, torch.exp(m_c - m_new_s), torch.zeros_like(m_c))
+                    wt = torch.where(ok, torch.exp(sc_n - m_new_s), torch.zeros_like(sc))
+                    z_c = ac * z_c + wt.sum(dim=-1, keepdim=True)
+                    o_c = ac * o_c + torch.einsum("bhgqk,bhkd->bhgqd", wt, v_safe[:, :, k0:k1, :])
+                    m_c = m_new_s
+                out_ex[:, :, :, q0:q1, :] = torch.where(z_c > 0.0, o_c / z_c.clamp_min(1e-38), torch.zeros_like(o_c))
+            return out_ex.reshape(bsz, h_q, t_len, d_k).transpose(1, 2).contiguous().to(dtype=orig_dt)
         k_sal = torch.where(
             k_fin,
             (k_safe * k_safe).sum(dim=-1),
@@ -93,6 +146,22 @@ def adaptive_bounded_archive_attention_v80(
         is_new_doc = torch.zeros((bsz, t_len), device=dev, dtype=torch.bool)
         if doc_ids is not None and t_len > 1:
             is_new_doc[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+
+        if can_use_triton_adaptive_bounded_v80(q, rem_cap):
+            out = triton_adaptive_bounded_v80(
+                q_safe,
+                k_safe,
+                v_safe,
+                k_fin,
+                k_sal,
+                seg_start,
+                is_new_doc,
+                w_eff=w_eff,
+                s_eff=s_eff,
+                rem_cap=rem_cap,
+                inv_sqrt_d=inv_sqrt_d,
+            )
+            return out.reshape(bsz, h_q, t_len, d_k).transpose(1, 2).contiguous().to(dtype=orig_dt)
 
         arc_k = torch.zeros((bsz, h_kv, rem_cap, d_k), device=dev, dtype=work_dt)
         arc_v = torch.zeros((bsz, h_kv, rem_cap, d_k), device=dev, dtype=work_dt)
@@ -218,6 +287,69 @@ def intra_layer_group_split_attention_v80(
     g_rep = h_q // h_kv
     dev = q.device
     q_tile_eff = min(_validate_int_strict(query_tile, "query_tile", min_val=1), max(1, t_len - 1)) if t_len > 1 else 1
+
+    # Homogeneous Design-D batching: launch ONE batched kernel across all H_kv groups (`#1288`).
+    if h_kv > 1 and all(s.op_mode == "design_d" for s in group_specs):
+        s0 = group_specs[0]
+        if all(
+            s.window_size == s0.window_size and s.sink_tokens == s0.sink_tokens and s.write_rank == s0.write_rank
+            for s in group_specs
+        ):
+            p_list: list[DesignDRankPParamsV80] = []
+            for g_idx, spec in enumerate(group_specs):
+                pg = None if design_d_params_per_group is None else design_d_params_per_group[g_idx]
+                if pg is None:
+                    pg = make_default_design_d_params_v80(
+                        1,
+                        g_rep,
+                        window_size=spec.window_size,
+                        sink_tokens=spec.sink_tokens,
+                        write_rank=spec.write_rank,
+                        device=dev,
+                        dtype=q.dtype,
+                    )
+                elif (
+                    pg.window_size != spec.window_size
+                    or pg.sink_tokens != spec.sink_tokens
+                    or pg.write_rank != spec.write_rank
+                ):
+                    raise ValueError(
+                        f"Group {g_idx} Design-D params (W={pg.window_size}, S={pg.sink_tokens}, P={pg.write_rank}) "
+                        f"!= spec (W={spec.window_size}, S={spec.sink_tokens}, P={spec.write_rank})"
+                    )
+                p_list.append(pg)
+            inc0 = bool(p_list[0].include_trace_cumulant)
+            if all(bool(p.include_trace_cumulant) == inc0 and p.key_norm_eps == p_list[0].key_norm_eps for p in p_list):
+                batched_p = DesignDRankPParamsV80(
+                    window_size=s0.window_size,
+                    sink_tokens=s0.sink_tokens,
+                    write_rank=s0.write_rank,
+                    decay_lambda=torch.cat([p.decay_lambda for p in p_list], dim=0),
+                    beta0=torch.cat([p.beta0 for p in p_list], dim=0),
+                    gamma_extra=torch.cat([p.gamma_extra for p in p_list], dim=0),
+                    target_scale_extra=torch.cat([p.target_scale_extra for p in p_list], dim=0),
+                    s_y=torch.cat([p.s_y for p in p_list], dim=0),
+                    s_z=torch.cat([p.s_z for p in p_list], dim=0),
+                    b_z=torch.cat([p.b_z for p in p_list], dim=0),
+                    key_norm_eps=p_list[0].key_norm_eps,
+                    s_z2=(
+                        torch.cat(
+                            [
+                                torch.zeros_like(p.s_z) if p.s_z2 is None else p.s_z2
+                                for p in p_list
+                            ],
+                            dim=0,
+                        )
+                        if inc0
+                        else None
+                    ),
+                    include_trace_cumulant=inc0,
+                )
+                out_b, _ = design_d_rank_p_attention_v80(
+                    q, k, v, batched_p, doc_ids=doc_ids, key_valid_mask=key_valid_mask, query_tile=q_tile_eff
+                )
+                return out_b
+
     ad_mod: Any | None = None
     group_outs: list[Tensor] = []
 

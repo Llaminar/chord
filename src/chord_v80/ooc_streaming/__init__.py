@@ -111,6 +111,12 @@ from chord_v80.ooc_streaming.safetensors_writer import (
 from chord_v80.ooc_streaming.streamer import DoubleBufferedGPUStreamerV80
 from chord_v80.ooc_streaming.transpiler import StreamingOOCTranspilerV80
 from chord_v80.ooc_streaming.transpiler_helpers import build_ooc_provenance_v80
+from chord_v80.ooc_streaming.triton_ooc_kernels import (
+    CUDAGraphStageCacheV80,
+    can_use_triton_ooc_cuda,
+    chan_centered_var_tile_v80,
+    make_triton_kl_tile_hooks_v80,
+)
 from chord_v80.ooc_streaming.vocab_kernels import (
     estimate_diagonal_fisher_jvp_device_v80,
     exact_vocab_tiled_kl_and_ooc29_cert_v80,
@@ -138,6 +144,7 @@ __all__ = [
     "SCHEMA_VERSION_V80",
     "TORCH_TO_SAFETENSORS_DTYPE",
     "CheckpointSemanticsV80",
+    "CUDAGraphStageCacheV80",
     "DoubleBufferedGPUStreamerV80",
     "HardwareLedgerEntryV80",
     "HardwareProfileV80",
@@ -184,7 +191,9 @@ __all__ = [
     "block_schur_solve_v80",
     "build_ooc_provenance_v80",
     "cache_aware_reads",
+    "can_use_triton_ooc_cuda",
     "canonical_six_model_l4_ledger_v80",
+    "chan_centered_var_tile_v80",
     "dense_fisher_bytes",
     "discover_live_hardware_profile_v80",
     "estimate_diagonal_fisher_jvp_device_v80",
@@ -195,6 +204,7 @@ __all__ = [
     "frame_bytes",
     "h_cap_ooc29_f64",
     "main",
+    "make_triton_kl_tile_hooks_v80",
     "moe_expert_tile_forward_device_v80",
     "monolithic_incore_transpile_reference_v80",
     "page_align_bytes",

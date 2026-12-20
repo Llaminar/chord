@@ -109,6 +109,11 @@ from chord_v80.minimax_vocab.taxonomy import (
     build_vocab_taxonomy_v80,
     classify_token_string_v80,
 )
+from chord_v80.minimax_vocab.triton_bregman import (
+    clear_bregman_graph_caches,
+    triton_bregman_pass1_tile_f64,
+    triton_bregman_pass2_tile_f64,
+)
 from chord_v80.minimax_vocab.vocab_module import (
     StratifiedMultiSubspaceVocabV80,
     _iter_dense_or_stratified_tiles,
@@ -190,6 +195,7 @@ __all__ = [
     "build_vocab_taxonomy_v80",
     "check_gap1_acceptance_gates_v80",
     "classify_token_string_v80",
+    "clear_bregman_graph_caches",
     "cluster_storage_params_v80",
     "compile_stratified_vocab_from_plan_v80",
     "compute_spectral_heterogeneity_diagnostics_v80",
@@ -205,4 +211,6 @@ __all__ = [
     "run_live_hf_minimax_vocab_benchmark_v80",
     "run_minimax_hedge_compiler_v80",
     "solve_exact_bellman_dp_device_v80",
+    "triton_bregman_pass1_tile_f64",
+    "triton_bregman_pass2_tile_f64",
 ]

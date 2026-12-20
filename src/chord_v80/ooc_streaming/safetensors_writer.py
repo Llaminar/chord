@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -181,6 +182,28 @@ class StreamingSafetensorsWriterV80:
 
         self._planned = True
 
+    def _record_interval(self, name: str, off_in: int, end_in: int) -> None:
+        """O(log N) overlap check + contiguous interval coalescing (keeps list size O(1) for sequential writes)."""
+        ivs = self._written_intervals[name]
+        idx = bisect.bisect_left(ivs, (off_in, end_in))
+        if idx > 0 and ivs[idx - 1][1] > off_in:
+            prev_s, prev_e = ivs[idx - 1]
+            raise ValueError(f"Overlapping write for {name!r}: [{off_in},{end_in}) overlaps [{prev_s},{prev_e})")
+        if idx < len(ivs) and ivs[idx][0] < end_in:
+            nxt_s, nxt_e = ivs[idx]
+            raise ValueError(f"Overlapping write for {name!r}: [{off_in},{end_in}) overlaps [{nxt_s},{nxt_e})")
+        merge_prev = idx > 0 and ivs[idx - 1][1] == off_in
+        merge_next = idx < len(ivs) and ivs[idx][0] == end_in
+        if merge_prev and merge_next:
+            ivs[idx - 1] = (ivs[idx - 1][0], ivs[idx][1])
+            del ivs[idx]
+        elif merge_prev:
+            ivs[idx - 1] = (ivs[idx - 1][0], end_in)
+        elif merge_next:
+            ivs[idx] = (off_in, ivs[idx][1])
+        else:
+            ivs.insert(idx, (off_in, end_in))
+
     def write_tensor_bytes_from_staging(
         self,
         name: str,
@@ -188,6 +211,7 @@ class StreamingSafetensorsWriterV80:
         n_bytes: int,
         *,
         byte_offset_in_tensor: int = 0,
+        prevalidated_finite: bool = False,
     ) -> None:
         """Stream raw tensor (or contiguous tile) bytes directly to SSD via looping ``os.pwritev``."""
         if not self._planned or self._finalized:
@@ -200,7 +224,7 @@ class StreamingSafetensorsWriterV80:
         if off_in + nb > m.nbytes:
             raise ValueError(f"Write out of bounds for {name!r}: {off_in}+{nb} > {m.nbytes}")
         if nb > 0:
-            if m.dtype_str in FLOAT_SAFETENSORS_DTYPES:
+            if m.dtype_str in FLOAT_SAFETENSORS_DTYPES and not prevalidated_finite:
                 if (off_in % m.elem_bytes == 0) and (nb % m.elem_bytes == 0):
                     t_view = staging_u8[:nb].view(m.torch_dtype)
                     lo_v = float(t_view.amin().item())
@@ -212,11 +236,7 @@ class StreamingSafetensorsWriterV80:
                 else:
                     self._unaligned_float_tensors.add(name)
             end_in = off_in + nb
-            for prev_s, prev_e in self._written_intervals[name]:
-                if not (end_in <= prev_s or off_in >= prev_e):
-                    raise ValueError(
-                        f"Overlapping write for {name!r}: [{off_in},{end_in}) overlaps [{prev_s},{prev_e})"
-                    )
+            self._record_interval(name, off_in, end_in)
             mv = _tensor_byte_memoryview(staging_u8, nb)
             fd = self._fds[m.shard_path]
             file_off = m.data_base_offset + m.start_offset + off_in
@@ -224,7 +244,53 @@ class StreamingSafetensorsWriterV80:
             _pwritev_exact(fd, [mv], file_off, pwritev_fn=self._pwritev_fn, call_counter=w_cnt)
             self.pwritev_calls += w_cnt[0]
             self.bytes_written_payload += nb
-            self._written_intervals[name].append((off_in, end_in))
+
+    def write_strided_2d_tile_from_staging(
+        self,
+        name: str,
+        staging_u8: Tensor,
+        *,
+        rows: int,
+        cols: int,
+        col_start: int,
+        total_cols: int,
+        prevalidated_finite: bool = False,
+    ) -> None:
+        """Stream a 2D column-slab ``[rows, cols]`` at ``col_start`` in one batched D2H staging buffer."""
+        if not self._planned or self._finalized:
+            raise RuntimeError("Writer must be prepared and not yet finalized")
+        if name not in self._entries:
+            raise KeyError(f"Undeclared output tensor {name!r}")
+        m = self._entries[name]
+        eb = m.elem_bytes
+        total_bytes = rows * cols * eb
+        if col_start == 0 and cols == total_cols:
+            self.write_tensor_bytes_from_staging(
+                name, staging_u8, total_bytes, byte_offset_in_tensor=0, prevalidated_finite=prevalidated_finite
+            )
+            return
+        if total_bytes == 0:
+            return
+        if col_start < 0 or col_start + cols > total_cols or rows * total_cols * eb > m.nbytes:
+            raise ValueError(f"Strided 2D tile out of bounds for {name!r}")
+        if m.dtype_str in FLOAT_SAFETENSORS_DTYPES and not prevalidated_finite:
+            t_view = staging_u8[:total_bytes].view(m.torch_dtype)
+            if not (math.isfinite(float(t_view.amin().item())) and math.isfinite(float(t_view.amax().item()))):
+                raise ValueError(f"Non-finite floating-point value detected while writing tensor {name!r} (B10)")
+        mv_all = _tensor_byte_memoryview(staging_u8, total_bytes)
+        fd = self._fds[m.shard_path]
+        base_file_off = m.data_base_offset + m.start_offset
+        row_bytes = cols * eb
+        row_stride = total_cols * eb
+        col_off = col_start * eb
+        w_cnt = [0]
+        for r_i in range(rows):
+            off_in = r_i * row_stride + col_off
+            self._record_interval(name, off_in, off_in + row_bytes)
+            src_mv = mv_all[r_i * row_bytes : (r_i + 1) * row_bytes]
+            _pwritev_exact(fd, [src_mv], base_file_off + off_in, pwritev_fn=self._pwritev_fn, call_counter=w_cnt)
+        self.pwritev_calls += w_cnt[0]
+        self.bytes_written_payload += total_bytes
 
     def write_tensor_from_cpu_tensor(
         self,

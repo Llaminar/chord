@@ -21,11 +21,11 @@ from chord_v80.dense_to_hybrid.design_d_cal import (
     ITER2_DECAY_GRID,
     ITER2_GAMMA_EXTRA_GRID,
     calibrate_design_d_rank_p_group_v80,
-    select_design_d_params_for_grid_v80,
 )
 from chord_v80.dense_to_hybrid.hf_wrapper import (
     IntraLayerSplitHFAttentionWrapperV80,
     _extract_model_final_hidden_v80,
+    _remove_compact_mask_hook_v80,
     _resolve_hf_layers_v80,
     _shift_target_mask_to_pred_positions_v80,
     patch_hf_model_dense_to_hybrid_v80,
@@ -37,6 +37,7 @@ from chord_v80.dense_to_hybrid.kl_interactions import (
     streamed_terminal_kl_from_hidden_v80,
 )
 from chord_v80.dense_to_hybrid.ledgers import DenseToHybridRecipeConfigV80, GroupRoutingSpecV80
+from chord_v80.dense_to_hybrid.seq_ridge import _embed_and_pos_emb_v80
 from chord_v80.dense_to_hybrid.validators import (
     _validate_bool_strict,
     _validate_int_strict,
@@ -259,7 +260,7 @@ def calibrate_iter2_design_d_bank_v80(
 
     When ``pair_sites`` is provided, executes 100% on device with ZERO D2H copies / host syncs (``B12``).
     """
-    _, layers = _resolve_hf_layers_v80(model)
+    text_mod, layers = _resolve_hf_layers_v80(model)
     n_layers = len(layers)
     n_probe = (
         n_layers
@@ -314,7 +315,40 @@ def calibrate_iter2_design_d_bank_v80(
 
         return _hook
 
-    patch_hf_model_dense_to_hybrid_v80(model, base_exact, query_tile=cfg.query_tile)
+    h_in_val: list[Tensor] = []
+    h_in_prot: list[Tensor] = []
+    _, pos_val = _embed_and_pos_emb_v80(text_mod, layers, cal_val_ids)
+    pos_prot = (
+        _embed_and_pos_emb_v80(text_mod, layers, prot_val_ids)[1]
+        if (prot_val_ids is not None and prot_pred_mask is not None)
+        else None
+    )
+
+    def _run_suffix_hidden(h_start: Tensor, pos_e: tuple[Tensor, Tensor], start_l: int) -> Tensor:
+        h_c = h_start
+        for li in range(start_l, n_layers):
+            out_l = layers[li](h_c, position_embeddings=pos_e)
+            h_c = out_l[0] if isinstance(out_l, tuple) else out_l
+        norm_m = getattr(text_mod, "norm", None)
+        if norm_m is not None:
+            h_c = norm_m(h_c)
+        return h_c.reshape(-1, int(h_c.size(-1))).contiguous()
+
+    # Snapshot caller's existing attention modules & compact-mask hook so both are preserved (`B11`).
+    prev_attns = [layer.self_attn for layer in layers]
+    had_prior_wrap = any(isinstance(a, IntraLayerSplitHFAttentionWrapperV80) for a in prev_attns)
+    had_prior_mask_hook = getattr(text_mod, "_chord_d2h_v80_mask_hook", None) is not None
+
+    def _restore_caller_wrappers() -> None:
+        if had_prior_wrap:
+            for lyr, prev_a in zip(layers, prev_attns, strict=True):
+                lyr.self_attn = prev_a
+            if not had_prior_mask_hook:
+                _remove_compact_mask_hook_v80(text_mod)
+        else:
+            unpatch_hf_model_dense_to_hybrid_v80(model)
+
+    wrappers = patch_hf_model_dense_to_hybrid_v80(model, base_exact, query_tile=cfg.query_tile)
     try:
         for l_idx in range(n_probe):
             hooks.append(layers[l_idx].self_attn.register_forward_pre_hook(_make_qkv_hook(l_idx), with_kwargs=True))
@@ -323,132 +357,173 @@ def calibrate_iter2_design_d_bank_v80(
         finally:
             for h in hooks:
                 h.remove()
-        h_teacher_val = _extract_model_final_hidden_v80(model, cal_val_ids)
-        h_teacher_prot = (
-            _extract_model_final_hidden_v80(model, prot_val_ids)
-            if (prot_val_ids is not None and prot_pred_mask is not None)
+
+        # Capture teacher layer inputs on cal_val (and prot_val) ONCE for 2x prefix-cached suffix eval (`#1288`).
+        val_rec: dict[int, Tensor] = {}
+        v_hooks: list[Any] = []
+        for l_idx in range(n_probe):
+
+            def _make_in_hook(li: int, dst: dict[int, Tensor]) -> Any:
+                def _h(_m: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                    hs: Tensor = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
+                    dst[li] = hs.detach()
+
+                return _h
+
+            v_hooks.append(layers[l_idx].register_forward_pre_hook(_make_in_hook(l_idx, val_rec), with_kwargs=True))
+        try:
+            h_teacher_val = _extract_model_final_hidden_v80(model, cal_val_ids)
+        finally:
+            for h in v_hooks:
+                h.remove()
+        h_in_val = [val_rec[li] for li in range(n_probe)]
+
+        if prot_val_ids is not None and prot_pred_mask is not None:
+            prot_rec: dict[int, Tensor] = {}
+            p_hooks: list[Any] = []
+            for l_idx in range(n_probe):
+                p_hooks.append(
+                    layers[l_idx].register_forward_pre_hook(_make_in_hook(l_idx, prot_rec), with_kwargs=True)
+                )
+            try:
+                h_teacher_prot = _extract_model_final_hidden_v80(model, prot_val_ids)
+            finally:
+                for h in p_hooks:
+                    h.remove()
+            h_in_prot = [prot_rec[li] for li in range(n_probe)]
+        else:
+            h_teacher_prot = None
+
+        cal_by_win: dict[int, list[list[DesignDRankPParamsV80 | None]]] = {
+            w: [[None for _ in range(n_kv_heads)] for _ in range(n_layers)] for w in cand_w
+        }
+        for l_idx in range(n_probe):
+            q_l, k_l, v_l = captured_qkv[l_idx]
+            for w in cand_w:
+                p_layer, _ = calibrate_design_d_rank_p_group_v80(
+                    q_l,
+                    k_l,
+                    v_l,
+                    window_size=w,
+                    sink_tokens=cfg.sink_tokens,
+                    write_rank=p_rank,
+                    decay_grid=decay_grid,
+                    beta0_grid=beta0_grid,
+                    gamma_extra_grid=gamma_extra_grid,
+                    query_tile=cfg.query_tile,
+                    key_tile=cfg.key_tile,
+                    rho_weighted=use_rho,
+                    include_trace_cumulant=use_tau,
+                )
+                for g_idx in range(n_kv_heads):
+                    cal_by_win[w][l_idx][g_idx] = _slice_design_d_group_params(p_layer, g_idx)
+        captured_qkv.clear()
+
+        n_win = len(cand_w)
+        win_kl = torch.zeros((n_probe, n_kv_heads, n_win), device=dev, dtype=torch.float64)
+        win_ret = torch.zeros((n_probe, n_kv_heads, n_win), device=dev, dtype=torch.float64)
+        pm_f = (
+            prot_pred_mask.reshape(-1).to(device=dev, dtype=torch.float64)
+            if (prot_val_ids is not None and prot_pred_mask is not None and h_teacher_prot is not None)
             else None
         )
-    finally:
-        unpatch_hf_model_dense_to_hybrid_v80(model)
 
-    cal_by_win: dict[int, list[list[DesignDRankPParamsV80 | None]]] = {
-        w: [[None for _ in range(n_kv_heads)] for _ in range(n_layers)] for w in cand_w
-    }
-    for l_idx in range(n_probe):
-        q_l, k_l, v_l = captured_qkv[l_idx]
-        for w in cand_w:
-            p_layer, _ = calibrate_design_d_rank_p_group_v80(
-                q_l,
-                k_l,
-                v_l,
+        for w_idx, w in enumerate(cand_w):
+            dd_spec = GroupRoutingSpecV80(
+                op_mode="design_d",
                 window_size=w,
                 sink_tokens=cfg.sink_tokens,
                 write_rank=p_rank,
-                decay_grid=decay_grid,
-                beta0_grid=beta0_grid,
-                gamma_extra_grid=gamma_extra_grid,
-                query_tile=cfg.query_tile,
-                key_tile=cfg.key_tile,
-                rho_weighted=use_rho,
-                include_trace_cumulant=use_tau,
+                page_size=cfg.page_size,
+                rotary_dim=head_dim,
             )
-            for g_idx in range(n_kv_heads):
-                cal_by_win[w][l_idx][g_idx] = _slice_design_d_group_params(p_layer, g_idx)
-    captured_qkv.clear()
+            for l_idx in range(n_probe):
+                for g_idx in range(n_kv_heads):
+                    row_specs = list(base_exact[l_idx])
+                    row_specs[g_idx] = dd_spec
+                    row_params: list[DesignDRankPParamsV80 | None] = [None] * n_kv_heads
+                    row_params[g_idx] = cal_by_win[w][l_idx][g_idx]
+                    wrappers[l_idx].group_specs = tuple(row_specs)
+                    wrappers[l_idx].design_d_params = tuple(row_params)
+                    try:
+                        h_v = _run_suffix_hidden(h_in_val[l_idx], pos_val, l_idx)
+                        kl_v, _ = streamed_terminal_kl_from_hidden_v80(
+                            h_teacher_val, h_v, lm_head_w, vocab_chunk_size=cfg.vocab_chunk_size
+                        )
+                        win_kl[l_idx, g_idx, w_idx] = kl_v
+                        if (
+                            pm_f is not None
+                            and prot_val_ids is not None
+                            and h_teacher_prot is not None
+                            and pos_prot is not None
+                        ):
+                            h_p = _run_suffix_hidden(h_in_prot[l_idx], pos_prot, l_idx)
+                            kl_p, _ = streamed_terminal_kl_from_hidden_v80(
+                                h_teacher_prot, h_p, lm_head_w,
+                                vocab_chunk_size=cfg.vocab_chunk_size, token_weights=pm_f,
+                            )
+                            win_ret[l_idx, g_idx, w_idx] = kl_p
+                        else:
+                            win_ret[l_idx, g_idx, w_idx] = kl_v
+                    finally:
+                        wrappers[l_idx].group_specs = tuple(base_exact[l_idx])
+                        wrappers[l_idx].design_d_params = None
 
-    n_win = len(cand_w)
-    win_kl = torch.zeros((n_probe, n_kv_heads, n_win), device=dev, dtype=torch.float64)
-    win_ret = torch.zeros((n_probe, n_kv_heads, n_win), device=dev, dtype=torch.float64)
-    pm_f = (
-        prot_pred_mask.reshape(-1).to(device=dev, dtype=torch.float64)
-        if (prot_val_ids is not None and prot_pred_mask is not None and h_teacher_prot is not None)
-        else None
-    )
-
-    for w_idx, w in enumerate(cand_w):
-        dd_spec = GroupRoutingSpecV80(
+        ref_w_idx = min(n_win - 1, max(0, (n_win - 1) // 2))
+        ref_w = cand_w[ref_w_idx]
+        ref_spec = GroupRoutingSpecV80(
             op_mode="design_d",
-            window_size=w,
+            window_size=ref_w,
             sink_tokens=cfg.sink_tokens,
             write_rank=p_rank,
             page_size=cfg.page_size,
             rotary_dim=head_dim,
         )
-        for l_idx in range(n_probe):
-            for g_idx in range(n_kv_heads):
-                specs_g = [list(r) for r in base_exact]
-                specs_g[l_idx][g_idx] = dd_spec
-                patch_hf_model_dense_to_hybrid_v80(
-                    model,
-                    specs_g,
-                    layer_design_d_params=select_design_d_params_for_grid_v80(specs_g, cal_by_win),
-                    query_tile=cfg.query_tile,
-                )
+        risk_score = cfg.price_kl * win_kl[:, :, ref_w_idx] + cfg.price_retrieval * win_ret[:, :, ref_w_idx]
+        n_sites = n_probe * n_kv_heads
+        if pair_sites is not None:
+            top_pairs = [(int(li), int(gi)) for li, gi in pair_sites[: min(8, len(pair_sites))]]
+            top_indices = [li * n_kv_heads + gi for li, gi in top_pairs]
+            w_top = len(top_pairs)
+        else:
+            w_top = min(cfg.top_risk_sites, 8, n_sites)
+            _, top_idx_t = torch.topk(risk_score.reshape(-1), k=w_top, largest=True, sorted=True)
+            top_indices = [int(x) for x in top_idx_t.detach().cpu().tolist()]
+            top_pairs = [(idx // n_kv_heads, idx % n_kv_heads) for idx in top_indices]
+
+        k_single_top = torch.stack([win_kl[li, gi, ref_w_idx] for li, gi in top_pairs], dim=0)
+        k_pair = torch.zeros((w_top, w_top), device=dev, dtype=torch.float64)
+        for a in range(w_top):
+            k_pair[a, a] = k_single_top[a]
+            la, ga = top_pairs[a]
+            for b in range(a + 1, w_top):
+                lb, gb = top_pairs[b]
+                touched = sorted({la, lb})
+                for tl in touched:
+                    rs = list(base_exact[tl])
+                    rp: list[DesignDRankPParamsV80 | None] = [None] * n_kv_heads
+                    if tl == la:
+                        rs[ga] = ref_spec
+                        rp[ga] = cal_by_win[ref_w][la][ga]
+                    if tl == lb:
+                        rs[gb] = ref_spec
+                        rp[gb] = cal_by_win[ref_w][lb][gb]
+                    wrappers[tl].group_specs = tuple(rs)
+                    wrappers[tl].design_d_params = tuple(rp)
                 try:
-                    h_v = _extract_model_final_hidden_v80(model, cal_val_ids)
-                    kl_v, _ = streamed_terminal_kl_from_hidden_v80(
-                        h_teacher_val, h_v, lm_head_w, vocab_chunk_size=cfg.vocab_chunk_size
+                    l_start = min(la, lb)
+                    h_ab = _run_suffix_hidden(h_in_val[l_start], pos_val, l_start)
+                    kl_ab, _ = streamed_terminal_kl_from_hidden_v80(
+                        h_teacher_val, h_ab, lm_head_w, vocab_chunk_size=cfg.vocab_chunk_size
                     )
-                    win_kl[l_idx, g_idx, w_idx] = kl_v
-                    if pm_f is not None and prot_val_ids is not None and h_teacher_prot is not None:
-                        h_p = _extract_model_final_hidden_v80(model, prot_val_ids)
-                        kl_p, _ = streamed_terminal_kl_from_hidden_v80(
-                            h_teacher_prot, h_p, lm_head_w, vocab_chunk_size=cfg.vocab_chunk_size, token_weights=pm_f
-                        )
-                        win_ret[l_idx, g_idx, w_idx] = kl_p
-                    else:
-                        win_ret[l_idx, g_idx, w_idx] = kl_v
+                    k_pair[a, b] = kl_ab
+                    k_pair[b, a] = kl_ab
                 finally:
-                    unpatch_hf_model_dense_to_hybrid_v80(model)
-
-    ref_w_idx = min(n_win - 1, max(0, (n_win - 1) // 2))
-    ref_w = cand_w[ref_w_idx]
-    ref_spec = GroupRoutingSpecV80(
-        op_mode="design_d",
-        window_size=ref_w,
-        sink_tokens=cfg.sink_tokens,
-        write_rank=p_rank,
-        page_size=cfg.page_size,
-        rotary_dim=head_dim,
-    )
-    risk_score = cfg.price_kl * win_kl[:, :, ref_w_idx] + cfg.price_retrieval * win_ret[:, :, ref_w_idx]
-    n_sites = n_probe * n_kv_heads
-    if pair_sites is not None:
-        top_pairs = [(int(li), int(gi)) for li, gi in pair_sites[: min(8, len(pair_sites))]]
-        top_indices = [li * n_kv_heads + gi for li, gi in top_pairs]
-        w_top = len(top_pairs)
-    else:
-        w_top = min(cfg.top_risk_sites, 8, n_sites)
-        _, top_idx_t = torch.topk(risk_score.reshape(-1), k=w_top, largest=True, sorted=True)
-        top_indices = [int(x) for x in top_idx_t.detach().cpu().tolist()]
-        top_pairs = [(idx // n_kv_heads, idx % n_kv_heads) for idx in top_indices]
-
-    k_single_top = torch.stack([win_kl[li, gi, ref_w_idx] for li, gi in top_pairs], dim=0)
-    k_pair = torch.zeros((w_top, w_top), device=dev, dtype=torch.float64)
-    for a in range(w_top):
-        k_pair[a, a] = k_single_top[a]
-        la, ga = top_pairs[a]
-        for b in range(a + 1, w_top):
-            lb, gb = top_pairs[b]
-            specs_ab = [list(r) for r in base_exact]
-            specs_ab[la][ga] = ref_spec
-            specs_ab[lb][gb] = ref_spec
-            patch_hf_model_dense_to_hybrid_v80(
-                model,
-                specs_ab,
-                layer_design_d_params=select_design_d_params_for_grid_v80(specs_ab, cal_by_win),
-                query_tile=cfg.query_tile,
-            )
-            try:
-                h_ab = _extract_model_final_hidden_v80(model, cal_val_ids)
-                kl_ab, _ = streamed_terminal_kl_from_hidden_v80(
-                    h_teacher_val, h_ab, lm_head_w, vocab_chunk_size=cfg.vocab_chunk_size
-                )
-                k_pair[a, b] = kl_ab
-                k_pair[b, a] = kl_ab
-            finally:
-                unpatch_hf_model_dense_to_hybrid_v80(model)
+                    for tl in touched:
+                        wrappers[tl].group_specs = tuple(base_exact[tl])
+                        wrappers[tl].design_d_params = None
+    finally:
+        _restore_caller_wrappers()
 
     i_mat = compute_signed_pairwise_interaction_matrix_v80(
         torch.zeros((), device=dev, dtype=torch.float64), k_single_top, k_pair

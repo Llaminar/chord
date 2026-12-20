@@ -605,37 +605,66 @@ def test_planner_streamer_config_kernels_and_cli_branches(tmp_path: Path, monkey
     assert main(["--smoke", "--device", "cpu", "--out-json", str(out_json)], smoke_fn=run_smoke_v80) == 0
     assert json.loads(out_json.read_text(encoding="utf-8"))["smoke_passed"] is True
 
+    # B07: production --hf-model MUST fail closed on CPU or when CUDA is unavailable!
     hf_out_dir = tmp_path / "hf_cli_out"
-    assert (
-        main(
-            [
-                "--hf-model",
-                str(tmp_path / "moe_dev_in"),
-                "--output-dir",
-                str(hf_out_dir),
-                "--schedule",
-                "1pass",
-                "--ffn-keep-ratio",
-                "0.5",
-                "--n-cal",
-                "4",
-                "--seq-len",
-                "4",
-                "--allow-synthetic-cal",
-                "--dtype",
-                "fp32",
-                "--device",
-                "cpu",
-                "--max-vram-bytes",
-                str(16 * 1024 * 1024 * 1024),
-                "--max-ram-bytes",
-                str(16 * 1024 * 1024 * 1024),
-                "--max-disk-bytes",
-                str(16 * 1024 * 1024 * 1024),
-            ]
-        )
-        == 0
+    hf_cli_argv = [
+        "--hf-model",
+        str(tmp_path / "moe_dev_in"),
+        "--output-dir",
+        str(hf_out_dir),
+        "--schedule",
+        "1pass",
+        "--ffn-keep-ratio",
+        "0.5",
+        "--n-cal",
+        "4",
+        "--seq-len",
+        "4",
+        "--allow-synthetic-cal",
+        "--dtype",
+        "fp32",
+        "--max-vram-bytes",
+        str(16 * 1024 * 1024 * 1024),
+        "--max-ram-bytes",
+        str(16 * 1024 * 1024 * 1024),
+        "--max-disk-bytes",
+        str(16 * 1024 * 1024 * 1024),
+    ]
+    with pytest.raises(RuntimeError, match="requires a live CUDA GPU"):
+        main([*hf_cli_argv, "--device", "cpu"])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="requires a live CUDA GPU"):
+        main(hf_cli_argv)
+
+    # Verify CLI --hf-model end-to-end wiring when CUDA guard passes (runs transpiler on CPU in unit test)
+    import chord_v80.ooc_streaming.cli as _cli_mod
+
+    orig_transpiler_cls = _cli_mod.StreamingOOCTranspilerV80
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        _cli_mod,
+        "discover_live_hardware_profile_v80",
+        lambda **kw: discover_live_hardware_profile_v80(
+            max_vram_bytes=kw["max_vram_bytes"],
+            max_ram_bytes=kw["max_ram_bytes"],
+            max_disk_bytes=kw["max_disk_bytes"],
+            device=torch.device("cpu"),
+        ),
     )
+    orig_cal_fn = _cli_mod._build_real_calibration_ids_v80
+    monkeypatch.setattr(
+        _cli_mod,
+        "_build_real_calibration_ids_v80",
+        lambda *a, **kw: orig_cal_fn(*a, **{**kw, "device": torch.device("cpu")}),
+    )
+    monkeypatch.setattr(
+        _cli_mod,
+        "StreamingOOCTranspilerV80",
+        lambda ckpt, out_d, **kw: orig_transpiler_cls(
+            ckpt, out_d, cfg=kw["cfg"], hw=kw["hw"], device=torch.device("cpu"), compute_dtype=kw["compute_dtype"]
+        ),
+    )
+    assert main([*hf_cli_argv, "--device", "cuda"]) == 0
     assert (hf_out_dir / "chord_manifest.json").is_file()
 
     # Source/dest overlap guard in StreamingOOCTranspilerV80
@@ -1075,9 +1104,7 @@ def test_ooc_planner_reference_and_transpiler_edge_branches(tmp_path: Path, monk
         compute_dtype=torch.float32,
     )
     sem_moe = CheckpointSemanticsV80("qwen2", 1e-6, 1e6, 1.0, False, True)
-    hf_m, lg_m = evaluate_compiled_checkpoint_dense_fp64_v80(
-        comp_m, prof_moe, sem_moe, ids, device=torch.device("cpu")
-    )
+    hf_m, lg_m = evaluate_compiled_checkpoint_dense_fp64_v80(comp_m, prof_moe, sem_moe, ids, device=torch.device("cpu"))
     assert hf_m.shape == (4, 8) and lg_m.shape == (4, 16)
 
     # Dense 1pass passthrough + vocab head_size=0 (only u_tail) + no-bias llama checkpoint
@@ -1221,9 +1248,546 @@ def test_ooc_planner_reference_and_transpiler_edge_branches(tmp_path: Path, monk
         StreamingOOCTranspilerV80(
             tmp_path / "ref_dn",
             tmp_path / "out_err3",
-            cfg=OOCTranspileConfigV80(schedule="1pass", ffn_keep_ratio=1.0, force_activation_spill=True),
+            cfg=OOCTranspileConfigV80(
+                schedule="1pass",
+                ffn_keep_ratio=1.0,
+                fit_terminal_rms_gain=False,
+                force_activation_spill=True,
+            ),
             hw=hw_ok,
             device=torch.device("cpu"),
             compute_dtype=torch.float32,
         ).run(ids)
     monkeypatch.setattr(tr_mod, "exact_vocab_tiled_kl_and_ooc29_cert_v80", orig_cert)
+
+
+def test_triton_ooc_kernels_and_cuda_graph_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ast
+    import types
+
+    import chord_v80.numerics.jacobi as jac_mod
+    from chord_v80.numerics.chunked_kl import exact_vocab_tiled_kl_and_ooc29_cert_v80
+    from chord_v80.ooc_streaming import triton_ooc_kernels as tok_mod
+    from chord_v80.ooc_streaming.vocab_kernels import (
+        estimate_diagonal_fisher_jvp_device_v80,
+        vocab_row_tile_svd_and_compile_v80,
+    )
+
+    # 1. Verify Triton megakernel source parses cleanly as valid Python/Triton AST
+    ast.parse(tok_mod._TRITON_OOC_KERNEL_SRC)
+
+    # 2. Verify 1-pass Chan diagonal Fisher matches brute-force exact variance (even with 1e8 shift!)
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    h = torch.randn((6, 8), generator=gen, dtype=torch.float64)
+    w = torch.randn((32, 8), generator=gen, dtype=torch.float64) + 1e6
+    z_full = h @ w.transpose(0, 1)
+    p_full = torch.softmax(z_full, dim=-1)
+    ew_full = p_full @ w
+    var_ref = (p_full.unsqueeze(-1) * (w.unsqueeze(0) - ew_full.unsqueeze(1)).pow(2)).sum(dim=1).mean(dim=0)
+    var_fast = estimate_diagonal_fisher_jvp_device_v80(
+        h, lambda: iter([(0, 10, w[:10]), (10, 22, w[10:22]), (22, 32, w[22:32])])
+    )
+    assert float((var_fast - var_ref).abs().max().item()) < 1e-9
+    w0 = w - 1e6
+    p0 = torch.softmax(h @ w0.transpose(0, 1), dim=-1)
+    ew0 = p0 @ w0
+    var_ref0 = (p0.unsqueeze(-1) * (w0.unsqueeze(0) - ew0.unsqueeze(1)).pow(2)).sum(dim=1).mean(dim=0)
+    var_fast0 = estimate_diagonal_fisher_jvp_device_v80(
+        h, lambda: iter([(0, 10, w0[:10]), (10, 22, w0[10:22]), (22, 32, w0[22:32])])
+    )
+    assert float((var_fast0 - var_ref0).abs().max().item()) < 1e-14
+
+    # 3. Verify top_k_eigh_f64 hook in vocab_row_tile_svd_and_compile_v80
+    w_big = torch.randn((128, 70), generator=gen, dtype=torch.float32)
+    monkeypatch.setattr(
+        jac_mod,
+        "top_k_eigh_f64",
+        lambda m, r: (
+            torch.ones((r,), dtype=torch.float64),
+            torch.eye(m.shape[0], r, dtype=torch.float64),
+            torch.tensor(True),
+        ),
+        raising=False,
+    )
+    vc = vocab_row_tile_svd_and_compile_v80(
+        lambda: iter([(0, 64, w_big[:64]), (64, 128, w_big[64:])]),
+        vocab_size=128,
+        hidden_dim=70,
+        head_size=16,
+        tail_rank=4,
+        device=torch.device("cpu"),
+        orig_dtype=torch.float32,
+    )
+    assert bool(vc["eig_ok"].item()) and vc["v_basis"].shape == (70, 4)
+
+    # 4. Exercise _load_triton_ooc_module (import missing + mocked triton), chan_centered_var, make_triton_kl_tile_hooks
+    tok_mod._TRITON_MOD_CACHE.clear()
+    monkeypatch.setitem(sys.modules, "triton", None)
+    assert tok_mod._load_triton_ooc_module() is None
+    assert tok_mod.can_use_triton_ooc_cuda(torch.device("cpu")) is False
+    assert tok_mod.make_triton_kl_tile_hooks_v80(torch.device("cpu")) == (None, None)
+
+    class _FakeKernel:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+
+        def __getitem__(self, _grid: Any) -> Any:
+            return self._impl
+
+    def _fake_var_launch(p_c: Any, w_c: Any, mu_c: Any, out_var: Any, *_a: Any, **_kw: Any) -> None:
+        out_var.copy_((p_c.unsqueeze(-1) * (w_c.unsqueeze(0) - mu_c.unsqueeze(1)).pow(2)).sum(dim=1))
+
+    def _fake_p1_launch(
+        zt: Any, zs: Any, mz: Any, ms: Any, sez: Any, ses: Any, sez_du: Any, dmin: Any, dmax: Any, *_a: Any, **_kw: Any
+    ) -> None:
+        mz.copy_(zt.amax(dim=-1))
+        ms.copy_(zs.amax(dim=-1))
+        ez = torch.exp(zt - mz.unsqueeze(-1))
+        es = torch.exp(zs - ms.unsqueeze(-1))
+        du = (zs - ms.unsqueeze(-1)) - (zt - mz.unsqueeze(-1))
+        sez.copy_(ez.sum(dim=-1))
+        ses.copy_(es.sum(dim=-1))
+        sez_du.copy_((ez * du).sum(dim=-1))
+        dmin.copy_(du.amin(dim=-1))
+        dmax.copy_(du.amax(dim=-1))
+
+    def _fake_p2_launch(
+        zt: Any, zs: Any, mz: Any, ms: Any, sez: Any, mean_du: Any, out_v: Any, out_e: Any, *_a: Any, **_kw: Any
+    ) -> None:
+        pz = torch.exp(zt - mz.unsqueeze(-1)) / sez.clamp_min(1e-300).unsqueeze(-1)
+        dc = ((zs - ms.unsqueeze(-1)) - (zt - mz.unsqueeze(-1))) - mean_du.unsqueeze(-1)
+        out_v.copy_(torch.where(pz > 0.0, pz * dc * dc, torch.zeros_like(pz)).sum(dim=-1))
+        out_e.copy_(
+            torch.where(pz > 0.0, pz * (torch.expm1(dc.clamp(-500.0, 500.0)) - dc), torch.zeros_like(pz)).sum(dim=-1)
+        )
+
+    fake_mod = types.SimpleNamespace(
+        _triton_chan_centered_var_tile_kernel=_FakeKernel(_fake_var_launch),
+        _triton_kl_ooc29_pass1_kernel=_FakeKernel(_fake_p1_launch),
+        _triton_kl_ooc29_pass2_kernel=_FakeKernel(_fake_p2_launch),
+    )
+    tok_mod._TRITON_MOD_CACHE["mod"] = fake_mod
+    monkeypatch.setattr(tok_mod, "can_use_triton_ooc_cuda", lambda _d: True)
+    p_b = torch.softmax(z_full[:, :8], dim=-1)
+    wb = w[:8].mean(dim=0)
+    wc = w[:8] - wb
+    mub = wb + p_b @ wc
+    v_trit = tok_mod.chan_centered_var_tile_v80(p_b, w[:8], mub, wb, wc)
+    assert v_trit.shape == (6, 8) and torch.isfinite(v_trit).all()
+
+    p1_h, p2_h = tok_mod.make_triton_kl_tile_hooks_v80(torch.device("cpu"))
+    assert p1_h is not None and p2_h is not None
+    zs_full = z_full + 0.05 * torch.randn_like(z_full)
+    c_hook = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+        lambda v0, v1: (z_full[:, v0:v1], zs_full[:, v0:v1], None),
+        num_tokens=6,
+        vocab_size=32,
+        chunk_v=8,
+        device=torch.device("cpu"),
+        pass1_tile_fn=p1_h,
+        pass2_tile_fn=p2_h,
+    )
+    c_ref = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+        lambda v0, v1: (z_full[:, v0:v1], zs_full[:, v0:v1], None),
+        num_tokens=6,
+        vocab_size=32,
+        chunk_v=8,
+        device=torch.device("cpu"),
+    )
+    assert bool(c_hook["ts_sandwich_ok"].item())
+    assert abs(float(c_hook["kl_ts"].item()) - float(c_ref["kl_ts"].item())) < 1e-12
+
+    # Exercise _load_triton_ooc_module materialization branch with stubbed triton module
+    tok_mod._TRITON_MOD_CACHE.clear()
+    stub_triton = types.ModuleType("triton")
+    stub_triton.jit = lambda fn: fn  # type: ignore[attr-defined]
+    stub_tl = types.ModuleType("triton.language")
+    stub_tl.constexpr = int  # type: ignore[attr-defined]
+    stub_triton.language = stub_tl  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "triton", stub_triton)
+    monkeypatch.setitem(sys.modules, "triton.language", stub_tl)
+    loaded = tok_mod._load_triton_ooc_module()
+    assert loaded is not None and hasattr(loaded, "_triton_chan_centered_var_tile_kernel")
+    assert tok_mod._load_triton_ooc_module() is loaded
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert tok_mod.can_use_triton_ooc_cuda(torch.device("cuda", 0)) is True
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    tok_mod._TRITON_MOD_CACHE.clear()
+    import importlib.util as _ilu
+
+    orig_spec_fn = _ilu.spec_from_file_location
+    monkeypatch.setattr(_ilu, "spec_from_file_location", lambda *_a, **_kw: None)
+    assert tok_mod._load_triton_ooc_module() is None
+    monkeypatch.setattr(_ilu, "spec_from_file_location", orig_spec_fn)
+    tok_mod._TRITON_MOD_CACHE.clear()
+
+    # 5. CUDAGraphStageCacheV80: invalid cap, CPU direct call, mocked CUDA capture + replay + LRU eviction
+    with pytest.raises(ValueError, match="max_entries"):
+        tok_mod.CUDAGraphStageCacheV80(torch.device("cpu"), max_entries=0)
+    gc_cpu = tok_mod.CUDAGraphStageCacheV80(torch.device("cpu"))
+    (y_cpu,) = gc_cpu.run(("k",), (torch.ones((2,)),), lambda x: (x * 2.0,))
+    assert torch.allclose(y_cpu, torch.full((2,), 2.0))
+
+    class _FakeGraph:
+        def __init__(self) -> None:
+            self.replayed = 0
+
+        def replay(self) -> None:
+            self.replayed += 1
+
+    class _FakeGraphCtx:
+        def __init__(self, _g: Any) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *a: Any) -> None:
+            pass
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: types.SimpleNamespace(cuda_stream=7))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", _FakeGraphCtx)
+    gc_gpu = tok_mod.CUDAGraphStageCacheV80(torch.device("cuda", 0), max_entries=1)
+    (y1,) = gc_gpu.run(("k1",), (torch.ones((2,)),), lambda x: (x + 1.0,))
+    (y2,) = gc_gpu.run(("k1",), (torch.full((2,), 3.0),), lambda x: (x + 1.0,))
+    (y3,) = gc_gpu.run(("k2",), (torch.ones((3,)),), lambda x: (x + 2.0,))  # triggers LRU eviction
+    assert gc_gpu.captures == 2 and gc_gpu.replays == 3 and y1.shape == (2,) and y2.shape == (2,) and y3.shape == (3,)
+    # Nested-capture guard skips CUDAGraph capture
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    (y_nest,) = gc_gpu.run(("k_nest",), (torch.ones((2,)),), lambda x: (x + 5.0,))
+    assert torch.allclose(y_nest, torch.full((2,), 6.0)) and gc_gpu.captures == 2
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    gc_gpu.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+def test_round2_astra_1306_regressions(tmp_path: Path) -> None:
+    """Explicit regression witnesses for EVERY #1306 Astra 6.3 Round 1 finding (B02-B12, N01-N02)."""
+    import chord_v80.ooc_streaming.triton_ooc_kernels as tok_mod
+    from chord_v80.ooc_streaming.kernels import _tiled_causal_gqa_v80
+    from chord_v80.ooc_streaming.safetensors_writer import StreamingSafetensorsWriterV80
+    from chord_v80.ooc_streaming.streamer import DoubleBufferedGPUStreamerV80
+    from chord_v80.ooc_streaming.transpiler_ops import write_tensor_chunked_via_streamer_v80
+    from chord_v80.ooc_streaming.vocab_kernels import (
+        exact_vocab_tiled_kl_and_ooc29_cert_v80,
+        fit_terminal_rms_gain_streamed_v80,
+    )
+
+    # B02: cross-tile overflow [0,0,0] vs [1e308,-1e308,0] MUST set all_finite=False
+    zt_ov = torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float64)
+    zs_ov = torch.tensor([[1e308, -1e308, 0.0]], dtype=torch.float64)
+    c_ov = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+        lambda v0, v1: (zt_ov[:, v0:v1], zs_ov[:, v0:v1], None),
+        num_tokens=1,
+        vocab_size=3,
+        chunk_v=1,
+        device=torch.device("cpu"),
+    )
+    assert not bool(c_ov["all_finite"].item())
+
+    # B03: extreme-tail exp(-750) FP64 underflow [0,-750] vs [0,-250] stays accurate & finite
+    zt_uf = torch.tensor([[0.0, -750.0]], dtype=torch.float64)
+    zs_uf = torch.tensor([[0.0, -250.0]], dtype=torch.float64)
+    c_uf = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+        lambda v0, v1: (zt_uf[:, v0:v1], zs_uf[:, v0:v1], None),
+        num_tokens=1,
+        vocab_size=2,
+        chunk_v=1,
+        device=torch.device("cpu"),
+    )
+    assert bool(c_uf["all_finite"].item()) and float(c_uf["kl_ts"].item()) >= 0.0
+
+    # B04: fit_terminal_rms_gain_streamed_v80 MUST never accept when ts_sandwich_ok is False!
+    import chord_v80.ooc_streaming.vocab_kernels as _vk_mod
+
+    w_b04 = torch.tensor([[0.0], [-1e6]], dtype=torch.float64)
+    ht_b04 = torch.tensor([[1e-4]], dtype=torch.float64)
+    g_b04 = torch.tensor([3.66e-5], dtype=torch.float64)
+    _, acc_b04, _, _, cert_b04 = fit_terminal_rms_gain_streamed_v80(
+        ht_b04,
+        ht_b04,
+        g_b04,
+        lambda: iter([(0, 1, w_b04[:1]), (1, 2, w_b04[1:2])]),
+        lambda v0, v1: w_b04[v0:v1],
+        vocab_size=2,
+        chunk_v=1,
+        ridge_eps=1e-8,
+        return_cert=True,
+    )
+    assert (not bool(acc_b04.item())) or bool(cert_b04["ts_sandwich_ok"].item())
+
+    orig_cert_fn = _vk_mod.exact_vocab_tiled_kl_and_ooc29_cert_v80
+    call_i = [0]
+
+    def _fake_bad_sandwich(*a: Any, **kw: Any) -> dict[str, torch.Tensor]:
+        call_i[0] += 1
+        res = orig_cert_fn(*a, **kw)
+        if call_i[0] == 2:
+            res = dict(res)
+            res["kl_ts"] = torch.tensor(0.0, dtype=torch.float64)
+            res["ts_sandwich_ok"] = torch.tensor(False, dtype=torch.bool)
+        return res
+
+    _vk_mod.exact_vocab_tiled_kl_and_ooc29_cert_v80 = _fake_bad_sandwich  # type: ignore[assignment]
+    try:
+        _, acc_bad_sw, _, _ = fit_terminal_rms_gain_streamed_v80(
+            ht_b04,
+            ht_b04,
+            g_b04,
+            lambda: iter([(0, 1, w_b04[:1]), (1, 2, w_b04[1:2])]),
+            lambda v0, v1: w_b04[v0:v1],
+            vocab_size=2,
+            chunk_v=1,
+            ridge_eps=1e-8,
+        )
+        assert not bool(acc_bad_sw.item())
+    finally:
+        _vk_mod.exact_vocab_tiled_kl_and_ooc29_cert_v80 = orig_cert_fn  # type: ignore[assignment]
+
+    # B05: adversarial cancellation witness h=-1, W=[1e12, 0, 1] -> exact ~0.1966119 (NOT 16777216!)
+    w_b05 = torch.tensor([[1e12], [0.0], [1.0]], dtype=torch.float64)
+    z_b05 = (-1.0) * w_b05.transpose(0, 1)
+    p_b05 = torch.softmax(z_b05, dim=-1)
+    wb_b05 = w_b05.mean(dim=0)
+    wc_b05 = w_b05 - wb_b05
+    mu_b05 = p_b05 @ w_b05
+    v_b05 = tok_mod.chan_centered_var_tile_v80(p_b05, w_b05, mu_b05, wb_b05, wc_b05)
+    assert abs(float(v_b05.item()) - 0.19661193324148185) < 1e-12
+
+    # B06: FP32 GQA overflow q=k=1e20, v=1 propagates NaN (NOT silent 0)
+    q_ov = torch.full((1, 1, 2, 4), 1e20, dtype=torch.float32)
+    k_ov = torch.full((1, 1, 2, 4), 1e20, dtype=torch.float32)
+    v_ov = torch.ones((1, 1, 2, 4), dtype=torch.float32)
+    out_ov = _tiled_causal_gqa_v80(q_ov, k_ov, v_ov, q_chunk=1, k_chunk=1)
+    assert torch.isnan(out_ov).all()
+
+    # B11/B08: strided 2D writer + bisect interval coalescing + overlap rejection + GPU finiteness
+    w_dir = tmp_path / "strided_writer"
+    w_dir.mkdir()
+    wr = StreamingSafetensorsWriterV80(w_dir, max_shard_bytes=1024 * 1024)
+    wr.prepare_planned_shards([("mat", torch.float32, (4, 6)), ("full", torch.float32, (2, 3))])
+    mat = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    st_buf = torch.empty((1024,), dtype=torch.uint8)
+    # Write 2 column slabs + out-of-order coalescing
+    raw_left = mat[:, :3].contiguous().reshape(-1).view(torch.uint8)
+    raw_right = mat[:, 3:].contiguous().reshape(-1).view(torch.uint8)
+    st_buf[: raw_right.numel()].copy_(raw_right)
+    wr.write_strided_2d_tile_from_staging("mat", st_buf, rows=4, cols=3, col_start=3, total_cols=6)
+    st_buf[: raw_left.numel()].copy_(raw_left)
+    wr.write_strided_2d_tile_from_staging("mat", st_buf, rows=4, cols=3, col_start=0, total_cols=6)
+    # Full-width slab fast-path + zero-byte no-op + out-of-bounds + overlap + non-finite rejections
+    raw_full = mat[:2, :3].contiguous().reshape(-1).view(torch.uint8)
+    st_buf[: raw_full.numel()].copy_(raw_full)
+    wr.write_strided_2d_tile_from_staging("full", st_buf, rows=2, cols=3, col_start=0, total_cols=3)
+    wr.write_strided_2d_tile_from_staging("mat", st_buf, rows=0, cols=3, col_start=0, total_cols=6)
+    with pytest.raises(ValueError, match="out of bounds"):
+        wr.write_strided_2d_tile_from_staging("mat", st_buf, rows=4, cols=4, col_start=3, total_cols=6)
+    with pytest.raises(ValueError, match="Overlapping"):
+        wr.write_strided_2d_tile_from_staging("mat", st_buf, rows=4, cols=3, col_start=0, total_cols=6)
+    with pytest.raises(KeyError):
+        wr.write_strided_2d_tile_from_staging("missing", st_buf, rows=1, cols=1, col_start=0, total_cols=1)
+    nan_buf = torch.tensor([float("nan"), 1.0], dtype=torch.float32).view(torch.uint8)
+    st_buf[: nan_buf.numel()].copy_(nan_buf)
+    wr2 = StreamingSafetensorsWriterV80(tmp_path / "strided_nan", max_shard_bytes=1024 * 1024)
+    wr2.prepare_planned_shards([("bad", torch.float32, (1, 2))])
+    with pytest.raises(ValueError, match="Non-finite"):
+        wr2.write_strided_2d_tile_from_staging("bad", st_buf, rows=1, cols=1, col_start=0, total_cols=2)
+    wr2._fds and [os.close(fd) for fd in wr2._fds.values()]
+    wr.finalize()
+    with pytest.raises(RuntimeError, match="prepared and not yet finalized"):
+        wr.write_strided_2d_tile_from_staging("mat", st_buf, rows=4, cols=3, col_start=0, total_cols=6)
+
+    # Streamer GPU finiteness rejection before D2H staging (B08)
+    st_gpu = DoubleBufferedGPUStreamerV80(slot_bytes=256, device=torch.device("cpu"), slots=2)
+    with pytest.raises(ValueError, match="Non-finite"):
+        st_gpu.enqueue_output_write(0, torch.tensor([float("inf")], dtype=torch.float32), lambda _b, _n: None)
+    with pytest.raises(ValueError, match="Non-finite"):
+        write_tensor_chunked_via_streamer_v80(st_gpu, wr, "mat", torch.tensor([float("nan")], dtype=torch.float32))
+
+    # #1325 B03 streamed extreme-tail underflow witness: [0,-750] vs [0,-750] vs [0,-250]
+    import math
+
+    zt_s3 = torch.tensor([[0.0, -750.0]], dtype=torch.float64)
+    zs_s3 = torch.tensor([[0.0, -750.0]], dtype=torch.float64)
+    zst_s3 = torch.tensor([[0.0, -250.0]], dtype=torch.float64)
+    c_s3 = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+        lambda v0, v1: (zt_s3[:, v0:v1], zs_s3[:, v0:v1], zst_s3[:, v0:v1]),
+        num_tokens=1,
+        vocab_size=2,
+        chunk_v=1,
+        device=torch.device("cpu"),
+    )
+    assert bool(c_s3["all_finite"].item()) and bool(c_s3["ooc29_sandwich_ok"].item())
+    assert abs(float(c_s3["delta_kl"].item()) - math.exp(-250.0)) < 1e-120
+    assert float(c_s3["ooc29_ub"].item()) > float(c_s3["delta_kl"].item())
+
+    # #1325 B05 production estimate_diagonal_fisher_jvp_device_v80 on h=-1, W=[1e12, 0, 1] + #1346 3-tile zero-mass!
+    from chord_v80.ooc_streaming.vocab_kernels import estimate_diagonal_fisher_jvp_device_v80
+
+    f_b05 = estimate_diagonal_fisher_jvp_device_v80(
+        torch.tensor([[-1.0]], dtype=torch.float64),
+        lambda: iter([(0, 3, w_b05)]),
+    )
+    assert abs(float(f_b05.item()) - 0.19661193324148185) < 1e-14
+    u_tiny = 2.0**-14
+    w_b05_3 = torch.tensor([[1e12], [u_tiny], [1.0 + u_tiny]], dtype=torch.float64)
+    f_b05_3 = estimate_diagonal_fisher_jvp_device_v80(
+        torch.tensor([[-1.0]], dtype=torch.float64),
+        lambda: iter([(0, 1, w_b05_3[:1]), (1, 2, w_b05_3[1:2]), (2, 3, w_b05_3[2:3])]),
+    )
+    assert abs(float(f_b05_3.item()) - 0.19661193324148185) < 1e-14
+
+    # #1346 B03 multi-row batch isolation: row 0 underflow MUST NOT corrupt row 1 (true = 0.34657359)
+    zt_2r = torch.tensor([[0.0, -750.0], [0.0, -650.0]], dtype=torch.float64)
+    zs_2r = torch.tensor([[0.0, -250.0], [0.0, 0.0]], dtype=torch.float64)
+    c_2r = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+        lambda v0, v1: (zt_2r[:, v0:v1], zs_2r[:, v0:v1], None),
+        num_tokens=2,
+        vocab_size=2,
+        chunk_v=1,
+        device=torch.device("cpu"),
+    )
+    assert bool(c_2r["ts_sandwich_ok"].item())
+    assert abs(float(c_2r["kl_ts"].item()) - 0.5 * (math.exp(-250.0) + math.log(2.0))) < 1e-12
+
+    # #1325 B10 partial-bias mixer (Q-bias only) matches direct eager mixer to 0.0!
+    from chord_v80.ooc_streaming.config import CheckpointSemanticsV80
+    from chord_v80.ooc_streaming.layer_ops import _run_mixer_microbatched_device_v80
+    from chord_v80.ooc_streaming.planner import ModelProfileV80
+    from chord_v80.ooc_streaming.transpiler_helpers import _run_mixer_graph_or_eager_v80
+
+    prof_pb = ModelProfileV80(
+        num_layers=1,
+        hidden_dim=8,
+        ffn_dim=16,
+        vocab_size=16,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=4,
+    )
+    sem_pb = CheckpointSemanticsV80(
+        model_type="qwen2",
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        rope_linear_factor=1.0,
+        tie_word_embeddings=False,
+        attention_bias_expected=True,
+    )
+    h_pb = torch.randn(1, 4, 8)
+    nw_pb = torch.ones(8)
+    wq_pb = torch.randn(8, 8) * 0.1
+    wk_pb = torch.randn(4, 8) * 0.1
+    wv_pb = torch.randn(4, 8) * 0.1
+    wo_pb = torch.randn(8, 8) * 0.1
+    bq_only = torch.randn(8) * 0.5
+    out_g = _run_mixer_graph_or_eager_v80(
+        st_gpu,
+        h_pb,
+        nw_pb,
+        wq_pb,
+        wk_pb,
+        wv_pb,
+        wo_pb,
+        bq_only,
+        None,
+        None,
+        prof=prof_pb,
+        sem=sem_pb,
+        q_chunk=2,
+        k_chunk=2,
+        microbatch_m=4,
+        doc_ids=None,
+    )
+    out_e = _run_mixer_microbatched_device_v80(
+        h_pb,
+        nw_pb,
+        wq_pb,
+        wk_pb,
+        wv_pb,
+        wo_pb,
+        bq_only,
+        None,
+        None,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=4,
+        rms_eps=1e-6,
+        rope_theta=10000.0,
+        rope_linear_factor=1.0,
+        q_chunk=2,
+        k_chunk=2,
+        microbatch_m=4,
+        doc_ids=None,
+    )
+    assert torch.equal(out_g, out_e)
+
+
+def test_option_a_delta_w_tikhonov_and_scale_relative_ridge_witnesses() -> None:
+    """#1390/#1392 Option A witnesses: ΔW-centered nullspace preservation + 10^7x massive-activation ridge floor."""
+    from chord_v80.ooc_streaming.layer_ops import (
+        _effective_ridge_mu_device_v80,
+        _refit_kept_down_proj_device_v80,
+        _scaled_tiled_woodbury_obs_v80,
+    )
+
+    torch.manual_seed(1414)
+    # 1. N_cal=4 < F_keep=16: ΔW-centered dual ridge matches primal (A^T A + mu I)^{-1}(A^T Y + mu W_init^T)
+    #    and preserves 100% of orthogonal pretrained weights (zero change when Y == A W_init^T)!
+    a_kept = torch.randn((4, 16), dtype=torch.float64)
+    w_init = torch.randn((8, 16), dtype=torch.float64)
+    y_exact = a_kept @ w_init.transpose(0, 1)
+    w_zero_delta, ok_z = _refit_kept_down_proj_device_v80(
+        a_kept, y_exact, w_init, ridge_mu=10.0, orig_dtype=torch.float64, ridge_rel_floor=0.0
+    )
+    assert bool(ok_z.item()) and torch.allclose(w_zero_delta, w_init, atol=1e-12, rtol=1e-12)
+
+    y_pert = y_exact + 0.1 * torch.randn((4, 8), dtype=torch.float64)
+    mu_val = 10.0
+    w_dw, ok_dw = _refit_kept_down_proj_device_v80(
+        a_kept, y_pert, w_init, ridge_mu=mu_val, orig_dtype=torch.float64, ridge_rel_floor=0.0
+    )
+    lhs = a_kept.transpose(0, 1) @ a_kept + mu_val * torch.eye(16, dtype=torch.float64)
+    rhs = a_kept.transpose(0, 1) @ y_pert + mu_val * w_init.transpose(0, 1)
+    w_primal = torch.linalg.solve(lhs, rhs).transpose(0, 1)
+    assert bool(ok_dw.item()) and torch.allclose(w_dw, w_primal, atol=1e-12, rtol=1e-12)
+    # Orthogonal nullspace norm preserved vs zero-centered collapse
+    ratio_dw = float((w_dw.norm() / w_init.norm()).item())
+    assert 0.95 <= ratio_dw <= 1.05
+
+    # 2. Massive-activation L04-like witness (diag_max ~ 6.59e7) with ridge_mu=1e-4, ridge_rel_floor=5e-4:
+    #    unscaled ridge_mu=1e-4 fails cancellation; scaled Woodbury passes ok=True and matches primal OBS < 1e-10!
+    a_mass = torch.randn((8, 12), dtype=torch.float64)
+    a_mass[0] *= 3000.0  # ||a_0||^2 ~ 1e8 (replicates Qwen2.5-14B L04 massive activation)
+    wd_m = torch.randn((6, 12), dtype=torch.float64)
+    y_m = a_mass @ wd_m.transpose(0, 1)
+    obs_s, mu_eff = _scaled_tiled_woodbury_obs_v80(
+        [a_mass[:, :6], a_mass[:, 6:]],
+        y_m,
+        ridge_mu=1e-4,
+        ridge_rel_floor=5e-4,
+        w_down_tiles=[wd_m[:, :6], wd_m[:, 6:]],
+        compute_w_ridge=False,
+    )
+    assert bool(obs_s["ok"].item()) and float(mu_eff.item()) > 100.0
+    g_p = a_mass.transpose(0, 1) @ a_mass + mu_eff * torch.eye(12, dtype=torch.float64)
+    h_inv_ref = torch.diagonal(torch.linalg.inv(g_p))
+    sal_ref = wd_m.pow(2).sum(dim=0) / h_inv_ref
+    sal_got = torch.cat(obs_s["salience_tiles"], dim=0)
+    h_inv_got = torch.cat(obs_s["h_inv_diag_tiles"], dim=0)
+    assert torch.allclose(h_inv_got, h_inv_ref, rtol=1e-10, atol=1e-12)
+    assert torch.allclose(sal_got, sal_ref, rtol=1e-10, atol=1e-10)
+
+    # 3. NaN fail-closed preserved, w_down_tiles=None branch, & ridge_rel_floor=0.0 returns exact ridge_mu
+    obs_nosal, _ = _scaled_tiled_woodbury_obs_v80([a_mass], y_m, ridge_mu=1e-4, ridge_rel_floor=5e-4)
+    assert bool(obs_nosal["ok"].item()) and obs_nosal["salience_tiles"] is None
+    assert float(_effective_ridge_mu_device_v80([a_mass], ridge_mu=1e-4, ridge_rel_floor=0.0).item()) == 1e-4
+    a_nan = a_mass.clone()
+    a_nan[1, 2] = float("nan")
+    obs_nan, _ = _scaled_tiled_woodbury_obs_v80(
+        [a_nan], y_m, ridge_mu=1e-4, ridge_rel_floor=5e-4, w_down_tiles=[wd_m], compute_w_ridge=False
+    )
+    assert bool(obs_nan["ok"].item()) is False

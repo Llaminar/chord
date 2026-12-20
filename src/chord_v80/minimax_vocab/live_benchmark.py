@@ -106,11 +106,14 @@ def run_live_hf_minimax_vocab_benchmark_v80(
     from datasets import load_dataset  # type: ignore[import-untyped]
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
 
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "AGENTS.md Rule 1 fail-closed: run_live_hf_minimax_vocab_benchmark_v80 requires an active CUDA GPU."
+        )
+    dev = torch.device("cuda")
     load_dt = _select_live_cuda_dtype(dev)
     t0 = time.perf_counter()
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
 
     tok = AutoTokenizer.from_pretrained(hf_model, trust_remote_code=False)
     model = (
@@ -263,12 +266,13 @@ def run_live_hf_minimax_vocab_benchmark_v80(
                 f"Held-out test shortfall for '{d}': packed {t_got} != requested {n_eval_tokens_per_domain}"
             )
 
-    ref_cnt = [0.0] * v_size
+    ref_cnt_dev = torch.zeros((v_size,), device=dev, dtype=torch.float64)
     for seqs in cal_batches_uniform.values():
         for seq in seqs:
-            for tid in seq.reshape(-1).tolist():
-                if 0 <= tid < v_size:
-                    ref_cnt[tid] += 1.0
+            flat_t = seq.to(device=dev, dtype=torch.int64).reshape(-1)
+            in_b = (flat_t >= 0) & (flat_t < v_size)
+            ref_cnt_dev.scatter_add_(0, flat_t.clamp(0, v_size - 1), in_b.to(dtype=torch.float64))
+    ref_cnt = ref_cnt_dev.to("cpu").tolist()
 
     taxonomy = build_vocab_taxonomy_v80(v_size, tokenizer=tok, reference_counts=ref_cnt, device=dev)
 
@@ -331,8 +335,11 @@ def run_live_hf_minimax_vocab_benchmark_v80(
     primary_eval_arm = "SS" if student_backbone_model is not None else "TS"
 
     val_scores_by_arm: dict[str, dict[str, float | None]] = {}
+    val_base_cache: dict[str, dict[str, Any]] = {}
     for arm in valid_arms:
-        val_4arm = evaluate_four_arm_vocab_swap_v80(model, eval_backbone, arm["vocab"], val_batches, taxonomy, cfg)
+        val_4arm = evaluate_four_arm_vocab_swap_v80(
+            model, eval_backbone, arm["vocab"], val_batches, taxonomy, cfg, cached_base=val_base_cache
+        )
         arm["val_four_arm_ok"] = _is_four_arm_valid_v80(val_4arm)
         raw_val_scores = {d: float(val_4arm[d][primary_eval_arm]["excess_nll"]) for d in CANONICAL_DOMAINS_V80}
         val_scores_by_arm[arm["name"]] = {d: (v if math.isfinite(v) else None) for d, v in raw_val_scores.items()}
@@ -352,9 +359,10 @@ def run_live_hf_minimax_vocab_benchmark_v80(
     best_arm = min(val_valid_arms, key=lambda a: float(a["val_worst_excess_nll"]))
 
     test_eval_by_arm: dict[str, dict[str, Any]] = {}
+    test_base_cache: dict[str, dict[str, Any]] = {}
     for arm in valid_arms:
         test_eval_by_arm[arm["name"]] = evaluate_four_arm_vocab_swap_v80(
-            model, eval_backbone, arm["vocab"], tst_batches, taxonomy, cfg
+            model, eval_backbone, arm["vocab"], tst_batches, taxonomy, cfg, cached_base=test_base_cache
         )
 
     best_name = str(best_arm["name"])

@@ -8,14 +8,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 import benchmarks.v7_0_transport.minimax_vocab_coverage_v80 as mv80
 import torch
 from torch import Tensor
 
-from chord_v80.calibration.catalogue import CalibrationAxisSpec, CalibrationRecordV80
+from chord_v80.calibration.catalogue import CalibrationAxisSpec
 from chord_v80.calibration.constants import (
     _build_1d_float64_on_device,
     _canonicalize_device_v80,
@@ -23,7 +22,13 @@ from chord_v80.calibration.constants import (
     _check_int,
 )
 from chord_v80.calibration.meter import MahalanobisSaturationMeterGPU
+from chord_v80.calibration.triton_selection import (
+    _HAS_TRITON,
+    triton_dopt_downdate_argmax_f64,
+    triton_dopt_downdate_f64,
+)
 from chord_v80.calibration.types import CalibrationTokenBatchV80
+from chord_v80.numerics.triton_eigh import can_use_cuda_triton
 
 
 @torch.no_grad()
@@ -36,6 +41,7 @@ def greedy_d_optimal_select_gpu_v80(
     stage_weights: Sequence[float] | None = None,
     stop_on_saturation: bool = True,
     candidate_chunk_size: int = 256,
+    _force_triton_interpreter: bool = False,
 ) -> dict[str, Tensor]:
     """Exact pure-GPU greedy D-optimal selection (`§4.9.2–§4.9.3`, `greedyOptimal`).
 
@@ -73,41 +79,95 @@ def greedy_d_optimal_select_gpu_v80(
     selected_valid = torch.zeros((k_bud,), device=dev, dtype=torch.bool)
     round_gains = torch.zeros((k_bud,), device=dev, dtype=torch.float64)
     active = torch.ones((), device=dev, dtype=torch.bool)
+    use_triton = _HAS_TRITON and (_force_triton_interpreter or can_use_cuda_triton(stage_candidates[0]))
 
-    for step_idx in range(k_bud):
-        if n_cand == 0:
-            break
-        # Chunked exact argmax over all candidates (deterministic smallest-index tie breaking!)
-        best_gain = torch.full((), -torch.inf, device=dev, dtype=torch.float64)
-        best_idx = torch.zeros((), device=dev, dtype=torch.int64)
-        any_stage_above_delta = torch.zeros((), device=dev, dtype=torch.bool)
-        avail = eligible & (~selected)
-
+    def _compute_all_leverages(avail_mask: Tensor) -> tuple[list[Tensor], Tensor]:
+        levs_out: list[Tensor] = [torch.zeros((n_cand,), device=dev, dtype=torch.float64) for _ in range(n_stages)]
+        fin_all = torch.ones((n_cand,), device=dev, dtype=torch.bool)
         for lo in range(0, n_cand, c_sz):
             hi = min(lo + c_sz, n_cand)
-            gain_blk = torch.zeros((hi - lo,), device=dev, dtype=torch.float64)
-            av_blk = avail[lo:hi]
-            blk_all_valid = av_blk.clone()
+            av_blk = avail_mask[lo:hi]
+            blk_fin = torch.ones((hi - lo,), device=dev, dtype=torch.bool)
             for s_idx, m_j in enumerate(meters):
                 c_blk = stage_candidates[s_idx][lo:hi]
                 lv_raw = m_j.probe_batch(c_blk)
                 c_fin = torch.isfinite(c_blk).all(dim=-1) & torch.isfinite(lv_raw) & (lv_raw >= -1e-12)
                 # Propagate NaN/Inf on ANY available eligible candidate directly to meter.numerical_ok (`B04`)!
                 m_j.numerical_ok.logical_and_(((~av_blk) | c_fin).all())
-                blk_all_valid = blk_all_valid & c_fin
-                lv_safe = torch.where(c_fin, lv_raw.clamp_min(0.0), torch.zeros_like(lv_raw))
-                gain_blk = gain_blk + float(alphas[s_idx]) * torch.log1p(lv_safe)
-                # Multi-stage stopping checks EVERY available candidate against EACH stage's own delta (`B04`)!
-                any_stage_above_delta = any_stage_above_delta | (av_blk & c_fin & (lv_safe >= m_j.delta)).any()
+                blk_fin = blk_fin & c_fin
+                levs_out[s_idx][lo:hi] = torch.where(c_fin, lv_raw.clamp_min(0.0), torch.zeros_like(lv_raw))
+            fin_all[lo:hi] = blk_fin
+        return levs_out, fin_all
 
-            sc_blk = torch.where(blk_all_valid, gain_blk, torch.full_like(gain_blk, -torch.inf))
-            blk_best = sc_blk.amax()
-            gids = torch.arange(lo, hi, device=dev, dtype=torch.int64)
-            blk_idx = torch.where(sc_blk == blk_best, gids, torch.full_like(gids, n_cand)).amin()
+    def _chunked_mv_f64(mat: Tensor, vec: Tensor) -> Tensor:
+        if mat.dtype == torch.float64:
+            return mat @ vec
+        out = torch.empty((n_cand,), device=dev, dtype=torch.float64)
+        proj_blk = max(c_sz, 2048)
+        for lo in range(0, n_cand, proj_blk):
+            hi = min(lo + proj_blk, n_cand)
+            out[lo:hi] = mat[lo:hi].to(dtype=torch.float64) @ vec
+        return out
 
-            better = (blk_best > best_gain) | ((blk_best == best_gain) & (blk_idx < best_idx))
-            best_gain = torch.where(better, blk_best, best_gain)
-            best_idx = torch.where(better, blk_idx, best_idx)
+    lev_cache: list[Tensor] = []
+    cand_fin_all = torch.ones((n_cand,), device=dev, dtype=torch.bool)
+    prev_y: list[Tensor] = [torch.zeros((m_j.d,), device=dev, dtype=torch.float64) for m_j in meters]
+    prev_inv_d: list[Tensor] = [torch.zeros((), device=dev, dtype=torch.float64) for _ in meters]
+    zero_proj = torch.zeros((n_cand,), device=dev, dtype=torch.float64)
+    gids_all = torch.arange(n_cand, device=dev, dtype=torch.int64)
+    if k_bud > 0 and n_cand > 0:
+        lev_cache, cand_fin_all = _compute_all_leverages(eligible)
+
+    for step_idx in range(k_bud):
+        if n_cand == 0:
+            break
+        avail = eligible & (~selected)
+        need_refresh = step_idx > 0 and any((m_j._attempt_counter % m_j.refresh_every) == 0 for m_j in meters)
+        if need_refresh:
+            lev_cache, cand_fin_all = _compute_all_leverages(avail)
+            for s_idx in range(n_stages):
+                prev_inv_d[s_idx] = torch.zeros((), device=dev, dtype=torch.float64)
+
+        all_valid = avail & cand_fin_all
+        if n_stages == 1 and use_triton:
+            proj_0 = zero_proj if (step_idx == 0 or need_refresh) else _chunked_mv_f64(stage_candidates[0], prev_y[0])
+            best_gain, best_idx, any_stage_above_delta = triton_dopt_downdate_argmax_f64(
+                lev_cache[0],
+                proj_0,
+                all_valid,
+                prev_inv_d[0],
+                alpha=float(alphas[0]),
+                delta=float(meters[0].delta),
+                use_cuda_graph=not _force_triton_interpreter,
+                use_interpreter=_force_triton_interpreter,
+            )
+        else:
+            if step_idx > 0 and not need_refresh:
+                for s_idx in range(n_stages):
+                    proj_s = _chunked_mv_f64(stage_candidates[s_idx], prev_y[s_idx])
+                    if use_triton:
+                        triton_dopt_downdate_f64(
+                            lev_cache[s_idx],
+                            proj_s,
+                            prev_inv_d[s_idx],
+                            use_cuda_graph=not _force_triton_interpreter,
+                            use_interpreter=_force_triton_interpreter,
+                        )
+                    else:
+                        lev_cache[s_idx] = (lev_cache[s_idx] - proj_s.square() * prev_inv_d[s_idx]).clamp_min(0.0)
+            gain_all = torch.zeros((n_cand,), device=dev, dtype=torch.float64)
+            any_stage_above_delta = torch.zeros((), device=dev, dtype=torch.bool)
+            for s_idx, m_j in enumerate(meters):
+                lv_s = lev_cache[s_idx]
+                gain_all = gain_all + float(alphas[s_idx]) * torch.log1p(lv_s)
+                any_stage_above_delta = any_stage_above_delta | (all_valid & (lv_s >= m_j.delta)).any()
+            sc_all = torch.where(all_valid, gain_all, torch.full_like(gain_all, -torch.inf))
+            best_gain = sc_all.amax()
+            best_idx = torch.where(
+                torch.isfinite(best_gain),
+                torch.where(sc_all == best_gain, gids_all, torch.full_like(gids_all, n_cand)).amin(),
+                torch.zeros((), device=dev, dtype=torch.int64),
+            )
 
         has_cand = torch.isfinite(best_gain)
         if stop_on_saturation:
@@ -119,10 +179,12 @@ def greedy_d_optimal_select_gpu_v80(
         # Pre-validate winning candidate across ALL stages so `n_committed == m_j.n_selected` ALWAYS (`B04`)!
         all_stages_ok = torch.ones((), device=dev, dtype=torch.bool)
         sel_rows: list[Tensor] = []
+        sel_x64: list[Tensor] = []
         for s_idx, m_j in enumerate(meters):
             x_sel = stage_candidates[s_idx].index_select(0, idx_1)[0]
             sel_rows.append(x_sel)
             x64 = x_sel.to(dtype=torch.float64)
+            sel_x64.append(x64)
             st_ok = (
                 torch.isfinite(x64).all()
                 & (x64.square().sum() <= (m_j.norm_bound * m_j.norm_bound) * (1.0 + 1e-12))
@@ -134,6 +196,11 @@ def greedy_d_optimal_select_gpu_v80(
 
         commit = want_commit & all_stages_ok
         for s_idx, m_j in enumerate(meters):
+            x64_safe = torch.where(commit, sel_x64[s_idx], torch.zeros_like(sel_x64[s_idx]))
+            y_cur = m_j.C @ x64_safe
+            lv_cur = torch.dot(x64_safe, y_cur).clamp_min(0.0)
+            prev_y[s_idx] = torch.where(commit, y_cur, torch.zeros_like(y_cur))
+            prev_inv_d[s_idx] = torch.where(commit, 1.0 / (1.0 + lv_cur), torch.zeros_like(lv_cur))
             m_j.update(sel_rows[s_idx], accept=commit)
 
         # Mark chosen candidate selected via device scatter_ (masked by ACTUAL commit!)
@@ -334,9 +401,9 @@ def _select_exposure_floor_records_gpu_v80(
         best_i = torch.where(score == best_def, rec_ar, torch.full_like(rec_ar, n_rec)).amin()
         best_i_safe = best_i.clamp(0, max(0, n_rec - 1)).reshape(1)
 
-        # Phase 1: commit if deficit strictly drops or cur_tot == 0; Phase 2: commit any floor-preserving cand.
-        improves = (cur_tot == 0.0) | (best_def < cur_def - 1e-15) | already_ok
-        do_commit = has_choice & improves
+        # Phase 1 (not yet feasible): always commit the deficit-minimizing record (handles multi-step feasibility!).
+        # Phase 2 (already feasible): `cand_ok` already restricts to floor-preserving records (`new_def <= 1e-12`).
+        do_commit = has_choice
         prev_ch = chosen.index_select(0, best_i_safe)[0]
         chosen.scatter_(0, best_i_safe, (prev_ch | do_commit).reshape(1))
         add_c = rec_cl.index_select(0, best_i_safe)[0]
@@ -351,90 +418,6 @@ def _select_exposure_floor_records_gpu_v80(
     return chosen
 
 
-def _select_exposure_floor_flags_host_v80(
-    cal_recs: Sequence[CalibrationRecordV80],
-    tok_seqs: Mapping[str, Sequence[int]],
-    tokenizer: Any,
-    vocab_size: int,
-    exposure_floors: Sequence[float],
-    max_seq_len: int,
-) -> list[bool]:
-    """Pure-Python deterministic greedy exposure-floor record selector with exact IEEE-754 parity
-    to `_select_exposure_floor_records_gpu_v80` (`B18`: ZERO `torch.Tensor`s, ZERO CUDA->CPU copies!),
-    so consumer-facing views (`cal_train_ids`, `calibration_code_texts`, `selected_record_ids`) match
-    the device-selected population identically across production CUDA and FakeCUDA."""
-    n_rec = len(cal_recs)
-    if n_rec <= 1:
-        return [True] * n_rec
-    n_cl = len(exposure_floors)
-    gamma = [float(g) for g in exposure_floors]
-    raw_spec = getattr(tokenizer, "all_special_ids", ())
-    spec_set = {int(sid) for sid in raw_spec if isinstance(sid, int) and 0 <= sid < vocab_size}
-
-    def _is_byte_marker(s: str) -> bool:
-        return (
-            len(s) == 6
-            and s.startswith("<0x")
-            and s.endswith(">")
-            and all(ch in "0123456789abcdefABCDEF" for ch in s[3:5])
-        )
-
-    tok_to_cl: dict[int, int] = {}
-    rec_cl: list[list[float]] = []
-    rec_tok: list[float] = []
-    for r in cal_recs:
-        seq = list(tok_seqs[r.record_id])[:max_seq_len]
-        cnts = [0.0] * n_cl
-        for vid in seq:
-            vc = max(0, min(vocab_size - 1, int(vid)))
-            if vc not in tok_to_cl:
-                is_sp = vc in spec_set
-                try:
-                    txt = str(tokenizer.decode([vc], skip_special_tokens=False, clean_up_tokenization_spaces=False))
-                except TypeError:
-                    txt = str(tokenizer.decode([vc], skip_special_tokens=False))
-                except Exception:
-                    txt = ""
-                is_bf = ("\ufffd" in txt) or _is_byte_marker(txt) or (len(txt) == 0 and not is_sp)
-                arch_c, _, _ = mv80.classify_token_string_v80(txt, is_special=is_sp, is_byte_fallback=is_bf)
-                tok_to_cl[vc] = max(0, min(n_cl - 1, int(arch_c)))
-            cnts[tok_to_cl[vc]] += 1.0
-        rec_cl.append(cnts)
-        rec_tok.append(float(len(seq)))
-
-    chosen = [False] * n_rec
-    cur_cnt = [0.0] * n_cl
-    cur_tot = 0.0
-    for _ in range(n_rec):
-        if cur_tot > 0.0:
-            cur_def = sum(max(0.0, gamma[c] - cur_cnt[c] / cur_tot) for c in range(n_cl))
-            already_ok = cur_def <= 1e-12
-        else:
-            already_ok = False
-        best_def = float("inf")
-        best_i = n_rec
-        for i in range(n_rec):
-            if chosen[i]:
-                continue
-            nt = cur_tot + rec_tok[i]
-            if nt > 0.0:
-                nd = sum(max(0.0, gamma[c] - (cur_cnt[c] + rec_cl[i][c]) / nt) for c in range(n_cl))
-            else:
-                nd = sum(max(0.0, gamma[c]) for c in range(n_cl))
-            if already_ok and nd > 1e-12:
-                continue
-            if nd < best_def:
-                best_def = nd
-                best_i = i
-        if best_i >= n_rec or not math.isfinite(best_def):
-            break
-        chosen[best_i] = True
-        cur_tot += rec_tok[best_i]
-        for c in range(n_cl):
-            cur_cnt[c] += rec_cl[best_i][c]
-    return chosen
-
-
 def _seed_mandatory_cell_rows_gpu_v80(
     meters: Sequence[MahalanobisSaturationMeterGPU],
     stage_candidates: Sequence[Tensor],
@@ -445,46 +428,68 @@ def _seed_mandatory_cell_rows_gpu_v80(
     eligible_mask: Tensor,
     budget_k: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Pure-GPU deterministic mandatory per-cell quota seeding (`§2.14`, `B05`) prior to residual D-optimal fill.
-    Selects up to `ax.min_feature_rows` regime-valid rows per required cell within `budget_k`."""
+    """Pure-GPU vectorized deterministic mandatory per-cell quota seeding (`§2.14`, `B05`) via Block-Woodbury.
+
+    Selects up to ``ax.min_feature_rows`` smallest-index regime-valid rows per required cell within
+    ``budget_k`` using ``torch.topk`` + batched ``meter.update_batch`` (zero per-row rank-1 Python loops).
+    """
     dev = meters[0].device
     n_cand = int(flat_cell_ids.numel())
-    seeded = torch.zeros((n_cand,), device=dev, dtype=torch.bool)
-    seed_indices: list[Tensor] = []
-    used = 0
+    seeded_cnt = torch.zeros((n_cand,), device=dev, dtype=torch.int64)
+    if n_cand == 0 or budget_k <= 0:
+        return (
+            torch.zeros((n_cand,), device=dev, dtype=torch.bool),
+            torch.empty((0,), device=dev, dtype=torch.int64),
+            torch.zeros((), device=dev, dtype=torch.int64),
+        )
+
+    all_rows_ok = torch.ones((n_cand,), device=dev, dtype=torch.bool)
+    for s_idx, m_j in enumerate(meters):
+        b_lim = (m_j.norm_bound * m_j.norm_bound) * (1.0 + 1e-12)
+        c_s = stage_candidates[s_idx]
+        for lo in range(0, n_cand, 2048):
+            hi = min(lo + 2048, n_cand)
+            x64 = c_s[lo:hi].to(dtype=torch.float64)
+            st_ok = torch.isfinite(x64).all(dim=-1) & (x64.square().sum(dim=-1) <= b_lim) & m_j.numerical_ok
+            all_rows_ok[lo:hi] = all_rows_ok[lo:hi] & st_ok
+
     cand_ar = torch.arange(n_cand, device=dev, dtype=torch.int64)
+    n_cand_fill = torch.full((n_cand,), n_cand, device=dev, dtype=torch.int64)
+    seed_idx_chunks: list[Tensor] = []
+    seed_ok_chunks: list[Tensor] = []
+    used = 0
 
     for ax in axes:
         if not ax.required or used >= budget_k:
             continue
         need = min(ax.min_feature_rows, budget_k - used)
-        cell_elig = eligible_mask & flat_regime_ok & (flat_cell_ids == ax.cell_id)
-        for _ in range(need):
-            avail_c = cell_elig & (~seeded)
-            pick = torch.where(avail_c, cand_ar, torch.full_like(cand_ar, n_cand)).amin()
-            has_pick = pick < n_cand
-            idx_1 = pick.clamp(0, max(0, n_cand - 1)).reshape(1)
-            all_ok = has_pick.clone()
-            rows_sel: list[Tensor] = []
-            for s_idx, m_j in enumerate(meters):
-                x_sel = stage_candidates[s_idx].index_select(0, idx_1)[0]
-                rows_sel.append(x_sel)
-                x64 = x_sel.to(dtype=torch.float64)
-                st_ok = (
-                    torch.isfinite(x64).all()
-                    & (x64.square().sum() <= (m_j.norm_bound * m_j.norm_bound) * (1.0 + 1e-12))
-                    & m_j.numerical_ok
-                )
-                all_ok = all_ok & st_ok
-            for s_idx, m_j in enumerate(meters):
-                m_j.update(rows_sel[s_idx], accept=all_ok)
-            prev_s = seeded.index_select(0, idx_1)[0]
-            seeded.scatter_(0, idx_1, (prev_s | all_ok).reshape(1))
-            seed_indices.append(torch.where(all_ok, pick, torch.full_like(pick, -1)))
-            used += 1
-            if used >= budget_k:
-                break
+        if need <= 0:
+            continue
+        avail_c = eligible_mask & flat_regime_ok & (flat_cell_ids == ax.cell_id) & (seeded_cnt == 0)
+        k_take = min(need, n_cand)
+        picks, _ = torch.topk(torch.where(avail_c, cand_ar, n_cand_fill), k=k_take, largest=False, sorted=True)
+        if k_take < need:
+            picks = torch.cat([picks, torch.full((need - k_take,), n_cand, device=dev, dtype=torch.int64)], dim=0)
+        has_pick = picks < n_cand
+        safe_p = picks.clamp(0, n_cand - 1)
+        row_ok = all_rows_ok.index_select(0, safe_p)
+        # Sequential parity: if a cell's earliest eligible row is invalid, subsequent picks in that cell stall
+        bad_pick = has_pick & (~row_ok)
+        prior_clean = bad_pick.to(dtype=torch.int64).cumsum(dim=0) == 0
+        valid_p = has_pick & row_ok & prior_clean
+        seeded_cnt.scatter_add_(0, safe_p, valid_p.to(dtype=torch.int64))
+        seed_idx_chunks.append(torch.where(valid_p, picks, torch.full_like(picks, -1)))
+        seed_ok_chunks.append(valid_p)
+        used += need
 
-    seed_idx_t = torch.stack(seed_indices, dim=0) if seed_indices else torch.empty((0,), device=dev, dtype=torch.int64)
+    seeded = seeded_cnt > 0
+    if not seed_idx_chunks:
+        return seeded, torch.empty((0,), device=dev, dtype=torch.int64), torch.zeros((), device=dev, dtype=torch.int64)
+
+    seed_idx_t = torch.cat(seed_idx_chunks, dim=0)
+    seed_ok_t = torch.cat(seed_ok_chunks, dim=0)
+    safe_all = seed_idx_t.clamp(0, n_cand - 1)
+    for s_idx, m_j in enumerate(meters):
+        m_j.update_batch(stage_candidates[s_idx].index_select(0, safe_all), accept=seed_ok_t)
     n_seeded_t = seeded.to(dtype=torch.int64).sum()
     return seeded, seed_idx_t, n_seeded_t

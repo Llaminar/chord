@@ -51,7 +51,10 @@ from chord_v80.dense_to_hybrid import (
     verify_batch_disjointness_v80,
 )
 from chord_v80.dense_to_hybrid.design_d_cal import _solve_box_constrained_partition_ols_v80
-from chord_v80.dense_to_hybrid.seq_ridge import _capture_single_layer_stage_v80, _select_masked_rows_v80
+from chord_v80.dense_to_hybrid.seq_ridge import (
+    _run_layer_mlp_stage_v80,
+    _select_masked_rows_v80,
+)
 from chord_v80.numerics.purity_spy import FOUR_DTYPES_V80
 
 
@@ -566,10 +569,8 @@ def test_sequential_ridge_b07_b08_b10_b11_and_rollback() -> None:
     assert tuple(b_t1.shape) == (1, 16)
     with pytest.raises(ValueError, match="matching 2D"):
         build_protected_subspace_b_gpu_v80(torch.ones((2,), dtype=torch.int64), prot_m, model.lm_head.weight.detach())
-    with pytest.raises(ValueError, match="no mlp.down_proj"):
-        _capture_single_layer_stage_v80(model_nomlp, cal_tr[:, :8], 0, "down_proj")
-    with pytest.raises(ValueError, match="Unsupported ridge stage"):
-        _capture_single_layer_stage_v80(model_nomlp, cal_tr[:, :8], 0, "bad_stage")
+    xd_nm, yd_nm, ho_nm = _run_layer_mlp_stage_v80(model_nomlp.model.layers[0], torch.zeros((1, 8, 16)))
+    assert xd_nm is None and yd_nm is None and tuple(ho_nm.shape) == (1, 8, 16)
     with pytest.raises(ValueError, match="mask_flat len"):
         _select_masked_rows_v80(torch.zeros((4, 2)), torch.ones((3,), dtype=torch.bool))
     with pytest.raises(ValueError, match="Snapshot len"):

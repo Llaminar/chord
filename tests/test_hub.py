@@ -21,7 +21,16 @@ import torch
 import torch.nn as nn
 
 from chord_v80 import hub
-from chord_v80.hub import citations, hf_unwrap, json_strict, lean_bridge, provenance, spec, specs_schema
+from chord_v80.hub import (
+    citations,
+    hf_unwrap,
+    json_strict,
+    lean_bridge,
+    provenance,
+    run_provenance,
+    spec,
+    specs_schema,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LIVE_SPECS_PATH = REPO_ROOT / "benchmarks" / "v7_0_transport" / "_lean_certified_specs.json"
@@ -601,6 +610,28 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["dense_to_hybrid_iter2_ledgers"]["seven_arch_bundle_dhi14"].__setitem__(
             "seven_architectures", ["hubQwen2505B"]
         ),
+        lambda d: d["vocab_allocation_sparse_ledgers"]["seven_arch_bundle_vas07"].__setitem__(
+            "all_ready_verified", False
+        ),
+        lambda d: d["vocab_allocation_sparse_ledgers"]["seven_arch_bundle_vas07"].__setitem__(
+            "qwen35_bridge_verified", False
+        ),
+        lambda d: d["vocab_allocation_sparse_ledgers"]["seven_arch_bundle_vas07"].__setitem__(
+            "seven_architectures", ["hubQwen3508B"]
+        ),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["dl01_seven_spec_ledgers"].pop("ablateAdamW", None),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["iso_storage_reinvestment"].__setitem__(
+            "reinvested_ready", False
+        ),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["iso_storage_reinvestment"].__setitem__(
+            "reinvested_tails", [[1, 2]]
+        ),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["executable_hub_witnesses"].__setitem__(
+            "core_theorems_verified", False
+        ),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["executable_hub_witnesses"]["tiny_spec"].__setitem__(
+            "ready", False
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)
@@ -1112,3 +1143,247 @@ def test_provenance_tamper_error_branches(tmp_path: Path) -> None:
     (r_exeh / ".lake" / "build" / "bin" / "chord_oracle.hash").write_text("0" * 16, encoding="utf-8")
     with pytest.raises(ValueError, match=".hash mismatch"):
         provenance.verify_lean_build_provenance(repo_root=r_exeh)
+
+
+def test_run_provenance_git_manifest_splits_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify re-exports across hub, provenance, and run_provenance
+    assert hub.build_run_provenance_v80 is provenance.build_run_provenance_v80
+    assert provenance.build_run_provenance_v80 is run_provenance.build_run_provenance_v80
+    assert hub.RUN_PROVENANCE_SCHEMA_V80 == "chord.v8_0.run_provenance.v1"
+
+    # 1. Non-git directory returns git_available=False
+    non_git = tmp_path / "non_git"
+    non_git.mkdir()
+    ng = provenance.collect_git_provenance_v80(non_git)
+    assert ng["git_available"] is False and ng["git_commit"] is None and ng["git_dirty"] is None
+
+    # 2. Subprocess OSError path returns git_available=False
+    def _raise_oserror(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("git missing")
+
+    monkeypatch.setattr(run_provenance.subprocess, "run", _raise_oserror)
+    assert provenance.collect_git_provenance_v80(non_git)["git_available"] is False
+    monkeypatch.undo()
+
+    # 3. Clean -> dirty Git repo lifecycle with diff SHA-256
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Chord Test"], cwd=str(repo), check=True, capture_output=True)
+    src_sub = repo / "pkg"
+    src_sub.mkdir()
+    mod_a = src_sub / "a.py"
+    mod_a.write_text("x = 1\n", encoding="utf-8")
+    (src_sub / "notes.txt").write_text("ignored\n", encoding="utf-8")
+    pyc_dir = src_sub / "__pycache__"
+    pyc_dir.mkdir()
+    (pyc_dir / "skip.py").write_text("skip = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/a.py"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    (src_sub / "notes.txt").unlink()
+    (pyc_dir / "skip.py").unlink()
+    pyc_dir.rmdir()
+
+    clean_g = provenance.collect_git_provenance_v80(repo)
+    assert clean_g["git_available"] is True
+    assert clean_g["git_dirty"] is False
+    assert clean_g["git_branch"] == "main"
+    assert len(clean_g["git_commit"]) == 40
+    assert clean_g["git_commit_short"] == clean_g["git_commit"][:12]
+    assert clean_g["git_diff_sha256"] is None and clean_g["git_diff_bytes"] == 0
+
+    # Dirty repo with tracked edit -> diff SHA-256 captured
+    mod_a.write_text("x = 2\n", encoding="utf-8")
+    dirty_g = provenance.collect_git_provenance_v80(repo, include_diff_sha256=True)
+    assert dirty_g["git_dirty"] is True
+    assert "pkg/a.py" in dirty_g["git_status_files"]
+    assert dirty_g["git_diff_sha256"] is not None and dirty_g["git_diff_bytes"] > 0
+
+    dirty_nodiff = provenance.collect_git_provenance_v80(repo, include_diff_sha256=False)
+    assert dirty_nodiff["git_dirty"] is True and dirty_nodiff["git_diff_sha256"] is None
+
+    # git diff non-zero exit code branch
+    orig_run_git = run_provenance._run_git_cmd
+
+    def _fail_diff(args: Any, cwd: Path, timeout_s: float = 10.0) -> tuple[int, str]:
+        if list(args) == ["diff", "HEAD"]:
+            return 1, ""
+        return orig_run_git(args, cwd, timeout_s)
+
+    monkeypatch.setattr(run_provenance, "_run_git_cmd", _fail_diff)
+    dirty_fail_diff = provenance.collect_git_provenance_v80(repo)
+    assert dirty_fail_diff["git_dirty"] is True and dirty_fail_diff["git_diff_sha256"] is None
+    monkeypatch.undo()
+
+    # 4. Source manifest (dir with skipped __pycache__/non-manifest ext + direct file + outside abs path)
+    (src_sub / "notes.txt").write_text("ignored\n", encoding="utf-8")
+    pyc_dir.mkdir()
+    (pyc_dir / "skip.py").write_text("skip = 1\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("y = 3\n", encoding="utf-8")
+    manifest = provenance.build_source_manifest_v80(["pkg", outside], repo_root=repo)
+    assert manifest["file_count"] == 2
+    assert "pkg/a.py" in manifest["files"]
+    assert outside.resolve().as_posix() in manifest["files"]
+    assert manifest["files"]["pkg/a.py"]["sha256"] == hashlib.sha256(b"x = 2\n").hexdigest()
+    assert len(manifest["manifest_sha256"]) == 64
+
+    with pytest.raises(FileNotFoundError, match="Source manifest path not found"):
+        provenance.build_source_manifest_v80(["missing.py"], repo_root=repo)
+
+    # 5. Dataset split hashing (Path, bytes, bytearray, str, JSON list/dict + missing Path)
+    split_f = tmp_path / "split.bin"
+    split_f.write_bytes(b"hello-split")
+    hashes = provenance.hash_dataset_splits_v80(
+        {
+            "file_split": split_f,
+            "bytes_split": b"abc",
+            "ba_split": bytearray(b"def"),
+            "str_split": "prompt-text",
+            "ids_split": [[1, 2, 3], [4, 5, 6]],
+        }
+    )
+    assert hashes["file_split"] == hashlib.sha256(b"hello-split").hexdigest()
+    assert hashes["bytes_split"] == hashlib.sha256(b"abc").hexdigest()
+    assert hashes["ba_split"] == hashlib.sha256(b"def").hexdigest()
+    assert hashes["str_split"] == hashlib.sha256(b"prompt-text").hexdigest()
+    assert len(hashes["ids_split"]) == 64
+    with pytest.raises(FileNotFoundError, match="Dataset split file"):
+        provenance.hash_dataset_splits_v80({"bad": tmp_path / "nope.bin"})
+
+    # 6. Full build_run_provenance_v80 + validate_run_provenance_v80 (clean & error branches)
+    mod_a.write_text("x = 1\n", encoding="utf-8")
+    (src_sub / "notes.txt").unlink()
+    (pyc_dir / "skip.py").unlink()
+    pyc_dir.rmdir()
+
+    rec = provenance.build_run_provenance_v80(
+        repo_root=repo,
+        source_paths=["pkg/a.py"],
+        model_id="Qwen/Qwen3.5-0.8B",
+        model_revision="abc123def456",
+        model_revisions={"teacher": "rev_t", "student": "rev_s"},
+        dataset_splits={"cal": [1, 2, 3]},
+        argv=["runner.py", "--live-hf"],
+        entrypoint="runner.py",
+        seeds={"main": 2026},
+        extra={"tag": "unit"},
+        probe_packages=False,
+    )
+    validated = provenance.validate_run_provenance_v80(rec, require_clean_git=True)
+    assert validated["model_id"] == "Qwen/Qwen3.5-0.8B"
+    assert validated["seeds"] == {"main": 2026}
+
+    # Default args path on live repo
+    rec_default = provenance.build_run_provenance_v80(probe_packages=False)
+    assert provenance.validate_run_provenance_v80(rec_default)["schema_version"] == hub.RUN_PROVENANCE_SCHEMA_V80
+
+    # Fail-closed validation branches
+    with pytest.raises(ValueError, match="NaN|Out of range"):
+        provenance.build_run_provenance_v80(repo_root=repo, extra={"bad": float("nan")}, probe_packages=False)
+
+    bad_schema = copy.deepcopy(rec)
+    bad_schema["schema_version"] = "wrong"
+    with pytest.raises(ValueError, match="Unsupported run provenance schema"):
+        provenance.validate_run_provenance_v80(bad_schema)
+
+    bad_argv = copy.deepcopy(rec)
+    bad_argv["argv"] = [123]
+    with pytest.raises(ValueError, match="list of strings"):
+        provenance.validate_run_provenance_v80(bad_argv)
+
+    bad_dirty = copy.deepcopy(rec)
+    bad_dirty["git"]["git_dirty"] = True
+    with pytest.raises(ValueError, match="Clean Git working tree required"):
+        provenance.validate_run_provenance_v80(bad_dirty, require_clean_git=True)
+
+    bad_msha = copy.deepcopy(rec)
+    bad_msha["source_manifest"]["manifest_sha256"] = "not_a_sha"
+    with pytest.raises(ValueError, match="manifest_sha256"):
+        provenance.validate_run_provenance_v80(bad_msha)
+
+    bad_fsha = copy.deepcopy(rec)
+    bad_fsha["source_manifest"]["files"]["pkg/a.py"]["sha256"] = "bad"
+    with pytest.raises(ValueError, match="Invalid SHA-256"):
+        provenance.validate_run_provenance_v80(bad_fsha)
+
+    bad_ssha = copy.deepcopy(rec)
+    bad_ssha["dataset_splits"]["cal"] = "short"
+    with pytest.raises(ValueError, match="dataset_splits SHA-256"):
+        provenance.validate_run_provenance_v80(bad_ssha)
+
+
+def test_run_provenance_runtime_env_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Ozaki FP64 env var capture (both unset and set)
+    monkeypatch.delenv("CUBLAS_EMULATE_DOUBLE_PRECISION", raising=False)
+    monkeypatch.delenv("CUBLAS_EMULATION_STRATEGY", raising=False)
+    unset_env = provenance.collect_runtime_env_v80(probe_packages=False)
+    assert unset_env["cublas_emulate_double_precision"] is None
+    assert unset_env["cublas_emulation_strategy"] is None
+
+    monkeypatch.setenv("CUBLAS_EMULATE_DOUBLE_PRECISION", "1")
+    monkeypatch.setenv("CUBLAS_EMULATION_STRATEGY", "performant")
+    # Real probe with probe_packages=True
+    live_env = provenance.collect_runtime_env_v80(probe_packages=True)
+    assert live_env["python_version"] and live_env["torch_version"] is not None
+    assert live_env["cublas_emulate_double_precision"] == "1"
+    assert live_env["cublas_emulation_strategy"] == "performant"
+
+    # Mocked CUDA GPU available (1 GPU) + triton without __version__
+    fake_props = SimpleNamespace(name="NVIDIA L4", major=8, minor=9, total_memory=24 * (1024**3))
+    fake_torch_gpu = SimpleNamespace(
+        __version__="2.14.1+cu130",
+        version=SimpleNamespace(cuda="13.0"),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 1,
+            get_device_properties=lambda _idx: fake_props,
+        ),
+    )
+    fake_triton_nover = SimpleNamespace()
+
+    def _imp_gpu(name: str) -> Any:
+        if name == "torch":
+            return fake_torch_gpu
+        if name == "triton":
+            return fake_triton_nover
+        if name == "transformers":
+            return SimpleNamespace(__version__="5.0.0")
+        raise ImportError(name)
+
+    monkeypatch.setattr(run_provenance.importlib, "import_module", _imp_gpu)
+    gpu_env = provenance.collect_runtime_env_v80(probe_packages=True)
+    assert gpu_env["cuda_available"] is True
+    assert gpu_env["gpu_count"] == 1
+    assert gpu_env["gpu_name"] == "NVIDIA L4"
+    assert gpu_env["gpu_compute_capability"] == "8.9"
+    assert gpu_env["gpu_total_vram_bytes"] == 24 * (1024**3)
+    assert gpu_env["triton_version"] == "unknown"
+    assert gpu_env["transformers_version"] == "5.0.0"
+    assert gpu_env["numpy_version"] is None
+
+    # Mocked CUDA available with device_count=0
+    fake_torch_zero = SimpleNamespace(
+        __version__="2.14.1",
+        version=SimpleNamespace(cuda=None),
+        cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 0),
+    )
+    monkeypatch.setattr(
+        run_provenance.importlib,
+        "import_module",
+        lambda name: fake_torch_zero if name == "torch" else (_ for _ in ()).throw(ImportError(name)),
+    )
+    zero_env = provenance.collect_runtime_env_v80(probe_packages=True)
+    assert zero_env["cuda_available"] is True and zero_env["gpu_count"] == 0 and zero_env["gpu_name"] is None
+
+    # Mocked missing torch
+    monkeypatch.setattr(
+        run_provenance.importlib,
+        "import_module",
+        lambda name: (_ for _ in ()).throw(ImportError(name)),
+    )
+    no_torch_env = provenance.collect_runtime_env_v80(probe_packages=True)
+    assert no_torch_env["torch_version"] is None and no_torch_env["cuda_available"] is False

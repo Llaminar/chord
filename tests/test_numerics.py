@@ -412,7 +412,7 @@ def test_chunked_kl_ooc29_and_edge_regimes() -> None:
 
     def _flaky_tile(v0: int, v1: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         calls["n"] += 1
-        if calls["n"] > 9:
+        if calls["n"] > 6:
             return zt[:, v0:v1], zs[:, v0:v1], None
         return zt[:, v0:v1], zs[:, v0:v1], zst[:, v0:v1]
 
@@ -475,3 +475,63 @@ def test_fakecuda_4dtype_purity_audit_all_numerics() -> None:
     assert report.passed, f"Purity audit failed: {report}"
     assert all(report.positive_controls.values())
     assert set(report.op_counts.keys()) == {"bf16", "fp16", "fp32", "fp64"}
+
+
+def test_r2_audit_fixes_b4_b5_b6(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chord_v80.numerics.jacobi import top_k_eigh_f64
+    from chord_v80.numerics.triton_eigh import (
+        replay_or_capture_cuda_graph,
+        triton_householder_eigh_unit_f64,
+    )
+
+    # B6: Invariant subspace breakdown on I_80 (k=1) and rank-1 projector must return exact 1.0!
+    ev_id, vec_id, ok_id, res_id, orth_id = top_k_eigh_f64(torch.eye(80, dtype=torch.float64), k=1)
+    assert bool(ok_id.item()) and abs(float(ev_id[0].item()) - 1.0) < 1e-12
+    assert float(res_id.item()) < 1e-12 and float(orth_id.item()) < 1e-12 and vec_id.shape == (80, 1)
+
+    p1 = torch.zeros((80, 80), dtype=torch.float64)
+    p1[0, 0] = 1.0
+    ev_p1, _, ok_p1, _, _ = top_k_eigh_f64(p1, k=1)
+    assert bool(ok_p1.item()) and abs(float(ev_p1[0].item()) - 1.0) < 1e-12
+
+    # B5: triton_householder_eigh_unit_f64 returns ok=False on Inf/NaN and rejects non-square inputs
+    with pytest.raises(ValueError):
+        triton_householder_eigh_unit_f64(torch.zeros((3, 4), dtype=torch.float64), use_interpreter=True)
+    inf_mat = torch.eye(32, dtype=torch.float64)
+    inf_mat[0, 0] = float("inf")
+    _, _, ok_inf = triton_householder_eigh_unit_f64(inf_mat, use_interpreter=True)
+    assert not bool(ok_inf.item())
+    nan_1 = torch.tensor([[float("nan")]], dtype=torch.float64)
+    _, _, ok_nan = triton_householder_eigh_unit_f64(nan_1, use_interpreter=True)
+    assert not bool(ok_nan.item())
+
+    # B4: replay_or_capture_cuda_graph bounded LRU (<=32) & strict shape/dtype/device validation
+    class _StubGraph:
+        def replay(self) -> None:
+            return None
+
+    class _StubCtx:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *a: object) -> None:
+            return None
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _StubGraph)
+    monkeypatch.setattr(torch.cuda, "graph", lambda _g: _StubCtx())
+
+    gcache: dict[object, dict[str, object]] = {}
+    x0 = torch.ones((4,), dtype=torch.float64)
+    for k_i in range(40):
+        replay_or_capture_cuda_graph(gcache, k_i, lambda a: (a.clone(),), (x0,))
+    assert len(gcache) == 32
+    # Cache hit moves to MRU and validates count & shape/dtype/device
+    replay_or_capture_cuda_graph(gcache, 39, lambda a: (a.clone(),), (x0,))
+    with pytest.raises(ValueError):
+        replay_or_capture_cuda_graph(gcache, 39, lambda a: (a.clone(),), (x0, x0))
+    with pytest.raises(ValueError):
+        replay_or_capture_cuda_graph(gcache, 39, lambda a: (a.clone(),), (torch.ones((), dtype=torch.float64),))
+    with pytest.raises(ValueError):
+        replay_or_capture_cuda_graph(gcache, 39, lambda a: (a.clone(),), (torch.ones((4,), dtype=torch.float32),))
+

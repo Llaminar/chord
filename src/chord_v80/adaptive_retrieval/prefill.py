@@ -43,6 +43,10 @@ from chord_v80.adaptive_retrieval.tree import (
     _validate_external_tree_v80,
     build_adaptive_envelope_tree_v80,
 )
+from chord_v80.adaptive_retrieval.triton_adaptive_kernels import (
+    can_use_triton_adaptive_cuda,
+    run_triton_adaptive_envelope_attn_v80,
+)
 
 
 def adaptive_dyadic_attention_v80(
@@ -154,6 +158,18 @@ def _adaptive_dyadic_attention_body_v80(
     bsz, t_len, h_q, d_k = int(q.size(0)), int(q.size(1)), int(q.size(2)), int(q.size(3))
     h_kv, d_v = int(k.size(2)), int(v.size(3))
     dev = q.device
+    if can_use_triton_adaptive_cuda(q, cfg, lay, key_valid_mask=key_valid_mask):
+        q_pos_all = torch.arange(t_len, device=dev, dtype=torch.int64).unsqueeze(0).expand(bsz, t_len)
+        return run_triton_adaptive_envelope_attn_v80(
+            q,
+            k.transpose(1, 2).contiguous(),
+            v.transpose(1, 2).contiguous(),
+            seg_start,
+            q_pos_all,
+            cfg,
+            env_tree,
+            lay,
+        )
     orig_dt = q.dtype
     work_dt = torch.float64 if orig_dt == torch.float64 else torch.float32
     eps_w = float(torch.finfo(work_dt).eps)

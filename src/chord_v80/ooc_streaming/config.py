@@ -162,13 +162,14 @@ class OOCTranspileConfigV80:
     schedule: Literal["1pass", "2pass"] = "2pass"
     ffn_keep_ratio: float = 0.75
     ridge_mu: float = 1e-4
+    ridge_rel_floor: float = 5e-4
     vocab_head_size: int = 0
     vocab_tail_rank: int = 0
     jacobi_sweeps: int = 12
     fit_terminal_rms_gain: bool = True
     force_activation_spill: bool = False
-    q_chunk: int = 16
-    k_chunk: int = 16
+    q_chunk: int = 64
+    k_chunk: int = 64
     rms_eps: float | None = None
     rope_theta: float | None = None
     max_shard_bytes: int = 4 * GIB
@@ -179,6 +180,7 @@ class OOCTranspileConfigV80:
             raise ValueError(f"schedule must be '1pass' or '2pass', got {self.schedule!r}")
         _validate_float(self.ffn_keep_ratio, "ffn_keep_ratio", min_val=0.0, max_val=1.0, strict_min=True)
         _validate_float(self.ridge_mu, "ridge_mu", min_val=0.0, strict_min=True)
+        _validate_float(self.ridge_rel_floor, "ridge_rel_floor", min_val=0.0)
         _validate_int(self.vocab_head_size, "vocab_head_size", min_val=0)
         _validate_int(self.vocab_tail_rank, "vocab_tail_rank", min_val=0)
         _validate_int(self.jacobi_sweeps, "jacobi_sweeps", min_val=1)

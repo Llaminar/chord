@@ -100,6 +100,17 @@ from chord_v80.adaptive_retrieval.tree import (  # noqa: F401
     _validate_external_tree_v80,
     build_adaptive_envelope_tree_v80,
 )
+from chord_v80.adaptive_retrieval.triton_adaptive_kernels import (  # noqa: F401
+    CUDAGraphDecodeCacheV80,
+    can_use_triton_adaptive_cuda,
+    run_triton_adaptive_decode_step_v80,
+    run_triton_adaptive_envelope_attn_v80,
+)
+from chord_v80.adaptive_retrieval.triton_fixed_beam_kernels import (  # noqa: F401
+    can_use_triton_fixed_beam_cuda,
+    run_triton_fixed_beam_attn_v80,
+    run_triton_fixed_beam_decode_step_v80,
+)
 
 __all__ = [
     "AdaptiveAttentionStatsV80",
@@ -108,12 +119,15 @@ __all__ = [
     "AdaptiveDyadicHFAttentionWrapperV80",
     "AdaptiveEnvelopeTreeV80",
     "AdaptiveTreeLayoutV80",
+    "CUDAGraphDecodeCacheV80",
     "FixedBeamTreeV80",
     "RetrievalProbeV80",
     "V70_DIR",
     "adaptive_best_first_diagnostic_oracle_v80",
     "adaptive_dyadic_attention_v80",
     "build_adaptive_envelope_tree_v80",
+    "can_use_triton_adaptive_cuda",
+    "can_use_triton_fixed_beam_cuda",
     "close_carry_chain_batched_v80",
     "compute_adaptive_tree_layout_v80",
     "compute_doc_runs_device_v80",
@@ -122,6 +136,10 @@ __all__ = [
     "generate_multidepth_distractor_probes_v80",
     "patch_hf_model_adaptive_dyadic_v80",
     "run_same_config_shootout_on_model_v80",
+    "run_triton_adaptive_decode_step_v80",
+    "run_triton_adaptive_envelope_attn_v80",
+    "run_triton_fixed_beam_attn_v80",
+    "run_triton_fixed_beam_decode_step_v80",
     "score_complete_answer_v80",
     "score_envelopes_device_v80",
     "stable_select_topw_device_v80",

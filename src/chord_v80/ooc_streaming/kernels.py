@@ -214,6 +214,7 @@ def _tiled_causal_gqa_v80(
         kc = 1
 
     scale = 1.0 / math.sqrt(float(head_dim))
+    work_dt = torch.float64 if orig_dtype == torch.float64 else torch.float32
     if repeat_factor > 1:
         k_exp = (
             k.unsqueeze(2)
@@ -233,13 +234,13 @@ def _tiled_causal_gqa_v80(
     for qs in range(0, seq_len, qc):
         qe = min(seq_len, qs + qc)
         q_len = qe - qs
-        q_blk = q[:, :, qs:qe, :].to(torch.float64)
+        q_blk = q[:, :, qs:qe, :].to(work_dt)
         q_pos = torch.arange(qs, qe, device=dev).view(1, 1, q_len, 1)
         q_doc = doc_ids[:, qs:qe].view(bsz, 1, q_len, 1) if doc_ids is not None else None
 
-        m_running = torch.full((bsz, n_heads, q_len, 1), -float("inf"), dtype=torch.float64, device=dev)
-        l_running = torch.zeros((bsz, n_heads, q_len, 1), dtype=torch.float64, device=dev)
-        acc = torch.zeros((bsz, n_heads, q_len, head_dim), dtype=torch.float64, device=dev)
+        m_running = torch.full((bsz, n_heads, q_len, 1), -float("inf"), dtype=work_dt, device=dev)
+        l_running = torch.zeros((bsz, n_heads, q_len, 1), dtype=work_dt, device=dev)
+        acc = torch.zeros((bsz, n_heads, q_len, head_dim), dtype=work_dt, device=dev)
         row_has_nan = torch.zeros((bsz, n_heads, q_len, 1), dtype=torch.bool, device=dev)
 
         for ks in range(0, qe, kc):
@@ -251,8 +252,8 @@ def _tiled_causal_gqa_v80(
                 k_doc = doc_ids[:, ks:ke].view(bsz, 1, 1, k_len)
                 valid = valid & (q_doc == k_doc)
 
-            k_blk_raw = k_exp[:, :, ks:ke, :].to(torch.float64)
-            v_blk_raw = v_exp[:, :, ks:ke, :].to(torch.float64)
+            k_blk_raw = k_exp[:, :, ks:ke, :].to(work_dt)
+            v_blk_raw = v_exp[:, :, ks:ke, :].to(work_dt)
             k_finite = torch.isfinite(k_blk_raw)
             v_finite = torch.isfinite(v_blk_raw)
             k_clean = torch.where(k_finite, k_blk_raw, torch.zeros_like(k_blk_raw))
@@ -260,7 +261,10 @@ def _tiled_causal_gqa_v80(
 
             scores = torch.matmul(q_blk, k_clean.transpose(-1, -2)) * scale
             k_bad_tok = (~k_finite).any(dim=-1).unsqueeze(2)
-            row_has_nan = row_has_nan | (valid & (k_bad_tok | torch.isnan(scores))).any(dim=-1, keepdim=True)
+            v_bad_tok = (~v_finite).any(dim=-1).unsqueeze(2)
+            row_has_nan = row_has_nan | (valid & (k_bad_tok | v_bad_tok | (~torch.isfinite(scores)))).any(
+                dim=-1, keepdim=True
+            )
             scores = torch.where(valid & k_bad_tok, torch.full_like(scores, float("nan")), scores)
             scores = torch.where(valid, scores, torch.full_like(scores, -float("inf")))
 
@@ -279,8 +283,6 @@ def _tiled_causal_gqa_v80(
                 torch.zeros_like(scores),
             )
             v_blk_acc = torch.matmul(p_blk, v_clean)
-            attended_bad_v = torch.matmul(valid.to(torch.float64), (~v_finite).to(torch.float64)) > 0.0
-            v_blk_acc = torch.where(attended_bad_v, torch.full_like(v_blk_acc, float("nan")), v_blk_acc)
 
             l_running = l_running * exp_old + p_blk.sum(dim=-1, keepdim=True)
             acc = acc * exp_old + v_blk_acc

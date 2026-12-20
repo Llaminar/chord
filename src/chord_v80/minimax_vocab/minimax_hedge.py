@@ -51,6 +51,7 @@ def _score_cluster_catalog_domain_surrogate_f64(
     *,
     deploy_dtype: torch.dtype | None = None,
     option_valid: Sequence[Sequence[bool]] | None = None,
+    h_dom_list: Sequence[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluate fixed, deployment-consistent per-domain weighted input+output loss ``[C, K, D]`` on device."""
     taxonomy.validate_dtypes()
@@ -66,6 +67,12 @@ def _score_cluster_catalog_domain_surrogate_f64(
     all_ok = torch.ones((), device=dev, dtype=torch.bool)
     tile = _check_int(cfg.vocab_chunk_size, "vocab_chunk_size", min_val=1)
     prior_val = float(cfg.lambda_prior) / float(v_size)
+
+    def _dom_quad(delta: torch.Tensor, d_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if h_dom_list is not None:
+            q = ((delta @ h_dom_list[d_idx]) * delta).sum(dim=-1)
+            return q.clamp_min(0.0), (q >= -1e-9).all()
+        return (delta @ r_dom_list[d_idx]).square().sum(dim=-1), torch.ones((), device=dev, dtype=torch.bool)
 
     for c in range(c_cnt):
         c_ids = taxonomy.cluster_token_ids[c].to(device=dev, dtype=torch.int64)
@@ -94,10 +101,14 @@ def _score_cluster_catalog_domain_surrogate_f64(
             h_ok = torch.ones((), device=dev, dtype=torch.bool)
             if h_c > 0:
                 h_ids_all = sorted_ids[:h_c]
+                same_dep_dt = dep_dt == teacher_weight.dtype
                 for lo in range(0, h_c, tile):
                     hi = min(lo + tile, h_c)
                     ids_t = h_ids_all[lo:hi]
                     e_t_raw = teacher_weight.index_select(0, ids_t)
+                    if same_dep_dt:
+                        h_ok = h_ok & torch.isfinite(e_t_raw).all()
+                        continue
                     e_t_dep = e_t_raw.to(dtype=dep_dt)
                     h_ok = h_ok & torch.isfinite(e_t_dep).all()
                     delta_h = e_t_raw.to(dtype=torch.float64) - e_t_dep.to(dtype=torch.float64)
@@ -107,7 +118,8 @@ def _score_cluster_catalog_domain_surrogate_f64(
                         + prior_val
                     )
                     for d_idx in range(d_cnt):
-                        sq_h = (delta_h @ r_dom_list[d_idx]).square().sum(dim=-1)
+                        sq_h, q_ok = _dom_quad(delta_h, d_idx)
+                        h_ok = h_ok & q_ok
                         h_dom_err[d_idx] = h_dom_err[d_idx] + (w_tot_t[d_idx] * sq_h).sum()
             head_err_cache[h_c] = (h_dom_err, h_ok)
             all_ok = all_ok & h_ok
@@ -202,9 +214,9 @@ def _score_cluster_catalog_domain_surrogate_f64(
                 w_in_tile = float(cfg.lambda_in) * f_in_dv.index_select(1, ids_tile)
                 w_out_tile = float(cfg.lambda_out) * f_out_dv.index_select(1, ids_tile) + prior_val
                 for d_idx in range(d_cnt):
-                    r_d = r_dom_list[d_idx]
-                    in_sq = (delta_in @ r_d).square().sum(dim=-1)
-                    out_sq = (delta_out @ r_d).square().sum(dim=-1)
+                    in_sq, q_in_ok = _dom_quad(delta_in, d_idx)
+                    out_sq, q_out_ok = _dom_quad(delta_out, d_idx)
+                    all_ok = all_ok & q_in_ok & q_out_ok
                     dom_err[d_idx] = dom_err[d_idx] + (w_in_tile[d_idx] * in_sq + w_out_tile[d_idx] * out_sq).sum()
             loss_ckd[c, j] = dom_err
 
@@ -310,18 +322,13 @@ def run_minimax_hedge_compiler_v80(
         residual_tol=cfg.eig_residual_tol,
         orth_tol=cfg.eig_orth_tol,
     )
-    r_dom_list: list[torch.Tensor] = []
+    eye_d = torch.eye(d_hid, device=dev, dtype=torch.float64)
+    h_dom_list: list[torch.Tensor] = []
     ok_r_dom = ok_r_ref
     for d_idx in range(d_cnt):
-        rd, _, ok_rd = device_spd_metric_factors_f64(
-            h_grams[d_idx],
-            reg=cfg.hidden_metric_reg,
-            n_sweeps=cfg.jacobi_sweeps,
-            residual_tol=cfg.eig_residual_tol,
-            orth_tol=cfg.eig_orth_tol,
-        )
-        r_dom_list.append(rd)
-        ok_r_dom = ok_r_dom & ok_rd
+        gd = 0.5 * (h_grams[d_idx] + h_grams[d_idx].transpose(0, 1)) + float(cfg.hidden_metric_reg) * eye_d
+        ok_r_dom = ok_r_dom & torch.isfinite(gd).all() & (gd.diagonal() > 0.0).all()
+        h_dom_list.append(gd)
 
     loss_ckd, ok_s = _score_cluster_catalog_domain_surrogate_f64(
         teacher_weight,
@@ -332,11 +339,12 @@ def run_minimax_hedge_compiler_v80(
         a_out_ref_mix,
         r_ref,
         r_ref_inv,
-        r_dom_list,
+        h_dom_list,
         cluster_options,
         cfg,
         deploy_dtype=dep_dt,
         option_valid=red.option_valid,
+        h_dom_list=h_dom_list,
     )
 
     rounds = cfg.hedge_rounds

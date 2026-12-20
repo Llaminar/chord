@@ -24,6 +24,10 @@ from chord_v80.adaptive_retrieval.scoring import (
     _online_softmax_merge,
     stable_select_topw_device_v80,
 )
+from chord_v80.adaptive_retrieval.triton_fixed_beam_kernels import (
+    can_use_triton_fixed_beam_cuda,
+    run_triton_fixed_beam_attn_v80,
+)
 
 
 def _dense_causal_attention_tiled_v80(
@@ -179,6 +183,23 @@ def _fixed_or_beam_baseline_attention_v80(
         )
     lay = fb_tree.layout
     k_tot = fb_tree.k_tot
+    if can_use_triton_fixed_beam_cuda(q, cfg, key_valid_mask=key_valid_mask):
+        q_pos_all = torch.arange(t_len, device=dev, dtype=torch.int64).unsqueeze(0).expand(bsz, t_len)
+        return run_triton_fixed_beam_attn_v80(
+            q,
+            k.transpose(1, 2).contiguous(),
+            v.transpose(1, 2).contiguous(),
+            seg_start,
+            q_pos_all,
+            cfg,
+            fb_tree.node_k,
+            fb_tree.node_v,
+            fb_tree.node_cnt,
+            fb_tree.node_left,
+            fb_tree.node_right,
+            k_tot,
+            lay,
+        )
     nk_res = fb_tree.node_k[:, :, :, k_tot, :]
 
     k_bhtd = k.transpose(1, 2).contiguous().to(dtype=work_dt)

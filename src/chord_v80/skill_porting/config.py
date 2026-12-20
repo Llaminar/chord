@@ -18,6 +18,7 @@ import torch
 from chord_v80.hub.hf_unwrap import select_runtime_dtype_v80
 
 REAL_CODE_SKILL_PORT_SCHEMA_V73 = "chord.v7_3.real_code_skill_porting.v1"
+FUNCTIONAL_SKILL_TRIAL_SCHEMA_V80 = "chord.v8_0.functional_skill_transfer.v1"
 _MAX_VALID_SEED = (1 << 63) - 1
 
 # Canonical Python code syntax/keyword/indentation/builtin strings used as tie-breakers
@@ -161,6 +162,52 @@ class RealCodePortConfigV73:
                 raise ValueError(
                     f"num_graft_layers ({self.num_graft_layers}) exceeds target_num_layers ({target_num_layers})"
                 )
+
+
+@dataclass(frozen=True)
+class NineArmTrialConfigV80:
+    """Configuration for the preregistered 9-arm 200+-problem functional skill-transfer trial."""
+
+    min_test_tasks: int = 200
+    max_test_tasks: int | None = None
+    n_random_seeds: int = 5
+    recipient_eta: float = 0.25
+    decode_batch_size: int = 32
+    sync_check_interval: int = 16
+    sandbox_workers: int = 8
+    n_bootstrap: int = 10000
+    max_syntax_regressions: int = 0
+    max_combined_prose_kl: float = 0.01
+    max_prose_ppl_ratio: float = 1.02
+    max_code_ppl_ratio: float = 1.02
+    control_match_tol: float = 0.05
+    require_val_pass_gain: bool = True
+    allow_unqualified_diagnostic_eval: bool = False
+    use_cuda_graph: bool = True
+    historical_eval_ids: tuple[int, ...] = (
+        11, 12, 14, 16, 17, 18, 19, 20, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68,
+        69, 70, 71, 72, 74, 75, 77, 79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92,
+        93, 94, 95, 96, 97, 98, 99, 100, 101, 102,
+    )
+
+    def validate(self) -> None:
+        usp73, _ = load_v73_transport_deps()
+        usp73._check_int(self.min_test_tasks, "min_test_tasks", min_val=1, max_val=2000)
+        if self.max_test_tasks is not None:
+            usp73._check_int(self.max_test_tasks, "max_test_tasks", min_val=self.min_test_tasks, max_val=2000)
+        usp73._check_int(self.n_random_seeds, "n_random_seeds", min_val=1, max_val=32)
+        usp73._check_float(self.recipient_eta, "recipient_eta", min_val=0.0, strict_min=True)
+        if self.recipient_eta >= 1.0:
+            raise ValueError(f"recipient_eta must be < 1.0, got {self.recipient_eta}")
+        usp73._check_int(self.decode_batch_size, "decode_batch_size", min_val=1, max_val=256)
+        usp73._check_int(self.sync_check_interval, "sync_check_interval", min_val=0, max_val=4096)
+        usp73._check_int(self.sandbox_workers, "sandbox_workers", min_val=1, max_val=32)
+        usp73._check_int(self.n_bootstrap, "n_bootstrap", min_val=100, max_val=200000)
+        usp73._check_int(self.max_syntax_regressions, "max_syntax_regressions", min_val=0, max_val=1000)
+        usp73._check_float(self.max_combined_prose_kl, "max_combined_prose_kl", min_val=0.0, strict_min=False)
+        usp73._check_float(self.max_prose_ppl_ratio, "max_prose_ppl_ratio", min_val=1.0, strict_min=False)
+        usp73._check_float(self.max_code_ppl_ratio, "max_code_ppl_ratio", min_val=1.0, strict_min=False)
+        usp73._check_float(self.control_match_tol, "control_match_tol", min_val=1e-6, strict_min=True)
 
 
 def _select_live_cuda_dtype(

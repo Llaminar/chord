@@ -41,17 +41,21 @@ def fit_tail_marginal_bias_minimax_v80(
     w_dom, w_dom_ok = _normalize_domain_weights_f64(domain_weights, d_cnt, dev)
     live_route_ok = vocab.verify_live_routing_bijective_device()
 
-    def _measure_domain_marginals_and_kl() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    teacher_norm_cache: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _measure_domain_marginals_and_kl(
+        *, compute_marginals: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         p_mix = torch.zeros((v_size,), device=dev, dtype=torch.float64)
         q_mix = torch.zeros((v_size,), device=dev, dtype=torch.float64)
         dom_kl = torch.zeros((d_cnt,), device=dev, dtype=torch.float64)
         ok_m = live_route_ok & w_dom_ok
         for d_idx in range(d_cnt):
-            p_d = torch.zeros((v_size,), device=dev, dtype=torch.float64)
-            q_d = torch.zeros((v_size,), device=dev, dtype=torch.float64)
+            p_d = torch.zeros((v_size,), device=dev, dtype=torch.float64) if compute_marginals else None
+            q_d = torch.zeros((v_size,), device=dev, dtype=torch.float64) if compute_marginals else None
             kl_d = torch.zeros((), device=dev, dtype=torch.float64)
             n_d = 0
-            for h_batch in domain_hidden_batches[d_idx]:
+            for b_idx, h_batch in enumerate(domain_hidden_batches[d_idx]):
                 m_tot = int(h_batch.shape[0])
                 n_d += m_tot
                 for c0 in range(0, m_tot, eff_m):
@@ -59,6 +63,8 @@ def fit_tail_marginal_bias_minimax_v80(
                     h_c = h_batch[c0:c1].to(device=dev)
                     h64 = h_c.to(dtype=torch.float64)
                     ok_m = ok_m & torch.isfinite(h64).all()
+                    cache_key = (d_idx, b_idx, c0)
+                    need_t_p1 = cache_key not in teacher_norm_cache
                     zt_max = torch.full((c1 - c0,), -torch.inf, device=dev, dtype=torch.float64)
                     zt_sum = torch.zeros((c1 - c0,), device=dev, dtype=torch.float64)
                     zs_max = zt_max.clone()
@@ -66,30 +72,8 @@ def fit_tail_marginal_bias_minimax_v80(
                     for ids_tile, s_tile in vocab.iter_output_logit_tiles(
                         h_c, vocab_chunk_size=eff_v, compute_dtype=torch.float64
                     ):
-                        t_tile = (
-                            h64
-                            @ teacher_weight.index_select(0, ids_tile).to(device=dev, dtype=torch.float64).transpose(
-                                0, 1
-                            )
-                        )
-                        if teacher_bias is not None:
-                            t_tile = t_tile + teacher_bias.index_select(0, ids_tile).to(
-                                device=dev, dtype=torch.float64
-                            ).unsqueeze(0)
-                        ok_m = ok_m & torch.isfinite(t_tile).all() & torch.isfinite(s_tile).all()
-                        t_safe = torch.where(torch.isfinite(t_tile), t_tile, torch.zeros_like(t_tile))
+                        ok_m = ok_m & torch.isfinite(s_tile).all()
                         s_safe = torch.where(torch.isfinite(s_tile), s_tile, torch.zeros_like(s_tile))
-
-                        tm = t_safe.amax(dim=-1)
-                        nm_t = torch.maximum(zt_max, tm)
-                        os_t = torch.where(
-                            torch.isfinite(zt_max),
-                            torch.exp((zt_max - nm_t).clamp_max(0.0)),
-                            torch.zeros_like(zt_max),
-                        )
-                        zt_sum = zt_sum * os_t + torch.exp(t_safe - nm_t.unsqueeze(-1)).sum(dim=-1)
-                        zt_max = nm_t
-
                         sm = s_safe.amax(dim=-1)
                         nm_s = torch.maximum(zs_max, sm)
                         os_s = torch.where(
@@ -100,7 +84,30 @@ def fit_tail_marginal_bias_minimax_v80(
                         zs_sum = zs_sum * os_s + torch.exp(s_safe - nm_s.unsqueeze(-1)).sum(dim=-1)
                         zs_max = nm_s
 
-                    lse_t = torch.log(zt_sum.clamp_min(1e-300))
+                        if need_t_p1:
+                            w_tile = teacher_weight.index_select(0, ids_tile).to(device=dev, dtype=torch.float64)
+                            t_tile = h64 @ w_tile.transpose(0, 1)
+                            if teacher_bias is not None:
+                                t_tile = t_tile + teacher_bias.index_select(0, ids_tile).to(
+                                    device=dev, dtype=torch.float64
+                                ).unsqueeze(0)
+                            ok_m = ok_m & torch.isfinite(t_tile).all()
+                            t_safe = torch.where(torch.isfinite(t_tile), t_tile, torch.zeros_like(t_tile))
+                            tm = t_safe.amax(dim=-1)
+                            nm_t = torch.maximum(zt_max, tm)
+                            os_t = torch.where(
+                                torch.isfinite(zt_max),
+                                torch.exp((zt_max - nm_t).clamp_max(0.0)),
+                                torch.zeros_like(zt_max),
+                            )
+                            zt_sum = zt_sum * os_t + torch.exp(t_safe - nm_t.unsqueeze(-1)).sum(dim=-1)
+                            zt_max = nm_t
+
+                    if need_t_p1:
+                        lse_t = torch.log(zt_sum.clamp_min(1e-300))
+                        teacher_norm_cache[cache_key] = (zt_max, lse_t)
+                    else:
+                        zt_max, lse_t = teacher_norm_cache[cache_key]
                     lse_s = torch.log(zs_sum.clamp_min(1e-300))
                     for ids_tile, s_tile in vocab.iter_output_logit_tiles(
                         h_c, vocab_chunk_size=eff_v, compute_dtype=torch.float64
@@ -121,8 +128,9 @@ def fit_tail_marginal_bias_minimax_v80(
                         lq = (s_safe - zs_max.unsqueeze(-1)) - lse_s.unsqueeze(-1)
                         p = torch.exp(lp)
                         q = torch.exp(lq)
-                        p_d.scatter_add_(0, ids_tile, p.sum(dim=0))
-                        q_d.scatter_add_(0, ids_tile, q.sum(dim=0))
+                        if p_d is not None and q_d is not None:
+                            p_d.scatter_add_(0, ids_tile, p.sum(dim=0))
+                            q_d.scatter_add_(0, ids_tile, q.sum(dim=0))
                         x = lq - lp
                         small = x.abs() <= 16.0
                         breg = torch.where(small, p * (torch.expm1(x.clamp(-16.0, 16.0)) - x), p * (lp - lq) - p + q)
@@ -131,12 +139,13 @@ def fit_tail_marginal_bias_minimax_v80(
             if n_d == 0:
                 ok_m = ok_m & torch.zeros((), device=dev, dtype=torch.bool)
             denom = float(max(1, n_d))
-            p_mix = p_mix + w_dom[d_idx] * (p_d / denom)
-            q_mix = q_mix + w_dom[d_idx] * (q_d / denom)
+            if p_d is not None and q_d is not None:
+                p_mix = p_mix + w_dom[d_idx] * (p_d / denom)
+                q_mix = q_mix + w_dom[d_idx] * (q_d / denom)
             dom_kl[d_idx] = kl_d / denom
         return p_mix, q_mix, dom_kl, ok_m & torch.isfinite(dom_kl).all()
 
-    p_mix, q_mix, pre_dom_kl, ok_pre = _measure_domain_marginals_and_kl()
+    p_mix, q_mix, pre_dom_kl, ok_pre = _measure_domain_marginals_and_kl(compute_marginals=True)
     if not vocab.plan.tail_bias:
         return {
             "accepted": torch.zeros((), device=dev, dtype=torch.bool),
@@ -192,7 +201,7 @@ def fit_tail_marginal_bias_minimax_v80(
             else:
                 candidates_b.append(backups[c])
 
-        _, _, post_dom_kl, ok_post = _measure_domain_marginals_and_kl()
+        _, _, post_dom_kl, ok_post = _measure_domain_marginals_and_kl(compute_marginals=False)
     except Exception as exc:
         eval_exc = exc
         raise

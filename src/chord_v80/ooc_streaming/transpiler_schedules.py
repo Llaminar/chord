@@ -71,6 +71,7 @@ def run_1pass_schedule_v80(
     n_cal = bsz * seq_len
     is_moe = prof.num_experts > 0
     act_frame_b = n_cal * prof.hidden_dim * compute_dtype.itemsize
+    layer_eff_ridge_commit: list[Tensor] = []
 
     writer.prepare_planned_shards(
         build_output_specs_v80(
@@ -102,7 +103,7 @@ def run_1pass_schedule_v80(
                 slot_step,
                 g_tile,
                 lambda hb_out, nb, _off=cur_off: writer.write_tensor_bytes_from_staging(
-                    "model.embed_tokens.weight", hb_out, nb, byte_offset_in_tensor=_off
+                    "model.embed_tokens.weight", hb_out, nb, byte_offset_in_tensor=_off, prevalidated_finite=True
                 ),
             )
         byte_off += tile_bytes
@@ -166,6 +167,7 @@ def run_1pass_schedule_v80(
                 compute_dtype=compute_dtype,
                 device=device,
                 f_diag=None,
+                ridge_rel_floor=cfg.ridge_rel_floor,
             )
             obs_all_ok_t = obs_all_ok_t & moe_ok
             h_tea = h_mid_t + y_moe_t.view(bsz, seq_len, prof.hidden_dim)
@@ -186,7 +188,7 @@ def run_1pass_schedule_v80(
             h_tea = h_mid_t + y_pt_t.view(bsz, seq_len, prof.hidden_dim)
             h_stu = h_mid_s + y_pt_s.view(bsz, seq_len, prof.hidden_dim)
         else:
-            y_tea_m, y_stu_m, l_ok = compile_dense_ffn_commit_layer_v80(
+            y_tea_m, y_stu_m, l_ok, mu_eff_c = compile_dense_ffn_commit_layer_v80(
                 reader,
                 streamer,
                 writer,
@@ -205,7 +207,9 @@ def run_1pass_schedule_v80(
                 coupled_target=False,
                 base_live_gpu=2 * act_frame_b,
                 base_live_host=0,
+                ridge_rel_floor=cfg.ridge_rel_floor,
             )
+            layer_eff_ridge_commit.append(mu_eff_c)
             obs_all_ok_t = obs_all_ok_t & l_ok
             h_tea = h_mid_t + y_tea_m.view(bsz, seq_len, prof.hidden_dim)
             h_stu = h_mid_s + y_stu_m.view(bsz, seq_len, prof.hidden_dim)
@@ -221,6 +225,8 @@ def run_1pass_schedule_v80(
         "min_dist_t": torch.zeros((), dtype=torch.float64, device=device),
         "dp_ok_t": torch.ones((), dtype=torch.bool, device=device),
         "obs_all_ok_t": obs_all_ok_t,
+        "layer_eff_ridge_p1": [],
+        "layer_eff_ridge_commit": layer_eff_ridge_commit,
     }
 
 
@@ -256,6 +262,7 @@ def run_2pass_schedule_v80(
     n_cal = bsz * seq_len
     is_moe = prof.num_experts > 0
     act_frame_b = n_cal * prof.hidden_dim * compute_dtype.itemsize
+    layer_eff_ridge_commit: list[Tensor] = []
     min_dist_t = torch.zeros((), dtype=torch.float64, device=device)
     dp_ok_t = torch.ones((), dtype=torch.bool, device=device)
 
@@ -267,6 +274,8 @@ def run_2pass_schedule_v80(
     if spill_store is not None:
         spill_store.spill("p1_emb", h_tea, streamer.host_out[0], microbatch_rows=microbatch_m)
     layer_dist_rows: list[Tensor] = []
+    layer_eff_ridge_p1: list[Tensor] = []
+    layer_eff_ridge_commit: list[Tensor] = []
 
     for l_i in range(prof.num_layers):
         h_mid_t, mixer_t = run_layer_mixer_gpu_v80(
@@ -291,7 +300,7 @@ def run_2pass_schedule_v80(
             )
             h_tea = h_mid_t + y_moe_t.view(bsz, seq_len, prof.hidden_dim)
         else:
-            y_mlp_t, sal_all, ok_l = stream_dense_ffn_pass1_obs_v80(
+            y_mlp_t, sal_all, ok_l, mu_eff_p1 = stream_dense_ffn_pass1_obs_v80(
                 reader,
                 streamer,
                 l_i,
@@ -303,7 +312,9 @@ def run_2pass_schedule_v80(
                 device=device,
                 base_live_gpu=act_frame_b,
                 base_live_host=0,
+                ridge_rel_floor=cfg.ridge_rel_floor,
             )
+            layer_eff_ridge_p1.append(mu_eff_p1)
             obs_all_ok_t = obs_all_ok_t & ok_l
             layer_dist_rows.append(_compute_obs_distortion_curve_from_salience_v80(sal_all, width_grid))
             h_tea = h_mid_t + y_mlp_t.view(bsz, seq_len, prof.hidden_dim)
@@ -347,7 +358,7 @@ def run_2pass_schedule_v80(
                 t_i,
                 g_e,
                 lambda hb_o, _nb, _ov=cur_off: writer.write_tensor_bytes_from_staging(
-                    "model.embed_tokens.weight", hb_o, _nb, byte_offset_in_tensor=_ov
+                    "model.embed_tokens.weight", hb_o, _nb, byte_offset_in_tensor=_ov, prevalidated_finite=True
                 ),
             )
         emb_off += nb
@@ -412,12 +423,13 @@ def run_2pass_schedule_v80(
                 compute_dtype=compute_dtype,
                 device=device,
                 f_diag=fisher_diag,
+                ridge_rel_floor=cfg.ridge_rel_floor,
             )
             obs_all_ok_t = obs_all_ok_t & moe_ok
             h_tea_p2 = h_mid_t + y_moe_t.view(bsz, seq_len, prof.hidden_dim)
             h_stu = h_mid_s + y_moe_s.view(bsz, seq_len, prof.hidden_dim)
         else:
-            y_tea_m, y_stu_m, l_ok = compile_dense_ffn_commit_layer_v80(
+            y_tea_m, y_stu_m, l_ok, mu_eff_c = compile_dense_ffn_commit_layer_v80(
                 reader,
                 streamer,
                 writer,
@@ -436,7 +448,9 @@ def run_2pass_schedule_v80(
                 coupled_target=True,
                 base_live_gpu=2 * act_frame_b,
                 base_live_host=0,
+                ridge_rel_floor=cfg.ridge_rel_floor,
             )
+            layer_eff_ridge_commit.append(mu_eff_c)
             obs_all_ok_t = obs_all_ok_t & l_ok
             h_tea_p2 = h_mid_t + y_tea_m.view(bsz, seq_len, prof.hidden_dim)
             h_stu = h_mid_s + y_stu_m.view(bsz, seq_len, prof.hidden_dim)
@@ -450,4 +464,6 @@ def run_2pass_schedule_v80(
         "min_dist_t": min_dist_t,
         "dp_ok_t": dp_ok_t,
         "obs_all_ok_t": obs_all_ok_t,
+        "layer_eff_ridge_p1": layer_eff_ridge_p1,
+        "layer_eff_ridge_commit": layer_eff_ridge_commit,
     }

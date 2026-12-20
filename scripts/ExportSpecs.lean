@@ -1292,6 +1292,495 @@ private def exportDenseToHybridIter2Ledgers (env : Environment) : Except String 
     ])
   ]
 
+/-! ## §8c. Backbone-vs-Vocabulary Allocation & `E ≈ U V^T + S` Ledgers (`Chord.V80.VocabAllocationSparse`, `VAS07`–`VAS10`) -/
+
+private def thmEqBool (env : Environment) (nm : Name) (idx : Nat) : Except String Bool := do
+  let (lhs, rhs) ← thmEqSides env nm idx
+  let lv ← kBool env lhs
+  let rv ← kBool env rhs
+  if lv != rv then
+    throw s!"theorem `{nm}` conjunct [{idx}] Bool mismatch: lhs={lv} != rhs={rv}"
+  return lv
+
+private def thmAddPair (env : Environment) (nm : Name) (idx : Nat) : Except String (Nat × Nat × Nat) := do
+  let (terms, total) ← thmAddTerms env nm idx
+  match terms with
+  | [a, b] => pure (a, b, total)
+  | _ => throw s!"theorem `{nm}` conjunct [{idx}] expected 2 addends, got {terms.length}"
+
+private def exportVocabAllocationSparseLedgers (env : Environment) : Except String Json := do
+  -- Extract all `VAS09` (`qwen35_0p8b_pareto_ledger`) exact matched-budget & BF16 byte identities
+  let v08 := `Chord.V80.VocabAllocationSparse.qwen35_0p8b_pareto_ledger
+  let vocab08 ← thmEqNat env v08 0
+  let hidden08 ← thmEqNat env v08 1
+  if !(← thmEqBool env v08 2) then
+    throw "`qwen35_0p8b_pareto_ledger` conjunct [2] expected `tied = true`"
+  let dense08 ← thmEqNat env v08 3
+  let tiedVoc08 ← thmEqNat env v08 4
+  let (core08, voc08Chk, dense08Chk) ← thmAddPair env v08 5
+  if !(voc08Chk == tiedVoc08 && dense08Chk == dense08) then
+    throw "`qwen35_0p8b_pareto_ledger` conjunct [5] decomposition mismatch"
+  let ffnGrp08 ← thmEqNat env v08 6
+  let (armACore, armAVoc, matched08) ← thmAddPair env v08 7
+  let (armBCore, armBVoc, matchedB) ← thmAddPair env v08 8
+  let (armCCore, armCVoc, matchedC) ← thmAddPair env v08 9
+  let (armDCore, armDVoc, matchedD) ← thmAddPair env v08 10
+  if !(matchedB == matched08 && matchedC == matched08 && matchedD == matched08) then
+    throw "`qwen35_0p8b_pareto_ledger` matched-budget totals disagree across arms A–D"
+  let csrR384 ← thmEqNat env v08 13
+  let csrR640 ← thmEqNat env v08 16
+  let hybH32kR256 ← thmEqNat env v08 19
+  let hybH64kR512 ← thmEqNat env v08 22
+
+  -- Extract all `VAS10` (`qwen35_4b_pareto_ledger`) exact matched-budget & BF16 byte identities
+  let v4 := `Chord.V80.VocabAllocationSparse.qwen35_4b_pareto_ledger
+  let vocab4 ← thmEqNat env v4 0
+  let hidden4 ← thmEqNat env v4 1
+  if !(← thmEqBool env v4 2) then
+    throw "`qwen35_4b_pareto_ledger` conjunct [2] expected `tied = true`"
+  let dense4 ← thmEqNat env v4 3
+  let q4a ← thmEqNat env v4 4
+  let iter5Voc4 ← thmEqNat env v4 5
+  let tiedVoc4 ← thmEqNat env v4 8
+  let (core4, voc4Chk, dense4Chk) ← thmAddPair env v4 9
+  if !(voc4Chk == tiedVoc4 && dense4Chk == dense4) then
+    throw "`qwen35_4b_pareto_ledger` conjunct [9] decomposition mismatch"
+  let ffnGrp4 ← thmEqNat env v4 10
+  let (bal4Core, bal4Voc, bal4Tot) ← thmAddPair env v4 11
+  let (full4Core, full4VocChk, full4Tot) ← thmAddPair env v4 13
+  if full4VocChk != tiedVoc4 then
+    throw "`qwen35_4b_pareto_ledger` conjunct [13] full-vocab mismatch"
+  let (ltLhs, ltRhs) ← thmLtSides env v4 16
+  let ltLhsVal ← kNat env ltLhs
+  let ltRhsVal ← kNat env ltRhs
+  if !(ltLhsVal == full4Tot && ltRhsVal == q4a && full4Tot < q4a) then
+    throw "`qwen35_4b_pareto_ledger` conjunct [16] strict `< q4A` mismatch"
+  let csrR1920 ← thmEqNat env v4 19
+
+  -- Extract 7-architecture transitive bundle (`VAS07` `seven` + `VAS04`–`VAS06` + `VAS08` `qwen35_vas_bridge`)
+  for reqThm in [
+    `Chord.V80.VocabAllocationSparse.inheritReady,
+    `Chord.V80.VocabAllocationSparse.bundle_iff,
+    `Chord.V80.VocabAllocationSparse.family,
+    `Chord.V80.VocabAllocationSparse.seven,
+    `Chord.V80.VocabAllocationSparse.qwen35_vas_bridge
+  ] do
+    match env.find? reqThm with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #46 theorem `{reqThm}`"
+
+  let (sevenNames, bundlePredName) ←
+    match env.find? `Chord.V80.VocabAllocationSparse.seven with
+    | some (.thmInfo v) =>
+      match v.type with
+      | .forallE _ _ (.forallE _ memTy concl _) _ =>
+        if !memTy.isAppOfArity ``Membership.mem 5 then
+          throw s!"unexpected membership hypothesis in `VocabAllocationSparse.seven`: `{memTy}`"
+        let archNames ← extractConstList memTy.getAppArgs[3]!
+        let predNm ←
+          if concl.isApp then
+            match concl.getAppFn with
+            | .const nm _ => pure nm
+            | other => throw s!"unexpected conclusion head in `VocabAllocationSparse.seven`: `{other}`"
+          else
+            throw s!"unexpected conclusion in `VocabAllocationSparse.seven`: `{concl}`"
+        pure (archNames, predNm)
+      | other => throw s!"unexpected type for `VocabAllocationSparse.seven`: `{other}`"
+    | _ => throw "missing theorem `Chord.V80.VocabAllocationSparse.seven`"
+
+  if sevenNames.length != 7 then
+    throw s!"expected 7 architectures in `VocabAllocationSparse.seven`, got {sevenNames.length}"
+  let mut archShortNames : List String := []
+  for nm in sevenNames do
+    let isReady ← kAppBool env `Chord.V80.ParetoHub.ready #[mkConst nm]
+    if !isReady then
+      throw s!"architecture `{nm}` in `VocabAllocationSparse.seven` is not `ParetoHub.ready`"
+    let shortNm := match nm with
+      | .str _ s => s
+      | other => other.toString
+    archShortNames := archShortNames ++ [shortNm]
+
+  -- Cross-check `VAS08` (`qwen35_vas_bridge`) conjuncts against `VAS09` & `VAS10`
+  let vb := `Chord.V80.VocabAllocationSparse.qwen35_vas_bridge
+  let vbTied08 ← thmEqBool env vb 2
+  let vbDense08 ← thmEqNat env vb 3
+  let vbMatched08 ← thmEqNat env vb 4
+  let vbCsr08 ← thmEqNat env vb 5
+  let vbTied4 ← thmEqBool env vb 6
+  let vbDense4 ← thmEqNat env vb 7
+  let vbQ4a ← thmEqNat env vb 8
+  let vbIter5Voc4 ← thmEqNat env vb 9
+  let vbBal4 ← thmEqNat env vb 10
+  let vbFull4 ← thmEqNat env vb 11
+  let vbCsr4 ← thmEqNat env vb 12
+  if !(vbTied08 && vbTied4 && vbDense08 == dense08 && vbMatched08 == matched08 &&
+       vbCsr08 == csrR640 && vbDense4 == dense4 && vbQ4a == q4a &&
+       vbIter5Voc4 == iter5Voc4 && vbBal4 == bal4Tot && vbFull4 == full4Tot &&
+       vbCsr4 == csrR1920) then
+    throw "`qwen35_vas_bridge` conjuncts disagree with `VAS09`/`VAS10`"
+
+  return Json.mkObj [
+    ("qwen35_0p8b_vas09", Json.mkObj [
+      ("arm_a_core_params", jNat armACore),
+      ("arm_a_vocab_params", jNat armAVoc),
+      ("arm_b_core_params", jNat armBCore),
+      ("arm_b_vocab_params", jNat armBVoc),
+      ("arm_c_core_params", jNat armCCore),
+      ("arm_c_vocab_params", jNat armCVoc),
+      ("arm_d_core_params", jNat armDCore),
+      ("arm_d_vocab_params", jNat armDVoc),
+      ("core_params", jNat core08),
+      ("dense_total_params", jNat dense08),
+      ("ffn_group_params", jNat ffnGrp08),
+      ("hidden_size", jNat hidden08),
+      ("lrs_csr_r384_bytes", jNat csrR384),
+      ("lrs_csr_r640_bytes", jNat csrR640),
+      ("lrs_hybrid_h32k_r256_bytes", jNat hybH32kR256),
+      ("lrs_hybrid_h64k_r512_bytes", jNat hybH64kR512),
+      ("matched_budget_total_params", jNat matched08),
+      ("tied_vocab_params", jNat tiedVoc08),
+      ("vocab_size", jNat vocab08)
+    ]),
+    ("qwen35_4b_vas10", Json.mkObj [
+      ("balanced_core_params", jNat bal4Core),
+      ("balanced_total_params", jNat bal4Tot),
+      ("balanced_vocab_params", jNat bal4Voc),
+      ("core_params", jNat core4),
+      ("dense_total_params", jNat dense4),
+      ("ffn_group_params", jNat ffnGrp4),
+      ("full_vocab_core_params", jNat full4Core),
+      ("full_vocab_total_params", jNat full4Tot),
+      ("hidden_size", jNat hidden4),
+      ("iter5_four_tier_vocab_params", jNat iter5Voc4),
+      ("iter5_q4a_total_params", jNat q4a),
+      ("lrs_csr_r1920_bytes", jNat csrR1920),
+      ("tied_vocab_params", jNat tiedVoc4),
+      ("vocab_size", jNat vocab4)
+    ]),
+    ("seven_arch_bundle_vas07", Json.mkObj [
+      ("all_ready_verified", jBool true),
+      ("bundle_predicate", jStr bundlePredName.toString),
+      ("qwen35_bridge_verified", jBool true),
+      ("seven_architectures", jArr (archShortNames.map jStr))
+    ])
+  ]
+
+/-! ## §8d. Derived Resource Ledger & Executable Hub Ledgers (`Chord.V80.ExecutableHub`, `DL01`–`DL12`, `EX01`–`EX12`) -/
+
+private partial def stripForalls (e : Expr) : Expr :=
+  match e with
+  | .forallE _ _ b _ => stripForalls b
+  | other => other
+
+private partial def collectLetsAndBody (e : Expr) : List (Name × Expr) × Expr :=
+  match e with
+  | .letE nm _ v b _ =>
+    let (rest, body) := collectLetsAndBody (b.instantiate1 v)
+    ((nm, v) :: rest, body)
+  | other => ([], other)
+
+private partial def extractSignedRat (e : Expr) : Except String (Int × Nat) := do
+  if e.isAppOfArity ``OfNat.ofNat 3 then
+    match e.getAppArgs[1]! with
+    | .lit (.natVal n) => .ok (Int.ofNat n, 1)
+    | other => .error s!"expected nat literal inside OfNat.ofNat, got `{other}`"
+  else if e.isAppOfArity ``Neg.neg 3 then
+    let (num, den) ← extractSignedRat e.getAppArgs[2]!
+    .ok (-num, den)
+  else if e.isAppOfArity ``HDiv.hDiv 6 then
+    let a := e.getAppArgs
+    let (n1, d1) ← extractSignedRat a[4]!
+    let (n2, d2) ← extractSignedRat a[5]!
+    if n2 ≤ 0 || d1 != 1 || d2 != 1 then
+      .error s!"expected simple fraction p/q with q > 0, got `{e}`"
+    else
+      .ok (n1, n2.toNat)
+  else
+    .error s!"expected real rational literal, got `{e}`"
+
+private def eqRhsRat (cs : Array Expr) (nm : Name) (idx : Nat) : Except String (Int × Nat) := do
+  let c ← getConj cs nm idx
+  if c.isAppOfArity ``Eq 3 then
+    extractSignedRat c.getAppArgs[2]!
+  else
+    .error s!"theorem `{nm}` conjunct [{idx}] is not an `Eq`: `{c}`"
+
+private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Except String Json := do
+  -- 1. Extract all 7 rows of `DL01` directly from the kernel theorem type
+  let dl01 := `Chord.V80.ExecutableHub.DL01
+  let (dl01Lhs, dl01Rhs) ← thmEqSides env dl01 0
+  let lhsRows ← kList env (kList env (kNat env)) dl01Lhs
+  let rhsRows ← kList env (kList env (kNat env)) dl01Rhs
+  if lhsRows != rhsRows then
+    throw "`DL01` LHS and RHS matrices disagree"
+  let specOrder : List String := [
+    "v80ParetoHubCanonical",
+    "ablateDenseAttn",
+    "ablateDenseFFN",
+    "ablateAdamW",
+    "ablateRank1",
+    "ablateNoRetrieval",
+    "ablateTiedVocab"
+  ]
+  if lhsRows.length != specOrder.length then
+    throw s!"`DL01` row count mismatch: expected {specOrder.length}, got {lhsRows.length}"
+  let mut dl01Entries : List (String × Json) := []
+  let mut canonLex : Nat := 0
+  let mut canonCore : Nat := 0
+  let mut ffnCore : Nat := 0
+  let mut canonNt : Nat := 0
+  for (sname, row) in specOrder.zip lhsRows do
+    match row with
+    | [lex, core, projBase, ntVal, fullR, treeB, fixOps] =>
+      if sname == "v80ParetoHubCanonical" then
+        canonLex := lex
+        canonCore := core
+        canonNt := ntVal
+      if sname == "ablateDenseFFN" then
+        ffnCore := core
+      dl01Entries := dl01Entries ++ [(sname, Json.mkObj [
+        ("core_params", jNat core),
+        ("fixed_ops", jNat fixOps),
+        ("full_reads", jNat fullR),
+        ("lexicon_params", jNat lex),
+        ("nt", jNat ntVal),
+        ("projection_base", jNat projBase),
+        ("tree_banks", jNat treeB)
+      ])]
+    | _ => throw s!"`DL01` row `{sname}` expected 7 columns, got {row.length}"
+
+  -- Cross-check `DL06` FFN parameter delta directly against `DL06` conjunct [2]
+  let dl06Delta := canonCore - ffnCore
+  match env.find? `Chord.V80.ExecutableHub.DL06 with
+  | some (.thmInfo v) =>
+    let (_, body) := collectLetsAndBody (stripForalls v.type)
+    let cs := (collectConj body).toArray
+    let c2 ← getConj cs `Chord.V80.ExecutableHub.DL06 2
+    if !c2.isAppOfArity ``Eq 3 then
+      throw "`DL06` conjunct [2] is not `Eq`"
+    let lhs2 := c2.getAppArgs[1]!
+    if !lhs2.isAppOfArity ``HAdd.hAdd 6 then
+      throw s!"`DL06` conjunct [2] LHS is not `HAdd.hAdd`: `{lhs2}`"
+    let deltaVal ← kNat env lhs2.getAppArgs[5]!
+    if deltaVal != dl06Delta then
+      throw s!"`DL06` FFN delta {deltaVal} != DL01 diff {dl06Delta}"
+  | _ => throw "missing theorem `Chord.V80.ExecutableHub.DL06`"
+
+  -- 2. Extract `isoLedger` (`reinvested` 0-byte iso-storage witness) & `DL08` (`invest C 960`)
+  let iso := `Chord.V80.ExecutableHub.isoLedger
+  let reinvReady ← thmEqBool env iso 0
+  if !reinvReady then
+    throw "`isoLedger` conjunct [0] expected `ready reinvested = true`"
+  let (isoCoreLhs, isoCoreRhs) ← thmEqSides env iso 1
+  let reinvCore ← kNat env isoCoreLhs
+  let isoCoreTerms ← extractAddTerms env isoCoreRhs
+  let coreGain ←
+    match isoCoreTerms with
+    | [cBase, cGain] =>
+      if cBase != canonCore || cBase + cGain != reinvCore then
+        throw "`isoLedger` conjunct [1] core reinvestment mismatch"
+      pure cGain
+    | _ => throw "`isoLedger` conjunct [1] expected 2 addends"
+  let (isoLexLhs, isoLexRhs) ← thmEqSides env iso 2
+  let reinvLex ← kNat env isoLexLhs
+  let isoLexTerms ← extractAddTerms env isoLexRhs
+  let lexGain ←
+    match isoLexTerms with
+    | [lBase, lGain] =>
+      if lBase != canonLex || lBase + lGain != reinvLex then
+        throw "`isoLedger` conjunct [2] lexicon reinvestment mismatch"
+      pure lGain
+    | _ => throw "`isoLedger` conjunct [2] expected 2 addends"
+  let (gCoreChk, gLexChk, lexTotChk) ← thmAddPair env iso 3
+  if !(gCoreChk == coreGain && gLexChk == lexGain && lexTotChk == canonLex) then
+    throw "`isoLedger` conjunct [3] 0-byte conservation mismatch"
+  let reinvNt ← thmEqNat env iso 4
+  if reinvNt != canonNt then
+    throw s!"`isoLedger` conjunct [4] nt mismatch: {reinvNt} != {canonNt}"
+  let reinvTied ← kBool env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.tied)
+    (mkConst `Chord.V80.ExecutableHub.reinvested))
+  let reinvTails ← kList env (kPair env (kNat env) (kNat env))
+    (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.tails) (mkConst `Chord.V80.ExecutableHub.reinvested))
+  let investC960 := mkAppN (mkConst `Chord.V80.ExecutableHub.invest)
+    #[mkConst `Chord.V80.ExecutableHub.C, litNat 960]
+  let investC960Ready ← kAppBool env `Chord.V80.ParetoHub.ready #[investC960]
+  if !investC960Ready then
+    throw "`invest C 960` is not `ParetoHub.ready`"
+  let investC960Lex ← kAppNat env `Chord.V80.ExecutableHub.lexiconParams #[investC960]
+
+  -- 3. Extract 5-tier `ConstraintProvenance` lattice (`strengthLoss`), `tinySpec`, `EX12`, & `partialCancellation`
+  let provProved ← kAppNat env `Chord.V80.ExecutableHub.strengthLoss
+    #[mkConst `Chord.V80.ExecutableHub.ConstraintProvenance.proved]
+  let provMeas ← kAppNat env `Chord.V80.ExecutableHub.strengthLoss
+    #[mkConst `Chord.V80.ExecutableHub.ConstraintProvenance.measured_hw]
+  let provSamp ← kAppNat env `Chord.V80.ExecutableHub.strengthLoss
+    #[mkConst `Chord.V80.ExecutableHub.ConstraintProvenance.sampled_eval]
+  let provAnal ← kAppNat env `Chord.V80.ExecutableHub.strengthLoss
+    #[mkConst `Chord.V80.ExecutableHub.ConstraintProvenance.analytical_estimate]
+  let provUnav ← kAppNat env `Chord.V80.ExecutableHub.strengthLoss
+    #[mkConst `Chord.V80.ExecutableHub.ConstraintProvenance.unavailable]
+
+  let tinyC := mkConst `Chord.V80.ExecutableHub.tinySpec
+  let tinyReady ← kAppBool env `Chord.V80.ParetoHub.ready #[tinyC]
+  let tinyD ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.d) tinyC)
+  let tinyV ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.vocab) tinyC)
+  let tinyB ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.banks) tinyC)
+  let tinyDraft ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.draft) tinyC)
+  let tinyOps ← kList env (fun _ => pure ()) (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.ops) tinyC)
+  let tinyOpsLen := tinyOps.length
+
+  -- Extract `EX12` complete negative-covariance cancellation constants from kernel theorem type
+  let (ex12ANum, ex12ADen, ex12BNeg, ex12VarA, ex12VarB, ex12CovNeg, ex12JointKl) ←
+    match env.find? `Chord.V80.ExecutableHub.EX12 with
+    | some (.thmInfo v) =>
+      let (lets, body) := collectLetsAndBody (stripForalls v.type)
+      let vExpr ← match lets.find? fun p => p.1 == `V with
+        | some (_, e) => pure e
+        | none => throw "missing `let V` in `EX12`"
+      if !vExpr.isAppOfArity `Chord.V80.ExecutableHub.tiny 2 then
+        throw s!"unexpected `let V` in `EX12`: `{vExpr}`"
+      let (aN, aD) ← extractSignedRat vExpr.getAppArgs[0]!
+      let (bN, bD) ← extractSignedRat vExpr.getAppArgs[1]!
+      if aN ≤ 0 || bN ≥ 0 || bD != 1 then
+        throw s!"unexpected `EX12` parameters: a={aN}/{aD}, b={bN}/{bD}"
+      let cs := (collectConj body).toArray
+      let (vaN, vaD) ← eqRhsRat cs `Chord.V80.ExecutableHub.EX12 5
+      let (vbN, vbD) ← eqRhsRat cs `Chord.V80.ExecutableHub.EX12 6
+      let (cvN, cvD) ← eqRhsRat cs `Chord.V80.ExecutableHub.EX12 7
+      let (klN, klD) ← eqRhsRat cs `Chord.V80.ExecutableHub.EX12 10
+      if vaN ≤ 0 || vaD != 1 || vbN ≤ 0 || vbD != 1 || cvN ≥ 0 || cvD != 1 || klN < 0 || klD != 1 then
+        throw s!"unexpected `EX12` rational witnesses"
+      pure (aN.toNat, aD, (-bN).toNat, vaN.toNat, vbN.toNat, (-cvN).toNat, klN.toNat)
+    | _ => throw "missing theorem `Chord.V80.ExecutableHub.EX12`"
+
+  -- Extract `partialCancellation` constants from kernel theorem type
+  let (pcANum, pcADen, pcBNegNum, pcBNegDen, pcVarA, pcVarBNum, pcVarBDen,
+       pcCovNegNum, pcCovNegDen, pcVarJNum, pcVarJDen) ←
+    match env.find? `Chord.V80.ExecutableHub.partialCancellation with
+    | some (.thmInfo v) =>
+      let (lets, body) := collectLetsAndBody (stripForalls v.type)
+      let qExpr ← match lets.find? fun p => p.1 == `q with
+        | some (_, e) => pure e
+        | none => throw "missing `let q` in `partialCancellation`"
+      if !qExpr.isAppOfArity `Chord.V80.ExecutableHub.tinyLogits 2 then
+        throw s!"unexpected `let q` in `partialCancellation`: `{qExpr}`"
+      let (aN, aD) ← extractSignedRat qExpr.getAppArgs[0]!
+      let (bN, bD) ← extractSignedRat qExpr.getAppArgs[1]!
+      if aN ≤ 0 || bN ≥ 0 then
+        throw s!"unexpected `partialCancellation` parameters"
+      let cs := (collectConj body).toArray
+      let (vaN, vaD) ← eqRhsRat cs `Chord.V80.ExecutableHub.partialCancellation 1
+      let (vbN, vbD) ← eqRhsRat cs `Chord.V80.ExecutableHub.partialCancellation 2
+      let (cvN, cvD) ← eqRhsRat cs `Chord.V80.ExecutableHub.partialCancellation 3
+      let (vjN, vjD) ← eqRhsRat cs `Chord.V80.ExecutableHub.partialCancellation 4
+      if vaN ≤ 0 || vaD != 1 || vbN ≤ 0 || cvN ≥ 0 || vjN ≤ 0 then
+        throw s!"unexpected `partialCancellation` rational witnesses"
+      pure (aN.toNat, aD, (-bN).toNat, bD, vaN.toNat, vbN.toNat, vbD,
+            (-cvN).toNat, cvD, vjN.toNat, vjD)
+    | _ => throw "missing theorem `Chord.V80.ExecutableHub.partialCancellation`"
+
+  -- Verify all core Module #47 theorems exist in compiled kernel environment
+  for reqThm in [
+    `Chord.V80.ExecutableHub.DL01,
+    `Chord.V80.ExecutableHub.DL02,
+    `Chord.V80.ExecutableHub.DL03,
+    `Chord.V80.ExecutableHub.DL04,
+    `Chord.V80.ExecutableHub.DL05,
+    `Chord.V80.ExecutableHub.DL06,
+    `Chord.V80.ExecutableHub.DL07,
+    `Chord.V80.ExecutableHub.DL08,
+    `Chord.V80.ExecutableHub.isoLedger,
+    `Chord.V80.ExecutableHub.exactReinvestment,
+    `Chord.V80.ExecutableHub.derivedCanonicalAblationPareto,
+    `Chord.V80.ExecutableHub.derivedCanonicalPositivePrice,
+    `Chord.V80.ExecutableHub.supported,
+    `Chord.V80.ExecutableHub.EX01,
+    `Chord.V80.ExecutableHub.EX02,
+    `Chord.V80.ExecutableHub.EX03,
+    `Chord.V80.ExecutableHub.normalized,
+    `Chord.V80.ExecutableHub.EX04,
+    `Chord.V80.ExecutableHub.EX05,
+    `Chord.V80.ExecutableHub.EX06,
+    `Chord.V80.ExecutableHub.EX07,
+    `Chord.V80.ExecutableHub.EX08,
+    `Chord.V80.ExecutableHub.EX09,
+    `Chord.V80.ExecutableHub.EX10,
+    `Chord.V80.ExecutableHub.EX11,
+    `Chord.V80.ExecutableHub.EX12,
+    `Chord.V80.ExecutableHub.partialCancellation,
+    `Chord.V80.ExecutableHub.tinyCompileFamily,
+    `Chord.V80.ExecutableHub.propagatedGramCancellation,
+    `Chord.V80.ExecutableHub.strengthLoss_worst,
+    `Chord.V80.ExecutableHub.QualityEvidence.loss_le_certifiedValue,
+    `Chord.V80.ExecutableHub.DL11,
+    `Chord.V80.ExecutableHub.DL12,
+    `Chord.V80.ExecutableHub.workloadMismatchRejected,
+    `Chord.V80.ExecutableHub.fixedLengthSubstitutionBlocked,
+    `Chord.V80.ExecutableHub.timingEvidenceSoundness,
+    `Chord.V80.ExecutableHub.crossStudentMeasurementRejected
+  ] do
+    match env.find? reqThm with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #47 theorem `{reqThm}`"
+
+  return Json.mkObj [
+    ("dl01_seven_spec_ledgers", Json.mkObj dl01Entries),
+    ("executable_hub_witnesses", Json.mkObj [
+      ("core_theorems_verified", jBool true),
+      ("ex12_complete_cancellation", Json.mkObj [
+        ("a_den", jNat ex12ADen),
+        ("a_num", jNat ex12ANum),
+        ("b_neg", jNat ex12BNeg),
+        ("cov_neg", jNat ex12CovNeg),
+        ("joint_kl", jNat ex12JointKl),
+        ("var_a", jNat ex12VarA),
+        ("var_b", jNat ex12VarB)
+      ]),
+      ("partial_cancellation", Json.mkObj [
+        ("a_den", jNat pcADen),
+        ("a_num", jNat pcANum),
+        ("b_neg_den", jNat pcBNegDen),
+        ("b_neg_num", jNat pcBNegNum),
+        ("cov_neg_den", jNat pcCovNegDen),
+        ("cov_neg_num", jNat pcCovNegNum),
+        ("var_a", jNat pcVarA),
+        ("var_b_den", jNat pcVarBDen),
+        ("var_b_num", jNat pcVarBNum),
+        ("var_joint_den", jNat pcVarJDen),
+        ("var_joint_num", jNat pcVarJNum)
+      ]),
+      ("provenance_strength_loss", Json.mkObj [
+        ("analytical_estimate", jNat provAnal),
+        ("measured_hw", jNat provMeas),
+        ("proved", jNat provProved),
+        ("sampled_eval", jNat provSamp),
+        ("unavailable", jNat provUnav)
+      ]),
+      ("tiny_spec", Json.mkObj [
+        ("banks", jNat tinyB),
+        ("d", jNat tinyD),
+        ("draft", jNat tinyDraft),
+        ("ops_length", jNat tinyOpsLen),
+        ("ready", jBool tinyReady),
+        ("vocab", jNat tinyV)
+      ])
+    ]),
+    ("iso_storage_reinvestment", Json.mkObj [
+      ("canonical_lexicon_params", jNat canonLex),
+      ("core_param_gain", jNat coreGain),
+      ("dense_ffn_param_delta_dl06", jNat dl06Delta),
+      ("invest_c_960_lexicon_params", jNat investC960Lex),
+      ("invest_c_960_ready", jBool investC960Ready),
+      ("lexicon_param_gain", jNat lexGain),
+      ("reinvested_core_params", jNat reinvCore),
+      ("reinvested_lexicon_params", jNat reinvLex),
+      ("reinvested_nt", jNat reinvNt),
+      ("reinvested_ready", jBool reinvReady),
+      ("reinvested_tails", jArr (reinvTails.map fun (a, b) => jNatList [a, b])),
+      ("reinvested_tied", jBool reinvTied)
+    ])
+  ]
+
 /-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
 
 private def isChordModule (modName : Name) : Bool :=
@@ -1559,6 +2048,8 @@ def main (args : List String) : IO UInt32 := do
     let adaptJson ← IO.ofExcept (ChordExportSpecs.exportAdaptiveRetrievalSpecs env)
     let fiveJson ← IO.ofExcept (ChordExportSpecs.exportFiveLaneLedgers env)
     let dhi2Json ← IO.ofExcept (ChordExportSpecs.exportDenseToHybridIter2Ledgers env)
+    let vasJson ← IO.ofExcept (ChordExportSpecs.exportVocabAllocationSparseLedgers env)
+    let dlExJson ← IO.ofExcept (ChordExportSpecs.exportDerivedLedgerAndExecutableHubLedgers env)
     let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
       ("adaptive_retrieval_specs", adaptJson),
       ("chord_file_sha256", Json.mkObj hashes),
@@ -1567,6 +2058,7 @@ def main (args : List String) : IO UInt32 := do
       ("declared_definitions", Json.arr (defs.map Json.str)),
       ("declared_theorems", Json.arr (thms.map Json.str)),
       ("dense_to_hybrid_iter2_ledgers", dhi2Json),
+      ("derived_ledger_executable_hub_ledgers", dlExJson),
       ("five_lane_ledgers", fiveJson),
       ("hub_specs", hubJson),
       ("lean_version", Json.str Lean.versionString),
@@ -1574,7 +2066,8 @@ def main (args : List String) : IO UInt32 := do
       ("module_count", Json.num modCount),
       ("ooc_ledgers", oocJson),
       ("provenance_traces_verified", Json.bool true),
-      ("schema_version", Json.str "chord.v8_0.lean_certified_specs.v1")
+      ("schema_version", Json.str "chord.v8_0.lean_certified_specs.v1"),
+      ("vocab_allocation_sparse_ledgers", vasJson)
     ]
     let rendered := payload.pretty 80 ++ "\n"
     match cfg.outPath with

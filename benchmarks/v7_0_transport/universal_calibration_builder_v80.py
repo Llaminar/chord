@@ -95,7 +95,6 @@ from chord_v80.calibration import (  # noqa: E402, F401
     _resolve_hf_text_backbone_v80,
     _run_smoke,
     _seed_mandatory_cell_rows_gpu_v80,
-    _select_exposure_floor_flags_host_v80,
     _select_exposure_floor_records_gpu_v80,
     _strict_bool_scalar_tensor_v80,
     _symmetrize_safe_v80,

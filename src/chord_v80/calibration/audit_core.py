@@ -340,13 +340,12 @@ def _audit_parts_v80(
                     all_vmask = torch.cat(m_parts, dim=0)
                     n_tot_r = int(all_rows.shape[0])
                     if n_tot_r > 0:
-                        for k_i in range(int(st_idx_seq.numel())):
-                            idx_k = st_idx_seq[k_i]
-                            valid_k = (idx_k >= 0) & (idx_k < n_tot_r)
-                            safe_idx = idx_k.clamp(0, n_tot_r - 1).reshape(1)
-                            row_k = all_rows.index_select(0, safe_idx)[0]
-                            vm_k = all_vmask.index_select(0, safe_idx)[0]
-                            meter.update(row_k, accept=valid_k & vm_k)
+                        valid_k = (st_idx_seq >= 0) & (st_idx_seq < n_tot_r)
+                        safe_idx = st_idx_seq.clamp(0, n_tot_r - 1)
+                        meter.update_batch(
+                            all_rows.index_select(0, safe_idx),
+                            accept=valid_k & all_vmask.index_select(0, safe_idx),
+                        )
                     del all_rows, all_vmask, r_parts, m_parts
                 else:
                     row_offset = 0
@@ -356,13 +355,11 @@ def _audit_parts_v80(
                         n_b = int(rows.shape[0])
                         if st_sel_mask is not None and row_offset + n_b <= int(st_sel_mask.numel()):
                             use_mask = vmask & st_sel_mask[row_offset : row_offset + n_b]
-                            for r_i in range(n_b):
-                                meter.update(rows[r_i], accept=use_mask[r_i])
+                            meter.update_batch(rows, accept=use_mask)
                         else:
                             if added < cfg.max_selected_feature_rows:
                                 n_r = min(n_b, cfg.max_selected_feature_rows - added)
-                                for r_i in range(n_r):
-                                    meter.update(rows[r_i], accept=vmask[r_i])
+                                meter.update_batch(rows[:n_r], accept=vmask[:n_r])
                                 added += n_r
                         row_offset += n_b
                 meter.refresh()

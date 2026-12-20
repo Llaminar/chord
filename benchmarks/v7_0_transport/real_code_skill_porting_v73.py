@@ -7,13 +7,18 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import torch
+# AGENTS.md Rule 5 (#1361/B13): unconditionally enable cuBLAS Ozaki FP64 Tensor-Core emulation BEFORE torch/CUDA
+os.environ["CUBLAS_EMULATE_DOUBLE_PRECISION"] = "1"
+os.environ["CUBLAS_EMULATION_STRATEGY"] = "performant"
+
+import torch  # noqa: E402
 
 _THIS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parents[1]
@@ -33,6 +38,7 @@ from chord_v80.skill_porting import (  # noqa: E402, F401
     _MAX_VALID_SEED,
     _PYTHON_PRIORITY_STRINGS,
     REAL_CODE_SKILL_PORT_SCHEMA_V73,
+    NineArmTrialConfigV80,
     RealCodePortConfigV73,
     _apply_sandbox_rlimits,
     _build_live_dataset_provenance,
@@ -70,6 +76,8 @@ from chord_v80.skill_porting import (  # noqa: E402, F401
     load_v73_transport_deps,
     match_relative_layer_indices_v73,
     parse_and_validate_cli_v73,
+    run_live_hf_nine_arm_trial_v80,
+    run_nine_arm_skill_trial_v80,
     run_python_unittest_sandboxed_v73,
     run_real_code_port_pipeline_v73,
     summarize_problem_flips_v73,
@@ -129,14 +137,17 @@ def _run_live_hf_real_code_port(
     usp73._check_int(seed, "seed", min_val=0, max_val=_MAX_VALID_SEED)
     cfg.validate()
 
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "Live HF code skill porting requires a CUDA GPU (AGENTS.md Rule 1: CPU live execution is prohibited)."
+        )
     from datasets import load_dataset  # type: ignore[import-untyped]
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
 
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device("cuda")
     load_dt = _select_live_cuda_dtype(dev)
     t0 = time.perf_counter()
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
 
     tok_a = AutoTokenizer.from_pretrained(source_hf, trust_remote_code=False)
     tok_b = AutoTokenizer.from_pretrained(target_hf, trust_remote_code=False)
@@ -148,18 +159,11 @@ def _run_live_hf_real_code_port(
     mbpp_val = list(load_dataset("google-research-datasets/mbpp", "full", split="validation"))
     mbpp_full_test = list(load_dataset("google-research-datasets/mbpp", "full", split="test"))
     mbpp_san_test = list(load_dataset("google-research-datasets/mbpp", "sanitized", split="test"))
-    wt_train = [
-        str(r["text"]) for r in load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
-        if len(str(r["text"]).strip()) > 80
-    ]
-    wt_val = [
-        str(r["text"]) for r in load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
-        if len(str(r["text"]).strip()) > 80
-    ]
-    wt_test = [
-        str(r["text"]) for r in load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
-        if len(str(r["text"]).strip()) > 80
-    ]
+    def _wt(split: str) -> list[str]:
+        rows = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
+        return [str(r["text"]) for r in rows if len(str(r["text"]).strip()) > 80]
+
+    wt_train, wt_val, wt_test = _wt("train"), _wt("validation"), _wt("test")
     return run_real_code_port_pipeline_v73(
         mod_a, mod_b, tok_a, tok_b,
         mbpp_train=mbpp_train, mbpp_val=mbpp_val, mbpp_full_test=mbpp_full_test, mbpp_san_test=mbpp_san_test,
@@ -187,39 +191,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.smoke:
         rep = _run_smoke(output_json=args.output_json, seed=args.seed)
+        s2 = rep["stage2_shared_code_adapter"]
+        ppl = rep["heldout_full_vocab_ppl"]
         sm_summary = {
             "smoke_bijection_selected": rep["shared_vocab_bijection"]["n_selected"],
             "smoke_stage1_accepted": rep["stage1_multilayer_ffn_graft"]["layers_accepted"],
-            "smoke_stage2_accepted": bool(rep["stage2_shared_code_adapter"]["accepted"] >= 0.5),
-            "smoke_stage2_certificate_valid": rep["stage2_shared_code_adapter"]["certificate_valid"],
-            "smoke_stage2_skill_pre": rep["stage2_shared_code_adapter"]["test_skill_kl_pre"],
-            "smoke_stage2_skill_post": rep["stage2_shared_code_adapter"]["test_skill_kl_post"],
-            "smoke_stage2_base_post": rep["stage2_shared_code_adapter"]["test_base_kl_post"],
-            "smoke_code_ppl_pre": rep["heldout_full_vocab_ppl"]["base_code_ppl"],
-            "smoke_code_ppl_post": rep["heldout_full_vocab_ppl"]["ported_code_ppl"],
+            "smoke_stage2_accepted": bool(s2["accepted"] >= 0.5),
+            "smoke_stage2_certificate_valid": s2["certificate_valid"],
+            "smoke_stage2_skill_pre": s2["test_skill_kl_pre"],
+            "smoke_stage2_skill_post": s2["test_skill_kl_post"],
+            "smoke_stage2_base_post": s2["test_base_kl_post"],
+            "smoke_code_ppl_pre": ppl["base_code_ppl"],
+            "smoke_code_ppl_post": ppl["ported_code_ppl"],
             "smoke_sandbox_delta_pass_pct": rep["sandbox_flip_smoke"]["delta_pass_at_1_pct"],
         }
         print(dumps_strict_rfc8259(sm_summary, indent=2))
         return 0
-    rep = _run_live_hf_real_code_port(
-        args.source_hf, args.target_hf, cfg=cfg,
-        n_fit=live_params["n_fit"], n_val=live_params["n_val"], n_test=live_params["n_test"],
-        n_mbpp_eval=live_params["n_mbpp"], eval_ppl_tokens=live_params["eval_ppl_tokens"],
-        output_json=args.output_json, seed=args.seed,
-    )
-    print(
-        dumps_strict_rfc8259(
-            {
-                k: rep[k]
-                for k in (
-                    "certificate_valid", "shared_vocab_bijection", "stage1_multilayer_ffn_graft",
-                    "stage2_shared_code_adapter", "ur12_full_vocab_verification",
-                    "heldout_full_vocab_ppl", "functional_mbpp_eval", "timings_sec", "vram_bytes",
-                )
-            },
-            indent=2,
+    if live_params.get("trial_v80"):
+        # B03: Enforce confirmatory sample size (>= 200 unique components) & >= 5 matched random seeds on CLI!
+        if args.n_mbpp is not None and live_params["n_mbpp"] < 200:
+            parser.error("--trial-v80 requires --n-mbpp >= 200 (confirmatory sample size)")
+        if live_params["n_random_seeds"] < 5:
+            parser.error("--trial-v80 requires --n-random-seeds >= 5 (confirmatory control panel)")
+        trial_cfg = NineArmTrialConfigV80(
+            min_test_tasks=200,
+            max_test_tasks=live_params["n_mbpp"] if args.n_mbpp is not None else None,
+            n_random_seeds=live_params["n_random_seeds"], decode_batch_size=live_params["decode_batch_size"],
+            n_bootstrap=live_params["n_bootstrap"], sandbox_workers=live_params["sandbox_workers"],
+            recipient_eta=live_params["recipient_eta"],
         )
+        rep = run_live_hf_nine_arm_trial_v80(
+            args.source_hf, args.target_hf, cfg=cfg, trial_cfg=trial_cfg, n_fit=live_params["n_fit"],
+            n_val=live_params["n_val"], eval_ppl_tokens=live_params["eval_ppl_tokens"],
+            output_json=args.output_json, seed=args.seed,
+        )
+        keys = (
+            "schema_version", "donor_eligibility", "validation_acceptance_gate",
+            "statistics_full_test", "timings_sec", "vram_bytes",
+        )
+        print(dumps_strict_rfc8259({k: rep[k] for k in keys}, indent=2))
+        return 0
+    rep = _run_live_hf_real_code_port(
+        args.source_hf, args.target_hf, cfg=cfg, n_fit=live_params["n_fit"], n_val=live_params["n_val"],
+        n_test=live_params["n_test"], n_mbpp_eval=live_params["n_mbpp"],
+        eval_ppl_tokens=live_params["eval_ppl_tokens"], output_json=args.output_json, seed=args.seed,
     )
+    keys_v73 = (
+        "certificate_valid", "shared_vocab_bijection", "stage1_multilayer_ffn_graft",
+        "stage2_shared_code_adapter", "ur12_full_vocab_verification",
+        "heldout_full_vocab_ppl", "functional_mbpp_eval", "timings_sec", "vram_bytes",
+    )
+    print(dumps_strict_rfc8259({k: rep[k] for k in keys_v73}, indent=2))
     return 0
 
 

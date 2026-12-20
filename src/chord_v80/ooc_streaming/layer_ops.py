@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +35,63 @@ def _ffn_candidate_width_grid(f_dim: int, keep_ratio: float) -> tuple[list[int],
     return grid, target
 
 
+def _effective_ridge_mu_device_v80(
+    a_tiles: Sequence[Tensor],
+    *,
+    ridge_mu: float,
+    ridge_rel_floor: float = 5e-4,
+) -> Tensor:
+    """Pure-device scale-relative ridge floor ``mu_eff = max(mu, c * ||A||_F^2)`` (0 host syncs).
+
+    Using ``||A||_F^2 = tr(A A^T) >= lambda_max(A A^T)`` provably guarantees Cholesky pivot
+    stability and Woodbury non-cancellation across layers with ``10^7x`` massive activations
+    while preserving NaN/Inf fail-closed propagation.
+    """
+    dev = a_tiles[0].device
+    mu_t = torch.full((), float(ridge_mu), dtype=torch.float64, device=dev)
+    if float(ridge_rel_floor) <= 0.0:
+        return mu_t
+    frob_sq = torch.zeros((), dtype=torch.float64, device=dev)
+    for a_t in a_tiles:
+        a64 = a_t.to(torch.float64)
+        frob_sq = frob_sq + a64.pow(2).sum()
+    safe_frob = torch.where(torch.isfinite(frob_sq), frob_sq, torch.zeros_like(frob_sq))
+    return torch.maximum(mu_t, float(ridge_rel_floor) * safe_frob)
+
+
+def _scaled_tiled_woodbury_obs_v80(
+    a_tiles: Sequence[Tensor],
+    y_target: Tensor,
+    *,
+    ridge_mu: float,
+    ridge_rel_floor: float = 5e-4,
+    w_down_tiles: Sequence[Tensor] | None = None,
+    w_down_norm_sq_tiles: Sequence[Tensor] | None = None,
+    fisher_diag: Tensor | None = None,
+    min_pivot: float = 1e-5,
+    compute_w_ridge: bool = False,
+) -> tuple[dict[str, Any], Tensor]:
+    """Exact scale-invariant tiled Woodbury OBS at ``mu_eff = max(mu, c * ||A||_F^2)`` (0 host syncs)."""
+    mu_eff = _effective_ridge_mu_device_v80(a_tiles, ridge_mu=ridge_mu, ridge_rel_floor=ridge_rel_floor)
+    ratio = mu_eff / float(ridge_mu)
+    scale = torch.rsqrt(ratio)
+    a_scaled = [a_t.to(torch.float64) * scale for a_t in a_tiles]
+    obs = tiled_dual_ridge_and_woodbury_obs_v80(
+        a_scaled,
+        y_target,
+        ridge_mu=ridge_mu,
+        w_down_tiles=w_down_tiles,
+        w_down_norm_sq_tiles=w_down_norm_sq_tiles,
+        fisher_diag=fisher_diag,
+        min_pivot=min_pivot,
+        compute_w_ridge=compute_w_ridge,
+    )
+    if obs["salience_tiles"] is not None:
+        obs["salience_tiles"] = [s_t * ratio for s_t in obs["salience_tiles"]]
+    obs["h_inv_diag_tiles"] = [h_t / ratio for h_t in obs["h_inv_diag_tiles"]]
+    return obs, mu_eff
+
+
 def _refit_kept_down_proj_device_v80(
     a_kept: Tensor,
     y_target: Tensor,
@@ -42,17 +100,25 @@ def _refit_kept_down_proj_device_v80(
     ridge_mu: float,
     orig_dtype: torch.dtype,
     min_pivot: float = 1e-5,
+    ridge_rel_floor: float = 5e-4,
 ) -> tuple[Tensor, Tensor]:
-    """Exact ``O(N_cal^2)`` dual-ridge refit for kept FFN neurons (never forms ``[f, f]``)."""
+    """Exact ``O(N_cal^2)`` ΔW-centered Tikhonov dual-ridge refit (never forms ``[f, f]``).
+
+    Solves ``min_W ||A W^T - Y||_F^2 + mu_eff ||W - W_init||_F^2`` via the exact dual identity
+    ``W = W_init + (Y - A W_init^T)^T (A A^T + mu_eff I)^{-1} A``, preserving 100% of
+    pretrained orthogonal nullspace weights when ``N_cal < F_keep``.
+    """
     n_cal, _ = a_kept.shape
     dev = a_kept.device
     a64 = a_kept.to(torch.float64)
     y64 = y_target.to(torch.float64)
-    mu = float(ridge_mu)
+    w_init_64 = w_down_kept_init.to(torch.float64)
+    mu_eff = _effective_ridge_mu_device_v80([a64], ridge_mu=ridge_mu, ridge_rel_floor=ridge_rel_floor)
 
-    m_dual = a64 @ a64.transpose(0, 1) + mu * torch.eye(n_cal, dtype=torch.float64, device=dev)
-    u_sol, ok = _device_spd_cholesky_solve_f64(m_dual, y64, min_pivot=min_pivot)
-    w_new_64 = u_sol.transpose(0, 1) @ a64
+    resid64 = y64 - a64 @ w_init_64.transpose(0, 1)
+    m_dual = a64 @ a64.transpose(0, 1) + mu_eff * torch.eye(n_cal, dtype=torch.float64, device=dev)
+    u_sol, ok = _device_spd_cholesky_solve_f64(m_dual, resid64, min_pivot=min_pivot)
+    w_new_64 = w_init_64 + u_sol.transpose(0, 1) @ a64
 
     w_cand = w_new_64.to(orig_dtype)
     ok_final = ok & torch.isfinite(w_cand).all()
@@ -93,6 +159,7 @@ def _compress_moe_expert_device_v80(
     ridge_mu: float,
     compute_dtype: torch.dtype,
     fisher_diag: Tensor | None = None,
+    ridge_rel_floor: float = 5e-4,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Compress one MoE expert on GPU via weighted Dual Ridge + Woodbury OBS (0 host syncs)."""
     wg64 = wg.to(torch.float64)
@@ -119,10 +186,11 @@ def _compress_moe_expert_device_v80(
     a_s_w = torch.where(has_route_s, sw_s * act_s_raw, torch.zeros_like(act_s_raw))
     y_t_w = torch.where(has_route_t, sw_t * y_t_safe, torch.zeros_like(y_t_safe))
 
-    obs_e = tiled_dual_ridge_and_woodbury_obs_v80(
+    obs_e, _ = _scaled_tiled_woodbury_obs_v80(
         [a_t_w],
         y_t_w,
         ridge_mu=ridge_mu,
+        ridge_rel_floor=ridge_rel_floor,
         w_down_tiles=[wd64],
         fisher_diag=fisher_diag,
         compute_w_ridge=False,
@@ -136,7 +204,12 @@ def _compress_moe_expert_device_v80(
     wd_k_init = wd.to(compute_dtype).index_select(1, keep_i)
     a_s_k_w = a_s_w.index_select(1, keep_i)
     wd_k, refit_ok = _refit_kept_down_proj_device_v80(
-        a_s_k_w, y_t_w, wd_k_init, ridge_mu=ridge_mu, orig_dtype=compute_dtype
+        a_s_k_w,
+        y_t_w,
+        wd_k_init,
+        ridge_mu=ridge_mu,
+        orig_dtype=compute_dtype,
+        ridge_rel_floor=ridge_rel_floor,
     )
     ok_all = (
         obs_e["ok"]

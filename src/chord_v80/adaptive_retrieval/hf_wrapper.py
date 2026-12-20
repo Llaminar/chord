@@ -245,9 +245,10 @@ class AdaptiveDyadicHFAttentionWrapperV80(nn.Module):
                     if q_len > self.max_seqlen:
                         raise ValueError(f"Dense CUDA prefill length {q_len} exceeds max_seqlen={self.max_seqlen}")
                     kv_pre = _extract_key_valid_mask_from_attn_mask(attention_mask, bsz, q_len)
+                    alloc_cap = min(self.max_seqlen, q_len + 2048)
                     active_cache = AdaptiveDyadicDecodeCacheV80(
                         bsz,
-                        self.max_seqlen,
+                        alloc_cap,
                         num_heads,
                         num_kv_heads,
                         head_dim,
@@ -267,10 +268,10 @@ class AdaptiveDyadicHFAttentionWrapperV80(nn.Module):
                     assert existing_cache is not None
                     active_cache = existing_cache
                     self._cache = active_cache
-                    if active_cache.cur_len >= self.max_seqlen:
+                    if active_cache.cur_len >= active_cache.max_seqlen:
                         raise ValueError(
                             f"Dense CUDA decode cache full at cur_len={active_cache.cur_len} == "
-                            f"max_seqlen={self.max_seqlen}"
+                            f"max_seqlen={active_cache.max_seqlen}"
                         )
                     t_idx = active_cache.cur_len
                     kv_all = _extract_key_valid_mask_from_attn_mask(attention_mask, bsz, t_idx + 1)
@@ -475,10 +476,13 @@ class AdaptiveDyadicHFAttentionWrapperV80(nn.Module):
         elif use_cache:
             start_fresh, existing_cache = self._resolve_hf_cache_state(q_len, bsz, hf_cache)
             if start_fresh:
+                if q_len > self.max_seqlen:
+                    raise ValueError(f"Prefill length {q_len} exceeds max_seqlen {self.max_seqlen}")
                 kv_mask = _extract_key_valid_mask_from_attn_mask(attention_mask, bsz, q_len)
+                alloc_cap = min(self.max_seqlen, q_len + 2048)
                 new_cache = AdaptiveDyadicDecodeCacheV80(
                     bsz,
-                    self.max_seqlen,
+                    alloc_cap,
                     num_heads,
                     num_kv_heads,
                     head_dim,

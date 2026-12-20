@@ -20,6 +20,10 @@ from chord_v80.dense_to_hybrid.design_d import (
     wy_fused_physical_delta_step_v80,
 )
 from chord_v80.dense_to_hybrid.ledgers import GroupRoutingSpecV80
+from chord_v80.dense_to_hybrid.triton_design_d import (
+    can_use_triton_design_d_v80,
+    triton_design_d_recurrence_v80,
+)
 from chord_v80.dense_to_hybrid.validators import (
     _no_autocast_ctx,
     _validate_bool_strict,
@@ -98,24 +102,28 @@ def _solve_box_constrained_partition_ols_v80(
         s2_pins = (0.0, 4.0) if use_cumulant else (0.0,)
         for s2p in s2_pins:
             s2_t = torch.full_like(a11, s2p)
-            sz_1 = torch.where(a11 > 1e-30, (r1 - s2p * a12) / a11.clamp_min(1e-30), z0)
+            a11_ok = a11 > 1e-300
+            a11_s = torch.where(a11_ok, a11, torch.ones_like(a11))
+            sz_1 = torch.where(a11_ok, (r1 - s2p * a12) / a11_s, z0)
             _eval_and_keep(sz_1, s2_t, _b_of(sz_1, s2_t))
             for s1p in (-4.0, 4.0):
                 s1_t = torch.full_like(a11, s1p)
                 _eval_and_keep(s1_t, s2_t, _b_of(s1_t, s2_t))
 
         if use_cumulant:
-            # Unconstrained 2x2 closed-form solve on interior (scale-free exact det).
+            # Unconstrained 2x2 closed-form solve on interior (scale-invariant det threshold `B07`).
             det = a11 * a22 - a12 * a12
-            det_ok = det > (1e-24 * (a11 * a22).clamp_min(1e-30))
-            det_s = det.clamp_min(1e-30)
+            det_ok = (det > (1e-24 * (a11 + a22).square())) & (det > 1e-300)
+            det_s = torch.where(det_ok, det, torch.ones_like(det))
             sz_2 = torch.where(det_ok, (a22 * r1 - a12 * r2) / det_s, z0)
             sz2_2 = torch.where(det_ok, (-a12 * r1 + a11 * r2) / det_s, z0)
             _eval_and_keep(sz_2, sz2_2, _b_of(sz_2, sz2_2))
             # s_z pinned to {-4.0, 4.0}, s_z2 free.
             for s1p in (-4.0, 4.0):
                 s1_t = torch.full_like(a11, s1p)
-                sz2_1 = torch.where(a22 > 1e-30, (r2 - s1p * a12) / a22.clamp_min(1e-30), z0)
+                a22_ok = a22 > 1e-300
+                a22_s = torch.where(a22_ok, a22, torch.ones_like(a22))
+                sz2_1 = torch.where(a22_ok, (r2 - s1p * a12) / a22_s, z0)
                 _eval_and_keep(s1_t, sz2_1, _b_of(s1_t, sz2_1))
 
     # Case 1: b_z free (centered equations).
@@ -331,190 +339,228 @@ def calibrate_design_d_rank_p_group_v80(
         best_sz2 = torch.zeros((h_kv, g_rep), device=dev, dtype=work_dt)
         best_bz = torch.zeros((h_kv, g_rep), device=dev, dtype=work_dt)
 
-        for lam_val in d_grid:
-            alpha_s = math.exp(-lam_val)
-            for b0_val in b_grid:
-                for gex_val in g_grid:
-                    b_st = torch.zeros((bsz, h_kv, d_k + 1, d_k), device=dev, dtype=work_dt)
-                    u_st = torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
-                    j_st = torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
-                    tau_st = torch.zeros((bsz, h_kv, 1), device=dev, dtype=work_dt)
-                    mu_all = torch.zeros((bsz, h_kv, 1, t_len, d_k), device=dev, dtype=work_dt)
-                    gv_all = torch.zeros((bsz, h_kv, g_rep, t_len, d_k), device=dev, dtype=work_dt)
-                    g1_all = torch.zeros((bsz, h_kv, g_rep, t_len), device=dev, dtype=work_dt)
-                    var2_all = torch.zeros((bsz, h_kv, g_rep, t_len), device=dev, dtype=work_dt)
-                    logc_all = torch.zeros((bsz, h_kv, 1, t_len), device=dev, dtype=work_dt)
-                    has_r_all = torch.zeros((bsz, h_kv, 1, t_len), device=dev, dtype=torch.bool)
-                    gex_t = torch.full((1, h_kv, 2), gex_val, device=dev, dtype=work_dt)
+        cands = [(lv, bv, gv) for lv in d_grid for bv in b_grid for gv in g_grid]
+        q_sq_cal = ((q_safe * inv_sqrt_d) ** 2).sum(dim=-1) if use_cumulant else None
 
-                    for t in range(t_len):
-                        rst = is_new_doc[:, t].view(bsz, 1, 1)
-                        b_st = torch.where(rst.unsqueeze(-1), torch.zeros_like(b_st), b_st)
-                        u_st = torch.where(rst, torch.zeros_like(u_st), u_st)
-                        j_st = torch.where(rst, torch.zeros_like(j_st), j_st)
+        h_ar = torch.arange(h_kv, device=dev, dtype=torch.int64)
+
+        def _score_candidates_batch(
+            lam_vec: Tensor, b0_vec: Tensor, gex_vec: Tensor,
+            mu_all: Tensor, gv_all: Tensor, g1_all: Tensor,
+            var2_all: Tensor, logc_all: Tensor, has_r_all: Tensor,
+        ) -> None:
+            nonlocal best_loss, best_lam, best_b0, best_gex, best_sy, best_sz, best_sz2, best_bz
+            n_s = int(lam_vec.size(0))
+            h_eff = n_s * h_kv
+
+            def _rep(t_in: Tensor) -> Tensor:
+                if n_s == 1:
+                    return t_in
+                return t_in.unsqueeze(1).expand(bsz, n_s, *t_in.shape[1:]).reshape(bsz, h_eff, *t_in.shape[2:])
+
+            has_t_e, r_true_e, y_loc_e, log_zt_e = _rep(has_true), _rep(r_true_f64), _rep(y_loc_f64), _rep(log_z_true)
+            vw = (has_t_e & has_r_all.expand(bsz, h_eff, g_rep, t_len)).to(dtype=torch.float64)
+            w_val_raw = vw * (2.0 * _rep(rho_true_f64).square()) if use_rho_w else vw
+            w_val = torch.where(w_val_raw.sum(dim=(0, 3), keepdim=True) > 0.0, w_val_raw, vw) if use_rho_w else vw
+            dg = (gv_all - mu_all * g1_all.unsqueeze(-1)).to(dtype=torch.float64)
+            dr = r_true_e - mu_all.to(dtype=torch.float64)
+            sy_num = (w_val.unsqueeze(-1) * dg * dr).sum(dim=(0, 3, 4))
+            sy_den_raw = (w_val.unsqueeze(-1) * dg * dg).sum(dim=(0, 3, 4))
+            if use_rho_w:
+                sy_ok = sy_den_raw > 1e-300
+                sy_s = torch.where(sy_ok, sy_den_raw, torch.ones_like(sy_den_raw))
+                sy_fit = torch.where(sy_ok, (sy_num / sy_s).clamp(min=-4.0, max=4.0), torch.zeros_like(sy_num))
+            else:
+                sy_fit = (sy_num / (sy_den_raw + 1e-8)).clamp(min=-4.0, max=4.0)
+            sy_dep = sy_fit.to(dtype=work_dt).to(dtype=torch.float64)
+            r_pred = mu_all.to(dtype=torch.float64) + sy_dep.view(1, h_eff, g_rep, 1, 1) * dg
+            w_z_raw = vw * (0.125 * (r_pred - y_loc_e).square().sum(dim=-1)) if use_rho_w else vw
+            w_z = torch.where(w_z_raw.sum(dim=(0, 3), keepdim=True) > 0.0, w_z_raw, vw) if use_rho_w else vw
+
+            x_z = g1_all.to(dtype=torch.float64)
+            y_z = (log_zt_e - logc_all).to(dtype=torch.float64)
+            x2_f64 = var2_all.to(dtype=torch.float64)
+            if use_cumulant or use_rho_w:
+                sz_fit, sz2_fit, bz_fit = _solve_box_constrained_partition_ols_v80(
+                    w_z, x_z, x2_f64, y_z, work_dt=work_dt, use_cumulant=use_cumulant
+                )
+            else:
+                wz_sum = w_z.sum(dim=(0, 3)).clamp_min(1.0)
+                mx = (w_z * x_z).sum(dim=(0, 3)) / wz_sum
+                my = (w_z * y_z).sum(dim=(0, 3)) / wz_sum
+                dx = x_z - mx.view(1, h_eff, g_rep, 1)
+                dy = y_z - my.view(1, h_eff, g_rep, 1)
+                sz_fit = ((w_z * dx * dy).sum(dim=(0, 3)) / ((w_z * dx * dx).sum(dim=(0, 3)) + 1e-8)).clamp(-4.0, 4.0)
+                sz2_fit = torch.zeros_like(sz_fit)
+                bz_fit = (my - sz_fit * mx).clamp(min=-20.0, max=20.0)
+
+            sz_dep = sz_fit.to(dtype=work_dt).to(dtype=torch.float64)
+            sz2_dep = sz2_fit.to(dtype=work_dt).to(dtype=torch.float64)
+            bz_dep = bz_fit.to(dtype=work_dt).to(dtype=torch.float64)
+            z_pred = (
+                bz_dep.view(1, h_eff, g_rep, 1)
+                + sz_dep.view(1, h_eff, g_rep, 1) * x_z
+                + (sz2_dep.view(1, h_eff, g_rep, 1) * x2_f64 if use_cumulant else 0.0)
+            )
+            g_raw_cnt = vw.sum(dim=(0, 2, 3))
+            g_cnt = g_raw_cnt.clamp_min(1.0)
+            if use_rho_w:
+                l_hat_dep = logc_all.to(dtype=torch.float64) + z_pred
+                rho_hat_dep = torch.where(
+                    _rep(has_loc), torch.sigmoid(l_hat_dep - _rep(log_z_loc_f64)), torch.ones_like(l_hat_dep)
+                )
+                y_comb_dep = (1.0 - rho_hat_dep.unsqueeze(-1)) * y_loc_e + rho_hat_dep.unsqueeze(-1) * r_pred
+                cand_loss = (vw.unsqueeze(-1) * (_rep(y_true_comb_f64) - y_comb_dep).square()).sum(dim=(0, 2, 3, 4)) / (
+                    g_cnt * float(d_k)
+                )
+            else:
+                v_err = (vw.unsqueeze(-1) * (r_pred - r_true_e).square()).sum(dim=(0, 2, 3, 4))
+                z_err = (vw * (z_pred - y_z).square()).sum(dim=(0, 2, 3))
+                cand_loss = (v_err / (g_cnt * float(d_k))) + 0.05 * (z_err / g_cnt)
+            nonfin_e = any_k_nonfin if n_s == 1 else any_k_nonfin.unsqueeze(0).expand(n_s, h_kv).reshape(h_eff)
+            cand_loss = torch.where((g_raw_cnt <= 0.0) & nonfin_e, torch.full_like(cand_loss, float("nan")), cand_loss)
+
+            cl_mat = cand_loss.view(n_s, h_kv)
+            cl_sort = torch.where(torch.isfinite(cl_mat), cl_mat, torch.full_like(cl_mat, float("inf")))
+            c_min_v, c_min_i = cl_sort.min(dim=0)
+            imp = torch.isfinite(c_min_v) & (c_min_v < best_loss)
+            imp_g = imp.unsqueeze(-1)
+            best_loss = torch.where(imp, c_min_v, best_loss)
+            best_lam = torch.where(imp, lam_vec[c_min_i].to(dtype=work_dt), best_lam)
+            best_b0 = torch.where(imp, b0_vec[c_min_i].to(dtype=work_dt), best_b0)
+            best_gex = torch.where(imp_g, gex_vec[c_min_i].to(dtype=work_dt).unsqueeze(-1), best_gex)
+            best_sy = torch.where(imp_g, sy_fit.view(n_s, h_kv, g_rep)[c_min_i, h_ar].to(dtype=work_dt), best_sy)
+            best_sz = torch.where(imp_g, sz_fit.view(n_s, h_kv, g_rep)[c_min_i, h_ar].to(dtype=work_dt), best_sz)
+            best_sz2 = torch.where(imp_g, sz2_fit.view(n_s, h_kv, g_rep)[c_min_i, h_ar].to(dtype=work_dt), best_sz2)
+            best_bz = torch.where(imp_g, bz_fit.view(n_s, h_kv, g_rep)[c_min_i, h_ar].to(dtype=work_dt), best_bz)
+
+        if can_use_triton_design_d_v80(q):
+            # Build full grid once on device via meshgrid (ZERO aten.lift_fresh, 13 scalars vs 189 `B10`!).
+            d_t = torch.stack([q.new_full((), float(v), dtype=torch.float32) for v in d_grid])
+            b_t = torch.stack([q.new_full((), float(v), dtype=torch.float32) for v in b_grid])
+            g_t = torch.stack([q.new_full((), float(v), dtype=torch.float32) for v in g_grid])
+            mg_l, mg_b, mg_g = torch.meshgrid(d_t, b_t, g_t, indexing="ij")
+            lam_all, b0_all, gex_all = mg_l.reshape(-1), mg_b.reshape(-1), mg_g.reshape(-1)
+            for c0 in range(0, len(cands), 16):
+                c1 = min(len(cands), c0 + 16)
+                n_s = c1 - c0
+                lam_v, b0_v, gex_v = lam_all[c0:c1], b0_all[c0:c1], gex_all[c0:c1]
+                lam_b = lam_v.view(n_s, 1).expand(n_s, h_kv)
+                b0_b = b0_v.view(n_s, 1).expand(n_s, h_kv)
+                gex_b = gex_v.view(n_s, 1, 1).expand(n_s, h_kv, 2)
+                tsc_b = torch.ones((n_s, h_kv, 2), device=dev, dtype=torch.float32)
+                gv_b, g1_b, mu_b, cc_b, sk_b, _, _, _, _ = triton_design_d_recurrence_v80(
+                    q_safe, k_safe, v_safe, k_fin, seg_start, is_new_doc, lam_b, b0_b, gex_b, tsc_b,
+                    window_size=w_sz, sink_tokens=s_tok, write_rank=p_rank, use_cumulant=use_cumulant,
+                    inv_sqrt_d=inv_sqrt_d, key_norm_eps=kn_eps, save_state=False,
+                )
+                h_eff = n_s * h_kv
+                v2_b = (
+                    (0.5 * (sk_b.unsqueeze(3) / float(d_k)) * q_sq_cal.unsqueeze(1)).reshape(bsz, h_eff, g_rep, t_len)  # type: ignore[union-attr]
+                    if use_cumulant
+                    else torch.zeros((bsz, h_eff, g_rep, t_len), device=dev, dtype=work_dt)
+                )
+                _score_candidates_batch(
+                    lam_v, b0_v, gex_v,
+                    mu_b.reshape(bsz, h_eff, 1, t_len, d_k), gv_b.reshape(bsz, h_eff, g_rep, t_len, d_k),
+                    g1_b.reshape(bsz, h_eff, g_rep, t_len), v2_b,
+                    torch.log(cc_b.clamp_min(1e-12)).reshape(bsz, h_eff, 1, t_len),
+                    (cc_b > 1e-12).reshape(bsz, h_eff, 1, t_len),
+                )
+        else:
+            for lam_val, b0_val, gex_val in cands:
+                alpha_s = math.exp(-lam_val)
+                b_st = torch.zeros((bsz, h_kv, d_k + 1, d_k), device=dev, dtype=work_dt)
+                u_st = torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
+                j_st = torch.zeros((bsz, h_kv, d_k + 1), device=dev, dtype=work_dt)
+                tau_st = torch.zeros((bsz, h_kv, 1), device=dev, dtype=work_dt)
+                mu_all = torch.zeros((bsz, h_kv, 1, t_len, d_k), device=dev, dtype=work_dt)
+                gv_all = torch.zeros((bsz, h_kv, g_rep, t_len, d_k), device=dev, dtype=work_dt)
+                g1_all = torch.zeros((bsz, h_kv, g_rep, t_len), device=dev, dtype=work_dt)
+                var2_all = torch.zeros((bsz, h_kv, g_rep, t_len), device=dev, dtype=work_dt)
+                logc_all = torch.zeros((bsz, h_kv, 1, t_len), device=dev, dtype=work_dt)
+                has_r_all = torch.zeros((bsz, h_kv, 1, t_len), device=dev, dtype=torch.bool)
+                gex_t = torch.full((1, h_kv, 2), gex_val, device=dev, dtype=work_dt)
+                for t in range(t_len):
+                    rst = is_new_doc[:, t].view(bsz, 1, 1)
+                    b_st = torch.where(rst.unsqueeze(-1), torch.zeros_like(b_st), b_st)
+                    u_st = torch.where(rst, torch.zeros_like(u_st), u_st)
+                    j_st = torch.where(rst, torch.zeros_like(j_st), j_st)
+                    if use_cumulant:
+                        tau_st = torch.where(rst, torch.zeros_like(tau_st), tau_st)
+                    j_ev = t - w_sz
+                    if j_ev >= 0:
+                        do_ev = (j_ev >= (seg_start[:, t] + s_tok)).view(bsz, 1) & k_fin[:, :, j_ev]
+                        do_u = do_ev.unsqueeze(-1)
+                        kj, vj = k_safe[:, :, j_ev, :], v_safe[:, :, j_ev, :]
+                        vbar = torch.cat((vj, ones_col), dim=-1)
+                        k_sq = (kj * kj).sum(dim=-1, keepdim=True)
+                        u0_v = kj / torch.sqrt(k_sq + kn_eps)
+                        u_new = alpha_s * u_st + vbar
+                        j_new = alpha_s * (j_st + u_st)
                         if use_cumulant:
-                            tau_st = torch.where(rst, torch.zeros_like(tau_st), tau_st)
-
-                        j_ev = t - w_sz
-                        if j_ev >= 0:
-                            do_ev = (j_ev >= (seg_start[:, t] + s_tok)).view(bsz, 1) & k_fin[:, :, j_ev]
-                            do_u = do_ev.unsqueeze(-1)
-                            kj = k_safe[:, :, j_ev, :]
-                            vj = v_safe[:, :, j_ev, :]
-                            vbar = torch.cat((vj, ones_col), dim=-1)
-                            k_sq = (kj * kj).sum(dim=-1, keepdim=True)
-                            u0_v = kj / torch.sqrt(k_sq + kn_eps)
-                            u_new = alpha_s * u_st + vbar
-                            j_new = alpha_s * (j_st + u_st)
-                            if use_cumulant:
-                                tau_new = alpha_s * tau_st + k_sq
-                                b_mom_new = alpha_s * b_st[:, :, -1, :] + kj
-                            bu0 = torch.einsum("bhmd,bhd->bhm", b_st, u0_v)
-                            b_step0 = alpha_s * (
-                                b_st - b0_val * torch.einsum("bhm,bhd->bhmd", bu0, u0_v)
-                            ) + torch.einsum("bhm,bhd->bhmd", vbar, kj)
-                            if p_rank >= 2 and gex_val > 0.0:
-                                k1_r = _fixed_rank_direction_transform(kj, 1)
-                                u1_v = k1_r / torch.sqrt((k1_r * k1_r).sum(dim=-1, keepdim=True) + kn_eps)
-                                if p_rank == 2:
-                                    b_step_p = wy_fused_physical_delta_step_v80(
-                                        b_step0, u1_v.unsqueeze(-2), vbar.unsqueeze(-2), gex_t[:, :, 0:1]
-                                    )
-                                else:
-                                    k2_r = _fixed_rank_direction_transform(kj, 2)
-                                    u2_v = k2_r / torch.sqrt((k2_r * k2_r).sum(dim=-1, keepdim=True) + kn_eps)
-                                    b_step_p = wy_fused_physical_delta_step_v80(
-                                        b_step0,
-                                        torch.stack((u1_v, u2_v), dim=-2),
-                                        torch.stack((vbar, vbar), dim=-2),
-                                        gex_t[:, :, 0:2],
-                                    )
+                            tau_new = alpha_s * tau_st + k_sq
+                            b_mom_new = alpha_s * b_st[:, :, -1, :] + kj
+                        bu0 = torch.einsum("bhmd,bhd->bhm", b_st, u0_v)
+                        b_step0 = alpha_s * (
+                            b_st - b0_val * torch.einsum("bhm,bhd->bhmd", bu0, u0_v)
+                        ) + torch.einsum("bhm,bhd->bhmd", vbar, kj)
+                        if p_rank >= 2 and gex_val > 0.0:
+                            k1_r = _fixed_rank_direction_transform(kj, 1)
+                            u1_v = k1_r / torch.sqrt((k1_r * k1_r).sum(dim=-1, keepdim=True) + kn_eps)
+                            if p_rank == 2:
+                                b_step_p = wy_fused_physical_delta_step_v80(
+                                    b_step0, u1_v.unsqueeze(-2), vbar.unsqueeze(-2), gex_t[:, :, 0:1]
+                                )
                             else:
-                                b_step_p = b_step0
-                            if use_cumulant:
-                                b_step_p = torch.cat((b_step_p[:, :, :-1, :], b_mom_new.unsqueeze(-2)), dim=-2)
-                                tau_st = torch.where(do_u, tau_new, tau_st)
-                            b_st = torch.where(do_u.unsqueeze(-1), b_step_p, b_st)
-                            u_st = torch.where(do_u, u_new, u_st)
-                            j_st = torch.where(do_u, j_new, j_st)
-
-                        c_cnt = u_st[:, :, -1:]
-                        has_r = c_cnt > 1e-12
-                        c_safe = c_cnt.clamp_min(1e-12)
-                        mu = u_st[:, :, :-1] / c_safe
-                        qt = q_safe[:, :, :, t, :] * inv_sqrt_d
-                        bq = torch.einsum("bhmd,bhgd->bhgm", b_st, qt)
-                        g_vec = (bq + lam_val * j_st.unsqueeze(2)) / c_safe.unsqueeze(2)
-                        mu_all[:, :, 0, t, :] = mu
-                        gv_all[:, :, :, t, :] = g_vec[:, :, :, :-1]
-                        g1_all[:, :, :, t] = g_vec[:, :, :, -1]
+                                k2_r = _fixed_rank_direction_transform(kj, 2)
+                                u2_v = k2_r / torch.sqrt((k2_r * k2_r).sum(dim=-1, keepdim=True) + kn_eps)
+                                b_step_p = wy_fused_physical_delta_step_v80(
+                                    b_step0,
+                                    torch.stack((u1_v, u2_v), dim=-2),
+                                    torch.stack((vbar, vbar), dim=-2),
+                                    gex_t[:, :, 0:2],
+                                )
+                        else:
+                            b_step_p = b_step0
                         if use_cumulant:
-                            k_bar = b_st[:, :, -1, :] / c_safe
-                            sigma_k_sq = (tau_st / c_safe - (k_bar * k_bar).sum(dim=-1, keepdim=True)).clamp_min(0.0)
-                            q_sq = (qt * qt).sum(dim=-1)
-                            var2_all[:, :, :, t] = 0.5 * (sigma_k_sq / float(d_k)) * q_sq
-                        logc_all[:, :, 0, t] = torch.log(c_safe.squeeze(-1))
-                        has_r_all[:, :, 0, t] = has_r.squeeze(-1)
-
-                    valid = has_true & has_r_all.expand(bsz, h_kv, g_rep, t_len)
-                    vw = valid.to(dtype=torch.float64)
-                    w_val = vw * (2.0 * rho_true_f64.square()).clamp_min(1e-8) if use_rho_w else vw
-
-                    dg = (gv_all - mu_all * g1_all.unsqueeze(-1)).to(dtype=torch.float64)
-                    dr = r_true_f64 - mu_all.to(dtype=torch.float64)
-                    sy_num = (w_val.unsqueeze(-1) * dg * dr).sum(dim=(0, 3, 4))
-                    sy_den_raw = (w_val.unsqueeze(-1) * dg * dg).sum(dim=(0, 3, 4))
-                    if use_rho_w:
-                        sy_fit = torch.where(
-                            sy_den_raw > 1e-30,
-                            (sy_num / sy_den_raw.clamp_min(1e-30)).clamp(min=-4.0, max=4.0),
-                            torch.zeros_like(sy_num),
-                        )
-                    else:
-                        sy_fit = (sy_num / (sy_den_raw + 1e-8)).clamp(min=-4.0, max=4.0)
-                    sy_dep = sy_fit.to(dtype=work_dt).to(dtype=torch.float64)
-                    r_pred = mu_all.to(dtype=torch.float64) + sy_dep.view(1, h_kv, g_rep, 1, 1) * dg
-
-                    if use_rho_w:
-                        diff_rl = (r_pred - y_loc_f64).square().sum(dim=-1)
-                        w_z = vw * (0.125 * diff_rl).clamp_min(1e-8)
-                    else:
-                        w_z = vw
-
-                    x_z = g1_all.to(dtype=torch.float64)
-                    y_z = (log_z_true - logc_all).to(dtype=torch.float64)
-                    x2_f64 = var2_all.to(dtype=torch.float64)
-                    if use_cumulant or use_rho_w:
-                        sz_fit, sz2_fit, bz_fit = _solve_box_constrained_partition_ols_v80(
-                            w_z, x_z, x2_f64, y_z, work_dt=work_dt, use_cumulant=use_cumulant
-                        )
-                    else:
-                        wz_sum = w_z.sum(dim=(0, 3)).clamp_min(1.0)
-                        mx = (w_z * x_z).sum(dim=(0, 3)) / wz_sum
-                        my = (w_z * y_z).sum(dim=(0, 3)) / wz_sum
-                        dx = x_z - mx.view(1, h_kv, g_rep, 1)
-                        dy = y_z - my.view(1, h_kv, g_rep, 1)
-                        s11 = (w_z * dx * dx).sum(dim=(0, 3))
-                        s1y = (w_z * dx * dy).sum(dim=(0, 3))
-                        sz_fit = (s1y / (s11 + 1e-8)).clamp(min=-4.0, max=4.0)
-                        sz2_fit = torch.zeros_like(sz_fit)
-                        bz_fit = (my - sz_fit * mx).clamp(min=-20.0, max=20.0)
-
-                    sz_dep = sz_fit.to(dtype=work_dt).to(dtype=torch.float64)
-                    sz2_dep = sz2_fit.to(dtype=work_dt).to(dtype=torch.float64)
-                    bz_dep = bz_fit.to(dtype=work_dt).to(dtype=torch.float64)
-                    z_pred = (
-                        bz_dep.view(1, h_kv, g_rep, 1)
-                        + sz_dep.view(1, h_kv, g_rep, 1) * x_z
-                        + (sz2_dep.view(1, h_kv, g_rep, 1) * var2_all.to(dtype=torch.float64) if use_cumulant else 0.0)
-                    )
-                    g_raw_cnt = vw.sum(dim=(0, 2, 3))
-                    g_cnt = g_raw_cnt.clamp_min(1.0)
-                    if use_rho_w:
-                        l_hat_dep = logc_all.to(dtype=torch.float64) + z_pred
-                        rho_hat_dep = torch.where(
-                            has_loc,
-                            torch.sigmoid(l_hat_dep - log_z_loc_f64),
-                            torch.ones_like(l_hat_dep),
-                        )
-                        y_comb_dep = (
-                            (1.0 - rho_hat_dep.unsqueeze(-1)) * y_loc_f64 + rho_hat_dep.unsqueeze(-1) * r_pred
-                        )
-                        out_err = (vw.unsqueeze(-1) * (y_true_comb_f64 - y_comb_dep).square()).sum(dim=(0, 2, 3, 4))
-                        cand_loss = out_err / (g_cnt * float(d_k))
-                    else:
-                        v_err = (vw.unsqueeze(-1) * (r_pred - r_true_f64).square()).sum(dim=(0, 2, 3, 4))
-                        z_err = (vw * (z_pred - y_z).square()).sum(dim=(0, 2, 3))
-                        cand_loss = (v_err / (g_cnt * float(d_k))) + 0.05 * (z_err / g_cnt)
-                    no_valid_due_to_nan = (g_raw_cnt <= 0.0) & any_k_nonfin
-                    cand_loss = torch.where(no_valid_due_to_nan, torch.full_like(cand_loss, float("nan")), cand_loss)
-
-                    imp = torch.isfinite(cand_loss) & (cand_loss < best_loss)
-                    best_loss = torch.where(imp, cand_loss, best_loss)
-                    best_lam = torch.where(imp, torch.full_like(best_lam, lam_val), best_lam)
-                    best_b0 = torch.where(imp, torch.full_like(best_b0, b0_val), best_b0)
-                    best_gex = torch.where(imp.unsqueeze(-1), torch.full_like(best_gex, gex_val), best_gex)
-                    best_sy = torch.where(imp.unsqueeze(-1), sy_fit.to(dtype=work_dt), best_sy)
-                    best_sz = torch.where(imp.unsqueeze(-1), sz_fit.to(dtype=work_dt), best_sz)
-                    best_sz2 = torch.where(imp.unsqueeze(-1), sz2_fit.to(dtype=work_dt), best_sz2)
-                    best_bz = torch.where(imp.unsqueeze(-1), bz_fit.to(dtype=work_dt), best_bz)
+                            b_step_p = torch.cat((b_step_p[:, :, :-1, :], b_mom_new.unsqueeze(-2)), dim=-2)
+                            tau_st = torch.where(do_u, tau_new, tau_st)
+                        b_st = torch.where(do_u.unsqueeze(-1), b_step_p, b_st)
+                        u_st = torch.where(do_u, u_new, u_st)
+                        j_st = torch.where(do_u, j_new, j_st)
+                    c_cnt = u_st[:, :, -1:]
+                    has_r = c_cnt > 1e-12
+                    c_safe = c_cnt.clamp_min(1e-12)
+                    mu = u_st[:, :, :-1] / c_safe
+                    qt = q_safe[:, :, :, t, :] * inv_sqrt_d
+                    bq = torch.einsum("bhmd,bhgd->bhgm", b_st, qt)
+                    g_vec = (bq + lam_val * j_st.unsqueeze(2)) / c_safe.unsqueeze(2)
+                    mu_all[:, :, 0, t, :] = mu
+                    gv_all[:, :, :, t, :] = g_vec[:, :, :, :-1]
+                    g1_all[:, :, :, t] = g_vec[:, :, :, -1]
+                    if use_cumulant:
+                        k_bar = b_st[:, :, -1, :] / c_safe
+                        sigma_k_sq = (tau_st / c_safe - (k_bar * k_bar).sum(dim=-1, keepdim=True)).clamp_min(0.0)
+                        var2_all[:, :, :, t] = 0.5 * (sigma_k_sq / float(d_k)) * (qt * qt).sum(dim=-1)
+                    logc_all[:, :, 0, t] = torch.log(c_safe.squeeze(-1))
+                    has_r_all[:, :, 0, t] = has_r.squeeze(-1)
+                _score_candidates_batch(
+                    q.new_full((1,), float(lam_val), dtype=torch.float32),
+                    q.new_full((1,), float(b0_val), dtype=torch.float32),
+                    q.new_full((1,), float(gex_val), dtype=torch.float32),
+                    mu_all, gv_all, g1_all, var2_all, logc_all, has_r_all,
+                )
 
         best_loss = torch.where(
             (~torch.isfinite(best_loss)) & any_k_nonfin, torch.full_like(best_loss, float("nan")), best_loss
         )
         cal_params = DesignDRankPParamsV80(
-            window_size=w_sz,
-            sink_tokens=s_tok,
-            write_rank=p_rank,
-            decay_lambda=best_lam.to(dtype=work_dt),
-            beta0=best_b0.to(dtype=work_dt),
-            gamma_extra=best_gex.to(dtype=work_dt),
-            target_scale_extra=torch.ones((h_kv, 2), device=dev, dtype=work_dt),
-            s_y=best_sy.to(dtype=work_dt),
-            s_z=best_sz.to(dtype=work_dt),
-            b_z=best_bz.to(dtype=work_dt),
-            key_norm_eps=kn_eps,
-            s_z2=best_sz2.to(dtype=work_dt) if use_cumulant else None,
+            window_size=w_sz, sink_tokens=s_tok, write_rank=p_rank,
+            decay_lambda=best_lam.to(dtype=work_dt), beta0=best_b0.to(dtype=work_dt),
+            gamma_extra=best_gex.to(dtype=work_dt), target_scale_extra=torch.ones((h_kv, 2), device=dev, dtype=work_dt),
+            s_y=best_sy.to(dtype=work_dt), s_z=best_sz.to(dtype=work_dt), b_z=best_bz.to(dtype=work_dt),
+            key_norm_eps=kn_eps, s_z2=best_sz2.to(dtype=work_dt) if use_cumulant else None,
             include_trace_cumulant=use_cumulant,
         )
         return cal_params, best_loss

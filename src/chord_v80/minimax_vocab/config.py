@@ -102,9 +102,11 @@ def _check_bool(val: Any, name: str) -> bool:
 
 def _select_live_cuda_dtype(dev: torch.device) -> torch.dtype:
     """Hardware-native live deployment dtype: BF16 strictly on sm_80+ with non-emulated BF16,
-    FP16 on Turing T4 (cc 7.5), FP32 on CPU."""
+    FP16 on Turing T4 (cc 7.5); fails closed on non-CUDA devices (AGENTS.md Rule 1)."""
     if dev.type != "cuda":
-        return torch.float32
+        raise RuntimeError(
+            f"AGENTS.md Rule 1 fail-closed: live HF benchmark requires a CUDA device, got {dev!r}"
+        )
     cap_fn = getattr(torch.cuda, "get_device_capability", None)
     if not callable(cap_fn):
         return torch.float16

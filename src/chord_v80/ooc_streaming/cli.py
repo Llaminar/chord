@@ -34,6 +34,7 @@ def _build_real_calibration_ids_v80(
     seed: int,
     cal_tokens_file: str | None = None,
     allow_synthetic_cal: bool = False,
+    device: torch.device | None = None,
 ) -> tuple[Tensor, str]:
     """Fail-closed calibration token loader (strict int/bool check, zero silent fallback)."""
     allow_syn = _validate_bool(allow_synthetic_cal, "allow_synthetic_cal")
@@ -99,20 +100,22 @@ def _build_real_calibration_ids_v80(
             f"No tokenizer files found in {ckpt_dir} and no --cal-tokens-file provided "
             f"(pass --allow-synthetic-cal to permit deterministic synthetic token IDs)"
         )
-    gen = torch.Generator(device="cpu").manual_seed(seed)
+    gen_dev = device if device is not None else torch.device("cpu")
+    gen = torch.Generator(device=gen_dev).manual_seed(seed)
     return (
-        torch.randint(0, vocab_size, (bsz, s_len), generator=gen, dtype=torch.long),
+        torch.randint(0, vocab_size, (bsz, s_len), generator=gen, dtype=torch.long, device=gen_dev),
         f"synthetic_uniform_seed_{seed}",
     )
 
 
 def run_hf_model_ooc_v80(args: argparse.Namespace) -> dict[str, Any]:
-    """Production ``--hf-model`` driver: streams real safetensors shards without loading full model."""
-    dev = (
-        torch.device(args.device)
-        if args.device
-        else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
-    )
+    """Production ``--hf-model`` driver: streams real safetensors shards on CUDA (fail-closed on CPU)."""
+    dev = torch.device(args.device) if args.device else torch.device("cuda")
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        raise RuntimeError(
+            "Production --hf-model requires a live CUDA GPU (AGENTS.md Rule 1); "
+            f"CPU execution/fallback is forbidden (device={dev}, cuda_available={torch.cuda.is_available()})."
+        )
     ckpt_dir = resolve_hf_checkpoint_dir_v80(args.hf_model)
     out_dir = Path(args.output_dir).resolve() if args.output_dir else (Path.cwd() / "chord_v80_ooc_compiled")
 
@@ -137,6 +140,7 @@ def run_hf_model_ooc_v80(args: argparse.Namespace) -> dict[str, Any]:
         schedule=args.schedule,
         ffn_keep_ratio=args.ffn_keep_ratio,
         ridge_mu=args.ridge_mu,
+        ridge_rel_floor=getattr(args, "ridge_rel_floor", 5e-4),
         vocab_head_size=args.vocab_head_size,
         vocab_tail_rank=args.vocab_tail_rank,
         fit_terminal_rms_gain=not args.no_terminal_rms_gain,
@@ -151,6 +155,7 @@ def run_hf_model_ooc_v80(args: argparse.Namespace) -> dict[str, Any]:
         seed=args.seed,
         cal_tokens_file=args.cal_tokens_file,
         allow_synthetic_cal=getattr(args, "allow_synthetic_cal", False),
+        device=dev,
     )
     return StreamingOOCTranspilerV80(
         ckpt_dir, out_dir, cfg=cfg, hw=hw, device=dev, compute_dtype=compute_dtype
@@ -171,6 +176,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--schedule", type=str, choices=("1pass", "2pass"), default="2pass")
     p.add_argument("--ffn-keep-ratio", type=float, default=0.75)
     p.add_argument("--ridge-mu", type=float, default=1e-4)
+    p.add_argument("--ridge-rel-floor", type=float, default=5e-4)
     p.add_argument("--vocab-head-size", type=int, default=8192)
     p.add_argument("--vocab-tail-rank", type=int, default=0)
     p.add_argument("--no-terminal-rms-gain", action="store_true")

@@ -913,6 +913,249 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         sorted(b7["seven_architectures"]),
     )
 
+    # --- 2G. Module #46 Backbone-vs-Vocab Allocation & E ≈ U V^T + S Ledgers (VAS07-VAS10) ---
+    vas = specs["vocab_allocation_sparse_ledgers"]
+    v08 = vas["qwen35_0p8b_vas09"]
+    v4 = vas["qwen35_4b_vas10"]
+    vb7 = vas["seven_arch_bundle_vas07"]
+
+    def _lrs_csr_bytes(v: int, d: int, r: int, k_nnz: int, val_b: int, col_b: int, row_b: int) -> int:
+        return val_b * (v * r + d * r) + (val_b + col_b) * k_nnz + row_b * (v + 1)
+
+    def _lrs_hybrid_bytes(
+        v: int, d: int, h_ex: int, r: int, k_nnz: int, val_b: int, col_b: int, row_b: int, perm_b: int
+    ) -> int:
+        return (
+            val_b * (h_ex * d + (v - h_ex) * r + d * r)
+            + (val_b + col_b) * k_nnz
+            + row_b * (v - h_ex + 1)
+            + perm_b * v
+        )
+
+    # VAS09 Qwen3.5-0.8B matched-budget & E ≈ U V^T + S BF16 byte ledger (19 exact fields)
+    chk("vas09.vocab_size", mv_py["teacher"]["vocab_size"], v08["vocab_size"])
+    chk("vas09.hidden_size", mv_py["teacher"]["hidden_size"], v08["hidden_size"])
+    chk("vas09.dense_total_params", b08_lean["teacher_total"], v08["dense_total_params"])
+    chk("vas09.tied_vocab_params", mv_py["teacher"]["vocab_params"], v08["tied_vocab_params"])
+    chk("vas09.core_params", mv_py["teacher"]["core_params"], v08["core_params"])
+    chk("vas09.ffn_group_params", 3 * 1024 * 128, v08["ffn_group_params"])
+    chk("vas09.matched_budget_total_params", b08_lean["cand_a_total"], v08["matched_budget_total_params"])
+    chk("vas09.arm_a_core_params", v08["core_params"] - 34 * v08["ffn_group_params"], v08["arm_a_core_params"])
+    chk("vas09.arm_a_vocab_params", b08_lean["cand_a_vocab"], v08["arm_a_vocab_params"])
+    chk("vas09.arm_b_core_params", v08["core_params"] - 127 * v08["ffn_group_params"], v08["arm_b_core_params"])
+    chk(
+        "vas09.arm_b_vocab_params",
+        v08["matched_budget_total_params"] - v08["arm_b_core_params"],
+        v08["arm_b_vocab_params"],
+    )
+    chk("vas09.arm_c_core_params", v08["core_params"] - 190 * v08["ffn_group_params"], v08["arm_c_core_params"])
+    chk(
+        "vas09.arm_c_vocab_params",
+        v08["matched_budget_total_params"] - v08["arm_c_core_params"],
+        v08["arm_c_vocab_params"],
+    )
+    chk("vas09.arm_d_core_params", v08["core_params"] - 253 * v08["ffn_group_params"], v08["arm_d_core_params"])
+    chk(
+        "vas09.arm_d_vocab_params",
+        v08["matched_budget_total_params"] - v08["arm_d_core_params"],
+        v08["arm_d_vocab_params"],
+    )
+    chk(
+        "vas09.lrs_csr_r384_bytes",
+        _lrs_csr_bytes(248320, 1024, 384, 10368000, 2, 2, 4),
+        v08["lrs_csr_r384_bytes"],
+    )
+    chk(
+        "vas09.lrs_csr_r640_bytes",
+        _lrs_csr_bytes(248320, 1024, 640, 9000000, 2, 2, 4),
+        v08["lrs_csr_r640_bytes"],
+    )
+    chk(
+        "vas09.lrs_hybrid_h32k_r256_bytes",
+        _lrs_hybrid_bytes(248320, 1024, 32768, 256, 12500000, 2, 2, 4, 4),
+        v08["lrs_hybrid_h32k_r256_bytes"],
+    )
+    chk(
+        "vas09.lrs_hybrid_h64k_r512_bytes",
+        _lrs_hybrid_bytes(248320, 1024, 65536, 512, 8000000, 2, 2, 4, 4),
+        v08["lrs_hybrid_h64k_r512_bytes"],
+    )
+
+    # VAS10 Qwen3.5-4B matched-budget & E ≈ U V^T + S BF16 byte ledger (14 exact fields + strict lt)
+    chk("vas10.vocab_size", 248320, v4["vocab_size"])
+    chk("vas10.hidden_size", 2560, v4["hidden_size"])
+    chk("vas10.dense_total_params", b4_lean["teacher_total"], v4["dense_total_params"])
+    chk("vas10.iter5_q4a_total_params", b4_lean["cand_4a_total"], v4["iter5_q4a_total_params"])
+    chk("vas10.iter5_four_tier_vocab_params", b4_lean["four_tier_vocab"], v4["iter5_four_tier_vocab_params"])
+    chk("vas10.tied_vocab_params", 248320 * 2560, v4["tied_vocab_params"])
+    chk("vas10.core_params", b4_lean["teacher_total"] - 248320 * 2560, v4["core_params"])
+    chk("vas10.ffn_group_params", 3 * 2560 * 128, v4["ffn_group_params"])
+    chk("vas10.balanced_core_params", v4["core_params"] - 726 * v4["ffn_group_params"], v4["balanced_core_params"])
+    chk(
+        "vas10.balanced_vocab_params",
+        v4["iter5_q4a_total_params"] - v4["balanced_core_params"],
+        v4["balanced_vocab_params"],
+    )
+    chk("vas10.balanced_total_params", v4["iter5_q4a_total_params"], v4["balanced_total_params"])
+    chk("vas10.full_vocab_core_params", v4["core_params"] - 857 * v4["ffn_group_params"], v4["full_vocab_core_params"])
+    chk(
+        "vas10.full_vocab_total_params",
+        v4["full_vocab_core_params"] + v4["tied_vocab_params"],
+        v4["full_vocab_total_params"],
+    )
+    chk(
+        "vas10.lrs_csr_r1920_bytes",
+        _lrs_csr_bytes(248320, 2560, 1920, 12000000, 2, 2, 4),
+        v4["lrs_csr_r1920_bytes"],
+    )
+    chk("vas10.full_vocab_strict_lt_q4a", True, v4["full_vocab_total_params"] < v4["iter5_q4a_total_params"])
+
+    # VAS07-VAS08 7-architecture transitive bundle & Qwen3.5 bridge (4 exact assertions)
+    chk(
+        "vas07.bundle_predicate",
+        "Chord.V80.VocabAllocationSparse.HubVocabAllocationBundle",
+        vb7["bundle_predicate"],
+    )
+    chk("vas07.all_ready_verified", True, vb7["all_ready_verified"])
+    chk("vas07.qwen35_bridge_verified", True, vb7["qwen35_bridge_verified"])
+    chk(
+        "vas07.seven_architectures_set",
+        sorted(specs["hub_specs"]["canonical"].keys()),
+        sorted(vb7["seven_architectures"]),
+    )
+
+    # --- 2H. Module #47 Derived Resource Ledger & Executable Hub Ledgers (DL01-DL12, EX01-EX12) ---
+    dlex = specs["derived_ledger_executable_hub_ledgers"]
+    dl01 = dlex["dl01_seven_spec_ledgers"]
+    iso47 = dlex["iso_storage_reinvestment"]
+    wit47 = dlex["executable_hub_witnesses"]
+
+    def _dl_lexicon_params(entry: dict[str, Any]) -> int:
+        tails = entry["tails"]
+        r0 = tails[0][1] if tails else 0
+        return entry["head"] * entry["d"] + entry["d"] * r0 + sum(c * r for c, r in tails)
+
+    def _dl_feature_params(d_val: int, op: dict[str, Any]) -> int:
+        e_cnt, lat, w_val, sh, sq = op["experts"], op["latent"], op["width"], op["shared"], op["square"]
+        router = 0 if e_cnt == 1 else d_val * e_cnt
+        proj = 0 if lat == d_val else 2 * d_val * lat
+        mult = 2 if sq else 3
+        return router + proj + mult * w_val * (e_cnt * lat + sh * d_val)
+
+    def _dl_core_and_proj(entry: dict[str, Any]) -> tuple[int, int, int, int]:
+        d_val = entry["d"]
+        core_sum = 0
+        proj_sum = 0
+        nt_cnt = 0
+        full_cnt = 0
+        for op in entry["ops"]:
+            kind = op["kind"]
+            if kind == "delta":
+                p_op = op["heads"] * d_val * ((op["p"] + 1) * (op["dk"] + op["dv"]))
+                core_sum += p_op
+                proj_sum += p_op
+            elif kind == "feature":
+                core_sum += _dl_feature_params(d_val, op)
+                if op["latent"] != d_val:
+                    proj_sum += 2 * d_val * op["latent"]
+            elif kind == "readKV":
+                nt_cnt += 1
+                if op["path"] == "full":
+                    full_cnt += 1
+        return core_sum, proj_sum, nt_cnt, full_cnt
+
+    hub_by_name = {
+        "v80ParetoHubCanonical": specs["hub_specs"]["canonical"]["v80ParetoHubCanonical"],
+        "ablateDenseAttn": specs["hub_specs"]["ablations"]["ablateDenseAttn"],
+        "ablateDenseFFN": specs["hub_specs"]["ablations"]["ablateDenseFFN"],
+        "ablateAdamW": specs["hub_specs"]["ablations"]["ablateAdamW"],
+        "ablateRank1": specs["hub_specs"]["ablations"]["ablateRank1"],
+        "ablateNoRetrieval": specs["hub_specs"]["ablations"]["ablateNoRetrieval"],
+        "ablateTiedVocab": specs["hub_specs"]["ablations"]["ablateTiedVocab"],
+    }
+    for sname, sentry in hub_by_name.items():
+        row = dl01[sname]
+        py_lex = _dl_lexicon_params(sentry)
+        py_core, py_proj, py_nt, py_full = _dl_core_and_proj(sentry)
+        py_tree_reads = py_nt - py_full
+        py_tree_banks = min(sentry["banks"], py_tree_reads)
+        chk(f"dl01.{sname}.lexicon_params", py_lex, row["lexicon_params"])
+        chk(f"dl01.{sname}.core_params", py_core, row["core_params"])
+        chk(f"dl01.{sname}.projection_base", py_proj, row["projection_base"])
+        chk(f"dl01.{sname}.nt", py_nt, row["nt"])
+        chk(f"dl01.{sname}.full_reads", py_full, row["full_reads"])
+        chk(f"dl01.{sname}.tree_banks", py_tree_banks, row["tree_banks"])
+        chk(f"dl01.{sname}.fixed_ops", sentry["fixed_ops"], row["fixed_ops"])
+
+    # isoLedger & DL06 & DL08 exact conservation
+    canon_row = dl01["v80ParetoHubCanonical"]
+    ffn_row = dl01["ablateDenseFFN"]
+    chk(
+        "dl06.dense_ffn_param_delta",
+        canon_row["core_params"] - ffn_row["core_params"],
+        iso47["dense_ffn_param_delta_dl06"],
+    )
+    chk("iso47.canonical_lexicon_params", canon_row["lexicon_params"], iso47["canonical_lexicon_params"])
+    chk("iso47.zero_byte_sum", canon_row["lexicon_params"], iso47["core_param_gain"] + iso47["lexicon_param_gain"])
+    chk(
+        "iso47.reinvested_core_params",
+        canon_row["core_params"] + iso47["core_param_gain"],
+        iso47["reinvested_core_params"],
+    )
+    chk(
+        "iso47.reinvested_lexicon_params",
+        canon_row["lexicon_params"] + iso47["lexicon_param_gain"],
+        iso47["reinvested_lexicon_params"],
+    )
+    chk("iso47.reinvested_nt", canon_row["nt"], iso47["reinvested_nt"])
+    chk("iso47.reinvested_ready", True, iso47["reinvested_ready"])
+    chk("iso47.reinvested_tied", True, iso47["reinvested_tied"])
+    chk(
+        "iso47.reinvested_tails",
+        [[26944, 2512], [40416, 2304], [67360, 1152], [80832, 864]],
+        iso47["reinvested_tails"],
+    )
+    chk("dl08.invest_c_960_ready", True, iso47["invest_c_960_ready"])
+    canon_entry = hub_by_name["v80ParetoHubCanonical"]
+    chk(
+        "dl08.invest_c_960_lexicon_params",
+        canon_row["lexicon_params"] + (canon_entry["d"] + canon_entry["tails"][0][0]) * 960,
+        iso47["invest_c_960_lexicon_params"],
+    )
+
+    # ConstraintProvenance lattice, tinySpec, EX12, & partialCancellation exact witnesses
+    chk("ex47.core_theorems_verified", True, wit47["core_theorems_verified"])
+    pl = wit47["provenance_strength_loss"]
+    chk("ex47.prov.proved", 0, pl["proved"])
+    chk("ex47.prov.measured_hw", 1, pl["measured_hw"])
+    chk("ex47.prov.sampled_eval", 2, pl["sampled_eval"])
+    chk("ex47.prov.analytical_estimate", 3, pl["analytical_estimate"])
+    chk("ex47.prov.unavailable", 4, pl["unavailable"])
+    ts = wit47["tiny_spec"]
+    chk("ex47.tiny_spec", {"d": 1, "vocab": 2, "banks": 1, "draft": 0, "ops_length": 3, "ready": True}, ts)
+    ex12 = wit47["ex12_complete_cancellation"]
+    chk("ex12.a_ratio", (17, 16), (ex12["a_num"], ex12["a_den"]))
+    chk(
+        "ex12.cancel_witness",
+        (1, 1, 1, 1, 0),
+        (ex12["b_neg"], ex12["var_a"], ex12["var_b"], ex12["cov_neg"], ex12["joint_kl"]),
+    )
+    pc = wit47["partial_cancellation"]
+    chk("pc.params", (17, 16, 1, 2), (pc["a_num"], pc["a_den"], pc["b_neg_num"], pc["b_neg_den"]))
+    chk(
+        "pc.moments",
+        (1, 1, 4, 1, 2, 1, 4),
+        (
+            pc["var_a"],
+            pc["var_b_num"],
+            pc["var_b_den"],
+            pc["cov_neg_num"],
+            pc["cov_neg_den"],
+            pc["var_joint_num"],
+            pc["var_joint_den"],
+        ),
+    )
+
     return {
         "passed": True,
         "exact_field_assertions": checks,

@@ -43,7 +43,6 @@ from chord_v80.calibration.packing import (
     _tokenize_text_strict_v80,
 )
 from chord_v80.calibration.selection import (
-    _select_exposure_floor_flags_host_v80,
     _select_exposure_floor_records_gpu_v80,
 )
 from chord_v80.calibration.splits import (
@@ -263,12 +262,9 @@ def build_universal_calibration_v80(
     )
     cfg.validate(axes=ax_tup, cluster_sizes=taxonomy.cluster_sizes)
 
-    # Pure-GPU greedy vocabulary exposure-floor subset selection (`§4.6.4`, `B18`):
-    # STRICTLY ZERO `.to("cpu").tolist()` and ZERO `_is_fake_tensor_v80` control-flow bypass!
-    # The device `selected_record_mask [N_cal]` is applied on device to `cal_batches`, AND the
-    # exact IEEE-754-identical host selector filters `selected_cal_recs` for ALL consumer views
-    # (`cal_train_ids`, `cal_train_doc_ids`, `calibration_code_texts`, `selected_record_ids`) with
-    # an on-device parity check `(selected_record_mask == host_mask_dev).all()`!
+    # Pure-GPU greedy vocabulary exposure-floor subset selection (`§4.6.4`, `B2`):
+    # Runs exclusively on `device` via `_select_exposure_floor_records_gpu_v80` (ZERO duplicate CPU greedy scoring!).
+    # Under real tensors, reads the tiny `[N_cal]` boolean vector once at the metadata boundary to align consumer views.
     selected_record_mask: Tensor | None = None
     selected_cal_recs: list[CalibrationRecordV80] = list(cal_recs)
     extra_disjoint_ok_t = torch.ones((), device=dev, dtype=torch.bool)
@@ -285,13 +281,15 @@ def build_universal_calibration_v80(
             selected_record_mask = _select_exposure_floor_records_gpu_v80(
                 cal_raw_batch, taxonomy, cfg.exposure_floors, device=dev
             )
-            keep_flags_host = _select_exposure_floor_flags_host_v80(
-                cal_recs, tok_seqs, tokenizer, cfg.vocab_size, cfg.exposure_floors, cfg.max_context_tokens
-            )
-            host_mask_dev = torch.tensor(keep_flags_host, device=dev, dtype=torch.bool)
-            extra_disjoint_ok_t = extra_disjoint_ok_t & (selected_record_mask == host_mask_dev).all()
-            filtered_cal = [r for r, kf in zip(cal_recs, keep_flags_host, strict=True) if kf]
-            if filtered_cal and sum(len(tok_seqs[r.record_id][: cfg.max_context_tokens]) for r in filtered_cal) >= 2:
+            if type(selected_record_mask) is torch.Tensor:
+                keep_flags = [bool(x) for x in selected_record_mask.detach().to("cpu").tolist()]
+                filtered_cal = [r for r, kf in zip(cal_recs, keep_flags, strict=True) if kf]
+                n_kept_tok = sum(len(tok_seqs[r.record_id][: cfg.max_context_tokens]) for r in filtered_cal)
+                if not filtered_cal or n_kept_tok < 2:
+                    raise ValueError(
+                        f"Exposure-floor selection retained {n_kept_tok} tokens (< 2); "
+                        "widen calibration records or relax exposure_floors."
+                    )
                 selected_cal_recs = filtered_cal
         else:
             selected_record_mask = torch.ones((len(cal_recs),), device=dev, dtype=torch.bool)

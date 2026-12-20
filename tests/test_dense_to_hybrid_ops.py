@@ -144,12 +144,19 @@ def test_design_d_transforms_wy_and_attention_all_branches() -> None:
             p_cur,
             doc_ids=docs,
             key_valid_mask=km,
-            init_state_b=st0[0],
-            init_state_u=st0[1],
-            init_state_j=st0[2],
             query_tile=5,
         )
         assert out_p.shape == q.shape and bool(torch.isfinite(out_p).all().item()) and st_p[0].shape == (1, 2, 7, 6)
+    # B03: init_state continuation with W>0 or S>0 fails closed; W=0, S=0 succeeds!
+    with pytest.raises(ValueError, match="window_size=0"):
+        design_d_rank_p_attention_v80(q, k, v, p_def, init_state_b=st0[0], init_state_u=st0[1], init_state_j=st0[2])
+    p_w0 = replace(p_def, window_size=0, sink_tokens=0)
+    out_w0, _ = design_d_rank_p_attention_v80(
+        q, k, v, p_w0, doc_ids=docs, key_valid_mask=km,
+        init_state_b=st0[0], init_state_u=st0[1], init_state_j=st0[2],
+        init_doc_id=torch.zeros((1,), dtype=torch.int64),
+    )
+    assert out_w0.shape == q.shape and bool(torch.isfinite(out_w0).all().item())
 
     # Branch coverage: W=0+S=0, W=0+S=2, W=3+S=0, t_len=1
     for w_sz, s_tok in ((0, 0), (0, 2), (3, 0)):

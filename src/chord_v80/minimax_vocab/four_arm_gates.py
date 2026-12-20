@@ -78,6 +78,8 @@ def evaluate_four_arm_vocab_swap_v80(
     domain_token_batches: Mapping[str, Sequence[torch.Tensor]],
     taxonomy: VocabTaxonomyV80,
     cfg: MinimaxVocabConfigV80,
+    *,
+    cached_base: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Exact 4-arm tied vocab-swap isolation (``TT``, ``TS``, ``ST``, ``SS``) + fixed-hidden output-only swap."""
     t_ep, t_ea, t_hp, t_ha = _get_embed_and_head_refs_v80(teacher_model)
@@ -106,37 +108,56 @@ def evaluate_four_arm_vocab_swap_v80(
             ys.append(seq_d[:, 1:].reshape(-1))
         return hs, ys
 
+    same_backbone = student_backbone_model is teacher_model
     per_domain: dict[str, Any] = {}
     try:
         for d_name, seqs in domain_token_batches.items():
-            setattr(t_ep, t_ea, orig_t_emb)
-            h_tt, y_list = _capture_domain_hiddens(teacher_model, seqs)
+            if cached_base is not None and d_name in cached_base:
+                entry = cached_base[d_name]
+                h_tt, y_list, m_tt, m_st = entry["h_tt"], entry["y_list"], entry["m_tt"], entry["m_st"]
+            else:
+                setattr(t_ep, t_ea, orig_t_emb)
+                h_tt, y_list = _capture_domain_hiddens(teacher_model, seqs)
+                m_tt = evaluate_streamed_bregman_decomposition_v80(
+                    w_teacher, w_teacher, h_tt, h_tt, y_list, taxonomy, cfg,
+                    teacher_bias=b_teacher, student_bias=b_teacher,
+                )
+                if same_backbone:
+                    m_st = dict(m_tt)
+                else:
+                    setattr(s_ep, s_ea, orig_t_emb)
+                    h_st, _ = _capture_domain_hiddens(student_backbone_model, seqs)
+                    setattr(s_ep, s_ea, orig_s_emb)
+                    m_st = evaluate_streamed_bregman_decomposition_v80(
+                        w_teacher, w_teacher, h_tt, h_st, y_list, taxonomy, cfg,
+                        teacher_bias=b_teacher, student_bias=b_teacher,
+                    )
+                if cached_base is not None:
+                    cached_base[d_name] = {"h_tt": h_tt, "y_list": y_list, "m_tt": m_tt, "m_st": m_st}
 
             setattr(t_ep, t_ea, s_emb_wrap)
             h_ts, _ = _capture_domain_hiddens(teacher_model, seqs)
             setattr(t_ep, t_ea, orig_t_emb)
 
-            setattr(s_ep, s_ea, orig_t_emb)
-            h_st, _ = _capture_domain_hiddens(student_backbone_model, seqs)
+            if same_backbone:
+                h_ss = h_ts
+            else:
+                setattr(s_ep, s_ea, s_emb_wrap)
+                h_ss, _ = _capture_domain_hiddens(student_backbone_model, seqs)
+                setattr(s_ep, s_ea, orig_s_emb)
 
-            setattr(s_ep, s_ea, s_emb_wrap)
-            h_ss, _ = _capture_domain_hiddens(student_backbone_model, seqs)
-            setattr(s_ep, s_ea, orig_s_emb)
-
-            m_tt = evaluate_streamed_bregman_decomposition_v80(
-                w_teacher, w_teacher, h_tt, h_tt, y_list, taxonomy, cfg, teacher_bias=b_teacher, student_bias=b_teacher
-            )
             m_ts = evaluate_streamed_bregman_decomposition_v80(
                 w_teacher, student_vocab, h_tt, h_ts, y_list, taxonomy, cfg, teacher_bias=b_teacher
             )
             m_ts_fixed = evaluate_streamed_bregman_decomposition_v80(
                 w_teacher, student_vocab, h_tt, h_tt, y_list, taxonomy, cfg, teacher_bias=b_teacher
             )
-            m_st = evaluate_streamed_bregman_decomposition_v80(
-                w_teacher, w_teacher, h_tt, h_st, y_list, taxonomy, cfg, teacher_bias=b_teacher, student_bias=b_teacher
-            )
-            m_ss = evaluate_streamed_bregman_decomposition_v80(
-                w_teacher, student_vocab, h_tt, h_ss, y_list, taxonomy, cfg, teacher_bias=b_teacher
+            m_ss = (
+                dict(m_ts)
+                if same_backbone
+                else evaluate_streamed_bregman_decomposition_v80(
+                    w_teacher, student_vocab, h_tt, h_ss, y_list, taxonomy, cfg, teacher_bias=b_teacher
+                )
             )
 
             dn_ts = m_ts["excess_nll"]

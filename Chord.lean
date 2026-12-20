@@ -50,3 +50,5 @@ import Chord.ZeroShotFailureTaxonomyAndIterationV80
 import Chord.CalibrationCoverageV80
 import Chord.DenseToHybridRecipeV80
 import Chord.DenseToHybridIteration2V80
+import Chord.VocabAllocationSparseV80
+import Chord.DerivedLedgerAndExecutableHubV80

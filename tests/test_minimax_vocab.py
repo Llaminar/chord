@@ -144,8 +144,9 @@ def test_config_validators_and_json(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     _save_json_atomic(out_p, {"ok": True})
     assert json.loads(out_p.read_text(encoding="utf-8")) == {"ok": True}
 
-    # _select_live_cuda_dtype branches
-    assert _select_live_cuda_dtype(torch.device("cpu")) == torch.float32
+    # _select_live_cuda_dtype branches (B1: CPU fails closed!)
+    with pytest.raises(RuntimeError):
+        _select_live_cuda_dtype(torch.device("cpu"))
     cuda_dev = torch.device("cuda:0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", None)
     assert _select_live_cuda_dtype(cuda_dev) == torch.float16
@@ -1045,11 +1046,24 @@ def test_live_hf_benchmark_end_to_end_and_errors(tmp_path: Path, monkeypatch: py
 
     cfg = MinimaxVocabConfigV80(vocab_chunk_size=12, context_chunk_size=8, hedge_rounds=2, jacobi_sweeps=6)
 
-    # Early validation errors
+    # Early validation errors + B1 CPU fail-closed!
     with pytest.raises(ValueError):
         run_live_hf_minimax_vocab_benchmark_v80("", cfg=cfg)
     with pytest.raises(ValueError):
         run_live_hf_minimax_vocab_benchmark_v80("fake/model", cfg=cfg, n_cal_tokens=11)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError):
+        run_live_hf_minimax_vocab_benchmark_v80("fake/model", cfg=cfg, n_cal_tokens=50)
+
+    # Mock CUDA runtime on CPU host so live_benchmark end-to-end runs under pytest!
+    import chord_v80.minimax_vocab.live_benchmark as lb_mod
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _d=None: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d=None: 1024)
+    monkeypatch.setattr(lb_mod, "_select_live_cuda_dtype", lambda _d: torch.float32)
+    orig_device = torch.device
+    monkeypatch.setattr(lb_mod.torch, "device", lambda s: orig_device("cpu") if s == "cuda" else orig_device(s))
 
     # Run 1: default zero-step + output_json
     out_json = tmp_path / "live_rep.json"
@@ -1089,8 +1103,6 @@ def test_live_hf_benchmark_end_to_end_and_errors(tmp_path: Path, monkeypatch: py
     assert rep3["repair"]["repair_metadata_complete"] is False
 
     # Fail-closed live compilation & live validation errors (live_benchmark.py lines 326, 348)
-    import chord_v80.minimax_vocab.live_benchmark as lb_mod
-
     orig_arms_fn = lb_mod.build_exp_b_comparator_arms_v80
     orig_4arm_fn = lb_mod.evaluate_four_arm_vocab_swap_v80
     monkeypatch.setattr(lb_mod, "build_exp_b_comparator_arms_v80", lambda **_kw: [{"name": "X", "compile_ok": False}])
@@ -1283,3 +1295,66 @@ def test_minimax_vocab_remaining_branches() -> None:
     )
     cat_tc1 = _build_m3_discrete_catalog_v80(pl_tc1, vary_heads=True)
     assert any(opt[1] == 0 and opt[0] == 5 for opt in cat_tc1[0])
+
+
+def test_r2_audit_fixes_b3_b4_bregman_validation() -> None:
+    from chord_v80.minimax_vocab.triton_bregman import (
+        triton_bregman_pass1_tile_f64,
+        triton_bregman_pass2_tile_f64,
+    )
+
+    # B3: malformed 2D teacher_bias / student_bias [12, 1] rejected upfront in Bregman eval
+    tax = build_vocab_taxonomy_v80(12, token_strings=[f"w{i}" for i in range(12)], device="cpu")
+    w = torch.randn(12, 4, dtype=torch.float64)
+    h = torch.randn(2, 4, dtype=torch.float64)
+    y = torch.tensor([0, 1], dtype=torch.int64)
+    cfg = MinimaxVocabConfigV80(vocab_chunk_size=6, context_chunk_size=2)
+    with pytest.raises(ValueError):
+        evaluate_streamed_bregman_decomposition_v80(
+            w, w, [h], [h], [y], tax, cfg, student_bias=torch.zeros((12, 1), dtype=torch.float64)
+        )
+    with pytest.raises(ValueError):
+        evaluate_streamed_bregman_decomposition_v80(
+            w, w, [h], [h], [y], tax, cfg, teacher_bias=torch.zeros((12, 1), dtype=torch.float64)
+        )
+
+    # B3: malformed shapes/dtypes/buffers rejected upfront in triton_bregman_pass1/pass2
+    t2 = torch.zeros((2, 4), dtype=torch.float64)
+    ids4 = torch.arange(4, dtype=torch.int64)
+    sc4 = torch.zeros((4,), dtype=torch.int64)
+    p1_st = {
+        "zt_max": torch.zeros((2,), dtype=torch.float64), "zt_sum": torch.zeros((2,), dtype=torch.float64),
+        "zs_max": torch.zeros((2,), dtype=torch.float64), "zs_sum": torch.zeros((2,), dtype=torch.float64),
+        "max_t": torch.zeros((2,), dtype=torch.float64), "arg_t": torch.zeros((2,), dtype=torch.int64),
+        "max_s": torch.zeros((2,), dtype=torch.float64), "arg_s": torch.zeros((2,), dtype=torch.int64),
+        "t_sc_max": torch.zeros((2, 6), dtype=torch.float64), "t_sc_sum": torch.zeros((2, 6), dtype=torch.float64),
+        "s_sc_max": torch.zeros((2, 6), dtype=torch.float64), "s_sc_sum": torch.zeros((2, 6), dtype=torch.float64),
+        "row_ok": torch.ones((2,), dtype=torch.int32),
+    }
+    with pytest.raises(ValueError):
+        triton_bregman_pass1_tile_f64(t2[0], t2, ids4, sc4, p1_st, v_size=12, use_interpreter=True)
+    with pytest.raises(ValueError):
+        triton_bregman_pass1_tile_f64(t2.float(), t2, ids4, sc4, p1_st, v_size=12, use_interpreter=True)
+    with pytest.raises(ValueError):
+        triton_bregman_pass1_tile_f64(t2, t2, ids4[:3], sc4, p1_st, v_size=12, use_interpreter=True)
+    bad_st = dict(p1_st)
+    bad_st["zt_max"] = torch.zeros((3,), dtype=torch.float64)
+    with pytest.raises(ValueError):
+        triton_bregman_pass1_tile_f64(t2, t2, ids4, sc4, bad_st, v_size=12, use_interpreter=True)
+
+    acc_ok = {
+        "kl_row": torch.zeros((2,), dtype=torch.float64), "nll_t_row": torch.zeros((2,), dtype=torch.float64),
+        "nll_s_row": torch.zeros((2,), dtype=torch.float64), "dnll_row": torch.zeros((2,), dtype=torch.float64),
+        "hm_row": torch.zeros((2,), dtype=torch.float64), "wkl_row": torch.zeros((2,), dtype=torch.float64),
+        "min_breg_row": torch.zeros((2,), dtype=torch.float64),
+        "joint_kl_row": torch.zeros((2, 60), dtype=torch.float64),
+        "joint_dnll_row": torch.zeros((2, 60), dtype=torch.float64),
+    }
+    with pytest.raises(ValueError):
+        triton_bregman_pass2_tile_f64(
+            t2, t2, ids4, sc4, sc4[:3], torch.ones((4,), dtype=torch.int32),
+            torch.zeros((2,), dtype=torch.int64), torch.ones((2,), dtype=torch.float64),
+            tuple(torch.zeros((2,), dtype=torch.float64) for _ in range(9)),
+            acc_ok, v_size=12, use_interpreter=True,
+        )
+

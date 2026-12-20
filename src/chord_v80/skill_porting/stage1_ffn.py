@@ -16,13 +16,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from chord_v80.skill_porting.backbone import (
-    capture_endpoint_layer_and_event_tensors_v73,
     get_decoder_layers_v73,
     get_ffn_down_proj_v73,
     get_lm_head_weights_v73,
     match_relative_layer_indices_v73,
 )
-from chord_v80.skill_porting.chunked_eval import evaluate_full_vocab_ppl_v73
+from chord_v80.skill_porting.batched_decode import capture_endpoint_batched_v80
+from chord_v80.skill_porting.chunked_eval import evaluate_full_vocab_ppl_fast_v80
 from chord_v80.skill_porting.config import RealCodePortConfigV73, load_v73_transport_deps
 
 
@@ -211,23 +211,24 @@ def graft_multilayer_ffn_protected_v73(
         }
         return export_stage1_ffn_report_v73(empty_raw) if sync_report else empty_raw
 
-    # Capture source activations ONCE across all matched source layers
+    # Capture source activations ONCE across all matched source layers (batched B=32, #1424)
     src_layer_idxs = [l_a for _, l_a in layer_pairs]
-    src_cap = capture_endpoint_layer_and_event_tensors_v73(
+    src_cap = capture_endpoint_batched_v80(
         source_model,
         source_fit_prompts,
         source_event_ids,
         src_layer_idxs,
         capture_ffn_inputs=False,
         vocab_chunk_size=cfg.vocab_chunk_size,
+        batch_size=32,
     )
 
-    # Pure-device baseline target validation event logits & base prose full-vocab PPL
-    tgt_val_orig = capture_endpoint_layer_and_event_tensors_v73(
-        target_model, target_val_prompts, target_event_ids, [], vocab_chunk_size=cfg.vocab_chunk_size
+    # Pure-device baseline target validation event logits & fast batched base prose full-vocab PPL
+    tgt_val_orig = capture_endpoint_batched_v80(
+        target_model, target_val_prompts, target_event_ids, [], vocab_chunk_size=cfg.vocab_chunk_size, batch_size=32
     )
     orig_val_base_logits = tgt_val_orig["event_logits"][n_skill_val:].clone()
-    orig_base_ppl_res = evaluate_full_vocab_ppl_v73(
+    orig_base_ppl_res = evaluate_full_vocab_ppl_fast_v80(
         target_model,
         target_val_base_ppl_batches,
         vocab_chunk_size=cfg.vocab_chunk_size,
@@ -253,13 +254,14 @@ def graft_multilayer_ffn_protected_v73(
     layer_summary_rows: list[torch.Tensor] = []
 
     for l_b, l_a in layer_pairs:
-        tgt_cap = capture_endpoint_layer_and_event_tensors_v73(
+        tgt_cap = capture_endpoint_batched_v80(
             target_model,
             target_fit_prompts,
             target_event_ids,
             [l_b],
             capture_ffn_inputs=True,
             vocab_chunk_size=cfg.vocab_chunk_size,
+            batch_size=32,
         )
         xa_res = src_cap["layer_residuals"][l_a]
         ra_out = src_cap["ffn_outputs"][l_a]
@@ -331,8 +333,13 @@ def graft_multilayer_ffn_protected_v73(
                         w_backup,
                     )
                     trial_w_box[0] = w_trial
-                    val_cap = capture_endpoint_layer_and_event_tensors_v73(
-                        target_model, target_val_prompts, target_event_ids, [], vocab_chunk_size=cfg.vocab_chunk_size
+                    val_cap = capture_endpoint_batched_v80(
+                        target_model,
+                        target_val_prompts,
+                        target_event_ids,
+                        [],
+                        vocab_chunk_size=cfg.vocab_chunk_size,
+                        batch_size=32,
                     )
                     sc_sk = usp73.score_event_logits_f64(
                         source_val_event_logits[:n_skill_val], val_cap["event_logits"][:n_skill_val]
@@ -340,7 +347,7 @@ def graft_multilayer_ffn_protected_v73(
                     sc_ba = usp73.score_event_logits_f64(
                         orig_val_base_logits, val_cap["event_logits"][n_skill_val:]
                     )
-                    ppl_res = evaluate_full_vocab_ppl_v73(
+                    ppl_res = evaluate_full_vocab_ppl_fast_v80(
                         target_model,
                         target_val_base_ppl_batches,
                         vocab_chunk_size=cfg.vocab_chunk_size,

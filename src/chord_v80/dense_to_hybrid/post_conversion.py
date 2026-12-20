@@ -157,8 +157,10 @@ def sequential_eta_adaptive_protected_ridge_v80(
             q_rows: list[Tensor] = []
             for ri in range(k_p):
                 v_row = b_safe[ri]
-                r_norm0 = torch.sqrt((v_row * v_row).sum())
-                v_unit = torch.where(r_norm0 > 0.0, v_row / r_norm0.clamp_min(1e-300), torch.zeros_like(v_row))
+                r_scale = v_row.abs().amax()
+                v_sc = torch.where(r_scale > 0.0, v_row / r_scale.clamp_min(1e-300), torch.zeros_like(v_row))
+                r_norm0 = torch.sqrt((v_sc * v_sc).sum())
+                v_unit = torch.where(r_norm0 > 0.0, v_sc / r_norm0.clamp_min(1e-300), torch.zeros_like(v_sc))
                 for _ in range(2):
                     for q_prev in q_rows:
                         v_unit = v_unit - (v_unit * q_prev).sum() * q_prev
@@ -191,16 +193,19 @@ def sequential_eta_adaptive_protected_ridge_v80(
         best_eta = torch.zeros((), device=dev, dtype=torch.float64)
         best_mu = torch.full((), mus[0], device=dev, dtype=torch.float64)
 
-        for mu_val in mus:
-            a_sys = gram + mu_val * eye_g
+        # Solve ALL mu_grid systems simultaneously in ONE batched blocked Cholesky call (`#1288`, ZERO lift_fresh!).
+        rhs_ed = torch.cat((e_w, d_w), dim=1) if dual_mode else torch.cat((xte, xtd), dim=1)
+        a_batch = torch.stack([gram + mu_val * eye_g for mu_val in mus], dim=0)
+        rhs_batch = rhs_ed.unsqueeze(0).expand(len(mus), -1, -1).contiguous()
+        sol_batch, ok_batch = _pure_spd_cholesky_solve_device_f64(a_batch, rhs_batch)
+
+        for mu_idx, mu_val in enumerate(mus):
+            sol_ed = sol_batch[mu_idx]
+            ok_s = ok_batch[mu_idx]
             if dual_mode:
-                rhs_ed = torch.cat((e_w, d_w), dim=1)
-                sol_ed, ok_s = _pure_spd_cholesky_solve_device_f64(a_sys, rhs_ed)
                 dw_e_t = x_w.t() @ sol_ed[:, :d_out]
                 dw_d_t = x_w.t() @ sol_ed[:, d_out:]
             else:
-                rhs_ed = torch.cat((xte, xtd), dim=1)
-                sol_ed, ok_s = _pure_spd_cholesky_solve_device_f64(a_sys, rhs_ed)
                 dw_e_t = sol_ed[:, :d_out]
                 dw_d_t = sol_ed[:, d_out:]
 

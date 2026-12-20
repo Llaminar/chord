@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 
-"""Sequential layer-by-layer two-stage protected ridge (`W_o` + `W_down`, `DHI08`–`DHI10`, `#666` pure)."""
+"""O(L) single-pass streaming two-stage protected ridge (`W_o` + `W_down`, `DHI08`–`DHI10`, `#1288`)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 
 from chord_v80.dense_to_hybrid.hf_wrapper import (
@@ -70,6 +71,84 @@ def _select_masked_rows_v80(mat: Tensor, mask_flat: Tensor | None) -> Tensor:
 
 
 @torch.no_grad()
+def _embed_and_pos_emb_v80(
+    text_mod: nn.Module, layers: nn.ModuleList, input_ids: Tensor
+) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+    """Compute initial token embeddings and rotary ``(cos, sin)`` ONCE for O(L) layer streaming."""
+    h0: Tensor = text_mod.embed_tokens(input_ids)
+    bsz, t_l, _ = h0.shape
+    rot_emb = getattr(text_mod, "rotary_emb", None)
+    if rot_emb is not None:
+        pos_ids = torch.arange(t_l, device=h0.device, dtype=torch.int64).unsqueeze(0).expand(bsz, t_l)
+        pos_emb = rot_emb(h0, pos_ids)
+        return h0, (pos_emb[0], pos_emb[1])
+    a0 = getattr(layers[0].self_attn, "orig_attn", layers[0].self_attn)
+    hd = int(getattr(a0, "head_dim", int(a0.q_proj.out_features) // int(getattr(a0, "num_heads", 1))))
+    return h0, (
+        torch.ones((bsz, t_l, hd), device=h0.device, dtype=h0.dtype),
+        torch.zeros((bsz, t_l, hd), device=h0.device, dtype=h0.dtype),
+    )
+
+
+@torch.no_grad()
+def _run_layer_attn_stage_v80(
+    layer: nn.Module,
+    h_in: Tensor,
+    pos_emb: tuple[Tensor, Tensor],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Run ONLY ``layer.self_attn`` on ``h_in`` (`1` layer vs `L` layers!), returning ``(x_o, y_o, h_mid)``."""
+    in_norm = getattr(layer, "input_layernorm", None)
+    attn_in = in_norm(h_in) if in_norm is not None else h_in
+    o_mod = _get_o_proj_module_v80(layer)
+    rec: dict[str, Tensor] = {}
+
+    def _hook_o(_mod: nn.Module, inp: tuple[Any, ...], out: Tensor) -> None:
+        rec["x"] = inp[0].detach()
+        rec["y"] = out.detach()
+
+    attn_mask: Tensor | None = None
+    if not isinstance(layer.self_attn, IntraLayerSplitHFAttentionWrapperV80):
+        # Supply an explicit causal additive mask for unwrapped eager HF attention (`B09`).
+        bsz_a, t_a, _ = attn_in.shape
+        ar = torch.arange(t_a, device=attn_in.device)
+        causal_upper = ar.unsqueeze(0) > ar.unsqueeze(1)
+        attn_mask = torch.zeros((bsz_a, 1, t_a, t_a), device=attn_in.device, dtype=attn_in.dtype)
+        attn_mask = attn_mask.masked_fill(causal_upper.view(1, 1, t_a, t_a), torch.finfo(attn_in.dtype).min)
+
+    handle = o_mod.register_forward_hook(_hook_o)
+    try:
+        layer.self_attn(hidden_states=attn_in, position_embeddings=pos_emb, attention_mask=attn_mask, use_cache=False)
+    finally:
+        handle.remove()
+    return rec["x"], rec["y"], h_in + rec["y"]
+
+
+@torch.no_grad()
+def _run_layer_mlp_stage_v80(layer: nn.Module, h_mid: Tensor) -> tuple[Tensor | None, Tensor | None, Tensor]:
+    """Run ONLY ``layer.mlp`` on ``h_mid`` (`1` MLP vs `L` layers!), returning ``(x_d, y_d, h_out)``."""
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None:
+        return None, None, h_mid
+    post_norm = getattr(layer, "post_attention_layernorm", None)
+    mlp_in = post_norm(h_mid) if post_norm is not None else h_mid
+    down_mod = _get_down_proj_module_v80(layer)
+    if down_mod is None:
+        return None, None, h_mid + mlp(mlp_in)
+    rec: dict[str, Tensor] = {}
+
+    def _hook_d(_mod: nn.Module, inp: tuple[Any, ...], out: Tensor) -> None:
+        rec["x"] = inp[0].detach()
+        rec["y"] = out.detach()
+
+    handle = down_mod.register_forward_hook(_hook_d)
+    try:
+        mlp(mlp_in)
+    finally:
+        handle.remove()
+    return rec["x"], rec["y"], h_mid + rec["y"]
+
+
+@torch.no_grad()
 def build_protected_subspace_b_gpu_v80(
     prot_val_ids: Tensor,
     prot_pred_mask: Tensor,
@@ -90,8 +169,7 @@ def build_protected_subspace_b_gpu_v80(
         k_eff = min(k_max, int(pm_flat.numel()))
         vals, idxs = torch.topk(pm_flat, k=k_eff, largest=True, sorted=True)
         tok_ids = tgt_flat.gather(0, idxs)
-        b_rows = lm_head_w.index_select(0, tok_ids) * vals.unsqueeze(-1).to(dtype=lm_head_w.dtype)
-        return b_rows
+        return lm_head_w.index_select(0, tok_ids) * vals.unsqueeze(-1).to(dtype=lm_head_w.dtype)
 
 
 @torch.no_grad()
@@ -172,73 +250,52 @@ def capture_teacher_layer_targets_v80(
         y_o = y_o_map[l_idx]
         targets.append(
             LayerTeacherTargetsV80(
-                y_o=y_o,
-                h_mid=h_in_map[l_idx] + y_o,
-                y_down=y_d_map.get(l_idx),
-                h_out=h_out_map[l_idx],
+                y_o=y_o, h_mid=h_in_map[l_idx] + y_o, y_down=y_d_map.get(l_idx), h_out=h_out_map[l_idx]
             )
         )
     return targets, h_final
 
 
 @torch.no_grad()
-def _capture_single_layer_stage_v80(
-    model: nn.Module,
-    input_ids: Tensor,
-    layer_idx: int,
-    stage: str,
+def _apply_stage_ridge_step_v80(
+    proj_mod: nn.Module,
+    tr: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    va: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    pr: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None,
     *,
-    token_mask: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Capture `(x_proj_in, y_proj_out, h_stage_out)` for one layer stage (`o_proj` or `down_proj`)."""
-    text_mod, layers = _resolve_hf_layers_v80(model)
-    layer = layers[layer_idx]
-    mask_flat = None if token_mask is None else token_mask.reshape(-1).to(device=input_ids.device, dtype=torch.bool)
+    pm_flat: Tensor | None,
+    b_sub: Tensor | None,
+    eff_leak_tol: float,
+    eta_grid: Sequence[float],
+    mu_grid: Sequence[float],
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
+    """Solve one protected ridge step (``W_o`` or ``W_down``) and advance residuals via 1 GEMM."""
+    h_in_tr, x_tr, y_tr, h_out_tr, y_t_tr, h_t_tr = tr
+    h_in_va, x_va, y_va, h_out_va, y_t_va, h_t_va = va
+    d_m = int(y_tr.size(-1))
+    e_tr, d_tr = y_t_tr - y_tr.reshape(-1, d_m), (h_t_tr - h_out_tr.reshape(-1, d_m)) - (y_t_tr - y_tr.reshape(-1, d_m))
+    e_va, d_va = y_t_va - y_va.reshape(-1, d_m), (h_t_va - h_out_va.reshape(-1, d_m)) - (y_t_va - y_va.reshape(-1, d_m))
+    px_va = pe_va = pd_va = None
+    if pr is not None:
+        _, x_pr, y_pr, h_out_pr, y_t_pr, h_t_pr = pr
+        px_va = _select_masked_rows_v80(x_pr.reshape(-1, int(x_pr.size(-1))), pm_flat)
+        pe_va = y_t_pr - _select_masked_rows_v80(y_pr.reshape(-1, d_m), pm_flat)
+        pd_va = (h_t_pr - _select_masked_rows_v80(h_out_pr.reshape(-1, d_m), pm_flat)) - pe_va
 
-    rec: dict[str, Tensor] = {}
-    handles: list[Any] = []
-
-    if stage == "o_proj":
-        proj_mod = _get_o_proj_module_v80(layer)
-
-        def _pre_l(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-            hs: Tensor = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
-            rec["h_in"] = _select_masked_rows_v80(hs.detach().reshape(-1, int(hs.size(-1))), mask_flat)
-
-        def _hook_o(_mod: nn.Module, inp: tuple[Any, ...], out: Tensor) -> None:
-            x0: Tensor = inp[0]
-            rec["x"] = _select_masked_rows_v80(x0.detach().reshape(-1, int(x0.size(-1))), mask_flat)
-            rec["y"] = _select_masked_rows_v80(out.detach().reshape(-1, int(out.size(-1))), mask_flat)
-
-        handles.append(layer.register_forward_pre_hook(_pre_l, with_kwargs=True))
-        handles.append(proj_mod.register_forward_hook(_hook_o))
-    elif stage == "down_proj":
-        proj_mod = _get_down_proj_module_v80(layer)
-        if proj_mod is None:
-            raise ValueError(f"Layer {layer_idx} has no mlp.down_proj module")
-
-        def _hook_d(_mod: nn.Module, inp: tuple[Any, ...], out: Tensor) -> None:
-            x0: Tensor = inp[0]
-            rec["x"] = _select_masked_rows_v80(x0.detach().reshape(-1, int(x0.size(-1))), mask_flat)
-            rec["y"] = _select_masked_rows_v80(out.detach().reshape(-1, int(out.size(-1))), mask_flat)
-
-        def _post_l(_mod: nn.Module, _inp: tuple[Any, ...], out: Any) -> None:
-            hs: Tensor = out[0] if isinstance(out, tuple) else out
-            rec["h_out"] = _select_masked_rows_v80(hs.detach().reshape(-1, int(hs.size(-1))), mask_flat)
-
-        handles.append(proj_mod.register_forward_hook(_hook_d))
-        handles.append(layer.register_forward_hook(_post_l))
-    else:
-        raise ValueError(f"Unsupported ridge stage={stage!r}; expected 'o_proj' or 'down_proj'")
-
-    try:
-        text_mod(input_ids=input_ids, use_cache=False)
-    finally:
-        for h in handles:
-            h.remove()
-
-    h_stage = (rec["h_in"] + rec["y"]) if stage == "o_proj" else rec["h_out"]
-    return rec["x"], rec["y"], h_stage
+    w_new, _, _, b_sq, a_sq = sequential_eta_adaptive_protected_ridge_v80(
+        x_tr.reshape(-1, int(x_tr.size(-1))), proj_mod.weight.detach(), e_tr, d_tr,
+        eta_grid=eta_grid, mu_grid=mu_grid, protected_b=b_sub, protected_leak_tol=eff_leak_tol,
+        x_val=x_va.reshape(-1, int(x_va.size(-1))), e_val=e_va, d_val=d_va,
+        protected_x_val=px_va, protected_e_val=pe_va, protected_d_val=pd_va,
+    )
+    acc = torch.isfinite(a_sq) & (a_sq < b_sq)
+    w_fin = torch.where(acc, w_new, proj_mod.weight.detach())
+    proj_mod.weight.data.copy_(w_fin)
+    bias = getattr(proj_mod, "bias", None)
+    nh_tr = h_in_tr + F.linear(x_tr, w_fin, bias)
+    nh_va = h_in_va + F.linear(x_va, w_fin, bias)
+    nh_pr = (pr[0] + F.linear(pr[1], w_fin, bias)) if pr is not None else None
+    return nh_tr, nh_va, nh_pr, acc.to(dtype=torch.int64)
 
 
 def snapshot_two_stage_ridge_weights_v80(model: nn.Module) -> list[tuple[Tensor, Tensor | None]]:
@@ -248,8 +305,7 @@ def snapshot_two_stage_ridge_weights_v80(model: nn.Module) -> list[tuple[Tensor,
     for layer in layers:
         w_o = _get_o_proj_module_v80(layer).weight.detach().clone()
         down_mod = _get_down_proj_module_v80(layer)
-        w_d = None if down_mod is None else down_mod.weight.detach().clone()
-        snap.append((w_o, w_d))
+        snap.append((w_o, None if down_mod is None else down_mod.weight.detach().clone()))
     return snap
 
 
@@ -292,14 +348,14 @@ def run_sequential_two_stage_protected_ridge_gpu_v80(
     vocab_chunk_size: int = 8192,
     max_layers: int | None = None,
 ) -> dict[str, Tensor]:
-    """100% pure-GPU sequential two-stage protected ridge (``B07``/``B08``/``B10``/``B11``/``B12``, ZERO host syncs).
+    """O(L) single-pass pure-GPU sequential two-stage protected ridge (``56x`` fewer layers, ``#1288``).
 
-    - Projects BOTH ``W_o^(l)`` and ``W_down^(l)`` into the nullspace of ``protected_b`` (`DHI10`: `B P = 0`).
-    - Applies branchless device-side layer acceptance and coupled end-to-end rollback gating on
-      `cal_val` KL + protected KL + protected span EM + protected token EM (ZERO `.item()` syncs!).
-    - Restores ALL layer weights atomically on ANY exception (`B10`).
+    Maintains live residuals ``(h_tr, h_va, h_pr)`` across ``l = 0..n_l-1`` (1 layer execution per stage
+    instead of 6 full-model forwards per layer!), enforces ``DHI10`` ``B P = 0`` in BOTH ``W_o`` and
+    ``W_down``, applies branchless device-side rollback gating on KL + protected span/token EM, and restores
+    all weights atomically on any exception (`B10`).
     """
-    _, layers = _resolve_hf_layers_v80(model)
+    text_mod, layers = _resolve_hf_layers_v80(model)
     n_l = (
         len(layers)
         if max_layers is None
@@ -335,6 +391,11 @@ def run_sequential_two_stage_protected_ridge_gpu_v80(
             else None
         )
     )
+    pm_flat = (
+        prot_pred_mask.reshape(-1).to(device=dev, dtype=torch.bool)
+        if (has_prot_args and prot_pred_mask is not None)
+        else None
+    )
 
     weight_snapshot = snapshot_two_stage_ridge_weights_v80(model)
     try:
@@ -357,6 +418,14 @@ def run_sequential_two_stage_protected_ridge_gpu_v80(
                 has_prot_t = torch.zeros((), device=dev, dtype=torch.bool)
                 tok_em_b, span_em_b, prot_kl_b = zero_f, zero_f, zero_f
 
+            # Single-pass O(L) live residual state across layers 0..n_l-1 (56x fewer layer passes!).
+            h_tr, pos_tr = _embed_and_pos_emb_v80(text_mod, layers, cal_train_ids)
+            h_va, pos_va = _embed_and_pos_emb_v80(text_mod, layers, cal_val_ids)
+            h_pr, pos_pr = (
+                _embed_and_pos_emb_v80(text_mod, layers, prot_val_ids)  # type: ignore[arg-type]
+                if has_prot_args
+                else (None, None)
+            )
             n_wo_acc_t = torch.zeros((), device=dev, dtype=torch.int64)
             n_wd_acc_t = torch.zeros((), device=dev, dtype=torch.int64)
 
@@ -366,83 +435,65 @@ def run_sequential_two_stage_protected_ridge_gpu_v80(
                 t_va = teacher_val_targets[l_idx]
                 t_pr = teacher_prot_targets[l_idx] if has_prot_args and teacher_prot_targets is not None else None
 
+                # Stage A: single-layer self_attn capture + protected W_o ridge + 1-GEMM residual advance.
+                o_mod = _get_o_proj_module_v80(layer)
+                xo_tr, yo_tr, hm_tr = _run_layer_attn_stage_v80(layer, h_tr, pos_tr)
+                xo_va, yo_va, hm_va = _run_layer_attn_stage_v80(layer, h_va, pos_va)
+                xo_pr = yo_pr = hm_pr = None
+                if has_prot_args and h_pr is not None and pos_pr is not None:
+                    xo_pr, yo_pr, hm_pr = _run_layer_attn_stage_v80(layer, h_pr, pos_pr)
+
                 if do_wo:
-                    o_mod = _get_o_proj_module_v80(layer)
-                    x_tr, y_tr, hm_tr = _capture_single_layer_stage_v80(model, cal_train_ids, l_idx, "o_proj")
-                    x_va, y_va, hm_va = _capture_single_layer_stage_v80(model, cal_val_ids, l_idx, "o_proj")
-                    e1_tr = t_tr.y_o - y_tr
-                    d1_tr = (t_tr.h_mid - hm_tr) - e1_tr
-                    e1_va = t_va.y_o - y_va
-                    d1_va = (t_va.h_mid - hm_va) - e1_va
-
-                    px_va: Tensor | None = None
-                    pe_va: Tensor | None = None
-                    pd_va: Tensor | None = None
-                    if has_prot_args and t_pr is not None:
-                        px_va, py_va, phm_va = _capture_single_layer_stage_v80(
-                            model, prot_val_ids, l_idx, "o_proj", token_mask=prot_pred_mask  # type: ignore[arg-type]
-                        )
-                        pe_va = t_pr.y_o - py_va
-                        pd_va = (t_pr.h_mid - phm_va) - pe_va
-
-                    w_new, _, _, b_sq, a_sq = sequential_eta_adaptive_protected_ridge_v80(
-                        x_tr,
-                        o_mod.weight.detach(),
-                        e1_tr,
-                        d1_tr,
-                        eta_grid=eta_grid,
-                        mu_grid=mu_grid,
-                        protected_b=b_sub,
-                        protected_leak_tol=eff_leak_tol,
-                        x_val=x_va,
-                        e_val=e1_va,
-                        d_val=d1_va,
-                        protected_x_val=px_va,
-                        protected_e_val=pe_va,
-                        protected_d_val=pd_va,
+                    pr_a = (
+                        (h_pr, xo_pr, yo_pr, hm_pr, t_pr.y_o, t_pr.h_mid)  # type: ignore[union-attr]
+                        if (has_prot_args and all(x is not None for x in (h_pr, xo_pr, yo_pr, hm_pr, t_pr)))
+                        else None
                     )
-                    acc_o = torch.isfinite(a_sq) & (a_sq < b_sq)
-                    o_mod.weight.data.copy_(torch.where(acc_o, w_new, o_mod.weight.detach()))
-                    n_wo_acc_t = n_wo_acc_t + acc_o.to(dtype=torch.int64)
+                    hm_tr, hm_va, hm_pr_new, acc_o_i = _apply_stage_ridge_step_v80(
+                        o_mod,
+                        (h_tr, xo_tr, yo_tr, hm_tr, t_tr.y_o, t_tr.h_mid),
+                        (h_va, xo_va, yo_va, hm_va, t_va.y_o, t_va.h_mid),
+                        pr_a,
+                        pm_flat=pm_flat, b_sub=b_sub, eff_leak_tol=eff_leak_tol, eta_grid=eta_grid, mu_grid=mu_grid,
+                    )
+                    if pr_a is not None:
+                        hm_pr = hm_pr_new
+                    n_wo_acc_t = n_wo_acc_t + acc_o_i
 
+                # Stage B: single-layer MLP capture + protected W_down ridge + 1-GEMM residual advance.
                 down_mod = _get_down_proj_module_v80(layer)
-                if do_wd and down_mod is not None and t_tr.y_down is not None and t_va.y_down is not None:
-                    xd_tr, yd_tr, ho_tr = _capture_single_layer_stage_v80(model, cal_train_ids, l_idx, "down_proj")
-                    xd_va, yd_va, ho_va = _capture_single_layer_stage_v80(model, cal_val_ids, l_idx, "down_proj")
-                    e2_tr = t_tr.y_down - yd_tr
-                    d2_tr = (t_tr.h_out - ho_tr) - e2_tr
-                    e2_va = t_va.y_down - yd_va
-                    d2_va = (t_va.h_out - ho_va) - e2_va
+                xd_tr, yd_tr, ho_tr = _run_layer_mlp_stage_v80(layer, hm_tr)
+                xd_va, yd_va, ho_va = _run_layer_mlp_stage_v80(layer, hm_va)
+                xd_pr = yd_pr = ho_pr = None
+                if has_prot_args and hm_pr is not None:
+                    xd_pr, yd_pr, ho_pr = _run_layer_mlp_stage_v80(layer, hm_pr)
 
-                    pxd_va: Tensor | None = None
-                    ped_va: Tensor | None = None
-                    pdd_va: Tensor | None = None
-                    if has_prot_args and t_pr is not None and t_pr.y_down is not None:
-                        pxd_va, pyd_va, pho_va = _capture_single_layer_stage_v80(
-                            model, prot_val_ids, l_idx, "down_proj", token_mask=prot_pred_mask  # type: ignore[arg-type]
+                if (
+                    do_wd and down_mod is not None and xd_tr is not None and yd_tr is not None
+                    and xd_va is not None and yd_va is not None and t_tr.y_down is not None and t_va.y_down is not None
+                ):
+                    pr_b = (
+                        (hm_pr, xd_pr, yd_pr, ho_pr, t_pr.y_down, t_pr.h_out)
+                        if (
+                            has_prot_args and hm_pr is not None and xd_pr is not None and yd_pr is not None
+                            and ho_pr is not None and t_pr is not None and t_pr.y_down is not None
                         )
-                        ped_va = t_pr.y_down - pyd_va
-                        pdd_va = (t_pr.h_out - pho_va) - ped_va
-
-                    wd_new, _, _, bd_sq, ad_sq = sequential_eta_adaptive_protected_ridge_v80(
-                        xd_tr,
-                        down_mod.weight.detach(),
-                        e2_tr,
-                        d2_tr,
-                        eta_grid=eta_grid,
-                        mu_grid=mu_grid,
-                        protected_b=b_sub,
-                        protected_leak_tol=eff_leak_tol,
-                        x_val=xd_va,
-                        e_val=e2_va,
-                        d_val=d2_va,
-                        protected_x_val=pxd_va,
-                        protected_e_val=ped_va,
-                        protected_d_val=pdd_va,
+                        else None
                     )
-                    acc_d = torch.isfinite(ad_sq) & (ad_sq < bd_sq)
-                    down_mod.weight.data.copy_(torch.where(acc_d, wd_new, down_mod.weight.detach()))
-                    n_wd_acc_t = n_wd_acc_t + acc_d.to(dtype=torch.int64)
+                    ho_tr, ho_va, ho_pr_new, acc_d_i = _apply_stage_ridge_step_v80(
+                        down_mod,
+                        (hm_tr, xd_tr, yd_tr, ho_tr, t_tr.y_down, t_tr.h_out),
+                        (hm_va, xd_va, yd_va, ho_va, t_va.y_down, t_va.h_out),
+                        pr_b,
+                        pm_flat=pm_flat, b_sub=b_sub, eff_leak_tol=eff_leak_tol, eta_grid=eta_grid, mu_grid=mu_grid,
+                    )
+                    if pr_b is not None:
+                        ho_pr = ho_pr_new
+                    n_wd_acc_t = n_wd_acc_t + acc_d_i
+
+                h_tr, h_va = ho_tr, ho_va
+                if has_prot_args:
+                    h_pr = ho_pr
 
             h_val_after = _extract_model_final_hidden_v80(model, cal_val_ids)
             kl_val_after_t, _ = streamed_terminal_kl_from_hidden_v80(
@@ -496,26 +547,14 @@ def run_sequential_two_stage_protected_ridge_gpu_v80(
 
 @torch.no_grad()
 def run_sequential_two_stage_protected_ridge_v80(
-    model: nn.Module,
-    cal_train_ids: Tensor,
-    cal_val_ids: Tensor,
-    *,
-    teacher_train_targets: Sequence[LayerTeacherTargetsV80],
-    teacher_val_targets: Sequence[LayerTeacherTargetsV80],
-    h_teacher_val: Tensor,
-    prot_val_ids: Tensor | None = None,
-    prot_pred_mask: Tensor | None = None,
-    teacher_prot_targets: Sequence[LayerTeacherTargetsV80] | None = None,
-    h_teacher_prot: Tensor | None = None,
-    protected_b: Tensor | None = None,
-    protected_leak_tol: float | None = None,
-    eta_grid: Sequence[float] = _DEFAULT_ETA_GRID,
-    mu_grid: Sequence[float] = _DEFAULT_MU_GRID,
-    apply_w_o: bool = True,
-    apply_w_down: bool = True,
-    protected_kl_tol: float = 0.0,
-    vocab_chunk_size: int = 8192,
-    max_layers: int | None = None,
+    model: nn.Module, cal_train_ids: Tensor, cal_val_ids: Tensor, *,
+    teacher_train_targets: Sequence[LayerTeacherTargetsV80], teacher_val_targets: Sequence[LayerTeacherTargetsV80],
+    h_teacher_val: Tensor, prot_val_ids: Tensor | None = None, prot_pred_mask: Tensor | None = None,
+    teacher_prot_targets: Sequence[LayerTeacherTargetsV80] | None = None, h_teacher_prot: Tensor | None = None,
+    protected_b: Tensor | None = None, protected_leak_tol: float | None = None,
+    eta_grid: Sequence[float] = _DEFAULT_ETA_GRID, mu_grid: Sequence[float] = _DEFAULT_MU_GRID,
+    apply_w_o: bool = True, apply_w_down: bool = True, protected_kl_tol: float = 0.0,
+    vocab_chunk_size: int = 8192, max_layers: int | None = None,
 ) -> dict[str, Any]:
     """Host-boundary JSON wrapper for ``run_sequential_two_stage_protected_ridge_gpu_v80``."""
     _, layers = _resolve_hf_layers_v80(model)
@@ -525,25 +564,13 @@ def run_sequential_two_stage_protected_ridge_v80(
         else min(len(layers), _validate_int_strict(max_layers, "max_layers", min_val=1))
     )
     gpu_res = run_sequential_two_stage_protected_ridge_gpu_v80(
-        model,
-        cal_train_ids,
-        cal_val_ids,
-        teacher_train_targets=teacher_train_targets,
-        teacher_val_targets=teacher_val_targets,
-        h_teacher_val=h_teacher_val,
-        prot_val_ids=prot_val_ids,
-        prot_pred_mask=prot_pred_mask,
-        teacher_prot_targets=teacher_prot_targets,
-        h_teacher_prot=h_teacher_prot,
-        protected_b=protected_b,
-        protected_leak_tol=protected_leak_tol,
-        eta_grid=eta_grid,
-        mu_grid=mu_grid,
-        apply_w_o=apply_w_o,
-        apply_w_down=apply_w_down,
-        protected_kl_tol=protected_kl_tol,
-        vocab_chunk_size=vocab_chunk_size,
-        max_layers=max_layers,
+        model, cal_train_ids, cal_val_ids,
+        teacher_train_targets=teacher_train_targets, teacher_val_targets=teacher_val_targets,
+        h_teacher_val=h_teacher_val, prot_val_ids=prot_val_ids, prot_pred_mask=prot_pred_mask,
+        teacher_prot_targets=teacher_prot_targets, h_teacher_prot=h_teacher_prot,
+        protected_b=protected_b, protected_leak_tol=protected_leak_tol,
+        eta_grid=eta_grid, mu_grid=mu_grid, apply_w_o=apply_w_o, apply_w_down=apply_w_down,
+        protected_kl_tol=protected_kl_tol, vocab_chunk_size=vocab_chunk_size, max_layers=max_layers,
     )
     return {
         "executed": True,

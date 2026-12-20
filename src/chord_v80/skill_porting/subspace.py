@@ -156,3 +156,229 @@ def _device_top_r_right_directions(
         & (orth_def <= max(1e-5, 10.0 * eig_tol))
     )
     return torch.where(ok, v_y, torch.zeros_like(v_y)), ok
+
+
+@torch.no_grad()
+def _spd_solve_jacobi_f64(
+    mat: torch.Tensor,
+    rhs: torch.Tensor,
+    *,
+    sweeps: int = 16,
+    tol: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-device SPD linear solve ``mat @ X = rhs`` via ``jacobi_eigh_f64`` (ZERO ``torch.linalg.*``!)."""
+    m64 = mat.to(torch.float64)
+    b64 = rhs.to(torch.float64)
+    in_fin = torch.isfinite(m64).all() & torch.isfinite(b64).all()
+    m_sym = 0.5 * (m64 + m64.transpose(0, 1))
+    eye_m = torch.eye(int(m64.shape[0]), device=m64.device, dtype=torch.float64)
+    m_safe = torch.where(in_fin, m_sym, eye_m)
+    b_safe = torch.where(in_fin, b64, torch.zeros_like(b64))
+    evals, evecs, ok_e, _, _ = jacobi_eigh_f64(m_safe, n_sweeps=sweeps, residual_tol=tol, orth_tol=tol)
+    max_ev = evals[:1].clamp_min(1e-300)
+    spd_ok = in_fin & ok_e & (evals.amin() > 0.0) & (evals.amin() > 1e-12 * max_ev[0])
+    inv_ev = torch.where(evals > 0.0, evals.clamp_min(1e-300).reciprocal(), torch.zeros_like(evals))
+    x_sol = evecs @ (inv_ev.unsqueeze(1) * (evecs.transpose(0, 1) @ b_safe))
+    res = (m_safe @ x_sol - b_safe).abs().amax()
+    rhs_sc = b_safe.abs().amax().clamp_min(1e-300)
+    res_ok = torch.where(b_safe.abs().amax() == 0.0, res <= 1e-12, res <= max(1e-5, 100.0 * tol) * rhs_sc)
+    ok = spd_ok & torch.isfinite(x_sol).all() & res_ok
+    return torch.where(ok, x_sol, torch.zeros_like(x_sol)), ok
+
+
+@torch.no_grad()
+def _pure_batched_spd_cholesky_solve_f64(
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-Torch batched SPD Cholesky solve for ``[blk, r, r] @ [blk, r, 1]`` (ZERO ``torch.linalg.*``!)."""
+    a = 0.5 * (lhs.to(torch.float64) + lhs.to(torch.float64).transpose(-1, -2))
+    b = rhs.to(torch.float64)
+    blk, r, _ = int(a.shape[0]), int(a.shape[1]), int(a.shape[2])
+    dev = a.device
+    in_fin = torch.isfinite(a).all() & torch.isfinite(b).all()
+    eye_b = torch.eye(r, device=dev, dtype=torch.float64).unsqueeze(0).expand(blk, r, r)
+    a_c = torch.where(in_fin, a, eye_b)
+    b_c = torch.where(in_fin, b, torch.zeros_like(b))
+
+    l_mat = torch.zeros_like(a_c)
+    ok = in_fin
+    for j in range(r):
+        if j > 0:
+            prev_sq = (l_mat[:, j, :j] * l_mat[:, j, :j]).sum(dim=-1)
+            diag_j = a_c[:, j, j] - prev_sq
+        else:
+            diag_j = a_c[:, j, j]
+        ok = ok & (diag_j > 1e-18).all()
+        l_jj = torch.sqrt(diag_j.clamp_min(1e-300))
+        l_mat[:, j, j] = l_jj
+        if j + 1 < r:
+            if j > 0:
+                dot = (l_mat[:, j + 1 :, :j] * l_mat[:, j : j + 1, :j]).sum(dim=-1)
+                num = a_c[:, j + 1 :, j] - dot
+            else:
+                num = a_c[:, j + 1 :, j]
+            l_mat[:, j + 1 :, j] = num / l_jj.unsqueeze(-1)
+
+    y = torch.zeros_like(b_c)
+    for i in range(r):
+        s_i = (l_mat[:, i, :i].unsqueeze(-1) * y[:, :i, :]).sum(dim=1) if i > 0 else 0.0
+        y[:, i, :] = (b_c[:, i, :] - s_i) / l_mat[:, i, i].unsqueeze(-1).clamp_min(1e-300)
+
+    x = torch.zeros_like(b_c)
+    for i in range(r - 1, -1, -1):
+        s_i = (l_mat[:, i + 1 :, i].unsqueeze(-1) * x[:, i + 1 :, :]).sum(dim=1) if i + 1 < r else 0.0
+        x[:, i, :] = (y[:, i, :] - s_i) / l_mat[:, i, i].unsqueeze(-1).clamp_min(1e-300)
+
+    ok = ok & torch.isfinite(x).all()
+    return torch.where(ok, x, torch.zeros_like(x)), ok
+
+
+@torch.no_grad()
+def _thin_svd_via_jacobi_f64(
+    mat: torch.Tensor,
+    max_rank: int,
+    *,
+    sweeps: int = 16,
+    tol: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Top-``r`` thin SVD ``(U, s, V, ok)`` purely via ``jacobi_eigh_f64`` (ZERO ``torch.linalg.*``!)."""
+    m64 = mat.to(torch.float64)
+    rows, cols = int(m64.shape[0]), int(m64.shape[1])
+    r = max(1, min(int(max_rank), rows, cols))
+    in_fin = torch.isfinite(m64).all()
+    m_safe = torch.where(in_fin, m64, torch.zeros_like(m64))
+
+    if rows <= cols:
+        gram = m_safe @ m_safe.transpose(0, 1)
+        evals, u_full, ok_e, _, _ = jacobi_eigh_f64(gram, n_sweeps=sweeps, residual_tol=tol, orth_tol=tol)
+        u_r = u_full[:, :r]
+        sig = torch.sqrt(evals[:r].clamp_min(0.0))
+        inv_sig = torch.where(
+            sig > 1e-12 * sig[:1].clamp_min(1e-300), sig.clamp_min(1e-300).reciprocal(), torch.zeros_like(sig)
+        )
+        v_r = (m_safe.transpose(0, 1) @ u_r) * inv_sig.unsqueeze(0)
+    else:
+        gram = m_safe.transpose(0, 1) @ m_safe
+        evals, v_full, ok_e, _, _ = jacobi_eigh_f64(gram, n_sweeps=sweeps, residual_tol=tol, orth_tol=tol)
+        v_r = v_full[:, :r]
+        sig = torch.sqrt(evals[:r].clamp_min(0.0))
+        inv_sig = torch.where(
+            sig > 1e-12 * sig[:1].clamp_min(1e-300), sig.clamp_min(1e-300).reciprocal(), torch.zeros_like(sig)
+        )
+        u_r = (m_safe @ v_r) * inv_sig.unsqueeze(0)
+
+    ok = in_fin & ok_e & torch.isfinite(u_r).all() & torch.isfinite(sig).all() & torch.isfinite(v_r).all()
+    return (
+        torch.where(ok, u_r, torch.zeros_like(u_r)),
+        torch.where(ok, sig, torch.zeros_like(sig)),
+        torch.where(ok, v_r, torch.zeros_like(v_r)),
+        ok,
+    )
+
+
+@torch.no_grad()
+def _dual_protected_ridge_f64(
+    h_s: torch.Tensor,
+    h_b: torch.Tensor,
+    d_target: torch.Tensor,
+    *,
+    base_lambda: float,
+    solve_reg: float,
+    sweeps: int = 16,
+    tol: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure-GPU sample-space dual ridge ``M = A^T (A A^T + rho I)^{-1} B`` (ZERO ``torch.linalg.*``!)."""
+    dev = h_s.device
+    hs64, hb64, dt64 = h_s.to(torch.float64), h_b.to(torch.float64), d_target.to(torch.float64)
+    a_mat = torch.cat((hs64, (float(base_lambda) ** 0.5) * hb64), dim=0)
+    zeros_b = torch.zeros((int(hb64.shape[0]), int(dt64.shape[1])), device=dev, dtype=torch.float64)
+    b_mat = torch.cat((dt64, zeros_b), dim=0)
+    n_tot = int(a_mat.shape[0])
+    rho = max(float(solve_reg), 1e-12)
+    gram_dual = a_mat @ a_mat.transpose(0, 1) + rho * torch.eye(n_tot, device=dev, dtype=torch.float64)
+    z_dual, ok = _spd_solve_jacobi_f64(gram_dual, b_mat, sweeps=sweeps, tol=tol)
+    return a_mat.transpose(0, 1) @ z_dual, ok
+
+
+@torch.no_grad()
+def _project_rank_and_frob_f64(
+    m_mat: torch.Tensor,
+    target_rank: int,
+    target_frob: torch.Tensor,
+    *,
+    target_sigmas: torch.Tensor | None = None,
+    sweeps: int = 16,
+    tol: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project ``m_mat`` onto target rank & Frobenius norm/spectrum; fails closed on zero-design (B06)."""
+    u_r, sig_r, v_r, ok_svd = _thin_svd_via_jacobi_f64(m_mat, target_rank, sweeps=sweeps, tol=tol)
+    rank_ok = torch.ones((), device=m_mat.device, dtype=torch.bool)
+    if target_sigmas is not None:
+        r_use = min(int(sig_r.shape[0]), int(target_sigmas.shape[0]))
+        s_tgt = target_sigmas[:r_use].to(device=m_mat.device, dtype=torch.float64)
+        if r_use > 0:
+            rank_ok = (r_use >= int(target_rank)) & (
+                sig_r[:r_use].amin() > 1e-10 * sig_r[:1].clamp_min(1e-300)
+            )
+        out_raw = (u_r[:, :r_use] * s_tgt.unsqueeze(0)) @ v_r[:, :r_use].transpose(0, 1)
+    else:
+        out_raw = (u_r * sig_r.unsqueeze(0)) @ v_r.transpose(0, 1)
+    cur_frob = torch.sqrt(out_raw.square().sum().clamp_min(0.0))
+    need_nonzero = target_frob > 1e-15
+    has_signal = cur_frob > 1e-15
+    scale = torch.where(has_signal, target_frob / cur_frob.clamp_min(1e-300), torch.zeros_like(cur_frob))
+    out = out_raw * scale
+    signal_ok = (~need_nonzero) | (has_signal & rank_ok)
+    ok = ok_svd & signal_ok & torch.isfinite(out).all()
+    return torch.where(ok, out, torch.zeros_like(out)), ok
+
+
+@torch.no_grad()
+def _measure_matrix_rank_and_frob_f64(
+    mat: torch.Tensor,
+    dep_dtype: torch.dtype,
+    *,
+    target_sigmas: torch.Tensor | None = None,
+    base_frob_t: torch.Tensor | None = None,
+    sweeps: int = 16,
+    tol: float = 1e-6,
+    return_spectrum: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Return pure-device ``(frob_t, rank_1e7_t, rank_dtype_t[, spec_err_t, tail_ratio_t], ok_t)`` (B05/B06)."""
+    m64 = mat.to(torch.float64)
+    dev = m64.device
+    frob = torch.sqrt(m64.square().sum().clamp_min(0.0))
+    r_full = min(int(m64.shape[0]), int(m64.shape[1]))
+    _, sig, _, ok_s = _thin_svd_via_jacobi_f64(m64, r_full, sweeps=sweeps, tol=tol)
+    s_max = sig[:1].clamp_min(1e-300)
+    r_1e7 = (sig > 1e-7 * s_max).sum(dtype=torch.int64)
+    eps_dt = float(torch.finfo(dep_dtype).eps)
+    base_scale = (
+        (base_frob_t.to(device=dev, dtype=torch.float64) / frob.clamp_min(1e-30)).clamp_min(1.0)
+        if base_frob_t is not None
+        else torch.ones((), device=dev, dtype=torch.float64)
+    )
+    dt_tol = torch.maximum(torch.full((), 1e-7, device=dev, dtype=torch.float64), 8.0 * eps_dt * base_scale)
+    r_dt = (sig > dt_tol * s_max).sum(dtype=torch.int64)
+    zero_i = torch.zeros((), device=dev, dtype=torch.int64)
+    is_nz = frob > 1e-15
+    r7_out = torch.where(is_nz, r_1e7, zero_i)
+    rdt_out = torch.where(is_nz, r_dt, zero_i)
+    if not return_spectrum:
+        return frob, r7_out, rdt_out, ok_s
+    spec_err = torch.zeros((), device=dev, dtype=torch.float64)
+    tail_ratio = torch.zeros((), device=dev, dtype=torch.float64)
+    if target_sigmas is not None and int(target_sigmas.shape[0]) > 0:
+        r_t = int(target_sigmas.shape[0])
+        t_sig = target_sigmas.to(device=dev, dtype=torch.float64)
+        s_pad = torch.zeros((r_t,), device=dev, dtype=torch.float64)
+        r_c = min(r_t, int(sig.shape[0]))
+        s_pad[:r_c] = sig[:r_c]
+        t_norm = torch.sqrt(t_sig.square().sum().clamp_min(1e-300))
+        spec_err = torch.sqrt((s_pad - t_sig).square().sum().clamp_min(0.0)) / t_norm
+        tail_sq = (
+            sig[r_c:].square().sum() if int(sig.shape[0]) > r_c else torch.zeros((), device=dev, dtype=torch.float64)
+        )
+        tail_ratio = torch.sqrt(tail_sq.clamp_min(0.0)) / frob.clamp_min(1e-300)
+    return frob, r7_out, rdt_out, spec_err, tail_ratio, ok_s

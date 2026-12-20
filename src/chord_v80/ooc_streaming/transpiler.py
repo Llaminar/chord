@@ -44,6 +44,7 @@ from chord_v80.ooc_streaming.transpiler_ops import (
     write_tensor_chunked_via_streamer_v80,
 )
 from chord_v80.ooc_streaming.transpiler_schedules import run_1pass_schedule_v80, run_2pass_schedule_v80
+from chord_v80.ooc_streaming.triton_ooc_kernels import make_triton_kl_tile_hooks_v80
 from chord_v80.ooc_streaming.vocab_kernels import (
     exact_vocab_tiled_kl_and_ooc29_cert_v80,
     fit_terminal_rms_gain_streamed_v80,
@@ -190,6 +191,10 @@ class StreamingOOCTranspilerV80:
             vram_cap_bytes=self.hw.vram_cap_bytes,
             ram_cap_bytes=self.hw.ram_cap_bytes,
         )
+        # Live VRAM guard for vocab_kernels working buffers (W+W32+w64+w_c+w_c^2+6 logits) + CUDAGraph (B12)
+        vocab_live_b = c_v * prof.hidden_dim * (elem_b + 4 + 24) + 6 * n_cal * c_v * 8
+        graph_static_b = 4 * prof.mixer_bytes(compute_dtype.itemsize)
+        streamer.record_live_bytes(vocab_live_b + graph_static_b, cache_cap)
 
         doc_dev = doc_ids.to(device=self.device) if doc_ids is not None else None
         width_grid, default_keep = _ffn_candidate_width_grid(prof.ffn_dim, self.cfg.ffn_keep_ratio)
@@ -331,6 +336,8 @@ class StreamingOOCTranspilerV80:
             min_dist_t: Tensor = sched_out["min_dist_t"]
             dp_ok_t: Tensor = sched_out["dp_ok_t"]
             obs_all_ok_t: Tensor = sched_out["obs_all_ok_t"]
+            layer_eff_ridge_p1: list[Tensor] = sched_out["layer_eff_ridge_p1"]
+            layer_eff_ridge_commit: list[Tensor] = sched_out["layer_eff_ridge_commit"]
 
             vocab_stage = compile_vocab_and_build_staged_head_v80(
                 streamer,
@@ -354,8 +361,15 @@ class StreamingOOCTranspilerV80:
             _deployed_logit_fn = vocab_stage["deployed_logit_fn"]
 
             norm_w_out = norm_w
+            kld_cert: dict[str, Tensor] | None = None
             if self.cfg.fit_terminal_rms_gain:
-                norm_w_out, rms_gain_accepted_t, rms_kl_before_t, rms_kl_after_t = fit_terminal_rms_gain_streamed_v80(
+                (
+                    norm_w_out,
+                    rms_gain_accepted_t,
+                    rms_kl_before_t,
+                    rms_kl_after_t,
+                    kld_cert,
+                ) = fit_terminal_rms_gain_streamed_v80(
                     h_tea_final,
                     h_stu_pre,
                     norm_w,
@@ -366,6 +380,7 @@ class StreamingOOCTranspilerV80:
                     rms_eps=sem.rms_norm_eps,
                     student_logit_tile_fn=_deployed_logit_fn if r_eff_vocab > 0 else None,
                     student_vocab_tile_iter_fn=_iter_deployed_head_tiles if r_eff_vocab > 0 else None,
+                    return_cert=True,
                 )
             write_tensor_chunked_via_streamer_v80(streamer, writer, "model.norm.weight", norm_w_out)
             h_stu_final = _rms_norm_device_v80(h_stu_pre, norm_w_out, eps=sem.rms_norm_eps)
@@ -376,17 +391,21 @@ class StreamingOOCTranspilerV80:
             compile_bytes_served_cache = reader.bytes_served_cache
             compile_preadv_calls = reader.preadv_calls + staged_head_preadv_calls[0] + spill_rd_calls
 
-            kld_cert = exact_vocab_tiled_kl_and_ooc29_cert_v80(
-                lambda v0, v1: (
-                    h_tea_final @ _fetch_lm_head_tile(v0, v1).transpose(0, 1),
-                    _deployed_logit_fn(h_stu_final, v0, v1),
-                    None,
-                ),
-                num_tokens=n_cal,
-                vocab_size=prof.vocab_size,
-                chunk_v=c_v,
-                device=self.device,
-            )
+            if kld_cert is None:
+                p1_hook, p2_hook = make_triton_kl_tile_hooks_v80(self.device)
+                kld_cert = exact_vocab_tiled_kl_and_ooc29_cert_v80(
+                    lambda v0, v1: (
+                        h_tea_final @ _fetch_lm_head_tile(v0, v1).transpose(0, 1),
+                        _deployed_logit_fn(h_stu_final, v0, v1),
+                        None,
+                    ),
+                    num_tokens=n_cal,
+                    vocab_size=prof.vocab_size,
+                    chunk_v=c_v,
+                    device=self.device,
+                    pass1_tile_fn=p1_hook,
+                    pass2_tile_fn=p2_hook,
+                )
 
             obs_all_ok = bool(obs_all_ok_t.detach().cpu().item())
             eig_ok = bool(eig_ok_t.detach().cpu().item())
@@ -458,6 +477,12 @@ class StreamingOOCTranspilerV80:
                     "activation_spill_used": spill_store is not None,
                 },
                 "chosen_ffn_widths": chosen_widths,
+                "effective_ridge_mu": {
+                    "base_ridge_mu": float(self.cfg.ridge_mu),
+                    "ridge_rel_floor": float(self.cfg.ridge_rel_floor),
+                    "pass1_per_layer": [float(t.detach().cpu().item()) for t in layer_eff_ridge_p1],
+                    "commit_per_layer": [float(t.detach().cpu().item()) for t in layer_eff_ridge_commit],
+                },
                 "dp_min_distortion": dp_min_distortion,
                 "obs_all_ok": obs_all_ok,
                 "eig_ok": eig_ok,
@@ -523,6 +548,7 @@ class StreamingOOCTranspilerV80:
                 writer.close_abort()
             raise
         finally:
+            streamer.graph_cache.clear()
             compute_stack.close()
             if reader is not None:
                 reader.close()

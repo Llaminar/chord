@@ -16,13 +16,14 @@ from torch import Tensor
 
 from chord_v80.ooc_streaming.kernels import (
     _deterministic_topk_merge_device_v80,
-    tiled_dual_ridge_and_woodbury_obs_v80,
 )
 from chord_v80.ooc_streaming.layer_ops import (
     _compress_moe_expert_device_v80,
     _gather_kept_ffn_weights_pure_device_v80,
     _refit_kept_down_proj_device_v80,
+    _scaled_tiled_woodbury_obs_v80,
 )
+from chord_v80.ooc_streaming.ledger import _is_fake_mode_active
 from chord_v80.ooc_streaming.planner import ModelProfileV80
 from chord_v80.ooc_streaming.safetensors_io import _preadv_exact, _tensor_byte_memoryview
 from chord_v80.ooc_streaming.safetensors_reader import LazySafetensorsReaderV80
@@ -106,6 +107,9 @@ def write_tensor_chunked_via_streamer_v80(
 ) -> None:
     """Write an arbitrarily sized GPU tensor to ``writer`` in ``<= streamer.slot_bytes`` D2H chunks."""
     t_c = gpu_t.contiguous()
+    if t_c.is_floating_point() and t_c.numel() > 0 and not _is_fake_mode_active():
+        if not bool(torch.isfinite(t_c).all().item()):
+            raise ValueError(f"Non-finite floating-point value detected on device while writing {name!r} (B10)")
     raw_u8 = t_c.reshape(-1).view(torch.uint8)
     total_b = raw_u8.numel()
     pos = 0
@@ -118,7 +122,7 @@ def write_tensor_chunked_via_streamer_v80(
             chunk_idx,
             sub,
             lambda host_buf, nb, _n=name, _off=off_cur: writer.write_tensor_bytes_from_staging(
-                _n, host_buf, nb, byte_offset_in_tensor=_off
+                _n, host_buf, nb, byte_offset_in_tensor=_off, prevalidated_finite=True
             ),
         )
         pos += ch
@@ -141,6 +145,7 @@ def stream_moe_and_compress_layer_v80(
     compute_dtype: torch.dtype,
     device: torch.device,
     f_diag: Tensor | None,
+    ridge_rel_floor: float = 5e-4,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """``O(E_tile)`` VRAM MoE router+expert streaming compression & direct ``pwritev``."""
     pfx = f"model.layers.{layer_idx}.mlp"
@@ -165,7 +170,7 @@ def stream_moe_and_compress_layer_v80(
             r_slot,
             g_rw,
             lambda hb_o, nb_o, _ov=cur_r_off: writer.write_tensor_bytes_from_staging(
-                f"{pfx}.router.weight", hb_o, nb_o, byte_offset_in_tensor=_ov
+                f"{pfx}.router.weight", hb_o, nb_o, byte_offset_in_tensor=_ov, prevalidated_finite=True
             ),
         )
         r_off += g_rw.numel() * g_rw.element_size()
@@ -231,6 +236,7 @@ def stream_moe_and_compress_layer_v80(
                     ridge_mu=ridge_mu,
                     compute_dtype=compute_dtype,
                     fisher_diag=f_diag,
+                    ridge_rel_floor=ridge_rel_floor,
                 )
                 layer_ok = layer_ok & e_ok
                 out_t64 = out_t64 + yt_c
@@ -251,7 +257,7 @@ def stream_moe_and_compress_layer_v80(
                 e_slot,
                 gt,
                 lambda hb, _nb, _en=ename, _ov=off_v: writer.write_tensor_bytes_from_staging(
-                    _en, hb, _nb, byte_offset_in_tensor=_ov
+                    _en, hb, _nb, byte_offset_in_tensor=_ov, prevalidated_finite=True
                 ),
             )
             e_slot += 1
@@ -283,12 +289,14 @@ def compile_dense_ffn_commit_layer_v80(
     coupled_target: bool,
     base_live_gpu: int,
     base_live_host: int,
-) -> tuple[Tensor, Tensor, Tensor]:
+    ridge_rel_floor: float = 5e-4,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Commit dense FFN with ``O(f_tile)`` GPU weight VRAM & pure-GPU tiled gather."""
     pfx = f"model.layers.{layer_idx}.mlp"
     n_cal = x_t.shape[0]
-    x_t64 = x_t.to(torch.float64)
-    x_s64 = x_s.to(torch.float64)
+    gemm_dt = torch.float64 if compute_dtype == torch.float64 else torch.float32
+    x_tg = x_t.to(gemm_dt)
+    x_sg = x_s.to(gemm_dt)
     fw_vec = (
         f_diag.to(torch.float64).clamp_min(0.0)
         if f_diag is not None
@@ -331,22 +339,21 @@ def compile_dense_ffn_commit_layer_v80(
             single_tile_weights = (g_wg, g_wu, g_wd)
 
         with streamer.compute_context():
-            a_tt = F.silu(x_t64 @ g_wg.to(torch.float64).transpose(0, 1)) * (
-                x_t64 @ g_wu.to(torch.float64).transpose(0, 1)
-            )
-            a_ss = F.silu(x_s64 @ g_wg.to(torch.float64).transpose(0, 1)) * (
-                x_s64 @ g_wu.to(torch.float64).transpose(0, 1)
-            )
-            wd64 = g_wd.to(torch.float64)
-            y_acc_t = y_acc_t + a_tt @ wd64.transpose(0, 1)
-            a_t_tiles.append(a_tt)
-            a_s_tiles_off.append((f0, a_ss))
-            norm_sq_tiles.append((wd64.pow(2) * fw_vec.unsqueeze(1)).sum(dim=0))
+            wgg = g_wg.to(gemm_dt)
+            wug = g_wu.to(gemm_dt)
+            wdg = g_wd.to(gemm_dt)
+            a_tt_g = F.silu(x_tg @ wgg.transpose(0, 1)) * (x_tg @ wug.transpose(0, 1))
+            a_ss_g = F.silu(x_sg @ wgg.transpose(0, 1)) * (x_sg @ wug.transpose(0, 1))
+            y_acc_t = y_acc_t + (a_tt_g @ wdg.transpose(0, 1)).to(torch.float64)
+            a_t_tiles.append(a_tt_g.to(torch.float64))
+            a_s_tiles_off.append((f0, a_ss_g.to(torch.float64)))
+            norm_sq_tiles.append((g_wd.to(torch.float64).pow(2) * fw_vec.unsqueeze(1)).sum(dim=0))
 
-    obs_res = tiled_dual_ridge_and_woodbury_obs_v80(
+    obs_res, mu_eff = _scaled_tiled_woodbury_obs_v80(
         a_t_tiles,
         y_acc_t,
         ridge_mu=ridge_mu,
+        ridge_rel_floor=ridge_rel_floor,
         w_down_norm_sq_tiles=norm_sq_tiles,
         fisher_diag=f_diag,
         compute_w_ridge=False,
@@ -421,13 +428,14 @@ def compile_dense_ffn_commit_layer_v80(
         wd_kept_init,
         ridge_mu=ridge_mu,
         orig_dtype=compute_dtype,
+        ridge_rel_floor=ridge_rel_floor,
     )
     write_tensor_chunked_via_streamer_v80(streamer, writer, f"{pfx}.gate_proj.weight", wg_kept)
     write_tensor_chunked_via_streamer_v80(streamer, writer, f"{pfx}.up_proj.weight", wu_kept)
     write_tensor_chunked_via_streamer_v80(streamer, writer, f"{pfx}.down_proj.weight", wd_kept)
 
-    y_stu_mlp = (a_s_kept @ wd_kept.to(torch.float64).transpose(0, 1)).to(compute_dtype)
-    return y_acc_t.to(compute_dtype), y_stu_mlp, (obs_ok & refit_ok)
+    y_stu_mlp = (a_s_kept.to(gemm_dt) @ wd_kept.to(gemm_dt).transpose(0, 1)).to(compute_dtype)
+    return y_acc_t.to(compute_dtype), y_stu_mlp, (obs_ok & refit_ok), mu_eff
 
 
 def compile_vocab_and_build_staged_head_v80(
@@ -462,7 +470,7 @@ def compile_vocab_and_build_staged_head_v80(
                 vocab_tile_step,
                 h_sub,
                 lambda hb, _nb, _ov=cur_off: writer.write_tensor_bytes_from_staging(
-                    "chord_lm_head.w_head", hb, _nb, byte_offset_in_tensor=_ov
+                    "chord_lm_head.w_head", hb, _nb, byte_offset_in_tensor=_ov, prevalidated_finite=True
                 ),
             )
             streamer.drain_outputs()
@@ -477,7 +485,7 @@ def compile_vocab_and_build_staged_head_v80(
                 vocab_tile_step,
                 u_sub,
                 lambda hb, _nb, _ov=cur_off: writer.write_tensor_bytes_from_staging(
-                    "chord_lm_head.u_tail", hb, _nb, byte_offset_in_tensor=_ov
+                    "chord_lm_head.u_tail", hb, _nb, byte_offset_in_tensor=_ov, prevalidated_finite=True
                 ),
             )
             streamer.drain_outputs()
@@ -509,7 +517,7 @@ def compile_vocab_and_build_staged_head_v80(
                 t_idx,
                 g_lm,
                 lambda hb, _nb, _ov=cur_off: writer.write_tensor_bytes_from_staging(
-                    "lm_head.weight", hb, _nb, byte_offset_in_tensor=_ov
+                    "lm_head.weight", hb, _nb, byte_offset_in_tensor=_ov, prevalidated_finite=True
                 ),
             )
             lm_off += nb

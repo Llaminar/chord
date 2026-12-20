@@ -280,6 +280,9 @@ def greedy_decode_chunked_v73(
     gen_tokens: list[torch.Tensor] = []
     gen_host_ids: list[int] = []
     past_kv: Any = None
+    from chord_v80.skill_porting.batched_decode import _backbone_cache_kwarg_name, _forward_backbone_cached_step_v80
+
+    cache_kwarg = _backbone_cache_kwarg_name(bb)
 
     for _ in range(max_new_tokens):
         if is_mini:
@@ -288,15 +291,10 @@ def greedy_decode_chunked_v73(
         else:
             step_in = cur_ids if past_kv is None else cur_ids[:, -1:]
             step_mask = torch.ones_like(cur_ids)
-            out = bb(
-                input_ids=step_in,
-                attention_mask=step_mask,
-                past_key_values=past_kv,
-                use_cache=True,
-                return_dict=True,
+            h_last, past_kv = _forward_backbone_cached_step_v80(
+                bb, input_ids=step_in, attention_mask=step_mask,
+                position_ids=None, past_cache=past_kv, cache_kwarg=cache_kwarg,
             )
-            h_last = out.last_hidden_state[:, -1, :]
-            past_kv = getattr(out, "past_key_values", None)
 
         next_tok, step_ok = chunked_greedy_next_token_v73(
             h_last,
@@ -337,3 +335,187 @@ def greedy_decode_chunked_v73(
             "valid": seq_valid,
         }
     return tokens_out
+
+
+@torch.no_grad()
+def evaluate_full_vocab_ppl_fast_v80(
+    model: nn.Module,
+    token_id_batches: Sequence[torch.Tensor],
+    *,
+    adapter: Any | None = None,
+    vocab_chunk_size: int = 16384,
+    context_chunk_size: int = 128,
+) -> dict[str, torch.Tensor]:
+    """Single-read exact centered online log-sum-exp full-vocab NLL & PPL (B08b: applies exact UR12
+    ``(z_ev - base_max) + delta_ev`` AFTER centering so large offsets like ``2^54`` never absorb shifts!)."""
+    from chord_v80.skill_porting.batched_decode import prepare_event_argmax_lookup_v80
+
+    usp73, _ = load_v73_transport_deps()
+    usp73._check_int(vocab_chunk_size, "vocab_chunk_size", min_val=1, max_val=_MAX_VALID_SEED)
+    usp73._check_int(context_chunk_size, "context_chunk_size", min_val=1, max_val=_MAX_VALID_SEED)
+    if len(token_id_batches) == 0:
+        raise ValueError("token_id_batches must be non-empty")
+
+    w_head, b_head = get_lm_head_weights_v73(model)
+    dev = w_head.device
+    v_sz, d_model = int(w_head.shape[0]), int(w_head.shape[1])
+    eff_c = usp73._effective_vocab_chunk(v_sz, vocab_chunk_size)
+
+    ev_ids, is_event, ids_ok = prepare_event_argmax_lookup_v80(adapter, vocab_size=v_sz, device=dev)
+    if adapter is not None and int(adapter.target_hidden_size) != d_model:
+        raise ValueError(f"adapter.target_hidden_size ({adapter.target_hidden_size}) != {d_model}")
+
+    total_tokens = 0
+    for seq in token_id_batches:
+        if seq.ndim != 2 or int(seq.shape[0]) < 1 or int(seq.shape[1]) < 2 or seq.dtype not in usp73._INT_DTYPES:
+            raise ValueError(f"Each token batch must be integer 2D [B>=1, T>=2], got {tuple(seq.shape)}")
+        total_tokens += int(seq.shape[0]) * (int(seq.shape[1]) - 1)
+    inv_total = 1.0 / float(total_tokens)
+
+    mean_nll = torch.zeros((), device=dev, dtype=torch.float64)
+    all_fin = ids_ok
+    neg_inf_s = torch.full((), -torch.inf, device=dev, dtype=torch.float64)
+
+    # Batch consecutive equal-length sequences (up to 16) for Tensor-Core saturation (Rule 2, #1424)
+    packed_batches: list[torch.Tensor] = []
+    grp: list[torch.Tensor] = []
+    grp_t = -1
+    grp_b = 0
+    for seq in token_id_batches:
+        seq_b, seq_t = int(seq.shape[0]), int(seq.shape[1])
+        if grp and (seq_t != grp_t or grp_b + seq_b > 16):
+            packed_batches.append(grp[0] if len(grp) == 1 else torch.cat(grp, dim=0))
+            grp, grp_b = [], 0
+        grp.append(seq)
+        grp_t = seq_t
+        grp_b += seq_b
+    if grp:
+        packed_batches.append(grp[0] if len(grp) == 1 else torch.cat(grp, dim=0))
+
+    for seq in packed_batches:
+        seq_d = seq.to(device=dev, dtype=torch.int64)
+        h_all = forward_backbone_hidden_v73(model, seq_d[:, :-1]).reshape(-1, d_model)
+        tgt = seq_d[:, 1:].reshape(-1)
+        n_pos = int(h_all.shape[0])
+        tgt_ok = ((tgt >= 0) & (tgt < v_sz)).all()
+        safe_tgt = torch.where((tgt >= 0) & (tgt < v_sz), tgt, torch.zeros_like(tgt))
+        all_fin = all_fin & tgt_ok & torch.isfinite(h_all).all()
+
+        for m_lo in range(0, n_pos, context_chunk_size):
+            m_hi = min(m_lo + context_chunk_size, n_pos)
+            h_chunk = h_all[m_lo:m_hi]
+            h_w = h_chunk.to(w_head.dtype)
+            y_chunk = safe_tgt[m_lo:m_hi]
+            rows = m_hi - m_lo
+
+            delta_ev = (
+                adapter.delta_event_logits(h_chunk).to(torch.float64)
+                if (adapter is not None and ev_ids is not None)
+                else None
+            )
+            if delta_ev is not None:
+                all_fin = all_fin & torch.isfinite(delta_ev).all()
+
+            # B08b: Pre-evaluate K<=256 event rows to obtain ev_base_max BEFORE the single vocab loop
+            # so BOTH Case A (non_max >= ev_base_max) and Case B (ev_base_max > non_max) are bit-exact!
+            ev_base: torch.Tensor | None = None
+            ev_base_max: torch.Tensor | None = None
+            if ev_ids is not None and delta_ev is not None:
+                safe_ev = ev_ids.clamp(0, v_sz - 1)
+                w_ev = w_head.index_select(0, safe_ev)
+                b_ev = None if b_head is None else b_head.index_select(0, safe_ev).to(w_head.dtype)
+                ev_pre = F.linear(h_w, w_ev, b_ev).to(torch.float64)
+                all_fin = all_fin & torch.isfinite(ev_pre).all()
+                ev_base_max = ev_pre.amax(dim=-1)
+                ev_base = torch.zeros((rows, int(ev_ids.shape[0])), device=dev, dtype=torch.float64)
+
+            non_max = torch.full((rows,), -torch.inf, device=dev, dtype=torch.float64)
+            non_sum = torch.zeros((rows,), device=dev, dtype=torch.float64)
+            evs_max = torch.full((rows,), -torch.inf, device=dev, dtype=torch.float64)
+            evs_sum = torch.zeros((rows,), device=dev, dtype=torch.float64)
+            z_tgt_base = torch.zeros((rows,), device=dev, dtype=torch.float64)
+
+            for lo in range(0, v_sz, eff_c):
+                hi = min(lo + eff_c, v_sz)
+                n_c = hi - lo
+                bt = None if b_head is None else b_head[lo:hi].to(w_head.dtype)
+                zt = F.linear(h_w, w_head[lo:hi], bt).to(torch.float64)
+                all_fin = all_fin & torch.isfinite(zt).all()
+
+                zt_non = torch.where(is_event[lo:hi].unsqueeze(0), neg_inf_s, zt) if is_event is not None else zt
+                t_max = zt_non.amax(dim=-1)
+                new_m = torch.maximum(non_max, t_max)
+                sc_old = torch.where(
+                    torch.isfinite(non_max) & torch.isfinite(new_m),
+                    torch.exp(non_max - new_m),
+                    torch.zeros_like(non_max),
+                )
+                add_s = torch.where(
+                    torch.isfinite(zt_non),
+                    torch.exp(zt_non - new_m.unsqueeze(-1)),
+                    torch.zeros_like(zt_non),
+                ).sum(dim=-1)
+                non_sum = non_sum * sc_old + add_s
+                non_max = new_m
+
+                if ev_base_max is not None and ev_ids is not None and ev_base is not None:
+                    zt_s = torch.where(
+                        is_event[lo:hi].unsqueeze(0), neg_inf_s, zt - ev_base_max.unsqueeze(-1)
+                    )
+                    ts_max = zt_s.amax(dim=-1)
+                    new_sm = torch.maximum(evs_max, ts_max)
+                    scs_old = torch.where(
+                        torch.isfinite(evs_max) & torch.isfinite(new_sm),
+                        torch.exp(evs_max - new_sm),
+                        torch.zeros_like(evs_max),
+                    )
+                    adds_s = torch.where(
+                        torch.isfinite(zt_s),
+                        torch.exp(zt_s - new_sm.unsqueeze(-1)),
+                        torch.zeros_like(zt_s),
+                    ).sum(dim=-1)
+                    evs_sum = evs_sum * scs_old + adds_s
+                    evs_max = new_sm
+                    j = ev_ids - lo
+                    hit = (j >= 0) & (j < n_c)
+                    g_ev = zt.gather(1, j.clamp(0, n_c - 1).unsqueeze(0).expand(rows, -1))
+                    ev_base = torch.where(hit.unsqueeze(0), g_ev, ev_base)
+
+                t_loc = y_chunk - lo
+                t_hit = (t_loc >= 0) & (t_loc < n_c)
+                picked = zt.gather(1, t_loc.clamp(0, n_c - 1).unsqueeze(1)).squeeze(1)
+                z_tgt_base = torch.where(t_hit, picked, z_tgt_base)
+
+            if ev_ids is not None and delta_ev is not None and ev_base is not None and ev_base_max is not None:
+                ev_base_max_ex = ev_base.amax(dim=-1)
+                use_ev_shift = ev_base_max_ex > non_max
+                base_max = torch.where(use_ev_shift, ev_base_max_ex, non_max)
+                non_max_s = torch.where(use_ev_shift, evs_max, non_max - base_max)
+                non_sum_s = torch.where(use_ev_shift, evs_sum, non_sum)
+                ev_shifted = (ev_base - base_max.unsqueeze(-1)) + delta_ev
+                eff_max = torch.maximum(non_max_s, ev_shifted.amax(dim=-1))
+                non_contrib = torch.where(
+                    torch.isfinite(non_max_s),
+                    non_sum_s * torch.exp(non_max_s - eff_max),
+                    torch.zeros_like(non_sum_s),
+                )
+                sum_exp = non_contrib + torch.exp(ev_shifted - eff_max.unsqueeze(-1)).sum(dim=-1)
+                tgt_match = y_chunk.unsqueeze(1) == ev_ids.unsqueeze(0)
+                tgt_delta = torch.where(tgt_match, delta_ev, torch.zeros_like(delta_ev)).sum(dim=-1)
+                z_tgt_s = (z_tgt_base - base_max) + tgt_delta
+                row_nll = (eff_max - z_tgt_s) + torch.log(sum_exp.clamp_min(1e-300))
+            else:
+                row_nll = (non_max - z_tgt_base) + torch.log(non_sum.clamp_min(1e-300))
+
+            all_fin = all_fin & torch.isfinite(row_nll).all()
+            mean_nll = mean_nll + (row_nll * inv_total).sum()
+
+    ppl_ok = all_fin & torch.isfinite(mean_nll) & (mean_nll <= 709.0)
+    ppl = torch.exp(mean_nll.clamp_max(709.0))
+    nan_s = torch.full((), float("nan"), device=dev, dtype=torch.float64)
+    return {
+        "nll": torch.where(all_fin, mean_nll, nan_s),
+        "ppl": torch.where(ppl_ok, ppl, nan_s),
+        "num_tokens": torch.full((), float(total_tokens), device=dev, dtype=torch.float64),
+        "ok": ppl_ok,
+    }

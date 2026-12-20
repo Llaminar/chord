@@ -17,12 +17,10 @@ import torch
 from chord_v80.calibration import (
     CANONICAL_BEHAVIOR_STATES_V80,
     BehavioralDelimiterFSMV80,
-    CalibrationRecordV80,
     CalibrationTokenBatchV80,
     MahalanobisSaturationMeterGPU,
     StageCoverageV80,
     UniversalCalibrationConfigV80,
-    _select_exposure_floor_flags_host_v80,
     _select_exposure_floor_records_gpu_v80,
     _TinyDeterministicTokenizerV80,
     accumulate_masked_histograms_gpu_v80,
@@ -275,9 +273,23 @@ def test_meter_selection_hedge_and_execution_cert_edge_branches() -> None:
         _select_exposure_floor_records_gpu_v80(
             b_1, dataclasses.replace(tax, cluster_id=tax.cluster_id.float()), [0.1] * 6, device=dev
         )
-    assert _select_exposure_floor_flags_host_v80(
-        [CalibrationRecordV80("r0", "a b", 0, "s0")], {"r0": [1, 2]}, tok, 48, [0.1] * 6, 8
-    ) == [True]
+    # B2: Feasible 3-record exposure floor witness requiring 2-step greedy progress!
+    c0_tok = int((tax.cluster_id == 0).nonzero(as_tuple=False)[0].item())
+    c1_tok = int((tax.cluster_id == 1).nonzero(as_tuple=False)[0].item())
+    b_3 = CalibrationTokenBatchV80(
+        input_ids=torch.tensor(
+            [[c0_tok, c0_tok, c0_tok], [c0_tok, c0_tok, c1_tok], [c1_tok, c1_tok, c1_tok]], dtype=torch.int64
+        ),
+        doc_ids=torch.tensor([[1, 1, 1], [2, 2, 2], [3, 3, 3]], dtype=torch.int64),
+        attention_mask=torch.ones((3, 3), dtype=torch.bool),
+        score_mask=torch.ones((3, 2), dtype=torch.bool),
+        cell_ids=torch.zeros((3, 3), dtype=torch.int64),
+        behavior_ids=torch.zeros((3, 3), dtype=torch.int64),
+        record_ids=("r0", "r1", "r2"),
+    )
+    fl_3 = [0.4, 0.4, 0.0, 0.0, 0.0, 0.0]
+    m_3 = _select_exposure_floor_records_gpu_v80(b_3, tax, fl_3, device=dev)
+    assert bool(m_3.any().item()) and int(m_3.sum().item()) >= 2
 
     # evaluate_local_execution_certificate_v80 edge branches (incomplete stages, bad diameters/weights/R/kl)
     cfg = UniversalCalibrationConfigV80(
@@ -423,7 +435,6 @@ def test_meter_selection_hedge_and_execution_cert_edge_branches() -> None:
 
 def test_kernels_remaining_branches() -> None:
     dev = torch.device("cpu")
-    tok = _TinyDeterministicTokenizerV80(48)
 
     # behavior_fsm.py: empty rules (delimiter_token_seqs=None), step with max_delim_len==1 & n_rules==0,
     # from_tokenizer with non-callable encode, no-kw encode, OOB/empty encode, eos_token_id=None
@@ -493,19 +504,25 @@ def test_kernels_remaining_branches() -> None:
     )
     assert bool(h_et["ok"].item())
 
-    class _NoCleanTok:
-        def decode(self, ids, skip_special_tokens: bool = False):
-            return tok.decode(ids, skip_special_tokens=skip_special_tokens)
+    # B3: Upfront shape/dtype/device validation in triton_dopt_downdate_f64 & triton_dopt_downdate_argmax_f64
+    from chord_v80.calibration.triton_selection import triton_dopt_downdate_argmax_f64, triton_dopt_downdate_f64
 
-    class _BoomTok:
-        def decode(self, ids, **_kw):
-            raise RuntimeError("boom")
-
-    r_list = [CalibrationRecordV80("r0", "a b", 0, "s0"), CalibrationRecordV80("r1", "c d", 0, "s1")]
-    f_nc = _select_exposure_floor_flags_host_v80(r_list, {"r0": [1, 2], "r1": []}, _NoCleanTok(), 48, [0.0] * 6, 8)
-    assert any(f_nc)
-    f_bm = _select_exposure_floor_flags_host_v80(r_list, {"r0": [1, 2], "r1": [3, 4]}, _BoomTok(), 48, [0.05] * 6, 8)
-    assert any(f_bm)
+    lv4 = torch.ones((4,), dtype=torch.float64)
+    pr4 = torch.ones((4,), dtype=torch.float64)
+    av4 = torch.ones((4,), dtype=torch.bool)
+    iv1 = torch.ones((1,), dtype=torch.float64)
+    with pytest.raises(ValueError):
+        triton_dopt_downdate_f64(lv4.view(2, 2), pr4, iv1)
+    with pytest.raises(ValueError):
+        triton_dopt_downdate_f64(lv4.float(), pr4, iv1)
+    with pytest.raises(ValueError):
+        triton_dopt_downdate_f64(lv4, pr4, torch.ones((2,), dtype=torch.float64))
+    with pytest.raises(ValueError):
+        triton_dopt_downdate_argmax_f64(lv4, pr4[:3], av4, iv1, alpha=1.0, delta=0.1)
+    with pytest.raises(ValueError):
+        triton_dopt_downdate_argmax_f64(lv4.float(), pr4, av4, iv1, alpha=1.0, delta=0.1)
+    with pytest.raises(ValueError):
+        triton_dopt_downdate_argmax_f64(lv4, pr4, av4, torch.ones((2,), dtype=torch.float64), alpha=1.0, delta=0.1)
 
     from chord_v80.calibration.catalogue import CalibrationAxisSpec
     from chord_v80.calibration.selection import _seed_mandatory_cell_rows_gpu_v80

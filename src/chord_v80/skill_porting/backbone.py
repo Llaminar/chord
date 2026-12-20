@@ -20,10 +20,14 @@ from chord_v80.skill_porting.config import load_v73_transport_deps
 def unwrap_causal_backbone_v73(model: nn.Module) -> nn.Module:
     """Unwrap text backbone from ``Qwen2ForCausalLM``, ``Qwen3_5ForCausalLM``,
     ``Qwen3_5ForConditionalGeneration`` (``.model.language_model``), or Chord miniature models."""
-    try:
-        return unwrap_text_backbone_v80(model).text_backbone
-    except ValueError:
-        pass
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    first_p = next(model.parameters(), None)
+    if not isinstance(first_p, FakeTensor):
+        try:
+            return unwrap_text_backbone_v80(model).text_backbone
+        except ValueError:
+            pass
     m_inner = getattr(model, "model", None)
     if m_inner is not None:
         lm_inner = getattr(m_inner, "language_model", None)

@@ -29,6 +29,13 @@ def close_carry_chain_batched_v80(cache: Any, t_idx: int) -> None:
     p_sz = cfg.page_size
     s_tok = cfg.sink_tokens
     w_sz = cfg.window_size
+    single_zero = bool(getattr(cache, "is_single_doc_zero", False))
+    n_done_s = 0
+    if single_zero:
+        rem_s = (t_idx + 1) - w_sz - s_tok
+        if rem_s < p_sz or (rem_s % p_sz) != 0:
+            return
+        n_done_s = rem_s // p_sz
     _, c_norm_mul, tiny_pad = _rounding_consts(cache.work_dt, cache.d_k)
 
     # Active run length per batch row: `m_b = t_idx - run_start[b] + 1`
@@ -198,6 +205,8 @@ def close_carry_chain_batched_v80(cache: Any, t_idx: int) -> None:
         off_l = lay.level_offsets[lvl]
         off_p = lay.level_offsets[lvl - 1]
         mask_pow = (1 << lvl) - 1
+        if single_zero and (n_done_s & mask_pow) != 0:
+            break
         do_par = do_leaf & ((n_done & mask_pow) == 0)  # [B] bool
         blk_idx = ((n_done >> lvl) - 1).clamp_min(0)
         a_p = (cache.run_start + s_tok + blk_idx * w).clamp(min=0, max=max(0, cache.max_seqlen - w))

@@ -21,6 +21,7 @@ from chord_v80.calibration.constants import (
     _gram_invariants_gpu_v80,
     _symmetrize_safe_v80,
 )
+from chord_v80.numerics.jacobi import lanczos_lam_max_f64
 
 
 class MahalanobisSaturationMeterGPU:
@@ -164,6 +165,99 @@ class MahalanobisSaturationMeterGPU:
         if self._attempt_counter % self.refresh_every == 0:
             self.refresh()
         return lev_raw
+
+    @torch.no_grad()
+    def update_batch(
+        self,
+        x_batch: Tensor,
+        *,
+        weights: Tensor | None = None,
+        accept: Tensor | None = None,
+        block_size: int = 64,
+    ) -> None:
+        """Exact Block-Woodbury + Cholesky Schur-complement batch update (`O(K d^2 / B)` HBM traffic).
+
+        Mathematically identical to calling ``update(x_batch[i], weight=..., accept=...)`` sequentially:
+        for each block of ``B`` rows, ``A_B = I_B + H_c C H_c^T = L_B L_B^T`` yields exact sequential
+        innovations ``lev_t = L_B[t, t]^2 - 1``, exact ``log_gain += 2 * sum(log(diag(L_B)))``, and
+        exact inverse downdate ``C -= U_B^T U_B`` where ``U_B = L_B^{-1} (H_c C)``.
+        """
+        self._validate_feature_tensor(x_batch, ndim=2)
+        n_rows = int(x_batch.shape[0])
+        if n_rows == 0:
+            return
+        b_sz = min(_check_int(block_size, "block_size", min_val=1), self.refresh_every)
+        dev = self.device
+        if weights is None:
+            w_all = torch.ones((n_rows,), device=dev, dtype=torch.float64)
+        else:
+            if weights.device != dev or weights.ndim != 1 or int(weights.shape[0]) != n_rows:
+                raise ValueError(f"weights must be [{n_rows}] on {dev}")
+            w_all = weights.to(dtype=torch.float64)
+        if accept is None:
+            sel_all = torch.ones((n_rows,), device=dev, dtype=torch.bool)
+        else:
+            if accept.device != dev or accept.ndim != 1 or int(accept.shape[0]) != n_rows:
+                raise ValueError(f"accept must be [{n_rows}] bool on {dev}")
+            sel_all = accept.to(dtype=torch.bool)
+
+        b_lim = (self.norm_bound * self.norm_bound) * (1.0 + 1e-12)
+        for lo in range(0, n_rows, b_sz):
+            hi = min(lo + b_sz, n_rows)
+            m_b = hi - lo
+            x64 = x_batch[lo:hi].to(dtype=torch.float64)
+            w_b = w_all[lo:hi]
+            sel_b = sel_all[lo:hi]
+
+            valid_in = torch.isfinite(x64).all(dim=-1) & torch.isfinite(w_b) & (w_b > 0.0)
+            safe_w = torch.where(valid_in, w_b, torch.zeros_like(w_b))
+            safe_x = torch.where(valid_in.unsqueeze(-1), x64, torch.zeros_like(x64))
+            norm_ok = safe_x.square().sum(dim=-1) <= b_lim
+            h_b = safe_x * torch.sqrt(safe_w).unsqueeze(-1)
+            y_b = h_b @ self.C
+            raw_lev = (h_b * y_b).sum(dim=-1)
+            valid_row = (
+                valid_in & norm_ok & torch.isfinite(y_b).all(dim=-1) & torch.isfinite(raw_lev) & (raw_lev >= -1e-12)
+            )
+
+            # Match exact sequential fail-closed semantics: first bad selected row blocks all later commits
+            bad_sel = sel_b & (~valid_row)
+            prior_ok = (bad_sel.to(dtype=torch.int64).cumsum(dim=0) == 0) & self.numerical_ok
+            commit = sel_b & valid_row & prior_ok
+
+            alpha = commit.to(dtype=torch.float64).unsqueeze(-1)
+            h_c = h_b * alpha
+            y_c = torch.where(commit.unsqueeze(-1), y_b, torch.zeros_like(y_b))
+
+            eye_b = torch.eye(m_b, device=dev, dtype=torch.float64)
+            g_b = _symmetrize_safe_v80(h_c @ y_c.transpose(0, 1))
+            a_b = eye_b + g_b
+            l_b, info_b = torch.linalg.cholesky_ex(a_b, check_errors=False)
+            diag_l = torch.diagonal(l_b)
+            chol_ok = (info_b == 0) & torch.isfinite(l_b).all() & (diag_l > 0.0).all()
+            l_safe = torch.where(chol_ok, l_b, eye_b)
+            u_b = torch.linalg.solve_triangular(l_safe, y_c, upper=False)
+            blk_ok = chol_ok & torch.isfinite(u_b).all()
+            eff_commit = commit & blk_ok
+            eff_scale = blk_ok.to(dtype=torch.float64)
+
+            self.M.add_((h_c.transpose(0, 1) @ h_c) * eff_scale)
+            self.C.sub_((u_b.transpose(0, 1) @ u_b) * eff_scale)
+
+            diag_safe = torch.where(eff_commit, diag_l.clamp_min(1.0), torch.ones_like(diag_l))
+            inc_sum = (2.0 * torch.log(diag_safe)).sum()
+            seq_lev = (diag_safe.square() - 1.0).clamp_min(0.0)
+            self.log_det.add_(inc_sum)
+            self.log_gain.add_(inc_sum)
+            self.weight_sum.add_(torch.where(eff_commit, safe_w, torch.zeros_like(safe_w)).sum())
+            self.n_selected.add_(eff_commit.to(dtype=torch.int64).sum())
+            self.high_innovation_count.add_((eff_commit & (seq_lev >= self.delta)).to(dtype=torch.int64).sum())
+            self.numerical_ok.logical_and_((~bad_sel.any()) & blk_ok)
+
+            prev_bucket = self._attempt_counter // self.refresh_every
+            self._attempt_counter += m_b
+            if (self._attempt_counter // self.refresh_every) > prev_bucket:
+                self.refresh()
 
     @torch.no_grad()
     def refresh(self) -> None:
@@ -351,17 +445,36 @@ class MahalanobisSaturationMeterGPU:
         m_chol_ok = m_scale_ok & (info_m == 0) & torch.isfinite(l_u).all() & (torch.diagonal(l_u) > 0.0).all()
         l_m = torch.where(m_chol_ok, l_u * torch.sqrt(m_scale_safe), eye)
 
-        # Whitened retained component `A_white = L_m^{-1} A L_m^{-T}` via pure-GPU triangular solves
-        y_w = torch.linalg.solve_triangular(l_m, a_mat, upper=False)
-        a_white = torch.linalg.solve_triangular(l_m, y_w.transpose(0, 1), upper=False).transpose(0, 1)
-        a_white = _symmetrize_safe_v80(a_white)
-
-        ev_w, _, ok_w, eig_res_w, orth_w = mv80._verified_jacobi_eigh_f64(
-            a_white, n_sweeps=jacobi_sweeps, residual_tol=r_tol, orth_tol=o_tol
-        )
-        kappa_raw = ev_w.amax().clamp_min(0.0)
+        # Whitened retained component `A_white = L_m^{-1} A L_m^{-T} = B B^T` (`B = L_m^{-1} U_r diag(sqrt(lam_r))`).
+        # When `r_cap < d // 2`, nonzero eigenvalues of `B B^T [d, d]` equal those of `B^T B [r_cap, r_cap]` exactly!
+        if r_cap < d // 2:
+            b_wh = torch.linalg.solve_triangular(l_m, u_r * lam[:r_cap].sqrt().unsqueeze(0), upper=False)
+            g_small = _symmetrize_safe_v80(b_wh.transpose(0, 1) @ b_wh)
+            ev_w, _, ok_w, eig_res_w, orth_w = mv80._verified_jacobi_eigh_f64(
+                g_small, n_sweeps=jacobi_sweeps, residual_tol=r_tol, orth_tol=o_tol
+            )
+            kappa_raw = ev_w.amax().clamp_min(0.0)
+            k_margin = torch.maximum(torch.full_like(kappa_raw, r_tol), 10.0 * r_tol * kappa_raw)
+        else:
+            y_w = torch.linalg.solve_triangular(l_m, a_mat, upper=False)
+            a_white = torch.linalg.solve_triangular(l_m, y_w.transpose(0, 1), upper=False).transpose(0, 1)
+            a_white = _symmetrize_safe_v80(a_white)
+            if jacobi_sweeps is None and d > 32:
+                lam_w, _, ok_w, eig_res_w = lanczos_lam_max_f64(a_white, n_steps=64, residual_tol=r_tol)
+                orth_w = torch.zeros((), device=dev, dtype=torch.float64)
+                kappa_raw = lam_w.clamp_min(0.0)
+                a_w_frob = torch.sqrt(a_white.square().sum().clamp_min(0.0))
+                k_margin = (
+                    torch.maximum(torch.full_like(kappa_raw, r_tol), 10.0 * r_tol * kappa_raw)
+                    + eig_res_w * a_w_frob
+                )
+            else:
+                ev_w, _, ok_w, eig_res_w, orth_w = mv80._verified_jacobi_eigh_f64(
+                    a_white, n_sweeps=jacobi_sweeps, residual_tol=r_tol, orth_tol=o_tol
+                )
+                kappa_raw = ev_w.amax().clamp_min(0.0)
+                k_margin = torch.maximum(torch.full_like(kappa_raw, r_tol), 10.0 * r_tol * kappa_raw)
         # Conservative upper multiplier check (`§4.11.5`, `B02`: verify `k_bound * M_norm + slack * I >= A`)
-        k_margin = torch.maximum(torch.full_like(kappa_raw, r_tol), 10.0 * r_tol * kappa_raw)
         k_bound = kappa_raw + k_margin
         slack_mat = k_bound * m_norm - a_mat
         slack_sym = _symmetrize_safe_v80(slack_mat)

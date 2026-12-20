@@ -37,6 +37,7 @@ from chord_v80.adaptive_retrieval.tree import (
     AdaptiveEnvelopeTreeV80,
     build_adaptive_envelope_tree_v80,
 )
+from chord_v80.adaptive_retrieval.triton_adaptive_kernels import CUDAGraphDecodeCacheV80
 
 
 class AdaptiveDyadicDecodeCacheV80:
@@ -98,7 +99,9 @@ class AdaptiveDyadicDecodeCacheV80:
         self.doc_id_cache = torch.zeros((bsz, max_seqlen), device=device, dtype=torch.int64)
         self.run_start = torch.zeros((bsz,), device=device, dtype=torch.int64)
         self.has_doc_state: bool = False
+        self.is_single_doc_zero: bool = True
         self.decode_hist = torch.zeros((cfg.extra_page_budget + 1,), device=device, dtype=torch.int64)
+        self.graph_cache = CUDAGraphDecodeCacheV80(device)
 
         m_cap = self.layout.total_slots
         self.node_start = (
@@ -171,9 +174,11 @@ class AdaptiveDyadicDecodeCacheV80:
         self.cur_len = 0
         self._total_closures_t.zero_()
         self.has_doc_state = False
+        self.is_single_doc_zero = True
         self.has_key_mask = False
         self.key_valid_cache.fill_(True)
         self.decode_hist.zero_()
+        self.graph_cache.clear()
         self.run_start.zero_()
         if self.node_valid is not None:
             self.node_valid.zero_()
@@ -329,8 +334,10 @@ class AdaptiveDyadicDecodeCacheV80:
                 self.has_key_mask = True
             if doc_ids is not None:
                 self.doc_id_cache[:, :t_p] = doc_ids.to(dtype=torch.int64)
+                self.is_single_doc_zero = False
             else:
                 self.doc_id_cache[:, :t_p].zero_()
+                self.is_single_doc_zero = True
             self.run_start.copy_(seg_s[:, t_p - 1])
             self.has_doc_state = True
         self.cur_len = t_p
@@ -438,6 +445,7 @@ class AdaptiveDyadicDecodeCacheV80:
         else:
             self.key_valid_cache[:, t_idx] = True
         if doc_t is not None:
+            self.is_single_doc_zero = False
             self.doc_id_cache[:, t_idx] = doc_t
             if self.has_doc_state:
                 prev_doc = self.doc_id_cache[:, t_idx - 1]

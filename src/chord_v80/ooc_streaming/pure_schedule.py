@@ -20,7 +20,6 @@ from chord_v80.ooc_streaming.kernels import (
     _rms_norm_device_v80,
     moe_expert_tile_forward_device_v80,
     solve_global_ffn_dp_device_v80,
-    tiled_dual_ridge_and_woodbury_obs_v80,
 )
 from chord_v80.ooc_streaming.layer_ops import (
     _compress_moe_expert_device_v80,
@@ -28,6 +27,7 @@ from chord_v80.ooc_streaming.layer_ops import (
     _ffn_candidate_width_grid,
     _refit_kept_down_proj_device_v80,
     _run_mixer_microbatched_device_v80,
+    _scaled_tiled_woodbury_obs_v80,
 )
 from chord_v80.ooc_streaming.planner import ModelProfileV80
 from chord_v80.ooc_streaming.vocab_kernels import (
@@ -170,8 +170,13 @@ def _run_full_schedule_pure_device_v80(
                     y_acc = y_acc + at @ wd64.transpose(0, 1)
                     a_tiles.append(at)
                     nsq_tiles.append(wd64.pow(2).sum(dim=0))
-                obs1 = tiled_dual_ridge_and_woodbury_obs_v80(
-                    a_tiles, y_acc, ridge_mu=cfg.ridge_mu, w_down_norm_sq_tiles=nsq_tiles, compute_w_ridge=False
+                obs1, _ = _scaled_tiled_woodbury_obs_v80(
+                    a_tiles,
+                    y_acc,
+                    ridge_mu=cfg.ridge_mu,
+                    ridge_rel_floor=cfg.ridge_rel_floor,
+                    w_down_norm_sq_tiles=nsq_tiles,
+                    compute_w_ridge=False,
                 )
                 all_ok = all_ok & obs1["ok"]
                 sal_all = torch.cat(obs1["salience_tiles"], dim=0)
@@ -239,6 +244,7 @@ def _run_full_schedule_pure_device_v80(
                         ridge_mu=cfg.ridge_mu,
                         compute_dtype=compute_dtype,
                         fisher_diag=fisher_diag if cfg.schedule == "2pass" else None,
+                        ridge_rel_floor=cfg.ridge_rel_floor,
                     )
                     all_ok = all_ok & e_ok
                     out_t64 = out_t64 + yt_c
@@ -287,10 +293,11 @@ def _run_full_schedule_pure_device_v80(
                 a_t_tiles.append(att)
                 a_s_tiles.append(ass)
                 nsq_tiles.append((wd64.pow(2) * fw_vec.unsqueeze(1)).sum(dim=0))
-            obs_c = tiled_dual_ridge_and_woodbury_obs_v80(
+            obs_c, _ = _scaled_tiled_woodbury_obs_v80(
                 a_t_tiles,
                 y_acc,
                 ridge_mu=cfg.ridge_mu,
+                ridge_rel_floor=cfg.ridge_rel_floor,
                 w_down_norm_sq_tiles=nsq_tiles,
                 fisher_diag=fisher_diag if cfg.schedule == "2pass" else None,
                 compute_w_ridge=False,
@@ -319,7 +326,12 @@ def _run_full_schedule_pure_device_v80(
                 else y_acc
             )
             wd_k, r_ok = _refit_kept_down_proj_device_v80(
-                a_s_masked, y_tgt, wd_init_ordered, ridge_mu=cfg.ridge_mu, orig_dtype=compute_dtype
+                a_s_masked,
+                y_tgt,
+                wd_init_ordered,
+                ridge_mu=cfg.ridge_mu,
+                orig_dtype=compute_dtype,
+                ridge_rel_floor=cfg.ridge_rel_floor,
             )
             wd_k = torch.where(keep_rank_mask.unsqueeze(0), wd_k, torch.zeros_like(wd_k))
             all_ok = all_ok & r_ok

@@ -15,6 +15,39 @@ from pathlib import Path
 from typing import Any
 
 from chord_v80.hub.json_strict import loads_strict_rfc8259, validate_bool
+from chord_v80.hub.run_provenance import (
+    RUN_PROVENANCE_SCHEMA_V80,
+    build_run_provenance_v80,
+    build_source_manifest_v80,
+    collect_git_provenance_v80,
+    collect_runtime_env_v80,
+    hash_dataset_splits_v80,
+    validate_run_provenance_v80,
+)
+
+__all__ = [
+    "DEFAULT_REPO_ROOT",
+    "RUN_PROVENANCE_SCHEMA_V80",
+    "build_run_provenance_v80",
+    "build_source_manifest_v80",
+    "collect_git_provenance_v80",
+    "collect_runtime_env_v80",
+    "extract_direct_chord_imports",
+    "hash_dataset_splits_v80",
+    "lake_hash_bytes",
+    "lake_hash_text",
+    "lean_hash_str",
+    "lean_mix_hash",
+    "parse_module_lean_args",
+    "require_nonsynthetic_trace",
+    "resolve_contained_path",
+    "resolve_repo_root",
+    "sha256_file",
+    "strip_lean_comments",
+    "validate_run_provenance_v80",
+    "verify_lean_build_provenance",
+    "verify_lean_source_hashes",
+]
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 

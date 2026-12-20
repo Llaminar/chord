@@ -23,11 +23,17 @@ from chord_v80.minimax_vocab.config import (
     _effective_vocab_chunk,
 )
 from chord_v80.minimax_vocab.taxonomy import VocabTaxonomyV80
+from chord_v80.minimax_vocab.triton_bregman import (
+    _HAS_TRITON,
+    triton_bregman_pass1_tile_f64,
+    triton_bregman_pass2_tile_f64,
+)
 from chord_v80.minimax_vocab.vocab_module import (
     StratifiedMultiSubspaceVocabV80,
     _iter_dense_or_stratified_tiles,
 )
 from chord_v80.numerics.knuth_bregman import two_diff_f64, two_sum_f64
+from chord_v80.numerics.triton_eigh import can_use_cuda_triton
 
 
 @torch.no_grad()
@@ -44,6 +50,7 @@ def evaluate_streamed_bregman_decomposition_v80(
     student_bias: torch.Tensor | None = None,
     valid_mask_batches: Sequence[torch.Tensor | None] | None = None,
     sync_report: bool = True,
+    _force_triton_interpreter: bool = False,
 ) -> dict[str, Any]:
     """Pure-GPU two-pass streamed lossless multi-axis evaluation (``MV16``, ``MV41``, ``MV49``)."""
     cfg.validate(vocab_size=taxonomy.vocab_size)
@@ -68,6 +75,10 @@ def evaluate_streamed_bregman_decomposition_v80(
             raise ValueError(f"student_head.vocab_size ({student_head.vocab_size}) != taxonomy.vocab_size ({v_size})")
     elif int(student_head.shape[0]) != v_size:
         raise ValueError(f"student_head vocab size ({int(student_head.shape[0])}) != taxonomy.vocab_size ({v_size})")
+    if teacher_bias is not None and (teacher_bias.ndim != 1 or int(teacher_bias.shape[0]) != v_size):
+        raise ValueError(f"teacher_bias must be 1D ({v_size},), got {tuple(teacher_bias.shape)}")
+    if student_bias is not None and (student_bias.ndim != 1 or int(student_bias.shape[0]) != v_size):
+        raise ValueError(f"student_bias must be 1D ({v_size},), got {tuple(student_bias.shape)}")
 
     eff_v = _effective_vocab_chunk(cfg.vocab_chunk_size, v_size)
     eff_m = _check_int(cfg.context_chunk_size, "context_chunk_size", min_val=1)
@@ -122,6 +133,7 @@ def evaluate_streamed_bregman_decomposition_v80(
     if isinstance(student_head, StratifiedMultiSubspaceVocabV80):
         eval_ok = eval_ok & student_head.verify_live_routing_bijective_device().to(device=dev, dtype=torch.bool)
     neg_inf = torch.full((), -torch.inf, device=dev, dtype=torch.float64)
+    use_triton = _HAS_TRITON and (_force_triton_interpreter or can_use_cuda_triton(teacher_weight))
 
     for b_idx in range(n_batches):
         ht_b = teacher_hidden_batches[b_idx].to(device=dev)
@@ -170,6 +182,16 @@ def evaluate_streamed_bregman_decomposition_v80(
             arg_t = torch.full((m_c,), v_size, device=dev, dtype=torch.int64)
             max_s = torch.full((m_c,), -torch.inf, device=dev, dtype=torch.float64)
             arg_s = torch.full((m_c,), v_size, device=dev, dtype=torch.int64)
+            p1_state = (
+                {
+                    "zt_max": zt_max, "zt_sum": zt_sum, "zs_max": zs_max, "zs_sum": zs_sum,
+                    "max_t": max_t, "arg_t": arg_t, "max_s": max_s, "arg_s": arg_s,
+                    "t_sc_max": t_sc_max, "t_sc_sum": t_sc_sum, "s_sc_max": s_sc_max, "s_sc_sum": s_sc_sum,
+                    "row_ok": torch.ones((m_c,), device=dev, dtype=torch.int32),
+                }
+                if use_triton
+                else None
+            )
 
             for ids_tile, s_tile in _iter_dense_or_stratified_tiles(
                 student_head,
@@ -187,6 +209,14 @@ def evaluate_streamed_bregman_decomposition_v80(
                     t_tile = t_tile + teacher_bias.index_select(0, ids_tile_safe).to(
                         device=dev, dtype=torch.float64
                     ).unsqueeze(0)
+                sc_tile = script_map_safe.index_select(0, ids_tile_safe)
+                if p1_state is not None:
+                    triton_bregman_pass1_tile_f64(
+                        t_tile, s_tile, ids_tile, sc_tile, p1_state,
+                        v_size=v_size, use_cuda_graph=not _force_triton_interpreter,
+                        use_interpreter=_force_triton_interpreter,
+                    )
+                    continue
                 eval_ok = eval_ok & torch.isfinite(t_tile).all() & torch.isfinite(s_tile).all()
                 t_safe = torch.where(torch.isfinite(t_tile), t_tile, torch.zeros_like(t_tile))
                 s_safe = torch.where(torch.isfinite(s_tile), s_tile, torch.zeros_like(s_tile))
@@ -218,7 +248,6 @@ def evaluate_streamed_bregman_decomposition_v80(
                 max_s = torch.where(better_s, sm_val, max_s)
                 arg_s = torch.where(better_s, sm_gid, arg_s)
 
-                sc_tile = script_map_safe.index_select(0, ids_tile_safe)
                 for s_idx in range(n_scripts):
                     in_s = (sc_tile == s_idx).unsqueeze(0)
                     t_s_max = torch.where(in_s, t_safe, neg_inf).amax(dim=-1)
@@ -257,6 +286,9 @@ def evaluate_streamed_bregman_decomposition_v80(
                     s_sc_sum[:, s_idx] = s_sc_sum[:, s_idx] * os_ss + add_ss
                     s_sc_max[:, s_idx] = nm_ss
 
+            if p1_state is not None:
+                eval_ok = eval_ok & (p1_state["row_ok"] == 1).all()
+
             top1_match_sum = top1_match_sum + ((arg_t == arg_s) & v_c).to(torch.float64).sum()
 
             lse_t = torch.log(zt_sum.clamp_min(1e-300))
@@ -278,6 +310,22 @@ def evaluate_streamed_bregman_decomposition_v80(
             q_sc = torch.exp(log_q_script)
 
             within_kl_c = torch.zeros((m_c,), device=dev, dtype=torch.float64)
+            p2_acc = (
+                {
+                    "kl_row": torch.zeros((m_c,), device=dev, dtype=torch.float64),
+                    "nll_t_row": torch.zeros((m_c,), device=dev, dtype=torch.float64),
+                    "nll_s_row": torch.zeros((m_c,), device=dev, dtype=torch.float64),
+                    "dnll_row": torch.zeros((m_c,), device=dev, dtype=torch.float64),
+                    "hm_row": torch.zeros((m_c,), device=dev, dtype=torch.float64),
+                    "wkl_row": within_kl_c,
+                    "min_breg_row": torch.zeros((m_c,), device=dev, dtype=torch.float64),
+                    "joint_kl_row": torch.zeros((m_c, n_groups), device=dev, dtype=torch.float64),
+                    "joint_dnll_row": torch.zeros((m_c, n_groups), device=dev, dtype=torch.float64),
+                }
+                if use_triton
+                else None
+            )
+            p1_stats = (zt_max, lse_t, zs_max, lse_s, t_sc_m_safe, t_sc_lse, s_sc_m_safe, s_sc_lse, p_sc)
 
             for ids_tile, s_tile in _iter_dense_or_stratified_tiles(
                 student_head,
@@ -295,6 +343,16 @@ def evaluate_streamed_bregman_decomposition_v80(
                     t_tile = t_tile + teacher_bias.index_select(0, ids_tile_safe).to(
                         device=dev, dtype=torch.float64
                     ).unsqueeze(0)
+                g_tile = joint_map_safe.index_select(0, ids_tile_safe)
+                sc_tile = script_map_safe.index_select(0, ids_tile_safe)
+                hm_tile_1d = head_mask_v.index_select(0, ids_tile_safe).to(dtype=torch.float64)
+                if p2_acc is not None:
+                    triton_bregman_pass2_tile_f64(
+                        t_tile, s_tile, ids_tile, sc_tile, g_tile, hm_tile_1d, y_safe, v_f, p1_stats, p2_acc,
+                        v_size=v_size, use_cuda_graph=not _force_triton_interpreter,
+                        use_interpreter=_force_triton_interpreter,
+                    )
+                    continue
                 t_safe = torch.where(torch.isfinite(t_tile), t_tile, torch.zeros_like(t_tile))
                 s_safe = torch.where(torch.isfinite(s_tile), s_tile, torch.zeros_like(s_tile))
 
@@ -310,10 +368,9 @@ def evaluate_streamed_bregman_decomposition_v80(
                 min_breg_seen = torch.minimum(min_breg_seen, breg_v.amin())
                 kl_direct_sum = kl_direct_sum + breg_v.sum()
 
-                g_tile = joint_map_safe.index_select(0, ids_tile_safe)
                 joint_kl_sum.scatter_add_(0, g_tile, breg_v.sum(dim=0))
 
-                hm_tile = head_mask_v.index_select(0, ids_tile_safe).to(dtype=torch.float64).unsqueeze(0)
+                hm_tile = hm_tile_1d.unsqueeze(0)
                 head_mass_sum = head_mass_sum + (p * hm_tile * v_f.unsqueeze(-1)).sum()
 
                 is_y = (
@@ -341,7 +398,6 @@ def evaluate_streamed_bregman_decomposition_v80(
                 dnll_direct_sum = dnll_direct_sum + (dnll_centered * is_y_f).sum()
                 joint_dnll_sum.scatter_add_(0, g_tile, (dnll_centered * is_y_f).sum(dim=0))
 
-                sc_tile = script_map_safe.index_select(0, ids_tile_safe)
                 for s_idx in range(n_scripts):
                     in_s = (sc_tile == s_idx).unsqueeze(0)
                     lp_c = (t_safe - t_sc_m_safe[:, s_idx].unsqueeze(-1)) - t_sc_lse[:, s_idx].unsqueeze(-1)
@@ -358,6 +414,16 @@ def evaluate_streamed_bregman_decomposition_v80(
                     breg_c_v = torch.where(in_s, breg_c * v_f.unsqueeze(-1), torch.zeros_like(breg_c))
                     min_breg_seen = torch.minimum(min_breg_seen, breg_c_v.amin())
                     within_kl_c = within_kl_c + breg_c_v.sum(dim=-1)
+
+            if p2_acc is not None:
+                kl_direct_sum = kl_direct_sum + p2_acc["kl_row"].sum()
+                nll_t_sum = nll_t_sum + p2_acc["nll_t_row"].sum()
+                nll_s_sum = nll_s_sum + p2_acc["nll_s_row"].sum()
+                dnll_direct_sum = dnll_direct_sum + p2_acc["dnll_row"].sum()
+                head_mass_sum = head_mass_sum + p2_acc["hm_row"].sum()
+                min_breg_seen = torch.minimum(min_breg_seen, p2_acc["min_breg_row"].amin())
+                joint_kl_sum = joint_kl_sum + p2_acc["joint_kl_row"].sum(dim=0)
+                joint_dnll_sum = joint_dnll_sum + p2_acc["joint_dnll_row"].sum(dim=0)
 
             has_lp = torch.isfinite(log_p_script)
             has_lq = torch.isfinite(log_q_script)

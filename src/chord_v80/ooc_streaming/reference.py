@@ -31,6 +31,7 @@ from chord_v80.ooc_streaming.kernels import (
 from chord_v80.ooc_streaming.layer_ops import (
     _compress_moe_expert_device_v80,
     _compute_obs_distortion_curve_from_salience_v80,
+    _effective_ridge_mu_device_v80,
     _ffn_candidate_width_grid,
     _refit_kept_down_proj_device_v80,
     _run_mixer_microbatched_device_v80,
@@ -216,7 +217,10 @@ def monolithic_incore_transpile_reference_v80(
     def _monolithic_obs_salience(a64: Tensor, wd64: Tensor, fisher_w: Tensor | None) -> Tensor:
         f_d = a64.shape[1]
         d_o = wd64.shape[0]
-        g = a64.transpose(0, 1) @ a64 + float(cfg.ridge_mu) * torch.eye(f_d, dtype=torch.float64, device=device)
+        mu_eff = _effective_ridge_mu_device_v80(
+            [a64], ridge_mu=cfg.ridge_mu, ridge_rel_floor=cfg.ridge_rel_floor
+        )
+        g = a64.transpose(0, 1) @ a64 + mu_eff * torch.eye(f_d, dtype=torch.float64, device=device)
         g_inv, _ = _device_spd_cholesky_solve_f64(g, torch.eye(f_d, dtype=torch.float64, device=device))
         h_inv_diag = torch.diagonal(g_inv).clamp_min(1e-30)
         fw = (
@@ -264,14 +268,17 @@ def monolithic_incore_transpile_reference_v80(
                     )
                 h_t = h_mid + ym.to(compute_dtype).view(bsz, seq_len, prof.hidden_dim)
             else:
-                x64 = xm.to(torch.float64)
-                a64 = F.silu(x64 @ w[f"{pfx}.mlp.gate_proj.weight"].to(torch.float64).transpose(0, 1)) * (
-                    x64 @ w[f"{pfx}.mlp.up_proj.weight"].to(torch.float64).transpose(0, 1)
+                gemm_dt = torch.float64 if compute_dtype == torch.float64 else torch.float32
+                x_g = xm.to(gemm_dt)
+                a_g = F.silu(x_g @ w[f"{pfx}.mlp.gate_proj.weight"].to(gemm_dt).transpose(0, 1)) * (
+                    x_g @ w[f"{pfx}.mlp.up_proj.weight"].to(gemm_dt).transpose(0, 1)
                 )
+                wd_g = w[f"{pfx}.mlp.down_proj.weight"].to(gemm_dt)
+                a64 = a_g.to(torch.float64)
                 wd64 = w[f"{pfx}.mlp.down_proj.weight"].to(torch.float64)
                 sal = _monolithic_obs_salience(a64, wd64, None)
                 dist_rows.append(_compute_obs_distortion_curve_from_salience_v80(sal, width_grid))
-                h_t = h_mid + (a64 @ wd64.transpose(0, 1)).to(compute_dtype).view(bsz, seq_len, prof.hidden_dim)
+                h_t = h_mid + (a_g @ wd_g.transpose(0, 1)).to(compute_dtype).view(bsz, seq_len, prof.hidden_dim)
 
         h_t_fin = _rms_norm_device_v80(h_t, w["model.norm.weight"], eps=eff_sem.rms_norm_eps).reshape(
             n_cal, prof.hidden_dim
@@ -346,6 +353,7 @@ def monolithic_incore_transpile_reference_v80(
                     ridge_mu=cfg.ridge_mu,
                     compute_dtype=compute_dtype,
                     fisher_diag=fisher_diag if cfg.schedule == "2pass" else None,
+                    ridge_rel_floor=cfg.ridge_rel_floor,
                 )
                 out_t64 = out_t64 + yt_c
                 out_s64 = out_s64 + ys_c
@@ -358,17 +366,15 @@ def monolithic_incore_transpile_reference_v80(
             h_tea = h_mid_t + out_t64.to(compute_dtype).view(bsz, seq_len, prof.hidden_dim)
             h_stu = h_mid_s + out_s64.to(compute_dtype).view(bsz, seq_len, prof.hidden_dim)
         else:
-            x_t64, x_s64 = x_t.to(torch.float64), x_s.to(torch.float64)
+            gemm_dt = torch.float64 if compute_dtype == torch.float64 else torch.float32
+            x_tg, x_sg = x_t.to(gemm_dt), x_s.to(gemm_dt)
             wg_full = w[f"{pfx}.mlp.gate_proj.weight"]
             wu_full = w[f"{pfx}.mlp.up_proj.weight"]
             wd_full = w[f"{pfx}.mlp.down_proj.weight"]
-            a_t64 = F.silu(x_t64 @ wg_full.to(torch.float64).transpose(0, 1)) * (
-                x_t64 @ wu_full.to(torch.float64).transpose(0, 1)
-            )
-            a_s64 = F.silu(x_s64 @ wg_full.to(torch.float64).transpose(0, 1)) * (
-                x_s64 @ wu_full.to(torch.float64).transpose(0, 1)
-            )
-            y_t64 = a_t64 @ wd_full.to(torch.float64).transpose(0, 1)
+            a_tg = F.silu(x_tg @ wg_full.to(gemm_dt).transpose(0, 1)) * (x_tg @ wu_full.to(gemm_dt).transpose(0, 1))
+            a_sg = F.silu(x_sg @ wg_full.to(gemm_dt).transpose(0, 1)) * (x_sg @ wu_full.to(gemm_dt).transpose(0, 1))
+            a_t64, a_s64 = a_tg.to(torch.float64), a_sg.to(torch.float64)
+            y_t64 = (a_tg @ wd_full.to(gemm_dt).transpose(0, 1)).to(torch.float64)
             fw = chosen_widths[l_i]
             if cfg.schedule == "1pass" and fw == prof.ffn_dim and cfg.ffn_keep_ratio == 1.0:
                 wg_k, wu_k, wd_k = wg_full.clone(), wu_full.clone(), wd_full.clone()
@@ -393,13 +399,18 @@ def monolithic_incore_transpile_reference_v80(
                     else y_t64
                 )
                 wd_k, _ = _refit_kept_down_proj_device_v80(
-                    a_s_k, y_target, wd_k_init, ridge_mu=cfg.ridge_mu, orig_dtype=compute_dtype
+                    a_s_k,
+                    y_target,
+                    wd_k_init,
+                    ridge_mu=cfg.ridge_mu,
+                    orig_dtype=compute_dtype,
+                    ridge_rel_floor=cfg.ridge_rel_floor,
                 )
             compiled[f"{pfx}.mlp.gate_proj.weight"] = wg_k
             compiled[f"{pfx}.mlp.up_proj.weight"] = wu_k
             compiled[f"{pfx}.mlp.down_proj.weight"] = wd_k
             h_tea = h_mid_t + y_t64.to(compute_dtype).view(bsz, seq_len, prof.hidden_dim)
-            h_stu = h_mid_s + (a_s_k @ wd_k.to(torch.float64).transpose(0, 1)).to(compute_dtype).view(
+            h_stu = h_mid_s + (a_s_k.to(gemm_dt) @ wd_k.to(gemm_dt).transpose(0, 1)).to(compute_dtype).view(
                 bsz, seq_len, prof.hidden_dim
             )
 
