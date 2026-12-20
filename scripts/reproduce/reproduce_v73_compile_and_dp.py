@@ -25,12 +25,13 @@ provenance stamping to cleared modules under ``benchmarks/v7_0_transport/``.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace as dc_replace
-from pathlib import Path
 import random
 import sys
 import time
-from typing import Any, Dict, List, Sequence, Tuple
+from collections.abc import Sequence
+from dataclasses import replace as dc_replace
+from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -45,7 +46,7 @@ import pilot_qwen35_0p8b_v70 as pilot  # noqa: E402
 import tier1_zero_backprop_v70 as t1  # noqa: E402
 
 # (arm_name, swiglu_mode, enable_dp, adaptive_eta, fit_terminal_norm_gamma, enable_varproj_gate_lm, attn_mode_override)
-LADDER_SPECS: Tuple[Tuple[str, str, bool, bool, bool, bool, str | None], ...] = (
+LADDER_SPECS: tuple[tuple[str, str, bool, bool, bool, bool, str | None], ...] = (
     ("A1_ward_legacy", "ward_legacy", False, False, False, False, None),
     ("A3_energy_prune", "energy_prune", False, False, False, False, None),
     ("A4_obs_prune", "obs_prune", False, False, False, False, None),
@@ -55,10 +56,10 @@ LADDER_SPECS: Tuple[Tuple[str, str, bool, bool, bool, bool, str | None], ...] = 
     ("A8_full_v73_dense", "obs_hybrid", True, True, True, True, None),
     ("A9_full_v73_paged_secant", "obs_hybrid", True, True, True, True, "paged_secant"),
 )
-LADDER_ARM_NAMES: Tuple[str, ...] = tuple(spec[0] for spec in LADDER_SPECS)
+LADDER_ARM_NAMES: tuple[str, ...] = tuple(spec[0] for spec in LADDER_SPECS)
 
 
-def _deterministic_shuffle_widths(widths: Tuple[int, ...], seed: int, cut_ffn: int) -> Tuple[int, ...]:
+def _deterministic_shuffle_widths(widths: tuple[int, ...], seed: int, cut_ffn: int) -> tuple[int, ...]:
     """Deterministic matched-multiset permutation addressed by ``(seed, cut_ffn)``."""
     if len(set(widths)) <= 1:
         return widths
@@ -79,7 +80,7 @@ def _eval_split(
     *,
     teacher: Any,
     student: Any,
-    val_batches: Sequence[Tuple[torch.Tensor, torch.Tensor]],
+    val_batches: Sequence[tuple[torch.Tensor, torch.Tensor]],
     uq: torch.Tensor,
     lam_width: float,
     attn_mode: str,
@@ -87,7 +88,7 @@ def _eval_split(
     certified_attn_trace: bool,
     logit_scale: float | None = None,
     logit_bias: torch.Tensor | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     with common.fast_sdpa_eval_context(pilot, enabled=(not certified_attn_trace)):
         return pilot.evaluate_model_vs_teacher(
             teacher,
@@ -108,12 +109,12 @@ def _compile_and_eval_arm(
     *,
     arm_name: str,
     teacher: Any,
-    teacher_counts: Dict[str, int],
+    teacher_counts: dict[str, int],
     student_cfg: Any,
     sketch: tr70.S2CalibrationSketch,
-    calib_batches: Sequence[Tuple[torch.Tensor, torch.Tensor]],
-    val_std: Sequence[Tuple[torch.Tensor, torch.Tensor]],
-    val_div16: Sequence[Tuple[torch.Tensor, torch.Tensor]],
+    calib_batches: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    val_std: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    val_div16: Sequence[tuple[torch.Tensor, torch.Tensor]],
     val_std_bytes: int | None,
     val_div16_bytes: int | None,
     swiglu_mode: str,
@@ -128,7 +129,7 @@ def _compile_and_eval_arm(
     vocab_chunk_size: int,
     path_label: str,
     ffn_dp_min_width: int | None = None,
-) -> Tuple[Dict[str, Any], Tuple[int, ...]]:
+) -> tuple[dict[str, Any], tuple[int, ...]]:
     eff_attn_mode = str(student_cfg.attn_mode)
     cert_trace = path_label == "certified"
     t_cfg = tr70.TransportConfig(
@@ -182,7 +183,7 @@ def _compile_and_eval_arm(
     trunc_cert = float(res_diag.get("total_swiglu_truncation_cert", 0.0) or 0.0)
     compile_swiglu_cert = float(merge_cert + trunc_cert)
 
-    entry: Dict[str, Any] = {
+    entry: dict[str, Any] = {
         "arm_name": arm_name,
         "attn_mode": eff_attn_mode,
         "path_label": path_label,
@@ -365,7 +366,7 @@ def _build_student_cfg_for_ffn(
     return pilot.build_t4_student_config(teacher_cfg, p_ns)
 
 
-def _select_ladder_specs(raw_arms: str) -> Tuple[Tuple[str, str, bool, bool, bool, bool, str | None], ...]:
+def _select_ladder_specs(raw_arms: str) -> tuple[tuple[str, str, bool, bool, bool, bool, str | None], ...]:
     if raw_arms.strip().lower() == "all":
         return LADDER_SPECS
     req = common.parse_csv_strings(raw_arms, "--arms", unique=True)
@@ -376,7 +377,7 @@ def _select_ladder_specs(raw_arms: str) -> Tuple[Tuple[str, str, bool, bool, boo
     return tuple(by_name[a] for a in req)
 
 
-def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
+def run_reproduction(args: argparse.Namespace) -> dict[str, Any]:
     if (
         args.ffn_size < 8
         or args.calib_batches < 1
@@ -396,7 +397,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
     dev = common.resolve_device(args.device)
     t_start = time.perf_counter()
 
-    train_articles: List[str] | None = None
+    train_articles: list[str] | None = None
     tok: Any = None
     val_std_bytes: int | None = None
     val_div16_bytes: int | None = None
@@ -432,7 +433,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
                 int(sum(int(x.numel()) for x, _ in val_div16)),
             ),
         ]
-        val_meta: Dict[str, Any] = {
+        val_meta: dict[str, Any] = {
             "calib_corpus": "smoke_planted_hybrid",
             "calib_tokens": int(sum(int(x.numel()) for x, _ in calib_batches)),
             "val_std_tokens": int(sum(int(x.numel()) for x, _ in val_std)),
@@ -448,7 +449,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
         train_articles, val_articles, calib_ds_name = common.load_wikitext_articles(
             calib_corpus=args.calib_corpus, cache_dir=args.cache_dir
         )
-        calib_batches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        calib_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
         calib_arts_n = 0
         if args.section in ("both", "ladder"):
             calib_batches, calib_arts_n, _ = common.pack_diverse_articles(
@@ -523,7 +524,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
     teacher_counts = {k: int(v) for k, v in pilot.count_core_and_total_parameters(teacher).items()}
 
     # 1. Full 8-Arm Compile Ladder (A1 .. A9)
-    ladder: Dict[str, Any] = {}
+    ladder: dict[str, Any] = {}
     s2_sketch_wall_s: float | None = None
     if args.section in ("both", "ladder"):
         t_sk0 = time.perf_counter()
@@ -560,13 +561,13 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
             )
 
     # 2. Multi-Cut x Multi-Seed DP Stability & Matched-Budget Uniform / Shuffled-DP Control
-    dp_section: Dict[str, Any] | None = None
+    dp_section: dict[str, Any] | None = None
     if args.section in ("both", "dp"):
         ev_std_key = "eval_post_t1_std" if args.enable_tier1 else "eval_pre_t1_std"
         ev_div_key = "eval_post_t1_div16" if args.enable_tier1 else "eval_pre_t1_div16"
-        per_seed: Dict[str, Any] = {}
-        dp_vecs_by_cut: Dict[str, List[Tuple[int, ...]]] = {}
-        metrics_by_cut: Dict[str, Dict[str, Dict[str, List[float]]]] = {}
+        per_seed: dict[str, Any] = {}
+        dp_vecs_by_cut: dict[str, list[tuple[int, ...]]] = {}
+        metrics_by_cut: dict[str, dict[str, dict[str, list[float]]]] = {}
 
         for cut_ffn in dp_ffn_sizes:
             cut_key = f"ffn_{cut_ffn}"
@@ -578,7 +579,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
 
         # Published archived DP stability min-width table for Qwen3.5-0.8B (ffn=3584, quantum=128)
         published_dp_min_widths = {3200: 2560, 2944: 2176, 2304: 1408}
-        dp_seed_n_docs: List[int] = []
+        dp_seed_n_docs: list[int] = []
         for s_val in seeds:
             if args.smoke:
                 t_s, smoke_cfg_s, cal_s, heal_s, val_s_std, _ = pilot.build_smoke_planted_teacher_and_data(
@@ -613,7 +614,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
                 torch.cuda.synchronize(dev)
             sk_s_wall = float(time.perf_counter() - t_sk_s0)
 
-            seed_cuts: Dict[str, Any] = {}
+            seed_cuts: dict[str, Any] = {}
             for cut_ffn in dp_ffn_sizes:
                 cut_key = f"ffn_{cut_ffn}"
                 s_cfg_cut = _build_student_cfg_for_ffn(
@@ -729,22 +730,22 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
                 "cuts": seed_cuts,
             }
 
-        summary_by_cut: Dict[str, Any] = {}
+        summary_by_cut: dict[str, Any] = {}
         for cut_ffn in dp_ffn_sizes:
             cut_key = f"ffn_{cut_ffn}"
             vecs = dp_vecs_by_cut[cut_key]
-            pair_matches: List[float] = []
-            pair_mad: List[float] = []
-            pair_spearman: List[float] = []
+            pair_matches: list[float] = []
+            pair_mad: list[float] = []
+            pair_spearman: list[float] = []
             for i in range(len(vecs)):
                 for j in range(i + 1, len(vecs)):
                     a_w, b_w = vecs[i], vecs[j]
-                    pair_matches.append(sum(1 for x, y in zip(a_w, b_w) if x == y) / float(len(a_w)))
-                    pair_mad.append(sum(abs(x - y) for x, y in zip(a_w, b_w)) / float(len(a_w)))
+                    pair_matches.append(sum(1 for x, y in zip(a_w, b_w, strict=True) if x == y) / float(len(a_w)))
+                    pair_mad.append(sum(abs(x - y) for x, y in zip(a_w, b_w, strict=True)) / float(len(a_w)))
                     rho = common.spearman_rank_corr(a_w, b_w)
                     if rho is not None:
                         pair_spearman.append(rho)
-            cut_sum: Dict[str, Any] = {}
+            cut_sum: dict[str, Any] = {}
             for arm_k in ("dp_nonuniform", "uniform", "shuffled_dp"):
                 s_stats = common.mean_std(metrics_by_cut[cut_key][arm_k]["std_kl"])
                 d_stats = common.mean_std(metrics_by_cut[cut_key][arm_k]["div16_kl"])
@@ -792,7 +793,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
             "summary_by_cut": summary_by_cut,
         }
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "schema_version": "chord_v73_reproduce_compile_and_dp_v2",
         "mode": "smoke" if args.smoke else "full",
         "section": args.section,
@@ -865,12 +866,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--attn-mode", default="anchor_exact", choices=("anchor_exact", "paged_secant", "grouped_paged"))
     p.add_argument("--seeds", default=None, help="Comma-separated seeds (default: '2026,2027' smoke; 3-seed L4 full)")
-    p.add_argument("--calib-batches", type=int, default=128, help="Calibration batches for compile ladder (128x128=16384 tok)")
-    p.add_argument("--dp-calib-batches", type=int, default=32, help="Calibration batches per seed for DP stability (32x128=4096 tok)")
-    p.add_argument("--val-batches", type=int, default=16, help="Standard validation batches (16x128=2048 tok, 2032 same-doc transitions)")
-    p.add_argument("--val-div16-batches", type=int, default=64, help="Diverse-16 validation batches (64x128=8192 tok, 8128 same-doc transitions)")
-    p.add_argument("--max-ffn-x-samples", type=int, default=None, help="S2 FFN activation sample budget (default: 128 smoke, 16384 full)")
-    p.add_argument("--seq-len", type=int, default=128, help="Sequence length for full mode (default: 128 matching published L4 artifacts)")
+    p.add_argument(
+        "--calib-batches", type=int, default=128, help="Calibration batches for compile ladder (128x128=16384 tok)"
+    )
+    p.add_argument(
+        "--dp-calib-batches",
+        type=int,
+        default=32,
+        help="Calibration batches per seed for DP stability (32x128=4096 tok)",
+    )
+    p.add_argument(
+        "--val-batches",
+        type=int,
+        default=16,
+        help="Standard validation batches (16x128=2048 tok, 2032 same-doc transitions)",
+    )
+    p.add_argument(
+        "--val-div16-batches",
+        type=int,
+        default=64,
+        help="Diverse-16 validation batches (64x128=8192 tok, 8128 same-doc transitions)",
+    )
+    p.add_argument(
+        "--max-ffn-x-samples",
+        type=int,
+        default=None,
+        help="S2 FFN activation sample budget (default: 128 smoke, 16384 full)",
+    )
+    p.add_argument(
+        "--seq-len",
+        type=int,
+        default=128,
+        help="Sequence length for full mode (default: 128 matching published L4 artifacts)",
+    )
     p.add_argument("--batch-size", type=int, default=1, help="Batch size for full mode")
     p.add_argument("--enable-tier1", action="store_true", help="Run zero-backprop Tier-1 alignment after compile")
     p.add_argument(

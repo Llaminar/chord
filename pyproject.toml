@@ -1,0 +1,48 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chord-v80"
+version = "8.0.0"
+description = "Chord v8.0 — Formally Verified Zero-Backprop Neural Transport & Subquadratic Retrieval Library"
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+gpu = ["torch>=2.2", "numpy>=1.26"]
+dev = ["pytest>=8.0", "coverage>=7.5", "ruff>=0.6"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-ra"
+
+[tool.coverage.run]
+branch = true
+source = ["src/chord_v80"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]

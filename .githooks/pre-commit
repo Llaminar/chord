@@ -6,9 +6,13 @@
 #
 # Pre-commit hook validating:
 #   1. Exact 4-line AGPL-3.0-or-later copyright headers on staged git index blobs AND full repository.
-#   2. Staged Markdown docs (README.md, docs/formal_proofs.md, docs/historical_versions.md,
+#   2. Hard <= 3,000 lines/file limit + non-growing legacy ratchet on staged blobs AND full repository.
+#   3. Staged Markdown docs (README.md, docs/formal_proofs.md, docs/historical_versions.md,
 #      scripts/reproduce/README.md) for GFM table integrity, zero raw LaTeX, and valid local links.
-#   3. All repository unit tests (Lean 4 build/audit, Lean<->Python bridge, and all Python test suites).
+#   4. Python lint (`ruff check`) on staged index blobs AND full `src/`, `tests/`, `scripts/`,
+#      and refactored thin facades.
+#   5. Unit test + >= 90% line AND >= 90% branch coverage gate (`scripts/check_coverage_gate.py`) across `src/chord_v80/`.
+#   6. Full repository unit test suite (Lean 4 build/audit, Lean<->Python bridge, and all Python test suites).
 # Activate locally with: git config core.hooksPath .githooks
 set -euo pipefail
 
@@ -18,7 +22,11 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 python3 -B -Werror "$REPO_ROOT/scripts/check_license_headers.py" --staged
 python3 -B -Werror "$REPO_ROOT/scripts/check_license_headers.py"
 
-# 2. Markdown integrity on staged documentation files.
+# 2. Hard <= 3,000 lines/file limit + non-growing legacy ratchet (staged blobs AND full repo).
+python3 -B -Werror "$REPO_ROOT/scripts/check_file_limits.py" --staged
+python3 -B -Werror "$REPO_ROOT/scripts/check_file_limits.py"
+
+# 3. Markdown integrity on staged documentation files.
 for doc in "README.md" "docs/formal_proofs.md" "docs/historical_versions.md" "scripts/reproduce/README.md"; do
   if git diff --cached --name-only --diff-filter=ACMR | grep -qx "$doc"; then
     git show ":$doc" | python3 -B -Werror \
@@ -27,7 +35,84 @@ for doc in "README.md" "docs/formal_proofs.md" "docs/historical_versions.md" "sc
   fi
 done
 
-# 3. Full repository unit test suite (enforce --require-lean whenever lake is installed).
+# 4. Python linter (`ruff check`) — fail closed on staged index blobs AND managed Python tree.
+RUFF_CMD=()
+if command -v ruff >/dev/null 2>&1; then
+  RUFF_CMD=("ruff")
+elif command -v uvx >/dev/null 2>&1; then
+  RUFF_CMD=("uvx" "ruff")
+elif [ -x "$HOME/.local/bin/uvx" ]; then
+  RUFF_CMD=("$HOME/.local/bin/uvx" "ruff")
+else
+  echo "Error: ruff (or uvx) not found on PATH or ~/.local/bin/uvx." >&2
+  exit 1
+fi
+
+REFACTORED_FACADES=(
+  "benchmarks/v7_0_transport/lean_bridge_v80.py"
+  "benchmarks/v7_0_transport/streaming_ooc_transpiler_v80.py"
+  "benchmarks/v7_0_transport/adaptive_dyadic_retrieval_v80.py"
+  "benchmarks/v7_0_transport/dense_to_hybrid_recipe_v80.py"
+  "benchmarks/v7_0_transport/universal_calibration_builder_v80.py"
+  "benchmarks/v7_0_transport/minimax_vocab_coverage_v80.py"
+  "benchmarks/v7_0_transport/real_code_skill_porting_v73.py"
+)
+
+# Check staged git index blobs for managed Python paths (immune to partial staging).
+while IFS= read -r staged_file; do
+  [ -z "$staged_file" ] && continue
+  lint_this=0
+  case "$staged_file" in
+    src/*.py|tests/*.py|scripts/*.py)
+      lint_this=1
+      ;;
+    *)
+      for facade in "${REFACTORED_FACADES[@]}"; do
+        if [ "$staged_file" = "$facade" ]; then
+          lint_this=1
+          break
+        fi
+      done
+      ;;
+  esac
+  if [ "$lint_this" -eq 1 ]; then
+    git show ":$staged_file" | "${RUFF_CMD[@]}" check --config "$REPO_ROOT/pyproject.toml" --stdin-filename "$REPO_ROOT/$staged_file" -
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.py')
+
+# Check full managed Python tree in working copy (`src`, `tests`, `scripts`, and 7 facades).
+MANAGED_RUFF_PATHS=(
+  "$REPO_ROOT/src"
+  "$REPO_ROOT/tests"
+  "$REPO_ROOT/scripts"
+)
+for facade in "${REFACTORED_FACADES[@]}"; do
+  MANAGED_RUFF_PATHS+=("$REPO_ROOT/$facade")
+done
+"${RUFF_CMD[@]}" check --config "$REPO_ROOT/pyproject.toml" "${MANAGED_RUFF_PATHS[@]}"
+
+# 5. Enforce >= 90% line AND >= 90% branch coverage (overall and per-file) across `src/chord_v80/`.
+if grep -rn "pragma: no cover" "$REPO_ROOT/src/chord_v80" >/dev/null 2>&1; then
+  echo "Error: forbidden '# pragma: no cover' found in src/chord_v80/." >&2
+  grep -rn "pragma: no cover" "$REPO_ROOT/src/chord_v80" >&2
+  exit 1
+fi
+
+COV_PY=()
+if python3 -B -c "import pytest, coverage, torch, numpy" >/dev/null 2>&1; then
+  COV_PY=("python3" "-B" "-Werror")
+elif command -v uv >/dev/null 2>&1; then
+  COV_PY=("uv" "run" "--no-project" "--with" "pytest" "--with" "coverage" "--with" "torch" "--with" "numpy" "python3" "-B" "-Werror")
+elif [ -x "$HOME/.local/bin/uv" ]; then
+  COV_PY=("$HOME/.local/bin/uv" "run" "--no-project" "--with" "pytest" "--with" "coverage" "--with" "torch" "--with" "numpy" "python3" "-B" "-Werror")
+else
+  echo "Error: python3 lacks pytest/coverage/torch/numpy and uv was not found on PATH or ~/.local/bin/uv." >&2
+  exit 1
+fi
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_COMPILE_DISABLE=1 \
+  "${COV_PY[@]}" "$REPO_ROOT/scripts/check_coverage_gate.py" --quiet-pytest
+
+# 6. Full repository unit test suite (enforce --require-lean whenever lake is installed).
 LEAN_ARGS=()
 if command -v lake >/dev/null 2>&1 || [ -x "$HOME/.elan/bin/lake" ]; then
   LEAN_ARGS+=("--require-lean")

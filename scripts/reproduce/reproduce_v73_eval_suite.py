@@ -24,10 +24,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Sequence, Tuple
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -42,7 +43,7 @@ import pilot_qwen35_0p8b_v70 as pilot  # noqa: E402
 import vocab_compression_v73 as vc73  # noqa: E402
 
 # Default 5-domain HuggingFace streaming catalog for >= 1M-token full GPU evaluation
-DEFAULT_5DOMAIN_HF_SOURCES: Dict[str, Dict[str, Any]] = {
+DEFAULT_5DOMAIN_HF_SOURCES: dict[str, dict[str, Any]] = {
     "prose": {
         "type": "hf",
         "dataset": "Salesforce/wikitext",
@@ -128,7 +129,7 @@ class _SmokeHiddenModule(nn.Module):
 
 def _extract_record_text(rec: Mapping[str, Any], spec: Mapping[str, Any]) -> str:
     if "text_fields" in spec and spec["text_fields"]:
-        parts: List[str] = []
+        parts: list[str] = []
         for fld in spec["text_fields"]:
             val = rec.get(fld)
             if val is not None:
@@ -165,7 +166,7 @@ def _iter_source_documents(
         fp = Path(str(spec["path"]))
         if not fp.is_file():
             raise FileNotFoundError(f"Domain {domain!r} local_text file not found: {fp}")
-        buf: List[str] = []
+        buf: list[str] = []
         with fp.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if line.strip():
@@ -190,7 +191,7 @@ def _iter_source_documents(
         if splits is None:
             splits = [str(spec.get("split", "validation"))]
         streaming = bool(spec.get("streaming", True))
-        ds_kwargs: Dict[str, Any] = {"streaming": streaming}
+        ds_kwargs: dict[str, Any] = {"streaming": streaming}
         if cache_dir is not None:
             ds_kwargs["cache_dir"] = cache_dir
         for sp in splits:
@@ -216,7 +217,7 @@ def _stream_tokenized_domain_batches(
     target_transitions: int,
     seq_len: int,
     batch_size: int,
-    stats_out: Dict[str, int],
+    stats_out: dict[str, int],
 ) -> Iterator[es73.EvalBatchV73]:
     """Bounded-memory generator yielding ``EvalBatchV73`` chunks until ``>= target_transitions`` scored.
 
@@ -226,14 +227,14 @@ def _stream_tokenized_domain_batches(
     """
     eos_id = getattr(tokenizer, "eos_token_id", None)
     stride = int(batch_size) * int(seq_len)
-    tok_buf: List[int] = []
-    doc_buf: List[int] = []
+    tok_buf: list[int] = []
+    doc_buf: list[int] = []
     doc_idx = 0
     scored = 0
     raw_tokens = 0
     n_batches = 0
 
-    def _encode_doc(text: str) -> List[int]:
+    def _encode_doc(text: str) -> list[int]:
         if hasattr(tokenizer, "encode"):
             try:
                 ids = list(tokenizer.encode(text, add_special_tokens=False))
@@ -321,7 +322,7 @@ def _stream_tokenized_domain_batches(
         )
 
 
-def _load_domain_sources_spec(args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
+def _load_domain_sources_spec(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
     if args.domain_sources is not None:
         raw = json.loads(Path(args.domain_sources).read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or not raw:
@@ -346,7 +347,7 @@ def _load_mc_examples_full(
     args: argparse.Namespace,
     tokenizer: Any,
     vocab_size: int,
-) -> Tuple[List[es73.MultipleChoiceExampleV73], str]:
+) -> tuple[list[es73.MultipleChoiceExampleV73], str]:
     if args.mc_jsonl is not None:
         fp = Path(args.mc_jsonl)
         if not fp.is_file():
@@ -375,7 +376,7 @@ def _load_mc_examples_full(
     return es73.tokenize_mc_examples_v73(mc_raw, tokenizer, vocab_size=vocab_size), "illustrative_smoke_mc_check"
 
 
-def _distribute_domain_targets(total_tokens: int, domains: Sequence[str]) -> Dict[str, int]:
+def _distribute_domain_targets(total_tokens: int, domains: Sequence[str]) -> dict[str, int]:
     """Distribute ``total_tokens`` across ``domains`` so ``sum == total_tokens`` exactly."""
     n_dom = len(domains)
     if n_dom <= 0:
@@ -384,7 +385,7 @@ def _distribute_domain_targets(total_tokens: int, domains: Sequence[str]) -> Dic
     return {dom: int(base + (1 if i < rem else 0)) for i, dom in enumerate(domains)}
 
 
-def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
+def run_reproduction(args: argparse.Namespace) -> dict[str, Any]:
     common.validate_nonneg_seed(args.seed, "--seed")
     if args.smoke and args.student_ckpt is not None:
         raise ValueError("--student-ckpt cannot be combined with --smoke (omit --smoke to evaluate a checkpoint)")
@@ -427,7 +428,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
         lmeval_model_args = f"pretrained={args.model_id}"
         lmeval_target_scope = "teacher_pretrained_baseline"
 
-    lmeval_cfg: Dict[str, Any] = {
+    lmeval_cfg: dict[str, Any] = {
         "model": "hf",
         "model_args": lmeval_model_args,
         "tasks": lmeval_tasks,
@@ -437,8 +438,8 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
     if args.lmeval_limit is not None:
         lmeval_cfg["limit"] = int(args.lmeval_limit)
 
-    ckpt_meta: Dict[str, Any] | None = None
-    stream_stats: Dict[str, Dict[str, int]] = {}
+    ckpt_meta: dict[str, Any] | None = None
+    stream_stats: dict[str, dict[str, int]] = {}
     mc_scope = "illustrative_smoke_mc_check"
 
     if args.smoke:
@@ -578,9 +579,9 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
         t_hidden_fn = common.make_model_hidden_fn(teacher, dev, path_label=args.path_label)
         domain_names = list(source_specs.keys())
         dom_targets = _distribute_domain_targets(args.target_total_tokens, domain_names)
-        dom_batches_real: Dict[str, Iterator[es73.EvalBatchV73]] = {}
+        dom_batches_real: dict[str, Iterator[es73.EvalBatchV73]] = {}
         for dom in domain_names:
-            st_dict: Dict[str, int] = {}
+            st_dict: dict[str, int] = {}
             stream_stats[dom] = st_dict
             doc_iter = _iter_source_documents(dom, source_specs[dom], cache_dir=args.cache_dir)
             dom_batches_real[dom] = _stream_tokenized_domain_batches(
@@ -670,7 +671,8 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
         )
     if (not args.allow_single_domain) and (not all_5_present):
         raise RuntimeError(
-            f"Missing canonical evaluation domains {missing_canon}; pass --allow-single-domain only for explicit single-domain runs"
+            f"Missing canonical evaluation domains {missing_canon}; "
+            "pass --allow-single-domain only for explicit single-domain runs"
         )
     if int(args.target_total_tokens) >= 1_000_000 and not meets_1m:
         raise RuntimeError(f"1M-token milestone requested but scored only {scored_tokens} transitions")
@@ -719,7 +721,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--domain-sources",
         type=Path,
         default=None,
-        help="Optional JSON file mapping canonical domains (prose,code,math,structured_json,multilingual) to HF/local sources",
+        help=(
+            "Optional JSON file mapping canonical domains "
+            "(prose,code,math,structured_json,multilingual) to HF/local sources"
+        ),
     )
     p.add_argument(
         "--allow-single-domain",
@@ -728,7 +733,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--seq-len", type=int, default=512, help="Sequence length for full streaming mode")
     p.add_argument("--batch-size", type=int, default=1, help="Batch size for full streaming mode")
-    p.add_argument("--niah-lengths", default=None, help="Comma-separated NIAH context lengths (default: 64,128 smoke; 1024,4096,8192 full)")
+    p.add_argument(
+        "--niah-lengths",
+        default=None,
+        help="Comma-separated NIAH context lengths (default: 64,128 smoke; 1024,4096,8192 full)",
+    )
     p.add_argument("--niah-depths", default="0.25,0.50,0.75", help="Comma-separated NIAH depths in (0, 1)")
     p.add_argument("--niah-needles", type=int, default=2, help="Number of needles per NIAH probe")
     p.add_argument("--niah-autoregressive", action="store_true", help="Use autoregressive greedy NIAH decode")

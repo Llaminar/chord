@@ -43,11 +43,22 @@ SLASH_COMMENT_EXTS = {".cpp", ".c", ".cu", ".cuh", ".h", ".hpp", ".rs", ".js", "
 HASH_COMMENT_EXTS = {".py", ".sh", ".yml", ".yaml", ".toml"}
 SOURCE_EXTS = {".lean"} | SLASH_COMMENT_EXTS | HASH_COMMENT_EXTS
 SPECIAL_NAMES = {"pre-commit"}
-IGNORED_DIRS = {".git", ".lake", "__pycache__"}
+IGNORED_DIRS = {
+    ".git",
+    ".lake",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+}
 
 
 def is_source_file(p: Path) -> bool:
-    if any(part in IGNORED_DIRS for part in p.parts):
+    if any(part in IGNORED_DIRS or part.endswith(".egg-info") for part in p.parts):
         return False
     return p.suffix in SOURCE_EXTS or p.name in SPECIAL_NAMES
 

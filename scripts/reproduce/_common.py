@@ -14,11 +14,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
-from pathlib import Path
 import random
 import re
 import sys
-from typing import Any, Callable, Dict, Iterator, List, Sequence, Tuple
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -32,7 +33,7 @@ if str(V70_DIR) not in sys.path:
 import chord_v70_macroblock as mb70  # noqa: E402
 import pilot_qwen35_0p8b_v70 as pilot  # noqa: E402
 
-PATH_LABEL_CHOICES: Tuple[str, str] = ("fast", "certified")
+PATH_LABEL_CHOICES: tuple[str, str] = ("fast", "certified")
 _CUDA_DEV_RE = re.compile(r"^cuda(?::([0-9]+))?$")
 
 
@@ -73,12 +74,12 @@ def parse_csv_ints(
     min_val: int = 1,
     max_val: int | None = None,
     unique: bool = False,
-) -> Tuple[int, ...]:
+) -> tuple[int, ...]:
     """Strictly parse a comma-separated list of integers, rejecting any empty slot."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{name} must be a non-empty comma-separated integer list, got {raw!r}")
     pieces = raw.split(",")
-    vals: List[int] = []
+    vals: list[int] = []
     for piece in pieces:
         tok = piece.strip()
         if not tok:
@@ -104,12 +105,12 @@ def parse_csv_floats(
     low: float = 0.0,
     high: float = 1.0,
     strict_bounds: bool = True,
-) -> Tuple[float, ...]:
+) -> tuple[float, ...]:
     """Strictly parse a comma-separated list of finite floats, rejecting empty slots."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{name} must be a non-empty comma-separated float list, got {raw!r}")
     pieces = raw.split(",")
-    vals: List[float] = []
+    vals: list[float] = []
     for piece in pieces:
         tok = piece.strip()
         if not tok:
@@ -130,12 +131,12 @@ def parse_csv_floats(
     return tuple(vals)
 
 
-def parse_csv_strings(raw: str, name: str, *, unique: bool = False) -> Tuple[str, ...]:
+def parse_csv_strings(raw: str, name: str, *, unique: bool = False) -> tuple[str, ...]:
     """Strictly parse a comma-separated list of non-empty strings, rejecting empty slots."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{name} must be a non-empty comma-separated list, got {raw!r}")
     pieces = raw.split(",")
-    vals: List[str] = []
+    vals: list[str] = []
     for piece in pieces:
         tok = piece.strip()
         if not tok:
@@ -146,7 +147,7 @@ def parse_csv_strings(raw: str, name: str, *, unique: bool = False) -> Tuple[str
     return tuple(vals)
 
 
-def mean_std(vals: Sequence[float]) -> Dict[str, float]:
+def mean_std(vals: Sequence[float]) -> dict[str, float]:
     """Overflow-safe population mean and std via scaled ``math.fsum``."""
     if not vals:
         raise ValueError("mean_std requires a non-empty sequence")
@@ -162,7 +163,7 @@ def mean_std(vals: Sequence[float]) -> Dict[str, float]:
     return {"mean": float(mean_s * scale), "std": float(math.sqrt(max(0.0, var_s)) * scale)}
 
 
-def _average_ranks(xs: Sequence[float]) -> List[float]:
+def _average_ranks(xs: Sequence[float]) -> list[float]:
     n = len(xs)
     order = sorted(range(n), key=lambda i: xs[i])
     ranks = [0.0] * n
@@ -194,12 +195,12 @@ def spearman_rank_corr(xs: Sequence[float], ys: Sequence[float]) -> float | None
     vy = math.fsum(b * b for b in dy)
     if vx <= 0.0 or vy <= 0.0:
         return None
-    cov = math.fsum(a * b for a, b in zip(dx, dy))
+    cov = math.fsum(a * b for a, b in zip(dx, dy, strict=True))
     rho = cov / math.sqrt(vx * vy)
     return float(max(-1.0, min(1.0, rho)))
 
 
-def count_same_doc_transitions(batches: Sequence[Tuple[torch.Tensor, torch.Tensor]]) -> int:
+def count_same_doc_transitions(batches: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> int:
     """Count exact shifted same-doc next-token targets across ``(input_ids, doc_ids)`` batches."""
     total = 0
     for _x, d in batches:
@@ -208,9 +209,9 @@ def count_same_doc_transitions(batches: Sequence[Tuple[torch.Tensor, torch.Tenso
     return total
 
 
-def module_structural_summary(mod: nn.Module) -> Dict[str, Any]:
+def module_structural_summary(mod: nn.Module) -> dict[str, Any]:
     """Build a pure-metadata structural summary (0 weight transfers) for config fingerprinting."""
-    attrs: Dict[str, Any] = {}
+    attrs: dict[str, Any] = {}
     for attr in (
         "vocab_size",
         "d_model",
@@ -240,7 +241,7 @@ def module_structural_summary(mod: nn.Module) -> Dict[str, Any]:
     }
 
 
-def stamp_extra_dependencies(provenance: Dict[str, Any], extra_files: Sequence[Path]) -> None:
+def stamp_extra_dependencies(provenance: dict[str, Any], extra_files: Sequence[Path]) -> None:
     """Insert exact SHA-256 hashes of ``extra_files`` into ``provenance['dependency_sha256']``."""
     dep_map = dict(provenance.get("dependency_sha256", {}))
     for fp in extra_files:
@@ -327,7 +328,7 @@ def _fast_sdpa_attn_sublayer(
             valid_m = (causal_m.unsqueeze(0) & doc_m).unsqueeze(1)  # [B, 1, T, T]
             out_h = _sdpa_gqa(qh, kh, vh, attn_mask=valid_m, is_causal=False, scale=scale)
         else:
-            out_chunks: List[torch.Tensor] = []
+            out_chunks: list[torch.Tensor] = []
             for t0 in range(0, seqlen, q_blk):
                 t1 = min(seqlen, t0 + q_blk)
                 q_c = qh[:, :, t0:t1, :]
@@ -369,7 +370,7 @@ def forward_backbone_with_macros(
     attn_mode: str | None = None,
     need_macro_outs: bool = True,
     sdpa_q_chunk_size: int = 512,
-) -> Tuple[torch.Tensor, List[torch.Tensor], torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor]:
     """Compute ``(h_post, macro_outs, h_embed, h_pre)`` honoring ``path_label`` (`B8`, `B9`).
 
     - ``path_label == 'certified'``: executes the exact FP64-checked certified attention path
@@ -392,7 +393,7 @@ def forward_backbone_with_macros(
             if h.dtype != core_dt:
                 h = h.to(dtype=core_dt)
 
-    macro_outs: List[torch.Tensor] = []
+    macro_outs: list[torch.Tensor] = []
     is_student = isinstance(model, mb70.ChordV70Model)
     for blk in model.macro_blocks:
         if is_student:
@@ -470,7 +471,7 @@ def fast_sdpa_eval_context(
         attn_mode: str | None = None,
         need_macro_outs: bool = True,
         certified_attn_trace: bool = False,
-    ) -> Tuple[torch.Tensor, List[torch.Tensor], torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor]:
         return forward_backbone_with_macros(
             model,
             input_ids,
@@ -540,13 +541,13 @@ def _pack_articles_contiguous(
     max_batches: int,
     start_doc_id: int = 0,
     track_bytes: bool = False,
-) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], int, int | None]:
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int | None]:
     eos_id = getattr(tokenizer, "eos_token_id", None)
     stride = int(batch_size) * int(seq_len)
     needed_tokens = int(max_batches) * stride
-    tok_buf: List[int] = []
-    doc_buf: List[int] = []
-    byte_buf: List[int] | None = [] if track_bytes else None
+    tok_buf: list[int] = []
+    doc_buf: list[int] = []
+    byte_buf: list[int] | None = [] if track_bytes else None
     doc_idx = int(start_doc_id)
     used_articles = 0
     for art in articles:
@@ -568,7 +569,7 @@ def _pack_articles_contiguous(
     usable = min(int(max_batches), len(tok_buf) // stride)
     if usable <= 0:
         raise RuntimeError(f"Corpus split yielded only {len(tok_buf)} tokens (< batch_size*seq_len={stride})")
-    batches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
     scored_bytes: int | None = 0 if byte_buf is not None else None
     for bi in range(usable):
         s = bi * stride
@@ -593,7 +594,7 @@ def pack_diverse_articles(
     target_articles: int = 32,
     seed: int | None = None,
     track_bytes: bool = False,
-) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], int, int | None]:
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int, int | None]:
     """Pack balanced batches across evenly-spaced or seed-addressed articles (pure function of ``seed``)."""
     n_art = len(articles)
     if n_art <= 0:
@@ -617,7 +618,7 @@ def pack_diverse_articles(
         selected_indices = all_indices[:eff_target]
 
     chosen_set: set[int] = set()
-    tokenized_pool: List[Tuple[int, List[int], List[int] | None]] = []
+    tokenized_pool: list[tuple[int, list[int], list[int] | None]] = []
     avail_tokens = 0
     for idx in selected_indices:
         if idx in chosen_set:
@@ -648,11 +649,11 @@ def pack_diverse_articles(
         tokenized_pool.sort(key=lambda item: item[0])
     quotas = pilot._allocate_balanced_article_quotas([len(ids) for _, ids, _ in tokenized_pool], needed_tokens)
 
-    tok_buf: List[int] = []
-    doc_buf: List[int] = []
-    byte_buf: List[int] | None = [] if track_bytes else None
+    tok_buf: list[int] = []
+    doc_buf: list[int] = []
+    byte_buf: list[int] | None = [] if track_bytes else None
     doc_idx = 0
-    for (_art_idx, ids, spans), q_i in zip(tokenized_pool, quotas):
+    for (_art_idx, ids, spans), q_i in zip(tokenized_pool, quotas, strict=True):
         if q_i <= 0:
             continue
         tok_buf.extend(ids[:q_i])
@@ -667,7 +668,7 @@ def pack_diverse_articles(
     usable = min(int(max_batches), len(tok_buf) // stride)
     if usable <= 0:
         raise RuntimeError(f"Diverse split yielded only {len(tok_buf)} tokens (< batch_size*seq_len={stride})")
-    batches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
     scored_bytes: int | None = 0 if byte_buf is not None else None
     for bi in range(usable):
         s = bi * stride
@@ -686,7 +687,7 @@ def load_wikitext_articles(
     *,
     calib_corpus: str = "wikitext103",
     cache_dir: str | None = None,
-) -> Tuple[List[str], List[str], str]:
+) -> tuple[list[str], list[str], str]:
     """Load WikiText-103 or WikiText-2 train articles + WikiText-2 validation articles."""
     if calib_corpus not in ("wikitext103", "wikitext2"):
         raise ValueError(f"calib_corpus must be 'wikitext103' or 'wikitext2', got {calib_corpus!r}")
@@ -695,7 +696,7 @@ def load_wikitext_articles(
     except ImportError as exc:
         raise RuntimeError("Full mode requires `datasets` installed for WikiText; refusing synthetic fallback") from exc
 
-    ds_kwargs: Dict[str, Any] = {}
+    ds_kwargs: dict[str, Any] = {}
     if cache_dir is not None:
         ds_kwargs["cache_dir"] = cache_dir
     train_cfg = "wikitext-103-raw-v1" if calib_corpus == "wikitext103" else "wikitext-2-raw-v1"
@@ -714,10 +715,10 @@ def load_wikitext_std_and_div16_val(
     batch_size: int = 1,
     val_std_batches_n: int = 4,
     val_div16_batches_n: int = 16,
-) -> Tuple[
-    List[Tuple[torch.Tensor, torch.Tensor]],
-    List[Tuple[torch.Tensor, torch.Tensor]],
-    Dict[str, Any],
+) -> tuple[
+    list[tuple[torch.Tensor, torch.Tensor]],
+    list[tuple[torch.Tensor, torch.Tensor]],
+    dict[str, Any],
 ]:
     """Build BOTH ``std`` (default 2,048 tok) AND ``div16`` (default 8,192 tok) validation splits."""
     val_std, std_arts, std_bytes = _pack_articles_contiguous(
@@ -739,7 +740,7 @@ def load_wikitext_std_and_div16_val(
         seed=None,
         track_bytes=True,
     )
-    meta: Dict[str, Any] = {
+    meta: dict[str, Any] = {
         "val_std_batches": len(val_std),
         "val_std_articles": int(std_arts),
         "val_std_tokens": int(sum(int(x.numel()) for x, _ in val_std)),

@@ -21,15 +21,62 @@ env:
 
 jobs:
   docs-and-licenses:
-    name: Docs & License Headers
+    name: Docs, Licenses, File Limits & Ruff Lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check README and docs Markdown integrity
         run: python3 -B -Werror scripts/check_readme_markdown.py README.md docs/formal_proofs.md docs/historical_versions.md scripts/reproduce/README.md
       - name: Check AGPL-3.0-or-later license headers
         run: python3 -B -Werror scripts/check_license_headers.py
+      - name: Check hard <= 3,000 lines/file limit & non-growing legacy ratchet
+        run: python3 -B -Werror scripts/check_file_limits.py
+      - name: "Verify zero '# pragma: no cover' exclusions in src/chord_v80/"
+        run: |
+          if grep -rn "pragma: no cover" src/chord_v80; then
+            echo "Forbidden '# pragma: no cover' found in src/chord_v80/" >&2
+            exit 1
+          fi
+      - name: Set up Python 3.12 for ruff lint
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install ruff linter
+        run: python3 -m pip install --no-cache-dir "ruff>=0.6"
+      - name: Run ruff lint on src/, tests/, scripts/, and refactored facades
+        run: |
+          ruff check \
+            src tests scripts \
+            benchmarks/v7_0_transport/lean_bridge_v80.py \
+            benchmarks/v7_0_transport/streaming_ooc_transpiler_v80.py \
+            benchmarks/v7_0_transport/adaptive_dyadic_retrieval_v80.py \
+            benchmarks/v7_0_transport/dense_to_hybrid_recipe_v80.py \
+            benchmarks/v7_0_transport/universal_calibration_builder_v80.py \
+            benchmarks/v7_0_transport/minimax_vocab_coverage_v80.py \
+            benchmarks/v7_0_transport/real_code_skill_porting_v73.py
+
+  coverage-gate:
+    name: Coverage Gate (>=90% Line & Branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install PyTorch, NumPy, and editable chord-v80[dev]
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --no-cache-dir torch numpy -e ".[dev]"
+          python3 -c "import torch, numpy, pytest, coverage, chord_v80; print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'numpy:', numpy.__version__)"
+      - name: Run >= 90% line & branch coverage gate across src/chord_v80/
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python3 -B -Werror scripts/check_coverage_gate.py --quiet-pytest
 
   quickstart-smoke:
     name: README Quickstart Smoke

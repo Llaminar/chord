@@ -4,19 +4,20 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 """Run all Chord repository unit tests (Lean 4 build/audit, Lean<->Python bridge, and all Python test suites)."""
+
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -79,10 +80,11 @@ def _resolve_python_prefix(
         with_args: list[str] = []
         for pkg in packages:
             with_args.extend(["--with", pkg])
-        return (uv_bin, "run", *with_args, "python3", *py_flags)
+        return (uv_bin, "run", "--no-project", *with_args, "python3", *py_flags)
 
     raise RuntimeError(
-        f"Python executable {sys.executable!r} lacks packages ({imports}) and `uv` was not found on PATH or ~/.local/bin/uv."
+        f"Python executable {sys.executable!r} lacks packages ({imports}) "
+        "and `uv` was not found on PATH or ~/.local/bin/uv."
     )
 
 
@@ -141,39 +143,133 @@ def _build_python_suites(
             ),
         ),
         # All 16 CI v73-self-tests (mirroring .github/workflows/python.yml `v73-self-tests`)
-        SuiteSpec("chord_v70_macroblock", "python_v73", py("benchmarks/v7_0_transport/chord_v70_macroblock.py", "--self-test")),
-        SuiteSpec("subquadratic_grouped_paged_v73", "python_v73", py("benchmarks/v7_0_transport/subquadratic_grouped_paged_v73.py", "--self-test")),
-        SuiteSpec("atg_transport_v70", "python_v73", py("benchmarks/v7_0_transport/atg_transport_v70.py", "--self-test")),
-        SuiteSpec("tier1_zero_backprop_v70", "python_v73", py("benchmarks/v7_0_transport/tier1_zero_backprop_v70.py", "--self-test")),
-        SuiteSpec("healing_engine_v70", "python_v73", py("benchmarks/v7_0_transport/healing_engine_v70.py", "--self-test")),
-        SuiteSpec("pilot_qwen35_0p8b_v70", "python_v73", py("benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py", "--self-test")),
-        SuiteSpec("vocab_compression_v73", "python_v73", py("benchmarks/v7_0_transport/vocab_compression_v73.py", "--self-test")),
-        SuiteSpec("attn_to_delta_transport_v73", "python_v73", py("benchmarks/v7_0_transport/attn_to_delta_transport_v73.py", "--self-test")),
+        SuiteSpec(
+            "chord_v70_macroblock", "python_v73", py("benchmarks/v7_0_transport/chord_v70_macroblock.py", "--self-test")
+        ),
+        SuiteSpec(
+            "subquadratic_grouped_paged_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/subquadratic_grouped_paged_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "atg_transport_v70", "python_v73", py("benchmarks/v7_0_transport/atg_transport_v70.py", "--self-test")
+        ),
+        SuiteSpec(
+            "tier1_zero_backprop_v70",
+            "python_v73",
+            py("benchmarks/v7_0_transport/tier1_zero_backprop_v70.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "healing_engine_v70", "python_v73", py("benchmarks/v7_0_transport/healing_engine_v70.py", "--self-test")
+        ),
+        SuiteSpec(
+            "pilot_qwen35_0p8b_v70",
+            "python_v73",
+            py("benchmarks/v7_0_transport/pilot_qwen35_0p8b_v70.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "vocab_compression_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/vocab_compression_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "attn_to_delta_transport_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/attn_to_delta_transport_v73.py", "--self-test"),
+        ),
         SuiteSpec("eval_suite_v73", "python_v73", py("benchmarks/v7_0_transport/eval_suite_v73.py", "--self-test")),
-        SuiteSpec("pilot_qwen25_0p5b_hybrid_v73", "python_v73", py("benchmarks/v7_0_transport/pilot_qwen25_0p5b_hybrid_v73.py", "--self-test")),
-        SuiteSpec("sub5pct_compression_v73", "python_v73", py("benchmarks/v7_0_transport/sub5pct_compression_v73.py", "--self-test")),
-        SuiteSpec("pilot_qwen35_4b_thinking_v73", "python_v73", py("benchmarks/v7_0_transport/pilot_qwen35_4b_thinking_v73.py", "--self-test")),
-        SuiteSpec("cuda_v73_dyadic_flash_cpu", "python_v73", py("benchmarks/v7_0_transport/cuda_v73_dyadic_flash.py", "--self-test", "--skip-offline-nvrtc")),
-        SuiteSpec("deepseek_v41_transpiler_v73", "python_v73", py("benchmarks/v7_0_transport/deepseek_v41_transpiler_v73.py", "--self-test", "--smoke")),
-        SuiteSpec("qwen38_flash_next_transpiler_v73", "python_v73", py("benchmarks/v7_0_transport/qwen38_flash_next_transpiler_v73.py", "--self-test")),
-        SuiteSpec("qwen38_flash_next_transpiler_v73_smoke", "python_smoke", py("benchmarks/v7_0_transport/qwen38_flash_next_transpiler_v73.py", "--smoke")),
-        SuiteSpec("nemochonk_nano_transpiler_v73", "python_v73", py("benchmarks/v7_0_transport/nemochonk_nano_transpiler_v73.py", "--self-test")),
-        SuiteSpec("nemochonk_nano_transpiler_v73_smoke", "python_smoke", py("benchmarks/v7_0_transport/nemochonk_nano_transpiler_v73.py", "--smoke")),
+        SuiteSpec(
+            "pilot_qwen25_0p5b_hybrid_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/pilot_qwen25_0p5b_hybrid_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "sub5pct_compression_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/sub5pct_compression_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "pilot_qwen35_4b_thinking_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/pilot_qwen35_4b_thinking_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "cuda_v73_dyadic_flash_cpu",
+            "python_v73",
+            py("benchmarks/v7_0_transport/cuda_v73_dyadic_flash.py", "--self-test", "--skip-offline-nvrtc"),
+        ),
+        SuiteSpec(
+            "deepseek_v41_transpiler_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/deepseek_v41_transpiler_v73.py", "--self-test", "--smoke"),
+        ),
+        SuiteSpec(
+            "qwen38_flash_next_transpiler_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/qwen38_flash_next_transpiler_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "qwen38_flash_next_transpiler_v73_smoke",
+            "python_smoke",
+            py("benchmarks/v7_0_transport/qwen38_flash_next_transpiler_v73.py", "--smoke"),
+        ),
+        SuiteSpec(
+            "nemochonk_nano_transpiler_v73",
+            "python_v73",
+            py("benchmarks/v7_0_transport/nemochonk_nano_transpiler_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "nemochonk_nano_transpiler_v73_smoke",
+            "python_smoke",
+            py("benchmarks/v7_0_transport/nemochonk_nano_transpiler_v73.py", "--smoke"),
+        ),
         # All 3 CI reproduce-smoke runners (mirroring .github/workflows/python.yml `reproduce-smoke`)
-        SuiteSpec("reproduce_v73_vocab_20pct_smoke", "python_reproduce", py("scripts/reproduce/reproduce_v73_vocab_20pct.py", "--smoke")),
-        SuiteSpec("reproduce_v73_eval_suite_smoke", "python_reproduce", py("scripts/reproduce/reproduce_v73_eval_suite.py", "--smoke")),
+        SuiteSpec(
+            "reproduce_v73_vocab_20pct_smoke",
+            "python_reproduce",
+            py("scripts/reproduce/reproduce_v73_vocab_20pct.py", "--smoke"),
+        ),
+        SuiteSpec(
+            "reproduce_v73_eval_suite_smoke",
+            "python_reproduce",
+            py("scripts/reproduce/reproduce_v73_eval_suite.py", "--smoke"),
+        ),
         SuiteSpec(
             "reproduce_v73_compile_and_dp_smoke",
             "python_reproduce",
             py("scripts/reproduce/reproduce_v73_compile_and_dp.py", "--smoke", "--section", "dp", "--seeds", "2026"),
         ),
         # All 8 cleared v7.3 & v8.0 modules
-        SuiteSpec("oneshot_kld_tuner_v73", "python_v80", py("benchmarks/v7_0_transport/oneshot_kld_tuner_v73.py", "--self-test")),
-        SuiteSpec("unified_skill_porting_v73", "python_v80", py("benchmarks/v7_0_transport/unified_skill_porting_v73.py", "--self-test")),
-        SuiteSpec("real_code_skill_porting_v73", "python_v80", py("benchmarks/v7_0_transport/real_code_skill_porting_v73.py", "--self-test")),
-        SuiteSpec("streaming_ooc_transpiler_v80", "python_v80", py("benchmarks/v7_0_transport/streaming_ooc_transpiler_v80.py", "--self-test")),
-        SuiteSpec("minimax_vocab_coverage_v80", "python_v80", py("benchmarks/v7_0_transport/minimax_vocab_coverage_v80.py", "--self-test")),
-        SuiteSpec("adaptive_dyadic_retrieval_v80", "python_v80", py("benchmarks/v7_0_transport/adaptive_dyadic_retrieval_v80.py", "--self-test")),
+        SuiteSpec(
+            "oneshot_kld_tuner_v73",
+            "python_v80",
+            py("benchmarks/v7_0_transport/oneshot_kld_tuner_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "unified_skill_porting_v73",
+            "python_v80",
+            py("benchmarks/v7_0_transport/unified_skill_porting_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "real_code_skill_porting_v73",
+            "python_v80",
+            py("benchmarks/v7_0_transport/real_code_skill_porting_v73.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "streaming_ooc_transpiler_v80",
+            "python_v80",
+            py("benchmarks/v7_0_transport/streaming_ooc_transpiler_v80.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "minimax_vocab_coverage_v80",
+            "python_v80",
+            py("benchmarks/v7_0_transport/minimax_vocab_coverage_v80.py", "--self-test"),
+        ),
+        SuiteSpec(
+            "adaptive_dyadic_retrieval_v80",
+            "python_v80",
+            py("benchmarks/v7_0_transport/adaptive_dyadic_retrieval_v80.py", "--self-test"),
+        ),
         SuiteSpec(
             "dense_to_hybrid_recipe_v80",
             "python_v80",
@@ -209,7 +305,11 @@ def _run_suite(spec: SuiteSpec, repo_root: Path, env: dict[str, str], timeout_se
         return SuiteResult(spec.name, spec.category, "FAIL", wall, proc.returncode, tail)
     except subprocess.TimeoutExpired as exc:
         wall = time.perf_counter() - t0
-        raw_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if exc.stdout else "")
+        raw_out = (
+            exc.stdout
+            if isinstance(exc.stdout, str)
+            else (exc.stdout.decode("utf-8", errors="replace") if exc.stdout else "")
+        )
         lines = raw_out.splitlines()
         tail = "\n".join(lines[-40:]) + f"\n[TIMEOUT after {timeout_sec}s]"
         return SuiteResult(spec.name, spec.category, "FAIL", wall, 124, tail)
@@ -257,7 +357,10 @@ def main(argv: list[str] | None = None) -> int:
     lake_bin = None if args.skip_lean else _find_lake()
 
     if not args.skip_lean and lake_bin is None and args.require_lean:
-        print("Error: --require-lean was specified, but `lake` was not found on PATH or ~/.elan/bin/lake.", file=sys.stderr)
+        print(
+            "Error: --require-lean was specified, but `lake` was not found on PATH or ~/.elan/bin/lake.",
+            file=sys.stderr,
+        )
         return 1
 
     try:
@@ -294,7 +397,11 @@ def main(argv: list[str] | None = None) -> int:
         if lake_bin is not None:
             lean_specs = [
                 SuiteSpec("lean_build_wfail", "lean", (lake_bin, "build", "--wfail")),
-                SuiteSpec("lean_build_bridge_exes", "lean", (lake_bin, "build", "--wfail", "chord_export_specs", "chord_oracle")),
+                SuiteSpec(
+                    "lean_build_bridge_exes",
+                    "lean",
+                    (lake_bin, "build", "--wfail", "chord_export_specs", "chord_oracle"),
+                ),
                 SuiteSpec("lean_test_chord_audit", "lean", (lake_bin, "test")),
                 SuiteSpec(
                     "lean_trust0_umbrella",
@@ -304,10 +411,16 @@ def main(argv: list[str] | None = None) -> int:
             ]
         else:
             print(
-                "  [WARN] `lake` not found on PATH or ~/.elan/bin/lake; skipping Lean 4 suite (pass --require-lean to fail closed).",
+                "  [WARN] `lake` not found on PATH or ~/.elan/bin/lake; "
+                "skipping Lean 4 suite (pass --require-lean to fail closed).",
                 flush=True,
             )
-            for sname in ("lean_build_wfail", "lean_build_bridge_exes", "lean_test_chord_audit", "lean_trust0_umbrella"):
+            for sname in (
+                "lean_build_wfail",
+                "lean_build_bridge_exes",
+                "lean_test_chord_audit",
+                "lean_trust0_umbrella",
+            ):
                 if matches_filter(sname):
                     record(SuiteResult(sname, "lean", "SKIP", 0.0, 0))
 
@@ -324,7 +437,9 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="chord_unit_tests_") as td:
         tmp_dir = Path(td)
-        py_suites = [s for s in _build_python_suites(repo_root, py_prefix, py_tf_prefix, tmp_dir) if matches_filter(s.name)]
+        py_suites = [
+            s for s in _build_python_suites(repo_root, py_prefix, py_tf_prefix, tmp_dir) if matches_filter(s.name)
+        ]
 
         # Run Lean + Bridge sequentially in a dedicated worker while Python suites execute in parallel!
         def run_lean_and_bridge() -> list[SuiteResult]:
@@ -341,7 +456,14 @@ def main(argv: list[str] | None = None) -> int:
                 if lean_ok:
                     res = _run_suite(bridge_spec, repo_root, env, args.timeout_sec)
                 else:
-                    res = SuiteResult(bridge_spec.name, bridge_spec.category, "FAIL", 0.0, 1, "Skipped due to prior Lean suite failure.")
+                    res = SuiteResult(
+                        bridge_spec.name,
+                        bridge_spec.category,
+                        "FAIL",
+                        0.0,
+                        1,
+                        "Skipped due to prior Lean suite failure.",
+                    )
                 out.append(res)
                 with print_lock:
                     print(f"  [{res.status:4s}] {res.name:<42s} ({res.category:<16s}) {res.wall_sec:6.2f}s", flush=True)

@@ -27,12 +27,13 @@ Reproduces ``l4_v73_vocab_20pct_flagship_shootout.json`` by invoking cleared lib
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import math
-from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Sequence, Tuple
+from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -51,12 +52,12 @@ import vocab_compression_v73 as vc73  # noqa: E402
 
 def _build_smoke_tied_teacher_and_data(
     *, seed: int, device: torch.device
-) -> Tuple[
+) -> tuple[
     mb70.QwenHybridTeacher,
-    List[Tuple[torch.Tensor, torch.Tensor]],
-    List[Tuple[torch.Tensor, torch.Tensor]],
-    List[Tuple[torch.Tensor, torch.Tensor]],
-    Dict[str, int],
+    list[tuple[torch.Tensor, torch.Tensor]],
+    list[tuple[torch.Tensor, torch.Tensor]],
+    list[tuple[torch.Tensor, torch.Tensor]],
+    dict[str, int],
 ]:
     """Build a tiny genuine 1-macro tied ``QwenHybridTeacher`` with Zipfian low-rank embeddings."""
     v_sz, d_m, ffn_sz = 192, 32, 64
@@ -97,8 +98,8 @@ def _build_smoke_tied_teacher_and_data(
     zipf_p = torch.arange(1, v_sz + 1, dtype=torch.float64).pow(-1.25)
     zipf_p = zipf_p / zipf_p.sum()
 
-    def _sample_batches(n_b: int, bsz: int, seq_l: int, doc_base: int) -> List[Tuple[torch.Tensor, torch.Tensor]]:
-        out_b: List[Tuple[torch.Tensor, torch.Tensor]] = []
+    def _sample_batches(n_b: int, bsz: int, seq_l: int, doc_base: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        out_b: list[tuple[torch.Tensor, torch.Tensor]] = []
         for bi in range(n_b):
             ids = torch.multinomial(zipf_p, bsz * seq_l, replacement=True, generator=gen).view(bsz, seq_l).to(
                 dtype=torch.long
@@ -127,16 +128,16 @@ def _build_smoke_tied_teacher_and_data(
 @torch.no_grad()
 def _extract_backbone_hiddens_and_targets(
     model: Any,
-    batches: Sequence[Tuple[torch.Tensor, torch.Tensor]],
+    batches: Sequence[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
     *,
     embed_override: Any | None = None,
     path_label: str = "fast",
-) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
     """Extract full-position ``h_post`` (`B*T`), input token IDs, and same-doc shifted targets (`-100` masked)."""
-    h_list: List[torch.Tensor] = []
-    inp_list: List[torch.Tensor] = []
-    tgt_list: List[torch.Tensor] = []
+    h_list: list[torch.Tensor] = []
+    inp_list: list[torch.Tensor] = []
+    tgt_list: list[torch.Tensor] = []
     for x, doc in batches:
         x_d = x.to(device=device)
         d_d = doc.to(device=device)
@@ -159,7 +160,7 @@ def _benchmark_lm_head_bf16(
     vocab_mod: vc73.TiedHeadTailVocabV73,
     w_teacher: torch.Tensor,
     device: torch.device,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Benchmark BF16 packed vs unpacked vs dense ``lm_head`` latency on CUDA (skipped cleanly on CPU)."""
     dense_bytes = int(vocab_mod.dense_baseline_parameters()) * 2
     comp_bytes = int(vocab_mod.count_parameters()) * 2
@@ -185,22 +186,27 @@ def _benchmark_lm_head_bf16(
         dtype=torch.bfloat16,
         _validate_perm=False,
     )
-    mod_bf16.load_state_dict({k: v.to(device=device, dtype=(torch.bfloat16 if v.is_floating_point() else v.dtype)) for k, v in vocab_mod.state_dict().items()})
+    mod_bf16.load_state_dict(
+        {
+            k: v.to(device=device, dtype=(torch.bfloat16 if v.is_floating_point() else v.dtype))
+            for k, v in vocab_mod.state_dict().items()
+        }
+    )
     mod_bf16.eval()
 
-    out: Dict[str, Any] = {}
+    out: dict[str, Any] = {}
     for n_tok in (1, 16, 128):
         h_in = torch.randn((n_tok, vocab_mod.d_model), device=device, dtype=torch.bfloat16)
 
-        def _time_fn(fn: Any, warmup: int = 8, iters: int = 24) -> float:
+        def _time_fn(fn: Any, warmup: int = 8, iters: int = 24, x: torch.Tensor = h_in) -> float:
             for _ in range(warmup):
-                _ = fn(h_in)
+                _ = fn(x)
             stream = torch.cuda.current_stream(device)
             ev0 = torch.cuda.Event(enable_timing=True)
             ev1 = torch.cuda.Event(enable_timing=True)
             ev0.record(stream)
             for _ in range(iters):
-                _ = fn(h_in)
+                _ = fn(x)
             ev1.record(stream)
             torch.cuda.synchronize(device)
             return float(ev0.elapsed_time(ev1)) / float(iters)
@@ -218,7 +224,7 @@ def _benchmark_lm_head_bf16(
     return out
 
 
-def _annotate_rel_ppl(metrics: Dict[str, float], teacher_ppl: float) -> Dict[str, float]:
+def _annotate_rel_ppl(metrics: dict[str, float], teacher_ppl: float) -> dict[str, float]:
     out = dict(metrics)
     if math.isfinite(teacher_ppl) and teacher_ppl > 0.0 and math.isfinite(float(out["ppl"])):
         out["rel_ppl_increase_pct_vs_teacher"] = float(100.0 * (float(out["ppl"]) - teacher_ppl) / teacher_ppl)
@@ -231,9 +237,9 @@ def _fit_and_eval_tied_arm(
     backbone: Any,
     vocab_mod: vc73.TiedHeadTailVocabV73,
     w_teacher: torch.Tensor,
-    calib_b: Sequence[Tuple[torch.Tensor, torch.Tensor]],
-    val_std_b: Sequence[Tuple[torch.Tensor, torch.Tensor]],
-    val_div16_b: Sequence[Tuple[torch.Tensor, torch.Tensor]],
+    calib_b: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    val_std_b: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    val_div16_b: Sequence[tuple[torch.Tensor, torch.Tensor]],
     calib_h_teacher: Sequence[torch.Tensor],
     val_h_teacher_std: torch.Tensor,
     val_tgt_std: torch.Tensor,
@@ -246,11 +252,11 @@ def _fit_and_eval_tied_arm(
     vocab_chunk_size: int,
     path_label: str,
     device: torch.device,
-    compile_diag: Dict[str, Any],
+    compile_diag: dict[str, Any],
     compile_wall_s: float,
     run_microbench: bool = False,
-    extra: Dict[str, Any] | None = None,
-) -> Dict[str, Any]:
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """True end-to-end tied arm evaluation: recomputes student hiddens via ``embed_override=vocab_mod.embed``."""
     # 1. Recompute TRUE student calibration hiddens with compressed input embedding
     cal_hs_list, _, _ = _extract_backbone_hiddens_and_targets(
@@ -389,7 +395,7 @@ def _fit_and_eval_tied_arm(
     orig_vocab_params = int(vocab_mod.dense_baseline_parameters())
     comp_vocab_params = int(vocab_mod.count_parameters())
     total_params = int(core_params + comp_vocab_params)
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "label": label,
         "end_to_end_tied_input_output": True,
         "path_label": path_label,
@@ -421,7 +427,7 @@ def _fit_and_eval_tied_arm(
     return out
 
 
-def _derive_two_tier_ranks(r_single: int, d_model: int) -> Tuple[int, int]:
+def _derive_two_tier_ranks(r_single: int, d_model: int) -> tuple[int, int]:
     """Derive matched 2-tier ``(r_mid, r_far)`` satisfying ``1 <= r_far < r_single < r_mid < d_model``."""
     if r_single == 384 and d_model >= 1024:
         return 512, 256
@@ -510,7 +516,7 @@ def _resolve_deployed_joint_ffn(
     return int(feas_ffn)
 
 
-def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
+def run_reproduction(args: argparse.Namespace) -> dict[str, Any]:
     common.validate_nonneg_seed(args.seed, "--seed")
     if not (math.isfinite(args.target_cut_pct) and 0.0 < args.target_cut_pct < 90.0):
         raise ValueError(f"--target-cut-pct must be finite and in (0, 90), got {args.target_cut_pct}")
@@ -552,7 +558,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
         if name.startswith("ffn_")
     ]
     dp_avg_ffn = int(sum(dp_ffn_widths) // max(1, len(dp_ffn_widths)))
-    joint_dp_summary: Dict[str, Any] = {
+    joint_dp_summary: dict[str, Any] = {
         "orig_total_params": int(orig_total),
         "budget_params": int(budget_params),
         "selected_total_params": int(dp_res.total_params),
@@ -599,7 +605,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
                 "smoke_zipf_tied_div16", "synthetic", "prose", int(sum(int(x.numel()) for x, _ in val_div16_b))
             ),
         ]
-        val_meta: Dict[str, Any] = {
+        val_meta: dict[str, Any] = {
             "calib_tokens": int(sum(int(x.numel()) for x, _ in calib_b)),
             "val_std_tokens": int(sum(int(x.numel()) for x, _ in val_std_b)),
             "val_std_same_doc_transitions": common.count_same_doc_transitions(val_std_b),
@@ -789,7 +795,13 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
 
     t0 = time.perf_counter()
     c_4b = vc73.compile_tied_head_tail_vocab_v73(
-        w_teacher, euclid_metrics, v_head=v_head, r_mid=r_single, lambda_in=0.0, als_iters=1, target_dtype=w_teacher.dtype
+        w_teacher,
+        euclid_metrics,
+        v_head=v_head,
+        r_mid=r_single,
+        lambda_in=0.0,
+        als_iters=1,
+        target_dtype=w_teacher.dtype,
     )
     t_4b_s = float(time.perf_counter() - t0)
 
@@ -812,7 +824,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
     )
     t_2_s = float(time.perf_counter() - t0)
 
-    arms: Dict[str, Any] = {
+    arms: dict[str, Any] = {
         "arm0_original_teacher": {
             "core_params": teacher_counts["core_params"],
             "vocab_params": teacher_counts["vocab_params"],
@@ -939,7 +951,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
 
     s_cfg_j: Any = None
     arm3_winner_label: str | None = None
-    deployed_budget: Dict[str, Any] = {
+    deployed_budget: dict[str, Any] = {
         "target_cut_pct": float(args.target_cut_pct),
         "dp_plan_overridden_by_cli": bool(cli_overrode_dp),
         "v_head": int(v_head),
@@ -1076,7 +1088,7 @@ def run_reproduction(args: argparse.Namespace) -> Dict[str, Any]:
         else c_2.module
     )
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "schema_version": "chord_v73_reproduce_vocab_20pct_v2",
         "mode": "smoke" if args.smoke else "full",
         "path_label": args.path_label,
@@ -1158,9 +1170,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override average FFN width for joint flagship core (default: from Joint DP)",
     )
     p.add_argument("--calib-batches", type=int, default=32, help="Calibration batches in full mode (32x128=4096 tok)")
-    p.add_argument("--val-batches", type=int, default=16, help="Standard validation batches (16x128=2048 tok, 2032 same-doc transitions)")
-    p.add_argument("--val-div16-batches", type=int, default=64, help="Diverse-16 validation batches (64x128=8192 tok, 8128 same-doc transitions)")
-    p.add_argument("--seq-len", type=int, default=128, help="Sequence length in full mode (default: 128 matching published L4 artifacts)")
+    p.add_argument(
+        "--val-batches",
+        type=int,
+        default=16,
+        help="Standard validation batches (16x128=2048 tok, 2032 same-doc transitions)",
+    )
+    p.add_argument(
+        "--val-div16-batches",
+        type=int,
+        default=64,
+        help="Diverse-16 validation batches (64x128=8192 tok, 8128 same-doc transitions)",
+    )
+    p.add_argument(
+        "--seq-len",
+        type=int,
+        default=128,
+        help="Sequence length in full mode (default: 128 matching published L4 artifacts)",
+    )
     p.add_argument("--batch-size", type=int, default=1, help="Batch size in full mode")
     p.add_argument("--seed", type=int, default=2026, help="Deterministic non-negative RNG seed")
     p.add_argument(

@@ -54,14 +54,15 @@ import random
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.v7_0_transport import lean_bridge_v80 as lb
+from benchmarks.v7_0_transport import lean_bridge_v80 as lb  # noqa: E402
 
 BRIDGE_REPORT_SCHEMA_V80 = "chord.v8_0.lean_python_bridge_report.v1"
 
@@ -269,9 +270,7 @@ def run_gate1_spec_freshness(
 
     if lake is None:
         if require_lean:
-            raise RuntimeError(
-                "Gate 1 FAILED: `--require-lean` was requested but Lean `lake` executable was not found"
-            )
+            raise RuntimeError("Gate 1 FAILED: `--require-lean` was requested but Lean `lake` executable was not found")
     else:
         # Cryptographically verify full .lean -> .trace (--trust=0) -> .olean bytes -> transitive
         # importAllArts -> .c -> .c.o.export -> exe.trace provenance BEFORE trusting any export (B01)!
@@ -289,7 +288,8 @@ def run_gate1_spec_freshness(
             raise AssertionError(
                 f"Gate 1 FAILED: {specs_path} is STALE — live `chord_export_specs` output "
                 f"({len(fresh_bytes)} B) does not match committed file ({len(disk_bytes)} B). "
-                "Re-run: lake exe chord_export_specs --out benchmarks/v7_0_transport/_lean_certified_specs.json --strict-disk-modules"
+                "Re-run: lake exe chord_export_specs "
+                "--out benchmarks/v7_0_transport/_lean_certified_specs.json --strict-disk-modules"
             )
         export_verified = True
 
@@ -315,18 +315,16 @@ def run_gate1_spec_freshness(
 
 
 def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
-    from benchmarks.v7_0_transport import (
-        adaptive_dyadic_retrieval_v80 as adr,
-        deepseek_v41_transpiler_v73 as ds,
-        minimax_vocab_coverage_v80 as mvc,
-        nemochonk_nano_transpiler_v73 as nc,
-        oneshot_kld_tuner_v73 as okt,
-        qwen38_flash_next_transpiler_v73 as q38,
-        streaming_ooc_transpiler_v80 as ooc,
-        sub5pct_compression_v73 as s5,
-        subquadratic_grouped_paged_v73 as sgp,
-        unified_skill_porting_v73 as usp,
-    )
+    from benchmarks.v7_0_transport import adaptive_dyadic_retrieval_v80 as adr
+    from benchmarks.v7_0_transport import deepseek_v41_transpiler_v73 as ds
+    from benchmarks.v7_0_transport import minimax_vocab_coverage_v80 as mvc
+    from benchmarks.v7_0_transport import nemochonk_nano_transpiler_v73 as nc
+    from benchmarks.v7_0_transport import oneshot_kld_tuner_v73 as okt
+    from benchmarks.v7_0_transport import qwen38_flash_next_transpiler_v73 as q38
+    from benchmarks.v7_0_transport import streaming_ooc_transpiler_v80 as ooc
+    from benchmarks.v7_0_transport import sub5pct_compression_v73 as s5
+    from benchmarks.v7_0_transport import subquadratic_grouped_paged_v73 as sgp
+    from benchmarks.v7_0_transport import unified_skill_porting_v73 as usp
 
     checks = 0
 
@@ -409,7 +407,11 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         chk(f"ooc.{model_name}.host_res_bytes", py_m.host_res_bytes, lean_m["host_res_bytes"])
         chk(f"ooc.{model_name}.peak_gpu_bytes", py_m.peak_gpu_bytes, lean_m["peak_gpu_bytes"])
         chk(f"ooc.{model_name}.host_cache_cap_bytes", py_m.host_cache_cap_bytes, lean_m["host_cache_cap_bytes"])
-        chk(f"ooc.{model_name}.two_pass_ssd_reads_bytes", py_m.two_pass_ssd_reads_bytes, lean_m["two_pass_ssd_reads_bytes"])
+        chk(
+            f"ooc.{model_name}.two_pass_ssd_reads_bytes",
+            py_m.two_pass_ssd_reads_bytes,
+            lean_m["two_pass_ssd_reads_bytes"],
+        )
         chk(f"ooc.{model_name}.fits_l4_vram", py_m.fits_l4_vram, lean_m["fits_l4_vram"])
         chk(f"ooc.{model_name}.fits_colab_ram", py_m.fits_colab_ram, lean_m["fits_colab_ram"])
         chk(f"ooc.{model_name}.fits_colab_235gib_raw", py_m.fits_colab_235gib_raw, lean_m["fits_colab_235gib_raw"])
@@ -513,13 +515,29 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
 
     # Cross-lane OOC42 (ALL 8 fields)
     cl42 = ooc_specs["cross_lane_ooc42"]
-    chk("ooc42.combined_three_tier_cap_bytes", ooc.L4_GPU_CAP_BYTES + ooc.COLAB_RAM_CAP_BYTES + ooc.COLAB_DISK_CAP_BYTES, cl42["combined_three_tier_cap_bytes"])
-    chk("ooc42.dense_fisher_fp64_4096_5120_bytes", ooc.dense_fisher_bytes(4096, 5120, elem_bytes=8), cl42["dense_fisher_fp64_4096_5120_bytes"])
-    chk("ooc42.nemochonk_quantized_storage_bytes", nc_led.quantized_storage_bytes, cl42["nemochonk_quantized_storage_bytes"])
+    chk(
+        "ooc42.combined_three_tier_cap_bytes",
+        ooc.L4_GPU_CAP_BYTES + ooc.COLAB_RAM_CAP_BYTES + ooc.COLAB_DISK_CAP_BYTES,
+        cl42["combined_three_tier_cap_bytes"],
+    )
+    chk(
+        "ooc42.dense_fisher_fp64_4096_5120_bytes",
+        ooc.dense_fisher_bytes(4096, 5120, elem_bytes=8),
+        cl42["dense_fisher_fp64_4096_5120_bytes"],
+    )
+    chk(
+        "ooc42.nemochonk_quantized_storage_bytes",
+        nc_led.quantized_storage_bytes,
+        cl42["nemochonk_quantized_storage_bytes"],
+    )
     chk("ooc42.qwen38_bf16_plus_35_f64", q38_led["checkpoint_bf16_plus_addr_bytes"], cl42["qwen38_bf16_plus_35_f64"])
     chk("ooc42.deepseek_engram_params", ds_led["engram_table_params"], cl42["deepseek_engram_params"])
     chk("ooc42.deepseek_moe_params", ds_led["moe_linear_params"], cl42["deepseek_moe_params"])
-    chk("ooc42.deepseek_four_bank_memory_1m_384", ds_led["contexts"]["1048576"]["chord_four_bank_kv_bytes"], cl42["deepseek_four_bank_memory_1m_384"])
+    chk(
+        "ooc42.deepseek_four_bank_memory_1m_384",
+        ds_led["contexts"]["1048576"]["chord_four_bank_kv_bytes"],
+        cl42["deepseek_four_bank_memory_1m_384"],
+    )
     chk("ooc42.deepseek_vocab_bf16_bytes", ds_led["untied_vocab_params"], cl42["deepseek_vocab_bf16_bytes"])
 
     # OOC reference witnesses (ALL 6 fields)
@@ -535,10 +553,26 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     )
     ooc63_in = [(0.0, 1.0, 10.0, 1.0, 0.0), (0.0, 1.0, 1.0, 1.0, 0.0), (0.0, 10.0, 1.0, 1.0, 0.0)]
     ooc63_out = [(0.0, 1.0, 1.0, 10.0, 0.0), (0.0, 1.0, 1.0, 1.0, 0.0), (0.0, 1.0, 10.0, 1.0, 0.0)]
-    chk("ooc63.in_run", _py_run_unrestricted_3m([(1, 10, 1), (1, 1, 1), (10, 1, 1)])[2], wit["ooc63_input_backpressure_run"])
-    chk("ooc63.in_run2", _require_exact_int(ooc.five_machine_schedule_exact(ooc63_in, slots=2), "ooc63_in"), wit["ooc63_input_backpressure_run2"])
-    chk("ooc63.out_run", _py_run_unrestricted_3m([(1, 1, 10), (1, 1, 1), (1, 10, 1)])[2], wit["ooc63_output_backpressure_run"])
-    chk("ooc63.out_run2", _require_exact_int(ooc.five_machine_schedule_exact(ooc63_out, slots=2), "ooc63_out"), wit["ooc63_output_backpressure_run2"])
+    chk(
+        "ooc63.in_run",
+        _py_run_unrestricted_3m([(1, 10, 1), (1, 1, 1), (10, 1, 1)])[2],
+        wit["ooc63_input_backpressure_run"],
+    )
+    chk(
+        "ooc63.in_run2",
+        _require_exact_int(ooc.five_machine_schedule_exact(ooc63_in, slots=2), "ooc63_in"),
+        wit["ooc63_input_backpressure_run2"],
+    )
+    chk(
+        "ooc63.out_run",
+        _py_run_unrestricted_3m([(1, 1, 10), (1, 1, 1), (1, 10, 1)])[2],
+        wit["ooc63_output_backpressure_run"],
+    )
+    chk(
+        "ooc63.out_run2",
+        _require_exact_int(ooc.five_machine_schedule_exact(ooc63_out, slots=2), "ooc63_out"),
+        wit["ooc63_output_backpressure_run2"],
+    )
 
     # --- 2B. Five-Lane Ledgers (ALL 6 subsections, ALL 39 exported fields!) ---
     fl = specs["five_lane_ledgers"]
@@ -554,7 +588,11 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     chk("five_lane.b08.slack", b08_py["cap_80pct_params"] - b08_py["student_total_params"], b08_lean["slack"])
     # Earlier flagship (36 FFN groups removed vs 34, plus two-tier 20% baseline)
     ffn_group_08 = 3 * 1024 * 128
-    chk("five_lane.b08.earlier_flagship", b08_py["student_total_params"] - 2 * ffn_group_08 - 5120, b08_lean["earlier_flagship"])
+    chk(
+        "five_lane.b08.earlier_flagship",
+        b08_py["student_total_params"] - 2 * ffn_group_08 - 5120,
+        b08_lean["earlier_flagship"],
+    )
     chk("five_lane.b08.two_tier_20pct", b08_py["student_total_params"] - 5120, b08_lean["two_tier_20pct"])
 
     # Qwen3.5-4B budget4 (ALL 6 fields from production sub5pct_compression_v73!)
@@ -592,7 +630,7 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     chk("five_lane.q25.cache_8192_nodes", _py_nodes(d_8192, p_8192), q25_lean["cache_8192_nodes"])
     chk("five_lane.q25.cache_8192_G", 275 + 30 * d_8192, q25_lean["cache_8192_G"])
     # Delta state per layer in Qwen2.5-0.5B: 2*(14*64*64? No: 128*128?) Verify exact Lean delta_bytes_w32 & w26
-    # In Module #33: deltaBytes w = 4 * (14 * 64 * 16 + ...)? Check directly from d18_live_bytes = 6 * attn_live + 18 * delta_bytes
+    # In Module #33: check directly from d18_live_bytes = 6 * attn_live + 18 * delta_bytes
     # Note: 18 * delta_bytes_w26 + 6 * (2 * 2 * 64 * (4 + 190 + 256) * ...) == 2577984? Let's verify via sgp layout!
     sgp_lay = sgp.dyadic_tree_layout(8192, sgp.SubquadraticDyadicConfig(page_size=16, window_size=256, sink_tokens=4))
     adr_lay_8k = adr.compute_adaptive_tree_layout_v80(8192, adr.AdaptiveDyadicConfigV80())
@@ -603,7 +641,7 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     py_db26 = 4 * 2 * 65 * 66 + (26 + 4) * 512
     chk("five_lane.q25.delta_bytes_w32", py_db32, q25_lean["delta_bytes_w32"])
     chk("five_lane.q25.delta_bytes_w26", py_db26, q25_lean["delta_bytes_w26"])
-    # Verify exact relationship with okt d18_live_bytes, d16_live_bytes, and d12_live_bytes (exact multiplication, no floor div, B07!)
+    # Verify exact relationship with okt d18/d16/d12 live_bytes (exact multiplication, no floor div, B07!)
     chk("five_lane.q25.d16_minus_d18_exact", c8k["d16_live_bytes"] - c8k["d18_live_bytes"], 2 * 220192)
     chk("five_lane.q25.d12_minus_d16_exact", c8k["d12_live_bytes"] - c8k["d16_live_bytes"], 4 * 220192)
 
@@ -631,7 +669,11 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     chk("five_lane.ds.nominal_decoder_b", ds_led["nominal_engram_B"], ds_lean["nominal_decoder_b"])
     chk("five_lane.ds.engram_params", ds_led["engram_table_params"], ds_lean["engram_params"])
     chk("five_lane.ds.engram_usp", usp_py["deepseek_v41_engram_scalar_params"], ds_lean["engram_params"])
-    chk("five_lane.ds.four_bank_1m", ds_led["contexts"]["1048576"]["chord_four_bank_kv_bytes"], ds_lean["four_bank_memory_1m_384"])
+    chk(
+        "five_lane.ds.four_bank_1m",
+        ds_led["contexts"]["1048576"]["chord_four_bank_kv_bytes"],
+        ds_lean["four_bank_memory_1m_384"],
+    )
     chk("five_lane.ds.four_bank_usp", usp_py["deepseek_v41_four_bank_1M_bytes"], ds_lean["four_bank_memory_1m_384"])
 
     q38_lean = fl["qwen38_flash_next"]
@@ -657,8 +699,8 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     mv45 = specs["minimax_vocab_ledgers"]["qwen35_0p8b_m1_m2_mv45_mv46"]
     m1 = mv_py["M1"]
     m2 = mv_py["M2"]
-    m1_tails = [c - h for c, h in zip(m1.cluster_sizes, m1.head_sizes)]
-    m2_tails = [c - h for c, h in zip(m2.cluster_sizes, m2.head_sizes)]
+    m1_tails = [c - h for c, h in zip(m1.cluster_sizes, m1.head_sizes, strict=True)]
+    m2_tails = [c - h for c, h in zip(m2.cluster_sizes, m2.head_sizes, strict=True)]
     chk("mv45.cluster_sizes", list(m1.cluster_sizes), mv45["cluster_sizes"])
     chk("mv45.m2_cluster_sizes", list(m2.cluster_sizes), mv45["cluster_sizes"])
     chk("mv45.head_sizes", list(m1.head_sizes), mv45["head_sizes"])
@@ -674,7 +716,9 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     chk("mv45.m2_tied_ranks", list(m2.tied_ranks), mv45["m2_tied_ranks"])
     chk("mv45.m2_sum_tied_ranks", sum(m2.tied_ranks), mv45["m2_sum_tied_ranks"])
     chk("mv45.m2_residual_rank_per_cluster", m2.residual_ranks[0], mv45["m2_residual_rank_per_cluster"])
-    chk("mv45.m2_all_residual_ranks_eq", all(r == mv45["m2_residual_rank_per_cluster"] for r in m2.residual_ranks), True)
+    chk(
+        "mv45.m2_all_residual_ranks_eq", all(r == mv45["m2_residual_rank_per_cluster"] for r in m2.residual_ranks), True
+    )
     chk("mv45.m1_residual_params_prop", m1.residual_params, 0)
     chk("mv45.m2_residual_params_prop", m2.residual_params, mv45["m2_residual_params"])
     chk("mv45.m2_residual_params_const", mvc.QWEN35_0P8B_M2_RESIDUAL_PARAMS, mv45["m2_residual_params"])
@@ -683,7 +727,8 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     chk("mv45.vocab_savings_vs_cand_a", mv_py["saving_vs_cand_a"], mv45["vocab_savings_vs_cand_a"])
     chk("mv45.max_pooled_rank_no_bias", mv_py["max_pooled_rank_no_bias"], mv45["max_pooled_rank_no_bias"])
     chk("mv45.max_pooled_rank_with_bias", mv_py["max_pooled_rank_with_bias"], mv45["max_pooled_rank_with_bias"])
-    # Verify MV31 200K illustration directly via production cluster_storage_params_v80 & pooled_vs_multi_subspace_param_gap_v80
+    # Verify MV31 200K illustration via production cluster_storage_params_v80 &
+    # pooled_vs_multi_subspace_param_gap_v80
     # 6 clusters * (n=33333? Wait: check 6 * (33333 or 33334)? Actually 200_000 = 8 * 25_000 or 6 * ...:
     # 26386432 = 8 * (25000 + 1024) * 128? Let's compute directly: 8 * (25000 + 1024) * 128 = 26_648_576;
     # 6 * (33333 + 1024) * 128 = 26_386_176; 200_000 * 128 + 6 * 1024 * 128 = 26_386_432!
@@ -694,7 +739,11 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     py_pooled_200k = (200_000 + 1024) * (6 * 128)
     chk("mv45.illustration_200k_multi_params", py_multi_200k, mv45["illustration_200k_multi_params"])
     chk("mv45.illustration_200k_pooled_params", py_pooled_200k, mv45["illustration_200k_pooled_params"])
-    chk("mv45.illustration_200k_pooled_rank_cap", py_multi_200k // (200_000 + 1024), mv45["illustration_200k_pooled_rank_cap"])
+    chk(
+        "mv45.illustration_200k_pooled_rank_cap",
+        py_multi_200k // (200_000 + 1024),
+        mv45["illustration_200k_pooled_rank_cap"],
+    )
 
     # --- 2D. Adaptive Dyadic Retrieval Specs (Module #41: defaults + ALL quota/split/layout vectors!) ---
     adr_specs = specs["adaptive_retrieval_specs"]
@@ -769,7 +818,9 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         py_slots_rem = _py_slots(py_depth, py_pages)
         py_opens_c = min(py_pages, lv["extra_page_budget"])
         py_sc_c = sum(cfg.level_quota(j + 1) for j in range((py_pages + 2).bit_length() - 1))
-        py_row_units = (seqlen - 16 * py_pages) + (py_nodes + 2 * py_sc_c) + (py_nodes + py_sc_c - py_opens_c + 16 * py_opens_c)
+        py_row_units = (
+            (seqlen - 16 * py_pages) + (py_nodes + 2 * py_sc_c) + (py_nodes + py_sc_c - py_opens_c + 16 * py_opens_c)
+        )
         chk(f"{tag}.lean_pages", py_pages, lv["lean_pages"])
         chk(f"{tag}.lean_depth", py_depth, lv["lean_depth"])
         chk(f"{tag}.lean_nodes", py_nodes, lv["lean_nodes"])
@@ -794,7 +845,7 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     chk("hub.canonical_ops_witness.crossover_pow2_16", 65536, cow["crossover_context_pow2_16"])
     chk(
         "hub.canonical_ops_witness.tiers4",
-        [[sz, rk] for sz, rk in zip(c4a_obj.tier_sizes, c4a_obj.tier_ranks)],
+        [[sz, rk] for sz, rk in zip(c4a_obj.tier_sizes, c4a_obj.tier_ranks, strict=True)],
         cow["canonical_tiers4"],
     )
 
@@ -882,7 +933,12 @@ def _build_minimax_dp_fuzz_cases(rng: random.Random, n_cases: int) -> list[dict[
     cases: list[dict[str, Any]] = [
         {"cap_bins": 5, "costs": [[1, 3], [2, 4]], "losses": [[10, 2], [9, 1]], "valid": [[True, True], [True, True]]},
         {"cap_bins": 2, "costs": [[2, 3], [2, 4]], "losses": [[10, 2], [9, 1]], "valid": [[True, True], [True, True]]},
-        {"cap_bins": 6, "costs": [[1, 4], [2, 5]], "losses": [[-50, -100], [-30, -80]], "valid": [[True, True], [True, True]]},
+        {
+            "cap_bins": 6,
+            "costs": [[1, 4], [2, 5]],
+            "losses": [[-50, -100], [-30, -80]],
+            "valid": [[True, True], [True, True]],
+        },
         {
             "cap_bins": 4,
             "costs": [[1, 2], [1, 3]],
@@ -917,7 +973,11 @@ def _build_minimax_dp_fuzz_cases(rng: random.Random, n_cases: int) -> list[dict[
             valid.append(v_row)
             min_sum += min(c_row)
             max_sum += max(c_row)
-        cap_bins = max(0, min_sum - rng.randint(1, 3)) if rng.random() < 0.18 else rng.randint(min_sum, max(min_sum, max_sum + 2))
+        cap_bins = (
+            max(0, min_sum - rng.randint(1, 3))
+            if rng.random() < 0.18
+            else rng.randint(min_sum, max(min_sum, max_sum + 2))
+        )
         case: dict[str, Any] = {"cap_bins": cap_bins, "costs": costs, "losses": losses, "valid": valid}
         if len(cases) % 4 == 0:
             head = rng.randint(0, 4096)
@@ -937,9 +997,30 @@ def _build_adaptive_layout_fuzz_cases(rng: random.Random, n_cases: int) -> list[
         {"seqlen": 256, "page_size": 16, "window_size": 256, "sink_tokens": 4, "extra_page_budget": 0, "beam_width": 2},
         {"seqlen": 276, "page_size": 16, "window_size": 256, "sink_tokens": 4, "extra_page_budget": 8, "beam_width": 2},
         {"seqlen": 512, "page_size": 16, "window_size": 256, "sink_tokens": 4, "extra_page_budget": 8, "beam_width": 2},
-        {"seqlen": 4096, "page_size": 16, "window_size": 256, "sink_tokens": 4, "extra_page_budget": 16, "beam_width": 2},
-        {"seqlen": 65536, "page_size": 16, "window_size": 256, "sink_tokens": 4, "extra_page_budget": 32, "beam_width": 4},
-        {"seqlen": 131072, "page_size": 16, "window_size": 256, "sink_tokens": 4, "extra_page_budget": 64, "beam_width": 2},
+        {
+            "seqlen": 4096,
+            "page_size": 16,
+            "window_size": 256,
+            "sink_tokens": 4,
+            "extra_page_budget": 16,
+            "beam_width": 2,
+        },
+        {
+            "seqlen": 65536,
+            "page_size": 16,
+            "window_size": 256,
+            "sink_tokens": 4,
+            "extra_page_budget": 32,
+            "beam_width": 4,
+        },
+        {
+            "seqlen": 131072,
+            "page_size": 16,
+            "window_size": 256,
+            "sink_tokens": 4,
+            "extra_page_budget": 64,
+            "beam_width": 2,
+        },
     ]
     while len(cases) < n_cases:
         if rng.random() < 0.6:
@@ -1009,7 +1090,14 @@ def _build_hub_fuzz_cases(
         labels.append((f"ablation.{name}", entry))
 
     canon_base = specs["hub_specs"]["canonical"]["v80ParetoHubCanonical"]
-    for abl_name in ("ablateNoRetrieval", "ablateDenseAttn", "ablateRank1", "ablateTiedVocab", "ablateDenseFFN", "ablateAdamW"):
+    for abl_name in (
+        "ablateNoRetrieval",
+        "ablateDenseAttn",
+        "ablateRank1",
+        "ablateTiedVocab",
+        "ablateDenseFFN",
+        "ablateAdamW",
+    ):
         hub_cases.append(_hub_spec_to_oracle_case(canon_base, ablation=abl_name))
         labels.append((f"ablation_ctor.{abl_name}", specs["hub_specs"]["ablations"][abl_name]))
 
@@ -1109,7 +1197,21 @@ def _build_hub_fuzz_cases(
             "o6": rng.choice([True, False]),
         }
         if make_invalid:
-            bug = rng.choice(("rails", "d", "banks_high", "banks_zero", "chunk_zero", "chunk_ge", "vocab", "ranks", "op_bad", "table_hot", "table_layer"))
+            bug = rng.choice(
+                (
+                    "rails",
+                    "d",
+                    "banks_high",
+                    "banks_zero",
+                    "chunk_zero",
+                    "chunk_ge",
+                    "vocab",
+                    "ranks",
+                    "op_bad",
+                    "table_hot",
+                    "table_layer",
+                )
+            )
             if bug == "rails":
                 spec["rails"] = 0
             elif bug == "d":
@@ -1129,7 +1231,17 @@ def _build_hub_fuzz_cases(
                 spec["vocab"] = spec["head"] + sum(p[0] for p in spec["tails"])
                 spec["chunk"] = min(spec["chunk"], max(1, spec["vocab"] - 1))
             elif bug == "op_bad":
-                spec["ops"].append({"kind": "feature", "experts": 4, "live": 5, "shared": 0, "latent": 64, "width": 64, "square": False})
+                spec["ops"].append(
+                    {
+                        "kind": "feature",
+                        "experts": 4,
+                        "live": 5,
+                        "shared": 0,
+                        "latent": 64,
+                        "width": 64,
+                        "square": False,
+                    }
+                )
             elif bug == "table_hot":
                 spec["tables"].append({"layer": 0, "rows": 100, "width": 32, "shards": 1, "hot": 101})
             elif bug == "table_layer":
@@ -1159,11 +1271,9 @@ def run_gate3_differential_oracle_fuzz(
         return {"passed": True, "skipped_no_lean": True, "cases_verified": {}}
 
     import torch
-    from benchmarks.v7_0_transport import (
-        adaptive_dyadic_retrieval_v80 as adr,
-        minimax_vocab_coverage_v80 as mvc,
-        streaming_ooc_transpiler_v80 as ooc,
-    )
+    from benchmarks.v7_0_transport import adaptive_dyadic_retrieval_v80 as adr
+    from benchmarks.v7_0_transport import minimax_vocab_coverage_v80 as mvc
+    from benchmarks.v7_0_transport import streaming_ooc_transpiler_v80 as ooc
 
     rng = random.Random(seed)
     ooc_cases = _build_ooc_fuzz_cases(rng, fuzz_cases)
@@ -1187,7 +1297,7 @@ def run_gate3_differential_oracle_fuzz(
 
     # --- Verify Op 1: ooc_pipeline_batch (ALL returned fields + exact integrality!) ---
     ooc_results = responses[0]["results"]
-    for idx, (case, lres) in enumerate(zip(ooc_cases, ooc_results)):
+    for idx, (case, lres) in enumerate(zip(ooc_cases, ooc_results, strict=True)):
         tiles3 = [(t[0], t[1], t[2]) for t in case["tiles"]]
         tiles5 = [(0.0, float(t[0]), float(t[1]), float(t[2]), 0.0) for t in case["tiles"]]
 
@@ -1213,7 +1323,9 @@ def run_gate3_differential_oracle_fuzz(
 
         if "reads" in case:
             r = case["reads"]
-            _assert_eq(f"fuzz.ooc[{idx}].reads", ooc.cache_aware_reads(r["w"], r["extra"], r["cache"]), lres["reads_bytes"])
+            _assert_eq(
+                f"fuzz.ooc[{idx}].reads", ooc.cache_aware_reads(r["w"], r["extra"], r["cache"]), lres["reads_bytes"]
+            )
         if "arena" in case:
             a = case["arena"]
             _assert_eq(
@@ -1266,7 +1378,7 @@ def run_gate3_differential_oracle_fuzz(
 
     # --- Verify Op 2: minimax_dp_batch (BOTH Lean AND Python recovered paths/costs/validity, B05/B09!) ---
     dp_results = responses[1]["results"]
-    for idx, (case, lres) in enumerate(zip(dp_cases, dp_results)):
+    for idx, (case, lres) in enumerate(zip(dp_cases, dp_results, strict=True)):
         _assert_eq(f"fuzz.dp[{idx}].cap_bins", case["cap_bins"], lres["cap_bins"])
         _assert_eq(f"fuzz.dp[{idx}].mv36_bellman_cert_verified", True, lres["mv36_bellman_cert_verified"])
         costs_t = torch.tensor(case["costs"], dtype=torch.int64)
@@ -1277,40 +1389,56 @@ def run_gate3_differential_oracle_fuzz(
         _assert_eq(f"fuzz.dp[{idx}].feasible", py_ok, lres["feasible"])
         if not py_ok:
             _check(
-                lres["opt_loss"] is None and lres["chosen_cost"] is None and lb.strict_equal(lres["chosen_indices"], []),
+                lres["opt_loss"] is None
+                and lres["chosen_cost"] is None
+                and lb.strict_equal(lres["chosen_indices"], []),
                 f"fuzz.dp[{idx}]: malformed infeasible Lean DP response: {lres!r}",
             )
         else:
             py_opt = _require_exact_int(py_dp["opt_loss"], f"fuzz.dp[{idx}].py_opt_loss")
             py_cost = _require_exact_int(py_dp["chosen_bin_cost"], f"fuzz.dp[{idx}].py_cost")
-            py_idx = [_require_exact_int(x, f"fuzz.dp[{idx}].py_idx[{c}]") for c, x in enumerate(py_dp["chosen_idx"].tolist())]
+            py_idx = [
+                _require_exact_int(x, f"fuzz.dp[{idx}].py_idx[{c}]") for c, x in enumerate(py_dp["chosen_idx"].tolist())
+            ]
             _check(
                 len(py_idx) == len(case["costs"]),
-                f"fuzz.dp[{idx}]: truncated/malformed Python DP path len={len(py_idx)} != n_clusters={len(case['costs'])}",
+                f"fuzz.dp[{idx}]: truncated/malformed Python DP path "
+                f"len={len(py_idx)} != n_clusters={len(case['costs'])}",
             )
             lean_opt = lb._validate_int(lres["opt_loss"], f"fuzz.dp[{idx}].lean_opt_loss")
             lean_cost = lb._validate_int(lres["chosen_cost"], f"fuzz.dp[{idx}].lean_chosen_cost", min_val=0)
-            lean_idx = lb._validate_int_list(lres["chosen_indices"], f"fuzz.dp[{idx}].lean_chosen_indices", min_val=0, exact_len=len(case["costs"]))
+            lean_idx = lb._validate_int_list(
+                lres["chosen_indices"], f"fuzz.dp[{idx}].lean_chosen_indices", min_val=0, exact_len=len(case["costs"])
+            )
 
             # 1. Optimal objective values MUST agree exactly!
             _assert_eq(f"fuzz.dp[{idx}].opt_loss", py_opt, lean_opt)
 
             # 2. Independently validate Python's recovered path, cost, validity & objective attainment
-            py_rec_valid = all(0 <= py_idx[c] < len(case["costs"][c]) and case["valid"][c][py_idx[c]] for c in range(len(py_idx)))
+            py_rec_valid = all(
+                0 <= py_idx[c] < len(case["costs"][c]) and case["valid"][c][py_idx[c]] for c in range(len(py_idx))
+            )
             py_rec_cost = sum(case["costs"][c][py_idx[c]] for c in range(len(py_idx))) if py_rec_valid else -1
             py_rec_loss = sum(case["losses"][c][py_idx[c]] for c in range(len(py_idx))) if py_rec_valid else 0
             _check(
                 py_rec_valid and py_rec_cost == py_cost and py_cost <= case["cap_bins"] and py_rec_loss == lean_opt,
-                f"fuzz.dp[{idx}]: invalid Python DP path valid={py_rec_valid} cost={py_rec_cost}/{py_cost}/{case['cap_bins']} loss={py_rec_loss}/{lean_opt}",
+                f"fuzz.dp[{idx}]: invalid Python DP path valid={py_rec_valid} "
+                f"cost={py_rec_cost}/{py_cost}/{case['cap_bins']} loss={py_rec_loss}/{lean_opt}",
             )
 
             # 3. Independently validate LEAN'S recovered path, cost, validity & objective attainment (B09!)
-            lean_rec_valid = all(0 <= lean_idx[c] < len(case["costs"][c]) and case["valid"][c][lean_idx[c]] for c in range(len(lean_idx)))
+            lean_rec_valid = all(
+                0 <= lean_idx[c] < len(case["costs"][c]) and case["valid"][c][lean_idx[c]] for c in range(len(lean_idx))
+            )
             lean_rec_cost = sum(case["costs"][c][lean_idx[c]] for c in range(len(lean_idx))) if lean_rec_valid else -1
             lean_rec_loss = sum(case["losses"][c][lean_idx[c]] for c in range(len(lean_idx))) if lean_rec_valid else 0
             _check(
-                lean_rec_valid and lean_rec_cost == lean_cost and lean_cost <= case["cap_bins"] and lean_rec_loss == lean_opt,
-                f"fuzz.dp[{idx}]: invalid Lean DP path valid={lean_rec_valid} cost={lean_rec_cost}/{lean_cost}/{case['cap_bins']} loss={lean_rec_loss}/{lean_opt}",
+                lean_rec_valid
+                and lean_rec_cost == lean_cost
+                and lean_cost <= case["cap_bins"]
+                and lean_rec_loss == lean_opt,
+                f"fuzz.dp[{idx}]: invalid Lean DP path valid={lean_rec_valid} "
+                f"cost={lean_rec_cost}/{lean_cost}/{case['cap_bins']} loss={lean_rec_loss}/{lean_opt}",
             )
 
         if "price_row" in case:
@@ -1327,7 +1455,7 @@ def run_gate3_differential_oracle_fuzz(
 
     # --- Verify Op 3: adaptive_layout_batch (EVERY returned Oracle field, B09!) ---
     adr_results = responses[2]["results"]
-    for idx, (case, lres) in enumerate(zip(adr_cases, adr_results)):
+    for idx, (case, lres) in enumerate(zip(adr_cases, adr_results, strict=True)):
         cfg = adr.AdaptiveDyadicConfigV80(
             page_size=case["page_size"],
             window_size=case["window_size"],
@@ -1355,8 +1483,12 @@ def run_gate3_differential_oracle_fuzz(
         _assert_eq(f"fuzz.adr[{idx}].n_pages_max", n_pages_max, lres["n_pages_max"])
         _assert_eq(f"fuzz.adr[{idx}].levels_log_bound", py_levels, lres["levels_log_bound"])
         _assert_eq(f"fuzz.adr[{idx}].split_cap", py_split_cap, lres["split_cap"])
-        _assert_eq(f"fuzz.adr[{idx}].full_quota_opens", min(n_pages_max, case["extra_page_budget"]), lres["full_quota_opens"])
-        _assert_eq(f"fuzz.adr[{idx}].avail_per_level", _py_avail_per_level(n_pages_max, lay.n_levels), lres["avail_per_level"])
+        _assert_eq(
+            f"fuzz.adr[{idx}].full_quota_opens", min(n_pages_max, case["extra_page_budget"]), lres["full_quota_opens"]
+        )
+        _assert_eq(
+            f"fuzz.adr[{idx}].avail_per_level", _py_avail_per_level(n_pages_max, lay.n_levels), lres["avail_per_level"]
+        )
         _check(
             py_split_cap <= case["beam_width"] * py_levels + case["extra_page_budget"],
             f"fuzz.adr[{idx}]: splitBound violated ({py_split_cap})",
@@ -1387,12 +1519,24 @@ def run_gate3_differential_oracle_fuzz(
     # --- Verify Op 4: hub_spec_batch (521 cases differentially verified against independent Python evaluator, B08!) ---
     hub_results = responses[3]["results"]
     hub_fields = (
-        "ready", "fixed_ops", "nr", "nt", "state_bytes", "table_params", "shape",
-        "private_ff_total", "private_ff_active", "ranks_ok", "ops_length", "banks", "tied", "o6",
+        "ready",
+        "fixed_ops",
+        "nr",
+        "nt",
+        "state_bytes",
+        "table_params",
+        "shape",
+        "private_ff_total",
+        "private_ff_active",
+        "ranks_ok",
+        "ops_length",
+        "banks",
+        "tied",
+        "o6",
     )
     hub_valid_count = 0
     hub_invalid_count = 0
-    for case, (label, exp_entry), lres in zip(hub_cases, hub_meta, hub_results):
+    for case, (label, exp_entry), lres in zip(hub_cases, hub_meta, hub_results, strict=True):
         py_eval = lb.evaluate_pareto_hub_spec_v80(case)
         for fk in hub_fields:
             _assert_eq(f"fuzz.hub.{label}.{fk}", py_eval[fk], lres[fk])
@@ -1408,7 +1552,8 @@ def run_gate3_differential_oracle_fuzz(
     min_invalid = min(10, max(2, fuzz_cases // 3))
     _check(
         hub_valid_count >= 19 and hub_invalid_count >= min_invalid,
-        f"HubSpec fuzz lacks valid/invalid diversity: valid={hub_valid_count}, invalid={hub_invalid_count} (min_invalid={min_invalid})",
+        f"HubSpec fuzz lacks valid/invalid diversity: valid={hub_valid_count}, "
+        f"invalid={hub_invalid_count} (min_invalid={min_invalid})",
     )
 
     return {
@@ -1437,11 +1582,9 @@ def run_gate3_differential_oracle_fuzz(
 def _contract_jacobian_10x_dp_100x_scaling() -> dict[str, Any]:
     """Contract 1 (B11/B12): Genuine `p25._swiglu_width_distortions_gpu` 10x Jacobian -> 100x DP weight scaling."""
     import torch
-    from benchmarks.v7_0_transport import (
-        minimax_vocab_coverage_v80 as mvc,
-        oneshot_kld_tuner_v73 as okt,
-        pilot_qwen25_0p5b_hybrid_v73 as p25,
-    )
+    from benchmarks.v7_0_transport import minimax_vocab_coverage_v80 as mvc
+    from benchmarks.v7_0_transport import oneshot_kld_tuner_v73 as okt
+    from benchmarks.v7_0_transport import pilot_qwen25_0p5b_hybrid_v73 as p25
 
     torch.manual_seed(42)
     hidden, inter = 8, 16
@@ -1546,7 +1689,9 @@ def _contract_shift_invariance_kl() -> dict[str, Any]:
             device=dev,
         )
         _check(_require_strict_bool(res["all_finite"], f"{label}.all_finite"), f"{label}: all_finite is False")
-        _check(_require_strict_bool(res["ts_sandwich_ok"], f"{label}.ts_sandwich_ok"), f"{label}: ts_sandwich_ok is False")
+        _check(
+            _require_strict_bool(res["ts_sandwich_ok"], f"{label}.ts_sandwich_ok"), f"{label}: ts_sandwich_ok is False"
+        )
         _require_finite_tensor(res["kl_ts"], f"{label}.kl_ts")
         return _require_finite_float(res["kl_ts"].item(), f"{label}.kl_ts")
 
@@ -1571,12 +1716,10 @@ def _contract_shift_invariance_kl() -> dict[str, Any]:
 
 @lb.lean_theorem("Chord.V73.UnifiedRep.partitionKLChain", "Chord.V80.MinimaxVocab.MV49")
 def _contract_partition_kl_chain() -> dict[str, Any]:
-    """Contract 3 (B11/B12): Production `evaluate_streamed_bregman_decomposition_v80` vs FP64 reference + `score_event_logits_f64`."""
+    """Contract 3 (B11/B12): Production `evaluate_streamed_bregman_decomposition_v80` vs FP64 ref."""
     import torch
-    from benchmarks.v7_0_transport import (
-        minimax_vocab_coverage_v80 as mvc,
-        unified_skill_porting_v73 as usp,
-    )
+    from benchmarks.v7_0_transport import minimax_vocab_coverage_v80 as mvc
+    from benchmarks.v7_0_transport import unified_skill_porting_v73 as usp
 
     torch.manual_seed(17)
     v_size, d_dim, m_ctx = 24, 8, 6
@@ -1592,7 +1735,10 @@ def _contract_partition_kl_chain() -> dict[str, Any]:
 
     cfg = mvc.MinimaxVocabConfigV80(vocab_chunk_size=8, context_chunk_size=4)
     prod = mvc.evaluate_streamed_bregman_decomposition_v80(tw, sw, [th], [sh], [tids], tax, cfg, sync_report=True)
-    _check(prod.get("decomposition_verified") is True, f"contract3: decomposition_verified={prod.get('decomposition_verified')!r}")
+    _check(
+        prod.get("decomposition_verified") is True,
+        f"contract3: decomposition_verified={prod.get('decomposition_verified')!r}",
+    )
 
     prod_total = _require_finite_float(prod["forward_kl"], "contract3.prod.forward_kl")
     prod_macro = _require_finite_float(prod["script_mass_kl"], "contract3.prod.script_mass_kl")
@@ -1606,7 +1752,10 @@ def _contract_partition_kl_chain() -> dict[str, Any]:
     ps = torch.softmax(zs, dim=-1)
     _require_finite_tensor(pt, "contract3.ref.pt")
     _require_finite_tensor(ps, "contract3.ref.ps")
-    ref_total = _require_finite_float((pt * (torch.log_softmax(zt, dim=-1) - torch.log_softmax(zs, dim=-1))).sum(dim=-1).mean().item(), "contract3.ref_total")
+    ref_total = _require_finite_float(
+        (pt * (torch.log_softmax(zt, dim=-1) - torch.log_softmax(zs, dim=-1))).sum(dim=-1).mean().item(),
+        "contract3.ref_total",
+    )
 
     n_scripts = len(tax.script_names)
     ref_macro_t = torch.zeros(m_ctx, dtype=torch.float64)
@@ -1620,7 +1769,9 @@ def _contract_partition_kl_chain() -> dict[str, Any]:
         Pt = pt_b.sum(dim=-1)
         Ps = ps_b.sum(dim=-1)
         ref_macro_t = ref_macro_t + Pt * (torch.log(Pt) - torch.log(Ps))
-        ref_cond_t = ref_cond_t + Pt * ((pt_b / Pt.unsqueeze(-1)) * (torch.log(pt_b / Pt.unsqueeze(-1)) - torch.log(ps_b / Ps.unsqueeze(-1)))).sum(dim=-1)
+        ref_cond_t = ref_cond_t + Pt * (
+            (pt_b / Pt.unsqueeze(-1)) * (torch.log(pt_b / Pt.unsqueeze(-1)) - torch.log(ps_b / Ps.unsqueeze(-1)))
+        ).sum(dim=-1)
     ref_macro = _require_finite_float(ref_macro_t.mean().item(), "contract3.ref_macro")
     ref_cond = _require_finite_float(ref_cond_t.mean().item(), "contract3.ref_cond")
 
@@ -1638,7 +1789,10 @@ def _contract_partition_kl_chain() -> dict[str, Any]:
     ev_kl = _require_finite_float(ev["kl"].item(), "contract3.usp.kl")
     ev_lb = _require_finite_float(ev["lower"].item(), "contract3.usp.lower")
     ev_ub = _require_finite_float(ev["upper"].item(), "contract3.usp.upper")
-    _check(ev_lb <= ev_kl + 1e-12 and ev_kl <= ev_ub + 1e-12, f"contract3.usp sandwich violated: {ev_lb} <= {ev_kl} <= {ev_ub}")
+    _check(
+        ev_lb <= ev_kl + 1e-12 and ev_kl <= ev_ub + 1e-12,
+        f"contract3.usp sandwich violated: {ev_lb} <= {ev_kl} <= {ev_ub}",
+    )
     _require_tol(abs(ev_kl - ref_total), 1e-12, "contract3.usp_vs_ref_total")
 
     return {
@@ -1746,62 +1900,64 @@ def _verify_scanner_self_fixtures(decl_set: frozenset[str]) -> dict[str, Any]:
     neg_sources = {
         "direct_fake": '@lean_theorem("Chord.V80.DoesNotExist.fake_direct")\ndef f(): pass\n',
         "imported_alias_fake": (
-            'from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n'
+            "from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n"
             '@cite("Chord.V80.DoesNotExist.fake_alias")\n'
-            'def f(): pass\n'
+            "def f(): pass\n"
         ),
         "module_alias_fake": (
-            'import benchmarks.v7_0_transport.lean_bridge_v80 as lb_alias\n'
+            "import benchmarks.v7_0_transport.lean_bridge_v80 as lb_alias\n"
             '@lb_alias.lean_theorem("Chord.V80.DoesNotExist.fake_mod")\n'
-            'def f(): pass\n'
+            "def f(): pass\n"
         ),
         "local_var_alias_fake": (
-            'from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n'
-            'my_dec = cite\n'
+            "from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n"
+            "my_dec = cite\n"
             '@my_dec("Chord.V80.DoesNotExist.fake_local")\n'
-            'def f(): pass\n'
+            "def f(): pass\n"
         ),
         "metadata_attr_fake": '__lean_theorems__ = ("Chord.V80.DoesNotExist.fake_meta",)\n',
         "annotated_meta_fake": '__lean_theorems__: tuple[str, ...] = ("Chord.V80.DoesNotExist.fake_ann_meta",)\n',
         "annotated_alias_fake": (
-            'from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n'
-            'ann_dec: object = cite\n'
+            "from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n"
+            "ann_dec: object = cite\n"
             '@ann_dec("Chord.V80.DoesNotExist.fake_ann_alias")\n'
-            'def f(): pass\n'
+            "def f(): pass\n"
         ),
         "multi_assign_fake": (
-            'from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n'
-            'a = b = cite\n'
+            "from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n"
+            "a = b = cite\n"
             '@a("Chord.V80.DoesNotExist.fake_multi")\n'
-            'def f(): pass\n'
+            "def f(): pass\n"
         ),
         "chained_module_alias_fake": (
-            'import benchmarks.v7_0_transport.lean_bridge_v80 as lb_alias\n'
-            'm = lb_alias\n'
-            'c = m.lean_theorem\n'
+            "import benchmarks.v7_0_transport.lean_bridge_v80 as lb_alias\n"
+            "m = lb_alias\n"
+            "c = m.lean_theorem\n"
             '@c("Chord.V80.DoesNotExist.fake_chain_mod")\n'
-            'def f(): pass\n'
+            "def f(): pass\n"
         ),
     }
     for name, src in neg_sources.items():
         cites = lb.extract_static_lean_citations_from_source(src, filename=f"<fixture:{name}>")
         _check(len(cites) == 1, f"AST scanner missed negative fixture {name!r}: got {cites!r}")
         ok, missing = lb.verify_theorem_citations(cites, decl_set)
-        _check(not ok and len(missing) == 1, f"verify_theorem_citations failed to reject {name!r}: ok={ok}, missing={missing}")
+        _check(
+            not ok and len(missing) == 1,
+            f"verify_theorem_citations failed to reject {name!r}: ok={ok}, missing={missing}",
+        )
 
     # Dynamic non-literal argument on imported alias AND dynamic __lean_theorems__ MUST raise ValueError fail-closed
     for dname, dsrc in (
         (
             "dynamic_arg",
-            'from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n'
+            "from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n"
             'X = "Chord.V80.OutOfCoreStreaming.OOC36"\n'
-            '@cite(X)\n'
-            'def f(): pass\n',
+            "@cite(X)\n"
+            "def f(): pass\n",
         ),
         (
             "dynamic_meta_var",
-            'T = ("Chord.V80.DoesNotExist.hidden",)\n'
-            '__lean_theorems__ = T\n',
+            'T = ("Chord.V80.DoesNotExist.hidden",)\n__lean_theorems__ = T\n',
         ),
     ):
         dyn_rejected = False
@@ -1813,9 +1969,9 @@ def _verify_scanner_self_fixtures(decl_set: frozenset[str]) -> dict[str, Any]:
 
     # Positive fixture: valid theorem through imported alias MUST pass
     pos_src = (
-        'from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n'
+        "from benchmarks.v7_0_transport.lean_bridge_v80 import lean_theorem as cite\n"
         '@cite("Chord.V80.OutOfCoreStreaming.OOC36")\n'
-        'def f(): pass\n'
+        "def f(): pass\n"
     )
     pos_cites = lb.extract_static_lean_citations_from_source(pos_src, filename="<fixture:valid_alias>")
     _check(len(pos_cites) == 1, f"AST scanner missed positive fixture: {pos_cites!r}")
@@ -1890,12 +2046,22 @@ def run_gate4_citations_and_contracts(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Chord v8.0 — 4-Gate Mechanical Lean 4 <-> Python Bridge Verifier")
     ap.add_argument("--specs", type=Path, default=lb.DEFAULT_SPECS_PATH, help="Path to _lean_certified_specs.json")
-    ap.add_argument("--fuzz-cases", type=int, default=500, help="Differential Lean oracle fuzz cases per batch op (default: 500)")
+    ap.add_argument(
+        "--fuzz-cases", type=int, default=500, help="Differential Lean oracle fuzz cases per batch op (default: 500)"
+    )
     ap.add_argument("--seed", type=int, default=20260801, help="Deterministic RNG seed for Gate 3 differential fuzzing")
     ap.add_argument("--require-lean", action="store_true", help="Fail closed if Lean `lake` executable is unavailable")
-    ap.add_argument("--verify-exe-binaries", action="store_true", help="Also hash full ELF binaries in Gate 1 provenance")
-    ap.add_argument("--allow-missing-disk-modules", action="store_true", help="Pass without --strict-disk-modules to chord_export_specs")
-    ap.add_argument("--out-json", type=Path, default=None, help="Optional path to atomically write strict RFC-8259 JSON report")
+    ap.add_argument(
+        "--verify-exe-binaries", action="store_true", help="Also hash full ELF binaries in Gate 1 provenance"
+    )
+    ap.add_argument(
+        "--allow-missing-disk-modules",
+        action="store_true",
+        help="Pass without --strict-disk-modules to chord_export_specs",
+    )
+    ap.add_argument(
+        "--out-json", type=Path, default=None, help="Optional path to atomically write strict RFC-8259 JSON report"
+    )
     return ap.parse_args(argv)
 
 

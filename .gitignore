@@ -3,3 +3,13 @@ __pycache__/
 *.py[cod]
 *.log
 .DS_Store
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.json
+*.egg-info/
+build/
+dist/
+uv.lock

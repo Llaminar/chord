@@ -1,0 +1,154 @@
+# Copyright (c) 2026 David Sanftenberg. All rights reserved.
+# Released under GNU AGPLv3 (or later) license as described in the file LICENSE.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Source: https://github.com/Llaminar/chord
+
+"""Unit tests for ``scripts/check_file_limits.py`` and ``scripts/check_coverage_gate.py``."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from scripts import check_coverage_gate, check_file_limits
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_file_limits_hard_cap_never_exempt_and_ratchet(tmp_path: Path) -> None:
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "benchmarks").mkdir(parents=True)
+    (tmp_path / "scripts").mkdir(parents=True)
+
+    (tmp_path / "src" / "pkg" / "ok.py").write_text("x = 1\n" * 10, encoding="utf-8")
+    (tmp_path / "src" / "pkg" / "big.py").write_text("x = 1\n" * 12, encoding="utf-8")
+    (tmp_path / "benchmarks" / "legacy.py").write_text("x = 1\n" * 3005, encoding="utf-8")
+    (tmp_path / "benchmarks" / "shrunk.py").write_text("x = 1\n" * 5, encoding="utf-8")
+
+    # Never-exempt prefix inside legacy limits JSON is rejected immediately
+    bad_legacy = tmp_path / "scripts" / ".bad_limits.json"
+    bad_legacy.write_text(json.dumps({"legacy_max_lines": {"src/pkg/big.py": 3010}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="never-exempt"):
+        check_file_limits.load_legacy_limits(bad_legacy)
+
+    # Valid legacy limits JSON
+    legacy_path = tmp_path / "scripts" / ".legacy_line_limits.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "legacy_max_lines": {
+                    "benchmarks/legacy.py": 3005,
+                    "benchmarks/shrunk.py": 3010,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Oversized file in src/ fails hard limit=10
+    res_fail = check_file_limits.check_file_limits(repo_root=tmp_path, max_lines=10, limits_path=legacy_path)
+    assert not res_fail["passed"]
+    assert any(v["path"] == "src/pkg/big.py" for v in res_fail["violations"])
+
+    # Shrink src/pkg/big.py -> passes, and shrunk.py is flagged as removable
+    (tmp_path / "src" / "pkg" / "big.py").write_text("x = 1\n" * 5, encoding="utf-8")
+    res_ok = check_file_limits.check_file_limits(repo_root=tmp_path, max_lines=10, limits_path=legacy_path)
+    assert res_ok["passed"]
+    assert any(r["path"] == "benchmarks/shrunk.py" for r in res_ok["removable_legacy_entries"])
+
+    # Growing legacy file by +1 line fails strict ratchet
+    (tmp_path / "benchmarks" / "legacy.py").write_text("x = 1\n" * 3006, encoding="utf-8")
+    res_grow = check_file_limits.check_file_limits(repo_root=tmp_path, max_lines=10, limits_path=legacy_path)
+    assert not res_grow["passed"]
+    assert any(v["path"] == "benchmarks/legacy.py" and v["is_legacy_ratchet"] for v in res_grow["violations"])
+
+
+def test_file_limits_staged_mode_reads_git_index(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "src").mkdir()
+    p = tmp_path / "src" / "mod.py"
+    p.write_text("x = 1\n" * 12, encoding="utf-8")
+    subprocess.run(["git", "add", "src/mod.py"], cwd=tmp_path, check=True)
+    p.write_text("x = 1\n" * 3, encoding="utf-8")
+
+    legacy_path = tmp_path / ".legacy.json"
+    legacy_path.write_text(json.dumps({"legacy_max_lines": {}}), encoding="utf-8")
+    res = check_file_limits.check_file_limits(
+        repo_root=tmp_path,
+        max_lines=10,
+        limits_path=legacy_path,
+        staged=True,
+    )
+    assert not res["passed"]
+    assert res["violations"][0]["lines"] == 12
+
+
+def test_file_limits_live_repo_passes() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-B", "-Werror", str(REPO_ROOT / "scripts" / "check_file_limits.py")],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "PASSED" in proc.stdout
+
+
+def test_coverage_gate_evaluator_pass_and_fail_cases() -> None:
+    passing_payload = {
+        "files": {
+            "src/chord_v80/a.py": {
+                "summary": {
+                    "covered_lines": 48,
+                    "num_statements": 50,
+                    "covered_branches": 10,
+                    "num_branches": 10,
+                }
+            },
+            "src/chord_v80/b.py": {
+                "summary": {
+                    "covered_lines": 47,
+                    "num_statements": 50,
+                    "covered_branches": 9,
+                    "num_branches": 10,
+                }
+            },
+        }
+    }
+    res_ok = check_coverage_gate.evaluate_coverage_json(passing_payload, min_line=90.0, min_branch=90.0)
+    assert res_ok["passed"] is True
+    assert len(res_ok["files"]) == 2 and not res_ok["failed_files"]
+    table = check_coverage_gate.format_coverage_table(res_ok)
+    assert "TOTAL" in table and "PASS" in table
+
+    # Per-file branch failure (< 90%) fails even if overall >= 90%!
+    failing_branch = {
+        "files": {
+            "src/chord_v80/a.py": {
+                "summary": {
+                    "covered_lines": 50,
+                    "num_statements": 50,
+                    "covered_branches": 11,
+                    "num_branches": 11,
+                }
+            },
+            "src/chord_v80/b.py": {
+                "summary": {
+                    "covered_lines": 45,
+                    "num_statements": 50,
+                    "covered_branches": 8,
+                    "num_branches": 9,
+                }
+            },
+        }
+    }
+    res_fail = check_coverage_gate.evaluate_coverage_json(failing_branch, min_line=90.0, min_branch=90.0)
+    assert res_fail["passed"] is False
+    assert any(f["file"] == "src/chord_v80/b.py" for f in res_fail["failed_files"])
+
+    # Empty source files fails closed
+    with pytest.raises(ValueError, match="no measured files"):
+        check_coverage_gate.evaluate_coverage_json({"files": {}}, min_line=90.0, min_branch=90.0)
