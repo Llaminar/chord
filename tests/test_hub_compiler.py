@@ -118,23 +118,23 @@ def test_dyadic_work_and_module47_exact_ledger_parity() -> None:
     led_dense = derive_resource_ledger_v80(specs["ablateDenseAttn"], pol1, NVIDIA_L4_PROFILE_V80, spec_name="Dense")
     led_adam = derive_resource_ledger_v80(specs["ablateAdamW"], pol2, NVIDIA_L4_PROFILE_V80, spec_name="AdamW")
 
-    # Exact Lean Module #47 canonical numbers (B02/B03/B04)
+    # Exact Lean Module #47 R12 canonical numbers (B02/B03/B04; kernel-verified in _lean_certified_specs.json)
     assert led_c0.lexicon_params == 293_834_240
-    assert led_c0.backbone_params == 125_687_562_240
-    assert led_c0.trainable_params == 126_275_230_720
-    assert led_c0.resident_weight_bytes == 252_550_461_440
-    assert led_c0.active_weight_bytes == 15_089_474_560
-    assert led_c0.optimizer_state_bytes == 505_100_922_880
+    assert led_c0.backbone_params == 125_694_782_976
+    assert led_c0.trainable_params == 126_282_451_456
+    assert led_c0.resident_weight_bytes == 252_564_902_912
+    assert led_c0.active_weight_bytes == 15_678_477_312
+    assert led_c0.optimizer_state_bytes == 505_129_805_824
     assert led_c0.external_table_bytes == 102_400_491_520
     assert led_c0.pinned_ram_bytes == 800_003_840
     assert led_c0.kv_cache_bytes == 226_246_656
     assert led_c0.decode_kv_read_bytes == 10_616_832
-    assert led_c0.decode_traffic_bytes == 15_213_362_176
-    assert led_c0.prefill_ops == 64_024_461_967_360
-    assert led_c0.decode_ops == 15_645_536_320
-    assert led_c0.inference_mem_bytes == 252_833_347_584
-    assert led_c0.train_mem_bytes == 1_010_201_862_144
-    assert led_c0.roofline_ns == 50_711_208
+    assert led_c0.decode_traffic_bytes == 15_802_364_928
+    assert led_c0.prefill_ops == 64_132_697_030_656
+    assert led_c0.decode_ops == 15_671_960_896
+    assert led_c0.inference_mem_bytes == 252_847_789_056
+    assert led_c0.train_mem_bytes == 1_010_259_628_032
+    assert led_c0.roofline_ns == 52_674_550
     # Batch scaling M=2 doubles prefill/decode ops & adamMaster charges 12*N
     assert led_m2.prefill_ops == 2 * led_c0.prefill_ops
     assert led_m2.decode_ops == 2 * led_c0.decode_ops

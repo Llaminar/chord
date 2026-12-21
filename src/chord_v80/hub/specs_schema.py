@@ -325,6 +325,37 @@ def _validate_vas_section(vas: Mapping[str, Any]) -> None:
         raise ValueError("seven_arch_bundle_vas07.seven_architectures must be 7 unique non-empty strings")
 
 
+_SEVEN_ARCH_NAMES: tuple[str, ...] = (
+    "hubQwen3508B",
+    "hubQwen354B",
+    "hubQwen2505B",
+    "hubNemoChonk95B",
+    "hubDeepSeekV41",
+    "hubQwen38Flash180B",
+    "v80ParetoHubCanonical",
+)
+_DERIVED_LEDGER_INT_KEYS: tuple[str, ...] = (
+    "lexicon_params",
+    "backbone_params",
+    "trainable_params",
+    "external_table_bytes",
+    "resident_table_bytes",
+    "pinned_ram_bytes",
+    "resident_weight_bytes",
+    "active_weight_bytes",
+    "optimizer_state_bytes",
+    "recurrent_state_bytes",
+    "kv_cache_bytes",
+    "decode_kv_read_bytes",
+    "decode_traffic_bytes",
+    "prefill_ops",
+    "decode_ops",
+    "inference_mem_bytes",
+    "train_mem_bytes",
+    "roofline_ns",
+)
+
+
 def _validate_derived_ledger_executable_hub_section(dlex: Mapping[str, Any]) -> None:
     dl01 = validate_mapping(
         dlex.get("dl01_seven_spec_ledgers"),
@@ -380,8 +411,9 @@ def _validate_derived_ledger_executable_hub_section(dlex: Mapping[str, Any]) -> 
         "derived_ledger_executable_hub_ledgers.executable_hub_witnesses",
         non_empty=True,
     )
-    if not validate_bool(wit.get("core_theorems_verified"), "executable_hub_witnesses.core_theorems_verified"):
-        raise ValueError("executable_hub_witnesses.core_theorems_verified must be True")
+    for bk in ("core_theorems_verified", "all_59_theorems_verified"):
+        if not validate_bool(wit.get(bk), f"executable_hub_witnesses.{bk}"):
+            raise ValueError(f"executable_hub_witnesses.{bk} must be True")
     _validate_exact_keys_int(
         wit.get("ex12_complete_cancellation"),
         "executable_hub_witnesses.ex12_complete_cancellation",
@@ -415,6 +447,26 @@ def _validate_derived_ledger_executable_hub_section(dlex: Mapping[str, Any]) -> 
     if not validate_bool(tiny.get("ready"), "executable_hub_witnesses.tiny_spec.ready"):
         raise ValueError("executable_hub_witnesses.tiny_spec.ready must be True")
 
+    kref = validate_mapping(
+        dlex.get("derived_ledger_kernel_reference"),
+        "derived_ledger_executable_hub_ledgers.derived_ledger_kernel_reference",
+        non_empty=True,
+    )
+    _validate_exact_keys_int(
+        kref.get("canonical_t324_m2_resident_draft"),
+        "derived_ledger_kernel_reference.canonical_t324_m2_resident_draft",
+        _DERIVED_LEDGER_INT_KEYS,
+    )
+    for grp in ("probe_main_seven_arch", "probe_mtp_seven_arch"):
+        tbl = validate_mapping(kref.get(grp), f"derived_ledger_kernel_reference.{grp}", non_empty=True)
+        missing_a = [k for k in _SEVEN_ARCH_NAMES if k not in tbl]
+        if missing_a:
+            raise ValueError(f"derived_ledger_kernel_reference.{grp} missing architectures: {missing_a}")
+        for aname in _SEVEN_ARCH_NAMES:
+            _validate_exact_keys_int(
+                tbl.get(aname), f"derived_ledger_kernel_reference.{grp}.{aname}", _DERIVED_LEDGER_INT_KEYS
+            )
+
 
 def _validate_dense_attention_bridge_section(dab: Mapping[str, Any]) -> None:
     acc = validate_mapping(
@@ -422,23 +474,29 @@ def _validate_dense_attention_bridge_section(dab: Mapping[str, Any]) -> None:
         "dense_attention_bridge_ledgers.accounting_seven_arch_table",
         non_empty=True,
     )
-    req_archs = (
-        "hubQwen3508B",
-        "hubQwen354B",
-        "hubQwen2505B",
-        "hubNemoChonk95B",
-        "hubDeepSeekV41",
-        "hubQwen38Flash180B",
-        "v80ParetoHubCanonical",
-    )
-    missing_archs = [k for k in req_archs if k not in acc]
+    missing_archs = [k for k in _SEVEN_ARCH_NAMES if k not in acc]
     if missing_archs:
         raise ValueError(f"accounting_seven_arch_table missing architectures: {missing_archs}")
-    for aname in req_archs:
+    for aname in _SEVEN_ARCH_NAMES:
         _validate_exact_keys_int(
             acc.get(aname),
             f"accounting_seven_arch_table.{aname}",
             ("nt", "banks", "d", "node_bytes_d"),
+        )
+
+    axes = validate_mapping(
+        dab.get("family_axes_seven_arch_table"),
+        "dense_attention_bridge_ledgers.family_axes_seven_arch_table",
+        non_empty=True,
+    )
+    missing_axes = [k for k in _SEVEN_ARCH_NAMES if k not in axes]
+    if missing_axes:
+        raise ValueError(f"family_axes_seven_arch_table missing architectures: {missing_axes}")
+    for aname in _SEVEN_ARCH_NAMES:
+        _validate_exact_keys_int(
+            axes.get(aname),
+            f"family_axes_seven_arch_table.{aname}",
+            ("rails", "nt", "banks", "tables_count", "tied_flag", "head", "tail_tiers", "draft"),
         )
 
     _validate_exact_keys_int(
@@ -463,7 +521,12 @@ def _validate_dense_attention_bridge_section(dab: Mapping[str, Any]) -> None:
         "wake_top_k_cap",
     ):
         validate_int(bc.get(fk), f"bridge_exact_constants.{fk}", min_val=1)
-    for bk in ("all_30_theorems_verified", "all_ready_verified", "native_net_obstruction_verified"):
+    for bk in (
+        "all_81_theorems_verified",
+        "all_ready_verified",
+        "seven_hub_models_nonempty_verified",
+        "shared_schedules_verified",
+    ):
         if not validate_bool(bc.get(bk), f"bridge_exact_constants.{bk}"):
             raise ValueError(f"bridge_exact_constants.{bk} must be True")
     archs = bc.get("seven_architectures")
@@ -474,6 +537,140 @@ def _validate_dense_attention_bridge_section(dab: Mapping[str, Any]) -> None:
         or len(set(archs)) != 7
     ):
         raise ValueError("bridge_exact_constants.seven_architectures must be 7 unique non-empty strings")
+
+
+def _validate_bridge_tail_tightening_section(btt: Mapping[str, Any]) -> None:
+    tbl = validate_mapping(
+        btt.get("seven_arch_tail_bytes_table"),
+        "bridge_tail_tightening_ledgers.seven_arch_tail_bytes_table",
+        non_empty=True,
+    )
+    missing_archs = [k for k in _SEVEN_ARCH_NAMES if k not in tbl]
+    if missing_archs:
+        raise ValueError(f"seven_arch_tail_bytes_table missing architectures: {missing_archs}")
+    for aname in _SEVEN_ARCH_NAMES:
+        _validate_exact_keys_int(
+            tbl.get(aname),
+            f"seven_arch_tail_bytes_table.{aname}",
+            (
+                "banks",
+                "d",
+                "per_bank_base_fp32_4096",
+                "per_bank_tight_fp16_4096_l2_m16",
+                "base_fp32_bytes_4096",
+                "tight_fp16_bytes_4096_l2_m16",
+            ),
+        )
+
+    _validate_exact_keys_int(
+        btt.get("tail_state_bytes_reference"),
+        "bridge_tail_tightening_ledgers.tail_state_bytes_reference",
+        (
+            "cross_slots_4096_p16_l0",
+            "cross_slots_4096_p16_l1",
+            "cross_slots_4096_p16_l2",
+            "d64_base_fp32_4096",
+            "d64_tight_fp16_4096_l2_m16",
+            "d128_base_fp32_4096",
+            "d128_tight_fp16_4096_l2_m16",
+        ),
+    )
+
+    tc = validate_mapping(
+        btt.get("tail_exact_constants"),
+        "bridge_tail_tightening_ledgers.tail_exact_constants",
+        non_empty=True,
+    )
+    for fk in (
+        "spike_numerator",
+        "spike_head_dim",
+        "spike_bound",
+        "fp16_max",
+        "rare_excess_half_lb",
+        "rare_width",
+        "rare_weighted_ub_ppb",
+        "cross_ce_raw_peak",
+        "cross_ce_h4_peak",
+    ):
+        validate_int(tc.get(fk), f"tail_exact_constants.{fk}", min_val=1)
+    if not validate_bool(tc.get("all_54_theorems_verified"), "tail_exact_constants.all_54_theorems_verified"):
+        raise ValueError("tail_exact_constants.all_54_theorems_verified must be True")
+    archs = tc.get("seven_architectures")
+    if (
+        not isinstance(archs, list)
+        or len(archs) != 7
+        or not all(isinstance(x, str) and x for x in archs)
+        or len(set(archs)) != 7
+    ):
+        raise ValueError("tail_exact_constants.seven_architectures must be 7 unique non-empty strings")
+
+
+def _validate_decode_regime_optimization_section(dro: Mapping[str, Any]) -> None:
+    tbl = validate_mapping(
+        dro.get("seven_arch_decode_table"),
+        "decode_regime_optimization_ledgers.seven_arch_decode_table",
+        non_empty=True,
+    )
+    missing_archs = [k for k in _SEVEN_ARCH_NAMES if k not in tbl]
+    if missing_archs:
+        raise ValueError(f"seven_arch_decode_table missing architectures: {missing_archs}")
+    for aname in _SEVEN_ARCH_NAMES:
+        _validate_exact_keys_int(
+            tbl.get(aname),
+            f"seven_arch_decode_table.{aname}",
+            ("d", "draft", "min_proj_saving_ns", "node_record_bytes_r1_b1"),
+        )
+
+    _validate_exact_keys_int(
+        dro.get("qwen25_7b_l4_ledgers"),
+        "decode_regime_optimization_ledgers.qwen25_7b_l4_ledgers",
+        (
+            "params_7b",
+            "resident_weight_bytes",
+            "unused_embed_bytes",
+            "active_weight_bytes",
+            "dense_kv_32k_bytes",
+            "dense_active_total_bytes",
+            "dense_floor_ns",
+            "node_record_bytes_int4",
+            "node_record_bytes_r4_b2",
+            "resident_tree_bytes_int4",
+            "smooth_slots_4_128",
+            "consistent_attn_bytes_272",
+            "consistent_attn_floor_ns_272",
+            "consistent_attn_bytes_276",
+            "consistent_attn_floor_ns_276",
+            "full_head_draft_bytes",
+            "qwen_gqa_blocks",
+            "batch5_active_weight_bytes",
+            "full_head_cycle_cap_bytes",
+            "quarter_cycle_cap_bytes",
+        ),
+    )
+
+    dc = validate_mapping(
+        dro.get("decode_exact_constants"),
+        "decode_regime_optimization_ledgers.decode_exact_constants",
+        non_empty=True,
+    )
+    for fk in ("emission90_num", "emission90_den"):
+        validate_int(dc.get(fk), f"decode_exact_constants.{fk}", min_val=1)
+    for bk in (
+        "all_149_theorems_verified",
+        "h128_orth_and_spike_verified",
+        "read_floors_verified",
+        "seven_decode_bridge_verified",
+    ):
+        if not validate_bool(dc.get(bk), f"decode_exact_constants.{bk}"):
+            raise ValueError(f"decode_exact_constants.{bk} must be True")
+    archs = dc.get("seven_architectures")
+    if (
+        not isinstance(archs, list)
+        or len(archs) != 7
+        or not all(isinstance(x, str) and x for x in archs)
+        or len(set(archs)) != 7
+    ):
+        raise ValueError("decode_exact_constants.seven_architectures must be 7 unique non-empty strings")
 
 
 def validate_specs_schema(data: Mapping[str, Any]) -> None:
@@ -632,6 +829,20 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
         validate_mapping(
             data.get("dense_attention_bridge_ledgers"),
             "dense_attention_bridge_ledgers",
+            non_empty=True,
+        )
+    )
+    _validate_bridge_tail_tightening_section(
+        validate_mapping(
+            data.get("bridge_tail_tightening_ledgers"),
+            "bridge_tail_tightening_ledgers",
+            non_empty=True,
+        )
+    )
+    _validate_decode_regime_optimization_section(
+        validate_mapping(
+            data.get("decode_regime_optimization_ledgers"),
+            "decode_regime_optimization_ledgers",
             non_empty=True,
         )
     )

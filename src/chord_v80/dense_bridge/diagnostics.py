@@ -3,19 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 
-"""Stage 4 Direct-Replacement Hook, Streamed Dense-vs-Bridge Diagnostics & Non-Vacuous 11-Gate Evaluator (Lean #48).
-
-Closes Round 1 audit items ``B03``, ``B04``, ``B08``, ``B11``, and ``B14``:
-- **FP32 RoPE Precision (`B14`):** Builds RoPE `(cos, sin)` in `torch.float32` and casts right before rotation.
-- **Streamed True Dense-vs-Bridge Routing TV (`B11`):** Computes `0.5 * sum_j |p_dense(t,j) - p_bridge(t,j)|` using
-  actual minimax surrogate weights on closed cells and exact weights on `E_exact ∪ O_t` (`0` `[B,H,T,T]`).
-- **Multi-Peak Top-8 Firing Leak (`B11`):** Measures dense peak mass share missed across ALL top-8 remote peaks!
-- **Chunked FP64 Certificate Diagnostics (`B08`):** Streams in `q_chunk=128` chunks (`< 32 MiB` temp on `0.5B/1.5B/7B`).
-- **Non-Vacuous 11-Gate Evaluator (`B03`):** Requires explicit measured `A8` + `calibration.fitted is True`,
-  strictly positive denominators (`fire_total`, `budget_kl_fire_total`, `routing_tv_count`, `md_dense_sum`,
-  `th_dense_sum`), non-negative finite metrics, strict `bool` parity, and explicit 11th gate
-  (`protected_free_generation_no_regression`) distinguishing `unevaluated` from `pass`!
-"""
+"""Stage 4 Direct-Replacement Hook, Streamed Dense-vs-Bridge Diagnostics & Non-Vacuous 11-Gate Evaluator (Lean #48)."""
 
 from __future__ import annotations
 
@@ -207,12 +195,11 @@ def compute_dense_vs_bridge_routing_tv_chunk_v80(
     if q_len == 0 or t_len == 0:
         return tv_sum, tv_cnt
 
-    # Precompute closed cell token intervals [tok_lo, tok_hi) for this chunk: [B, H_q, Q_len, F]
+    # Precompute closed cell page intervals [p_lo, p_hi) for this chunk: [B, H_q, Q_len, F]
     cn = frontier.closed_nodes.clamp(0, tree.n_nodes - 1)
     lvls = tree.node_level[cn]
     loc_i = cn - tree.level_offsets_t[lvls]
-    tok_lo_all = s_len + (loc_i << lvls) * p_sz
-    tok_hi_all = s_len + ((loc_i + 1) << lvls) * p_sz
+    p_lo_all, p_hi_all = loc_i << lvls, (loc_i + 1) << lvls
     cal_all = (
         torch.zeros_like(frontier.closed_lo, dtype=torch.float64)
         if calib_bias_slice is None
@@ -230,7 +217,7 @@ def compute_dense_vs_bridge_routing_tv_chunk_v80(
         qb_s = q_br_slice[:, :, s0:s1, :].to(br_dt) * scale_f
         lr_s, lb_s = lse_ref_slice[:, :, s0:s1].to(torch.float64), lse_br_slice[:, :, s0:s1].to(torch.float64)
         cv_s = frontier.closed_valid[:, :, s0:s1, :]
-        tlo_s, thi_s = tok_lo_all[:, :, s0:s1, :], tok_hi_all[:, :, s0:s1, :]
+        plo_s, phi_s = p_lo_all[:, :, s0:s1, :], p_hi_all[:, :, s0:s1, :]
         lo_s = frontier.closed_lo[:, :, s0:s1, :].to(torch.float64)
         w_s = frontier.closed_width[:, :, s0:s1, :].to(torch.float64).clamp_min(0.0)
         cal_s = cal_all[:, :, s0:s1, :]
@@ -245,33 +232,47 @@ def compute_dense_vs_bridge_routing_tv_chunk_v80(
 
         def _tile_scores(
             k0: int, k1: int, _qp: Tensor = q_pos, _ql: int = ql, _qr: Tensor = qr_s, _qb: Tensor = qb_s,
-            _fc: int = f_cnt, _tlo: Tensor = tlo_s, _thi: Tensor = thi_s, _cv: Tensor = cv_s,
+            _fc: int = f_cnt, _plo: Tensor = plo_s, _phi: Tensor = phi_s, _cv: Tensor = cv_s,
             _lo: Tensor = lo_s, _w: Tensor = w_s, _cal: Tensor = cal_s,
         ) -> tuple[Tensor, Tensor, Tensor]:
             kl = k1 - k0
             k_pos = torch.arange(k0, k1, device=dev, dtype=torch.int64)
             causal = (k_pos[None, :] <= _qp[:, None]).reshape(1, 1, _ql, kl)
-            kr_k = k_ref[:, :, k0:k1, :].to(torch.float64)
-            kb_k = k_br[:, :, k0:k1, :].to(br_dt)
+            kr_k, kb_k = k_ref[:, :, k0:k1, :].to(torch.float64), k_br[:, :, k0:k1, :].to(br_dt)
             if g_rep > 1:
-                kr_k = kr_k.repeat_interleave(g_rep, dim=1)
-                kb_k = kb_k.repeat_interleave(g_rep, dim=1)
+                kr_k, kb_k = kr_k.repeat_interleave(g_rep, dim=1), kb_k.repeat_interleave(g_rep, dim=1)
             sc_ref = torch.matmul(_qr.unsqueeze(2), kr_k.unsqueeze(2).transpose(-1, -2)).squeeze(2)
             sc_br = torch.matmul(_qb.unsqueeze(2), kb_k.unsqueeze(2).transpose(-1, -2)).squeeze(2).to(torch.float64)
-            eff_sc = sc_br.clone()
-            for fi in range(_fc):
-                tlo_f, thi_f = _tlo[:, :, :, fi : fi + 1], _thi[:, :, :, fi : fi + 1]
-                in_f = (
-                    _cv[:, :, :, fi : fi + 1]
-                    & (k_pos.reshape(1, 1, 1, kl) >= tlo_f)
-                    & (k_pos.reshape(1, 1, 1, kl) < thi_f)
+            p0 = max(0, (k0 - s_len) // p_sz)
+            p1 = max(p0, (k1 - 1 - s_len) // p_sz + 1)
+            n_p = p1 - p0
+            if n_p == 0 or _fc == 0:
+                return sc_ref, sc_br, causal
+            pg = torch.arange(p0, p1, device=dev, dtype=torch.int64).reshape(1, 1, 1, 1, n_p)
+            any_p = torch.zeros((b_sz, h_q, _ql, n_p), device=dev, dtype=torch.bool)
+            lo_p = torch.zeros((b_sz, h_q, _ql, n_p), device=dev, dtype=torch.float64)
+            w_p, cal_p = torch.zeros_like(lo_p), torch.zeros_like(lo_p)
+            for f0 in range(0, _fc, 32):
+                f1 = min(_fc, f0 + 32)
+                in_b = (
+                    _cv[:, :, :, f0:f1, None]
+                    & (pg >= _plo[:, :, :, f0:f1, None])
+                    & (pg < _phi[:, :, :, f0:f1, None])
                 )
-                fit_f = (
-                    minimax_fitted_score_v80(_lo[:, :, :, fi : fi + 1], _w[:, :, :, fi : fi + 1], sc_br)
-                    + _cal[:, :, :, fi : fi + 1]
-                )
-                eff_sc = torch.where(in_f, fit_f, eff_sc)
-            return sc_ref, eff_sc, causal
+                hit_b = in_b.any(dim=3)
+                idx_b = (f1 - f0 - 1) - in_b.flip(3).to(torch.uint8).argmax(dim=3)
+                lo_p = torch.where(hit_b, torch.gather(_lo[:, :, :, f0:f1], 3, idx_b), lo_p)
+                w_p = torch.where(hit_b, torch.gather(_w[:, :, :, f0:f1], 3, idx_b), w_p)
+                cal_p = torch.where(hit_b, torch.gather(_cal[:, :, :, f0:f1], 3, idx_b), cal_p)
+                any_p = any_p | hit_b
+            ge_s = (k_pos >= s_len).reshape(1, 1, 1, kl)
+            p_off = ((k_pos - s_len).clamp_min(0) // p_sz - p0).clamp(0, n_p - 1)
+            any_k = ge_s & any_p.index_select(-1, p_off)
+            fit_k = (
+                minimax_fitted_score_v80(lo_p.index_select(-1, p_off), w_p.index_select(-1, p_off), sc_br)
+                + cal_p.index_select(-1, p_off)
+            )
+            return sc_ref, torch.where(any_k, fit_k, sc_br), causal
 
         for k0 in range(0, max_k, ks_step):
             k1 = min(max_k, k0 + ks_step)
@@ -314,6 +315,7 @@ def _evaluate_layer_bridge_diagnostics_v80(
     sink_len: int, local_window: int, page_size: int, middle_b_open: int, anchor_b_open: int,
     tau_wake: float, calib_table: BucketCalibrationTableV80 | None = None,
     token_kl: Tensor | None = None, retrieval_meta: Mapping[str, Any] | None = None, q_chunk: int = 128,
+    compute_routing_tv: bool = True,
 ) -> dict[str, float]:
     """Streamed single-layer wake FN (=0), top-8 firing leak, true routing TV, certs & needle mass (`B04/B08/B11`)."""
     b_sz, h_q, t_len, d_h = (int(q_br.size(s)) for s in range(4))
@@ -397,14 +399,15 @@ def _evaluate_layer_bridge_diagnostics_v80(
         acc["kl_tot"] += (wt_c * ft_c.to(torch.float64)).sum()
         acc["kl_miss"] += (wt_c * ft_c.to(torch.float64) * missed_frac).sum()
 
-        # True dense-vs-bridge routing TV on chunk [q0:q1] (`B11`)
-        tv_s, tv_n = compute_dense_vs_bridge_routing_tv_chunk_v80(
-            q_ref[:, :, q0:q1, :], k_ref, part_ref["lse_all"][:, :, q0:q1],
-            q_br[:, :, q0:q1, :], k_br, out_c["lse_out"],
-            fr, tree_t, calib_bias_slice=cal_b,
-        )
-        acc["tv_sum"] += tv_s
-        acc["tv_cnt"] += tv_n
+        # True dense-vs-bridge routing TV on chunk [q0:q1] (`B11`, skipped when caller discards TV!)
+        if compute_routing_tv:
+            tv_s, tv_n = compute_dense_vs_bridge_routing_tv_chunk_v80(
+                q_ref[:, :, q0:q1, :], k_ref, part_ref["lse_all"][:, :, q0:q1],
+                q_br[:, :, q0:q1, :], k_br, out_c["lse_out"],
+                fr, tree_t, calib_bias_slice=cal_b,
+            )
+            acc["tv_sum"] += tv_s
+            acc["tv_cnt"] += tv_n
 
         # Chunked FP64 certificate widths (`B08`)
         w_cl = fr.closed_width.to(torch.float64).clamp_min(0.0)

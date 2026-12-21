@@ -12,10 +12,8 @@ import io
 import json
 import math
 import os
-import re
 import subprocess
 import sys
-import tempfile
 import types
 import weakref
 from contextlib import redirect_stderr, redirect_stdout
@@ -593,11 +591,6 @@ def test_b02_causality_b05_sentinel_b07_wake_and_cover_invariant() -> None:
 
 def test_b14_triton_12of12_ptxas_spills_3dtype_interpret_and_b08_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify 12/12 sm_89 ptxas 0/0 spills (`B14`), BF16/FP16/FP32 TRITON_INTERPRET parity & B08 cache."""
-    import triton
-    from triton.backends.compiler import GPUTarget
-    from triton.compiler import ASTSource
-    from triton.compiler import compile as triton_compile
-
     assert can_use_triton_bridge_v80(torch.zeros((1, 1, 16, 64))) is False
     clear_bridge_cuda_graph_cache_v80()
 
@@ -647,70 +640,75 @@ def test_b14_triton_12of12_ptxas_spills_3dtype_interpret_and_b08_cache(monkeypat
     assert proc.returncode == 0, f"TRITON_INTERPRET 3-dtype parity failed:\n{proc.stderr}"
 
     # ALL 6/6 Phase-1 TC (`mma.sync >= 24`, `0/0` spills) + ALL 12/12 Phase-2+3 (`0/0` spills) on `sm_89` (`B14`)!
-    tmod = _load_triton_bridge_module_v80()
-    assert tmod is not None
-    ptxas = Path(triton.__file__).parent / "backends" / "nvidia" / "bin" / "ptxas"
-    target = GPUTarget("cuda", 89, 32)
-    p1_checked, p23_checked = 0, 0
-    for dt_s in ("*bf16", "*fp16", "*fp32"):
-        for d_h in (64, 128):
-            sig_p1 = {
-                "Q_ptr": dt_s, "K_ptr": dt_s, "V_ptr": dt_s, "PHI_Q_ptr": "*i64", "Q_START_ptr": "*i64",
-                "O_OUT_ptr": "*fp32", "M_OUT_ptr": "*fp32", "L_OUT_ptr": "*fp32", "HAS_OUT_ptr": "*i8",
-                "Q_len": "i32", "T_len": "i32", "H_q": "i32", "H_kv": "i32", "G_rep": "i32",
-                "Sink_len": "i32", "Page_sz": "i32", "scale_f": "fp32",
-            }
-            c_p1 = triton_compile(
-                ASTSource(
-                    fn=tmod._triton_bridge_phase1_tc_kernel,
-                    signature=sig_p1,
-                    constexprs={"BLOCK_M": 16, "BLOCK_N": 16, "D_HEAD": d_h},
-                ),
-                target=target,
-                options={"num_warps": 4},
-            )
-            assert c_p1.asm["ptx"].count("mma.sync") >= 24, (dt_s, d_h)
-            ptx1 = Path(tempfile.gettempdir()) / f"chord_p1_{dt_s[1:]}_{d_h}.ptx"
-            ptx1.write_text(c_p1.asm["ptx"], encoding="utf-8")
-            rp1 = subprocess.run(
-                [str(ptxas), "-v", "--gpu-name=sm_89", str(ptx1), "-o", os.devnull],
-                capture_output=True, text=True, check=False,
-            )
-            m1 = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", rp1.stderr)
-            assert rp1.returncode == 0 and m1 and int(m1.group(1)) == 0 and int(m1.group(2)) == 0
-            p1_checked += 1
-
-            for uc in (False, True):
-                sig = {
-                    "Q_ptr": dt_s, "K_ptr": dt_s, "V_ptr": dt_s,
-                    "CNT_ptr": "*fp32", "VSUM_ptr": "*fp32", "CCENT_ptr": "*fp32",
-                    "CNODES_ptr": "*i64", "CVALID_ptr": "*i8",
-                    "CLO_ptr": "*fp32", "CWIDTH_ptr": "*fp32", "CBARX_ptr": "*fp32", "CCAL_ptr": "*fp32",
-                    "OPAGES_ptr": "*i64", "OVALID_ptr": "*i8", "Q_START_ptr": "*i64", "HAS_IN_ptr": "*i8",
-                    "O_OUT_ptr": "*fp32", "LSE_OUT_ptr": "*fp64", "M_OUT_ptr": "*fp32", "L_OUT_ptr": "*fp32",
-                    "Q_len": "i32", "T_len": "i32", "H_q": "i32", "H_kv": "i32", "G_rep": "i32", "N_nodes": "i32",
-                    "F_closed": "i32", "B_open": "i32", "Sink_len": "i32", "Page_sz": "i32", "scale_f": "fp32",
-                }
-                compiled = triton_compile(
-                    ASTSource(
-                        fn=tmod._triton_minimax_dyadic_bridge_tc_kernel,
-                        signature=sig,
-                        constexprs={"USE_CROSS": uc, "BLOCK_N": 16, "BLOCK_K": 16, "D_HEAD": d_h},
-                    ),
-                    target=target,
-                    options={"num_warps": 4},
-                )
-                ptx_p = Path(tempfile.gettempdir()) / f"chord_b14_{dt_s[1:]}_{d_h}_{int(uc)}.ptx"
-                ptx_p.write_text(compiled.asm["ptx"], encoding="utf-8")
-                res_p = subprocess.run(
-                    [str(ptxas), "-v", "--gpu-name=sm_89", str(ptx_p), "-o", os.devnull],
-                    capture_output=True, text=True, check=False,
-                )
-                assert res_p.returncode == 0, res_p.stderr
-                m_sp = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", res_p.stderr)
-                assert m_sp is not None and int(m_sp.group(1)) == 0 and int(m_sp.group(2)) == 0, res_p.stderr
-                p23_checked += 1
-    assert p1_checked == 6 and p23_checked == 12
+    # Run offline `triton_compile` in a clean TRITON_INTERPRET=0 subprocess to insulate against upstream
+    # Triton 3.9.0 `InterpretedFunction.__call__` global `_patch_lang` leaks from unrelated earlier tests.
+    assert _load_triton_bridge_module_v80() is not None
+    env_compile = dict(os.environ, TRITON_INTERPRET="0", PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    compile_script = "\n".join([
+        "import os, re, subprocess, tempfile",
+        "from pathlib import Path",
+        "import triton",
+        "from triton.backends.compiler import GPUTarget",
+        "from triton.compiler import ASTSource",
+        "from triton.compiler import compile as triton_compile",
+        "from chord_v80.dense_bridge.triton_bridge_kernels import _load_triton_bridge_module_v80",
+        "tmod = _load_triton_bridge_module_v80()",
+        "assert tmod is not None",
+        "ptxas = Path(triton.__file__).parent / 'backends' / 'nvidia' / 'bin' / 'ptxas'",
+        "target = GPUTarget('cuda', 89, 32)",
+        "p1_checked, p23_checked = 0, 0",
+        "for dt_s in ('*bf16', '*fp16', '*fp32'):",
+        "    for d_h in (64, 128):",
+        "        sig_p1 = {",
+        "            'Q_ptr': dt_s, 'K_ptr': dt_s, 'V_ptr': dt_s, 'PHI_Q_ptr': '*i64', 'Q_START_ptr': '*i64',",
+        "            'O_OUT_ptr': '*fp32', 'M_OUT_ptr': '*fp32', 'L_OUT_ptr': '*fp32', 'HAS_OUT_ptr': '*i8',",
+        "            'Q_len': 'i32', 'T_len': 'i32', 'H_q': 'i32', 'H_kv': 'i32', 'G_rep': 'i32',",
+        "            'Sink_len': 'i32', 'Page_sz': 'i32', 'scale_f': 'fp32',",
+        "        }",
+        "        c_p1 = triton_compile(",
+        "            ASTSource(fn=tmod._triton_bridge_phase1_tc_kernel, signature=sig_p1,",
+        "                      constexprs={'BLOCK_M': 16, 'BLOCK_N': 16, 'D_HEAD': d_h}),",
+        "            target=target, options={'num_warps': 4},",
+        "        )",
+        "        assert c_p1.asm['ptx'].count('mma.sync') >= 24, (dt_s, d_h)",
+        "        ptx1 = Path(tempfile.gettempdir()) / f'chord_p1_{dt_s[1:]}_{d_h}.ptx'",
+        "        ptx1.write_text(c_p1.asm['ptx'], encoding='utf-8')",
+        "        rp1 = subprocess.run([str(ptxas), '-v', '--gpu-name=sm_89', str(ptx1), '-o', os.devnull],",
+        "                             capture_output=True, text=True, check=False)",
+        "        m1 = re.search(r'(\\d+) bytes spill stores, (\\d+) bytes spill loads', rp1.stderr)",
+        "        assert rp1.returncode == 0 and m1 and int(m1.group(1)) == 0 and int(m1.group(2)) == 0, rp1.stderr",
+        "        p1_checked += 1",
+        "        for uc in (False, True):",
+        "            sig = {",
+        "                'Q_ptr': dt_s, 'K_ptr': dt_s, 'V_ptr': dt_s,",
+        "                'CNT_ptr': '*fp32', 'VSUM_ptr': '*fp32', 'CCENT_ptr': '*fp32',",
+        "                'CNODES_ptr': '*i64', 'CVALID_ptr': '*i8',",
+        "                'CLO_ptr': '*fp32', 'CWIDTH_ptr': '*fp32', 'CBARX_ptr': '*fp32', 'CCAL_ptr': '*fp32',",
+        "                'OPAGES_ptr': '*i64', 'OVALID_ptr': '*i8', 'Q_START_ptr': '*i64', 'HAS_IN_ptr': '*i8',",
+        "                'O_OUT_ptr': '*fp32', 'LSE_OUT_ptr': '*fp64', 'M_OUT_ptr': '*fp32', 'L_OUT_ptr': '*fp32',",
+        "                'Q_len': 'i32', 'T_len': 'i32', 'H_q': 'i32', 'H_kv': 'i32', 'G_rep': 'i32',",
+        "                'N_nodes': 'i32', 'F_closed': 'i32', 'B_open': 'i32', 'Sink_len': 'i32',",
+        "                'Page_sz': 'i32', 'scale_f': 'fp32',",
+        "            }",
+        "            compiled = triton_compile(",
+        "                ASTSource(fn=tmod._triton_minimax_dyadic_bridge_tc_kernel, signature=sig,",
+        "                          constexprs={'USE_CROSS': uc, 'BLOCK_N': 16, 'BLOCK_K': 16, 'D_HEAD': d_h}),",
+        "                target=target, options={'num_warps': 4},",
+        "            )",
+        "            ptx_p = Path(tempfile.gettempdir()) / f'chord_b14_{dt_s[1:]}_{d_h}_{int(uc)}.ptx'",
+        "            ptx_p.write_text(compiled.asm['ptx'], encoding='utf-8')",
+        "            res_p = subprocess.run([str(ptxas), '-v', '--gpu-name=sm_89', str(ptx_p), '-o', os.devnull],",
+        "                                   capture_output=True, text=True, check=False)",
+        "            assert res_p.returncode == 0, res_p.stderr",
+        "            m_sp = re.search(r'(\\d+) bytes spill stores, (\\d+) bytes spill loads', res_p.stderr)",
+        "            assert m_sp is not None and int(m_sp.group(1)) == 0 and int(m_sp.group(2)) == 0, res_p.stderr",
+        "            p23_checked += 1",
+        "assert p1_checked == 6 and p23_checked == 12",
+    ])
+    cproc = subprocess.run(
+        [sys.executable, "-c", compile_script], env=env_compile, capture_output=True, text=True, check=False
+    )
+    assert cproc.returncode == 0, f"sm_89 18/18 ptxas compile/spill check failed:\n{cproc.stderr}"
 
     # B08: Byte-capped thread-safe _CUDAGraphBridgeCacheV80 validation, byte eviction & oversized skip
     with pytest.raises(ValueError, match="max_entries"):
@@ -939,6 +937,130 @@ def test_b09_a3_b10_a8_b11_tv_and_b12_a9_witnesses() -> None:
             sink_len=4, local_window=64, page_size=16, middle_b_open=0, anchor_b_open=0, tau_wake=0.20, q_chunk=97,
         )
         assert ld_pk["fire_count"] >= 1.0 and ld_pk["alarm_fn_count"] == 0.0
+
+    # `#1704`: Exact `0.0` bit-parity of vectorized page-grid routing TV vs reference `for fi` loop + skip-TV flag!
+    def _ref_routing_tv_for_fi(
+        q_rs: torch.Tensor, k_r: torch.Tensor, q_bs: torch.Tensor, k_b: torch.Tensor,
+        fr: Any, tr: Any, cal: torch.Tensor | None,
+    ) -> float:
+        b_z, hq_z, ql_z, d_z = q_rs.shape
+        g_z = hq_z // int(k_r.size(1))
+        sc_f = 1.0 / math.sqrt(float(d_z))
+        cn_z = fr.closed_nodes.clamp(0, tr.n_nodes - 1)
+        lv_z = tr.node_level[cn_z]
+        li_z = cn_z - tr.level_offsets_t[lv_z]
+        tlo_z = tr.sink_len + (li_z << lv_z) * tr.page_size
+        thi_z = tr.sink_len + ((li_z + 1) << lv_z) * tr.page_size
+        cal_z = torch.zeros_like(fr.closed_lo, dtype=torch.float64) if cal is None else cal.to(torch.float64)
+        kr_e = (k_r.repeat_interleave(g_z, dim=1) if g_z > 1 else k_r).to(torch.float64)
+        kb_e = (k_b.repeat_interleave(g_z, dim=1) if g_z > 1 else k_b).to(tr.k_mean.dtype)
+        sr = torch.matmul(q_rs.to(torch.float64) * sc_f, kr_e.transpose(-1, -2))
+        sb = torch.matmul(q_bs.to(tr.k_mean.dtype) * sc_f, kb_e.transpose(-1, -2)).to(torch.float64)
+        k_all = torch.arange(int(k_r.size(2)), dtype=torch.int64).reshape(1, 1, 1, -1)
+        q_all = torch.arange(fr.q_start, fr.q_end, dtype=torch.int64).reshape(1, 1, -1, 1)
+        c_m = k_all <= q_all
+        eff = sb.clone()
+        for fi in range(int(fr.closed_valid.size(-1))):
+            in_f = fr.closed_valid[..., fi : fi + 1] & (k_all >= tlo_z[..., fi : fi + 1]) & (
+                k_all < thi_z[..., fi : fi + 1]
+            )
+            fit_f = (
+                minimax_fitted_score_v80(
+                    fr.closed_lo[..., fi : fi + 1].to(torch.float64),
+                    fr.closed_width[..., fi : fi + 1].to(torch.float64).clamp_min(0.0),
+                    sb,
+                )
+                + cal_z[..., fi : fi + 1]
+            )
+            eff = torch.where(in_f, fit_f, eff)
+        mr = torch.where(c_m, sr, -float("inf")).amax(dim=-1, keepdim=True)
+        mb = torch.where(c_m, eff, -float("inf")).amax(dim=-1, keepdim=True)
+        pr = torch.where(c_m, torch.exp((sr - mr).clamp_max(0.0)), 0.0)
+        pb = torch.where(c_m, torch.exp((eff - mb).clamp_max(0.0)), 0.0)
+        pr = pr / pr.sum(dim=-1, keepdim=True).clamp_min(1.0e-300)
+        pb = pb / pb.sum(dim=-1, keepdim=True).clamp_min(1.0e-300)
+        return float((0.5 * (pr - pb).abs().sum(dim=-1)).sum().item())
+
+    q_tv, k_tv, v_tv = _rand_qkv(b=1, h_q=4, h_kv=2, t=128, d=16, dtype=torch.float64, seed=1704)
+    q_tv2, k_tv2, _ = _rand_qkv(b=1, h_q=4, h_kv=2, t=128, d=16, dtype=torch.float64, seed=1705)
+    tr_tv = build_dyadic_moment_tree_v80(k_tv, v_tv, sink_len=4, page_size=16, acc_dtype=torch.float64)
+    cv_tv = build_per_query_cover_v80(q_start=64, q_end=128, local_window=16, tree=tr_tv, device=q_tv.device)
+    fr_tv = select_adaptive_frontier_v80(q_tv[:, :, 64:128, :] * 0.25, k_tv, tr_tv, cv_tv, b_open=2)
+    cal_tv = torch.linspace(-0.2, 0.2, fr_tv.closed_lo.numel(), dtype=torch.float64).reshape_as(fr_tv.closed_lo)
+    z_lse = torch.zeros((1, 4, 64), dtype=torch.float64)
+    ref_tv_val = _ref_routing_tv_for_fi(
+        q_tv2[:, :, 64:128, :], k_tv2, q_tv[:, :, 64:128, :], k_tv, fr_tv, tr_tv, cal_tv
+    )
+    for ks_t in (4, 17, 256):  # ks_t=4 hits pure-sink n_p==0 tile; ks_t=17 hits straddling page boundaries!
+        got_tv_s, got_tv_n = compute_dense_vs_bridge_routing_tv_chunk_v80(
+            q_tv2[:, :, 64:128, :], k_tv2, z_lse, q_tv[:, :, 64:128, :], k_tv, z_lse,
+            fr_tv, tr_tv, calib_bias_slice=cal_tv, q_sub=16, k_sub=ks_t,
+        )
+        assert float(got_tv_n.item()) == float(1 * 4 * 64)
+        assert abs(float(got_tv_s.item()) - ref_tv_val) < 1e-13
+    # `F01`: Exact default `k_sub=256` bit-equality on `T=513` (multi-tile reduction order preserved vs `9eedf76`!)
+    q513, k513, v513 = _rand_qkv(b=1, h_q=2, h_kv=1, t=513, d=16, dtype=torch.float64, seed=1709)
+    q513r, k513r, _ = _rand_qkv(b=1, h_q=2, h_kv=1, t=513, d=16, dtype=torch.float64, seed=1710)
+    tr513 = build_dyadic_moment_tree_v80(k513, v513, sink_len=4, page_size=16, acc_dtype=torch.float64)
+    cv513 = build_per_query_cover_v80(q_start=497, q_end=513, local_window=64, tree=tr513, device=q513.device)
+    fr513 = select_adaptive_frontier_v80(q513[:, :, 497:513, :] * 0.25, k513, tr513, cv513, b_open=4)
+    z513 = torch.zeros((1, 2, 16), dtype=torch.float64)
+    tv_def, _ = compute_dense_vs_bridge_routing_tv_chunk_v80(
+        q513r[:, :, 497:513, :], k513r, z513, q513[:, :, 497:513, :], k513, z513, fr513, tr513,
+    )
+    tv_256, _ = compute_dense_vs_bridge_routing_tv_chunk_v80(
+        q513r[:, :, 497:513, :], k513r, z513, q513[:, :, 497:513, :], k513, z513, fr513, tr513, k_sub=256,
+    )
+    assert float(tv_def.item()) == float(tv_256.item())
+    assert abs(float(tv_def.item()) - _ref_routing_tv_for_fi(
+        q513r[:, :, 497:513, :], k513r, q513[:, :, 497:513, :], k513, fr513, tr513, None
+    )) < 1e-13
+    # Counterexample A (`-2e29` + orthogonal key) exact TV == 0.0!
+    tv_so, tv_no = compute_dense_vs_bridge_routing_tv_chunk_v80(
+        torch.zeros_like(qn2[:, :, 96:97, :]), torch.zeros_like(kn_orth), torch.zeros((1, 1, 1), dtype=torch.float64),
+        qn2[:, :, 96:97, :], kn_orth, bo["lse_out"], fro, tro,
+    )
+    assert float((tv_so / tv_no).item()) == 0.0
+    # `compute_routing_tv=False` skips TV cleanly (`0.0` count) while preserving ALL other diagnostics bit-identically!
+    ld_with = _evaluate_layer_bridge_diagnostics_v80(
+        q_tv2, k_tv2, q_tv, k_tv, v_tv, arm="A5", layer_idx=1, anchor_layers=(0,),
+        sink_len=4, local_window=16, page_size=16, middle_b_open=2, anchor_b_open=2,
+        tau_wake=0.20, q_chunk=64, compute_routing_tv=True,
+    )
+    ld_skip = _evaluate_layer_bridge_diagnostics_v80(
+        q_tv2, k_tv2, q_tv, k_tv, v_tv, arm="A5", layer_idx=1, anchor_layers=(0,),
+        sink_len=4, local_window=16, page_size=16, middle_b_open=2, anchor_b_open=2,
+        tau_wake=0.20, q_chunk=64, compute_routing_tv=False,
+    )
+    assert ld_with["routing_tv_count"] > 0.0 and ld_skip["routing_tv_count"] == 0.0 and ld_skip["routing_tv_sum"] == 0.0
+    for k_d in ld_with:
+        if k_d not in ("routing_tv_sum", "routing_tv_count"):
+            assert ld_with[k_d] == ld_skip[k_d]
+    # 4-dtype FakeCUDA dispatch purity on vectorized `compute_dense_vs_bridge_routing_tv_chunk_v80` (`0` traps!)
+    class _TvFakeGuard(TorchDispatchMode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bad: list[str] = []
+        def __torch_dispatch__(self, func: Any, types_: Any, args: Any = (), kwargs: Any = None) -> Any:
+            s = str(func)
+            if any(b in s for b in ("lift_fresh", "_local_scalar_dense", "nonzero", "bincount", "linalg")):
+                self.bad.append(s)
+            return func(*args, **(kwargs or {}))
+    with FakeTensorMode():
+        for dt_tv in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+            qf_t = torch.empty((1, 4, 64, 16), device="cuda", dtype=dt_tv)
+            kf_t = torch.empty((1, 2, 64, 16), device="cuda", dtype=dt_tv)
+            vf_t = torch.empty((1, 2, 64, 16), device="cuda", dtype=dt_tv)
+            gd_t = _TvFakeGuard()
+            with gd_t:
+                trf = build_dyadic_moment_tree_v80(kf_t, vf_t, sink_len=4, page_size=16)
+                cvf = build_per_query_cover_v80(q_start=32, q_end=64, local_window=16, tree=trf, device=qf_t.device)
+                frf = select_adaptive_frontier_v80(qf_t[:, :, 32:64, :] * 0.25, kf_t, trf, cvf, b_open=2)
+                zlf = torch.empty((1, 4, 32), device="cuda", dtype=torch.float64)
+                tvs_f, tvn_f = compute_dense_vs_bridge_routing_tv_chunk_v80(
+                    qf_t[:, :, 32:64, :], kf_t, zlf, qf_t[:, :, 32:64, :], kf_t, zlf, frf, trf
+                )
+            assert not gd_t.bad and tvs_f.device.type == "cuda" and tvn_f.device.type == "cuda"
 
     # B10: Two-domain pooled A8 (non-empty domain + empty domain -> equals non-empty mean, NOT halved!) & q=0 -> 0 bias
     q10, k10, v10 = _rand_qkv(b=1, h_q=2, h_kv=1, t=64, d=16, dtype=torch.float64, seed=303)
@@ -1435,9 +1557,15 @@ def test_b01_real_monitor_b03_gates_b04_two_hop_and_cli(tmp_path: Path, monkeypa
                 {"text": " ".join(f"wt{j}y{j*19}s{j*23}" for j in range(180))},
             ]
         if "mbpp" in name:
+            # `#1696/#1697`: Simulate real MBPP boilerplate collision in eval half (3 cal + 3 eval; 2 clean needed)!
+            shared_bp = " ".join(f"cp{j}a{j*3}" for j in range(10, 32))
             return [
-                {"text": " ".join(f"cp{j}a{j*3}" for j in range(180)), "code": "r=1"},
-                {"text": " ".join(f"ce{j}b{j*5}" for j in range(180)), "code": "s=2"},
+                {"text": " ".join(f"cp{j}a{j*3}" for j in range(100)), "code": "r=1"},
+                {"text": " ".join(f"cp{j}a{j*3}" for j in range(100, 200)), "code": "r=2"},
+                {"text": " ".join(f"cp{j}a{j*3}" for j in range(200, 300)), "code": "r=3"},
+                {"text": f"boiler {shared_bp} tail", "code": "s=0"},                 # intra-doc collision (dropped!)
+                {"text": " ".join(f"ce{j}b{j*5}" for j in range(55)), "code": "s=1"},  # clean part 1 (<96 tok)
+                {"text": " ".join(f"ce{j}b{j*5}" for j in range(55, 130)), "code": "s=2"},  # clean part 2
             ]
         return [
             {"question": " ".join(f"mp{j}c{j*7}" for j in range(180)), "answer": "a1"},
@@ -1458,6 +1586,67 @@ def test_b01_real_monitor_b03_gates_b04_two_hop_and_cli(tmp_path: Path, monkeypa
         monitor_interval_s=0.05,
     )
     assert res_hf_split["cal_eval_split_mode"] == "document_level_before_packing"
+    assert res_hf_split["corpus_disjointness"]["disjoint_ok"] is True
+    # `F02/F03`: Direct tests for intra-row boundary, prefix truncation, row-boundary reset, blank lines & retrieval!
+    from chord_v80.dense_bridge.cli import _filter_hf_eval_16gram_clean_v80
+    class _IntTok:
+        def encode(self, txt: str, add_special_tokens: bool = False) -> list[int]:
+            return [int(x) for x in txt.split()]
+    cal_b = {"code": torch.arange(1, 33, dtype=torch.int64).reshape(1, 32)}
+    # (a) Intra-row 8+8 boundary dropped, blank lines skipped, retrieval passed through, tail beyond need skipped
+    ev_raw = tmp_path / "ev_boundary.jsonl"
+    d_head = " ".join(str(x) for x in [100, 101, 102, 103, 1, 2, 3, 4, 5, 6, 7, 8])          # 12 tok, ends 1..8
+    d_bad = " ".join(str(x) for x in [9, 10, 11, 12, 13, 14, 15, 16, 200, 201])              # hits 1..16 intra-row!
+    d_ok = " ".join(str(x) for x in list(range(301, 321)) + list(range(1, 17)))              # collision BEYOND 32!
+    d_tail = "401 402 403 404"                                                                # beyond need=32
+    d_prose = " ".join(str(x) for x in list(range(501, 533)) + list(range(301, 317)))        # unused suffix hits code
+    ev_raw.write_text(
+        "\n".join([
+            "",
+            json.dumps({"domain": "prose", "text": d_prose}),
+            json.dumps({"domain": "code", "text": d_head}),
+            "   ",
+            json.dumps({"domain": "code", "text": d_bad}),
+            json.dumps({"domain": "code", "text": d_ok}),
+            json.dumps({"domain": "code", "text": d_tail}),
+            json.dumps({"domain": "multi_decoy_retrieval", "text": "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ev_dedup = _filter_hf_eval_16gram_clean_v80(_IntTok(), cal_b, ev_raw, seq_len=32, batch_size=1, ngram=16)
+    kept_recs = [json.loads(ln) for ln in ev_dedup.read_text(encoding="utf-8").splitlines()]
+    assert [r["text"] for r in kept_recs if r["domain"] == "code"] == [d_head, d_ok]
+    assert [r["domain"] for r in kept_recs].count("multi_decoy_retrieval") == 1
+    # (b) Cross-row boundary collision straddling [0:32] and [32:64] MUST be kept!
+    ev_row = tmp_path / "ev_rowbound.jsonl"
+    r1 = " ".join(str(x) for x in list(range(600, 624)) + list(range(1, 9)))                 # row 0 ends with 1..8
+    r2 = " ".join(str(x) for x in list(range(9, 17)) + list(range(700, 724)))                # row 1 starts with 9..16
+    ev_row.write_text(
+        "\n".join(json.dumps({"domain": "code", "text": t}) for t in (r1, r2)) + "\n", encoding="utf-8"
+    )
+    ev_row_d = _filter_hf_eval_16gram_clean_v80(_IntTok(), cal_b, ev_row, seq_len=32, batch_size=2, ngram=16)
+    assert [json.loads(ln)["text"] for ln in ev_row_d.read_text(encoding="utf-8").splitlines()] == [r1, r2]
+    # Explicit user-supplied `--corpus-jsonl` with 16-gram overlap MUST STILL fail closed (`B10`)!
+    jsonl_ov = tmp_path / "corpus_overlap.jsonl"
+    ov_txt = " ".join(f"dup{i}x{i*7}" for i in range(180))
+    jsonl_ov.write_text(
+        "\n".join(json.dumps(r) for r in (
+            {"domain": "prose", "text": ov_txt}, {"domain": "prose", "text": ov_txt},
+            {"domain": "code", "text": " ".join(f"uc{i}" for i in range(180))},
+            {"domain": "code", "text": " ".join(f"ud{i}" for i in range(180))},
+            {"domain": "math", "text": " ".join(f"um{i}" for i in range(180))},
+            {"domain": "math", "text": " ".join(f"un{i}" for i in range(180))},
+            {"domain": "multi_decoy_retrieval", "text": " ".join(f"uh{i}" for i in range(180))},
+            {"domain": "multi_decoy_retrieval", "text": " ".join(f"uj{i}" for i in range(180))},
+        )) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="16-gram overlap"):
+        run_live_hf_dense_bridge_v80(
+            model_id="mock/qwen25-bridge", model_revision=rev_hex, device="cuda", dtype_str="float32",
+            seq_len=96, eval_batch_size=1, cal_batch_size=1, num_decoys=1, arms=("A0",),
+            sink_len=4, local_windows=(8,), page_size=8, corpus_jsonl=jsonl_ov, output_path=None,
+        )
     # Cover cal_batch_size == 0 HF disjoint eval_only path (`B10` R5)
     res_hf_ev0 = run_live_hf_dense_bridge_v80(
         model_id="mock/qwen25-bridge", model_revision=rev_hex, device="cuda", dtype_str="float32",

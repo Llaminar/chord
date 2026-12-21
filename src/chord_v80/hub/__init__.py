@@ -41,6 +41,7 @@ from chord_v80.hub.derived_ledger import (
     dyadic_sinks_v80,
     dyadic_slots_v80,
     dyadic_work_v80,
+    is_policy_aligned_v80,
     solve_constrained_pareto_v80,
     weakest_provenance_v80,
 )
@@ -130,6 +131,7 @@ __all__ = [
     "find_lake_executable",
     "get_registered_lean_theorems",
     "hash_dataset_splits_v80",
+    "is_policy_aligned_v80",
     "lake_hash_bytes",
     "lake_hash_text",
     "lean_hash_str",

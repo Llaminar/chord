@@ -265,21 +265,12 @@ def run_self_test_v80(device: str = "cpu") -> dict[str, Any]:
         and bool(fc_audit["passed"])
     )
     return {
-        "schema_version": DENSE_BRIDGE_SCHEMA_V80,
-        "synthetic_verification_only": True,
-        "self_test_passed": passed,
-        "gap_bound_ok": gap_bound_ok,
-        "gap_formula_err": gap_formula_err,
-        "fit_max_excess": fit_max_excess,
-        "shift_inv_err": shift_inv_err,
-        "fit_5k_ok": fit_5k_ok,
-        "cert_lse_ok": cert_lse_ok,
-        "cert_out_ok": cert_out_ok,
-        "aligned_exact_err": aligned_exact_err,
-        "sterbenz_5k_finite": sterbenz_5k_finite,
-        "sterbenz_5k_err": sterbenz_5k_err,
-        "wake_triggered_on_needle": wake_triggered_on_needle,
-        "fakecuda_4dtype_audit": fc_audit,
+        "schema_version": DENSE_BRIDGE_SCHEMA_V80, "synthetic_verification_only": True,
+        "self_test_passed": passed, "gap_bound_ok": gap_bound_ok, "gap_formula_err": gap_formula_err,
+        "fit_max_excess": fit_max_excess, "shift_inv_err": shift_inv_err, "fit_5k_ok": fit_5k_ok,
+        "cert_lse_ok": cert_lse_ok, "cert_out_ok": cert_out_ok, "aligned_exact_err": aligned_exact_err,
+        "sterbenz_5k_finite": sterbenz_5k_finite, "sterbenz_5k_err": sterbenz_5k_err,
+        "wake_triggered_on_needle": wake_triggered_on_needle, "fakecuda_4dtype_audit": fc_audit,
         "triton_bridge_kernel_src_sha256": hashlib.sha256(TRITON_BRIDGE_KERNEL_SRC.encode()).hexdigest(),
     }
 
@@ -301,35 +292,21 @@ def run_smoke_v80(device: str = "cpu") -> dict[str, Any]:
     }
     two_hop_t = torch.randint(1, 125, (1, 64), generator=g_sm, dtype=torch.int64).to(dev)
     res = run_dense_bridge_ablation_v80(
-        model,
-        eval_batches,
-        cal_batches=cal_batches,
+        model, eval_batches, cal_batches=cal_batches,
         retrieval_meta={"probe_mode": "competition", "query_pos": 63, "needle_pos": 10},
         two_hop_batch=two_hop_t,
         two_hop_meta={"probe_mode": "two_hop_associative", "query_pos": 63, "needle_pos": 10, "hop2_pos": 24},
-        arms=CANONICAL_BRIDGE_ARMS_V80,
-        sink_len=4,
-        local_window=8,
-        page_size=8,
-        middle_b_open=2,
-        anchor_b_open=4,
-        num_features_a9=16,
-        chunk_v=32,
-        token_chunk=32,
-        q_chunk=32,
+        arms=CANONICAL_BRIDGE_ARMS_V80, sink_len=4, local_window=8, page_size=8,
+        middle_b_open=2, anchor_b_open=4, num_features_a9=16, chunk_v=32, token_chunk=32, q_chunk=32,
         use_cuda_graph=False,
     )
     return {
-        "schema_version": DENSE_BRIDGE_SCHEMA_V80,
-        "synthetic_verification_only": True,
-        "smoke_passed": True,
-        "arms_evaluated": sorted(res["arms"].keys()),
-        "a0_kl": res["arms"]["A0"]["mean_terminal_kl"],
-        "a4_kl": res["arms"]["A4"]["mean_terminal_kl"],
+        "schema_version": DENSE_BRIDGE_SCHEMA_V80, "synthetic_verification_only": True,
+        "smoke_passed": True, "arms_evaluated": sorted(res["arms"].keys()),
+        "a0_kl": res["arms"]["A0"]["mean_terminal_kl"], "a4_kl": res["arms"]["A4"]["mean_terminal_kl"],
         "a8_kl": res["arms"]["A8"]["mean_terminal_kl"],
         "sound_alarm_fn_total": res["diagnostics"]["sound_alarm_fn_total"],
-        "exact_cell_parity_ok": res["exact_cell_parity_ok"],
-        "acceptance_gates": res["acceptance_gates"],
+        "exact_cell_parity_ok": res["exact_cell_parity_ok"], "acceptance_gates": res["acceptance_gates"],
     }
 
 
@@ -404,33 +381,68 @@ def _build_hf_doc_disjoint_jsonl_v80() -> tuple[Path, Path, list[str]]:
     return _split_jsonl_cal_eval_docs_v80(merged_p)
 
 
+def _filter_hf_eval_16gram_clean_v80(
+    tok: Any, cal_batches: dict[str, torch.Tensor], eval_jsonl: Path, *,
+    seq_len: int, batch_size: int, ngram: int = 16,
+) -> Path:
+    """Drop HF `eval` docs whose packed intra-row `ngram` hits `cal`/other splits (exact prefix + row bounds)."""
+    sl = int(seq_len)
+    need_tokens = int(batch_size) * sl
+    seen: dict[tuple[int, ...], str] = {}
+    for dom_c, t_c in cal_batches.items():
+        tag_c = f"cal_{dom_c}"
+        for row in t_c.detach().to("cpu", dtype=torch.int64).reshape(-1, int(t_c.shape[-1])).tolist():
+            for i in range(max(0, len(row) - ngram + 1)):
+                seen[tuple(row[i : i + ngram])] = tag_c
+    tails: dict[str, list[int]] = {}
+    tok_cnt: dict[str, int] = {}
+    kept: list[str] = []
+    for raw in eval_jsonl.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        rec = json.loads(raw)
+        dom, txt = str(rec.get("domain", "")), str(rec.get("text", ""))
+        if dom not in ("prose", "code", "math"):
+            kept.append(raw)
+            continue
+        pos = tok_cnt.get(dom, 0)
+        if not txt.strip() or pos >= need_tokens:
+            continue
+        used = [int(i) for i in tok.encode(txt, add_special_tokens=False)][: need_tokens - pos]
+        ngs: list[tuple[int, ...]] = []
+        seg_tail, off, u_idx, u_len = tails.get(dom, []), pos % sl, 0, len(used)
+        while u_idx < u_len:
+            take = min(sl - off, u_len - u_idx)
+            seg = seg_tail + used[u_idx : u_idx + take]
+            for i in range(max(0, len(seg) - ngram + 1)):
+                ngs.append(tuple(seg[i : i + ngram]))
+            off += take
+            u_idx += take
+            if off == sl:
+                off, seg_tail = 0, []
+            else:
+                seg_tail = seg[-(ngram - 1) :]
+        tag_e = f"eval_{dom}"
+        if any((prev := seen.get(g)) is not None and prev != tag_e for g in ngs):
+            continue
+        for g in ngs:
+            seen[g] = tag_e
+        tails[dom], tok_cnt[dom] = seg_tail, pos + u_len
+        kept.append(raw)
+    out_p = eval_jsonl.parent / "eval_dedup.jsonl"
+    out_p.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return out_p
+
+
 @torch.no_grad()
 def run_live_hf_dense_bridge_v80(
-    *,
-    model_id: str,
-    model_revision: str | None = None,
-    device: str = "cuda",
-    dtype_str: str = "bfloat16",
-    seq_len: int = 4096,
-    eval_batch_size: int = 1,
-    cal_batch_size: int = 1,
-    num_decoys: int = 8,
-    arms: Sequence[str] = CANONICAL_BRIDGE_ARMS_V80,
-    sink_len: int = 4,
-    local_windows: Sequence[int] = (64, 256),
-    page_size: int = 16,
-    middle_b_open: int = 32,
-    anchor_b_open: int = 64,
-    tau_wake: float = 0.20,
-    bucket_edges: tuple[float, ...] = DEFAULT_WIDTH_BUCKET_EDGES_V80,
-    calib_eta: float = 2.0,
-    num_features_a9: int = 64,
-    chunk_v: int = 4096,
-    token_chunk: int = 512,
-    q_chunk: int = 128,
-    corpus_jsonl: Path | None = None,
-    output_path: Path | None = None,
-    monitor_interval_s: float = 10.0,
+    *, model_id: str, model_revision: str | None = None, device: str = "cuda", dtype_str: str = "bfloat16",
+    seq_len: int = 4096, eval_batch_size: int = 1, cal_batch_size: int = 1, num_decoys: int = 8,
+    arms: Sequence[str] = CANONICAL_BRIDGE_ARMS_V80, sink_len: int = 4, local_windows: Sequence[int] = (64, 256),
+    page_size: int = 16, middle_b_open: int = 32, anchor_b_open: int = 64, tau_wake: float = 0.20,
+    bucket_edges: tuple[float, ...] = DEFAULT_WIDTH_BUCKET_EDGES_V80, calib_eta: float = 2.0,
+    num_features_a9: int = 64, chunk_v: int = 4096, token_chunk: int = 512, q_chunk: int = 128,
+    corpus_jsonl: Path | None = None, output_path: Path | None = None, monitor_interval_s: float = 10.0,
 ) -> dict[str, Any]:
     """CUDA-only fail-closed live HF Stage 4 10-arm Dense Attention Bridge evaluation (`B01/B03/B04/B10`)."""
     if not str(device).startswith("cuda") or not torch.cuda.is_available():
@@ -465,6 +477,10 @@ def run_live_hf_dense_bridge_v80(
             device=dev, corpus_jsonl=cal_jsonl,
         )
         cal_batches = {dom: t for dom, t in cal_raw.items() if dom != "multi_decoy_retrieval"}
+        if corpus_jsonl is None:
+            eval_jsonl = _filter_hf_eval_16gram_clean_v80(
+                tok, cal_batches, eval_jsonl, seq_len=int(seq_len), batch_size=eval_bs
+            )
         eval_batches, ret_meta, _ = load_real_4domain_corpus_v80(
             tok, seq_len=int(seq_len), batch_size=eval_bs, num_decoys=int(num_decoys),
             decoy_sweep_counts=(int(num_decoys),), device=dev, corpus_jsonl=eval_jsonl,
@@ -514,54 +530,33 @@ def run_live_hf_dense_bridge_v80(
     t_start = time.perf_counter()
     mon_ctx: Any = (
         GPUMonitorThreadV80(
-            interval_s=float(monitor_interval_s),
-            low_gpu_util_threshold_pct=20.0,
-            strict_stop_and_fix=True,
+            interval_s=float(monitor_interval_s), low_gpu_util_threshold_pct=20.0, strict_stop_and_fix=True
         )
-        if dev.type == "cuda"
-        else nullcontext(None)
+        if dev.type == "cuda" else nullcontext(None)
     )
     window_reports: dict[str, Any] = {}
     with mon_ctx as mon:
         for w_val in local_windows:
             wi = int(w_val)
             rep_w = run_dense_bridge_ablation_v80(
-                model,
-                eval_batches,
-                cal_batches=cal_batches if cal_batches else None,
-                retrieval_meta=ret_meta,
-                two_hop_batch=two_hop_batch,
-                two_hop_meta=two_hop_meta,
-                arms=arms,
-                sink_len=int(sink_len),
-                local_window=wi,
-                page_size=int(page_size),
-                middle_b_open=int(middle_b_open),
-                anchor_b_open=int(anchor_b_open),
-                tau_wake=float(tau_wake),
-                bucket_edges=bucket_edges,
-                calib_eta=float(calib_eta),
-                num_features_a9=int(num_features_a9),
-                chunk_v=int(chunk_v),
-                token_chunk=int(token_chunk),
-                q_chunk=int(q_chunk),
-                monitor=mon,
-                progress_label=f"W={wi}",
+                model, eval_batches, cal_batches=cal_batches if cal_batches else None,
+                retrieval_meta=ret_meta, two_hop_batch=two_hop_batch, two_hop_meta=two_hop_meta,
+                arms=arms, sink_len=int(sink_len), local_window=wi, page_size=int(page_size),
+                middle_b_open=int(middle_b_open), anchor_b_open=int(anchor_b_open),
+                tau_wake=float(tau_wake), bucket_edges=bucket_edges, calib_eta=float(calib_eta),
+                num_features_a9=int(num_features_a9), chunk_v=int(chunk_v), token_chunk=int(token_chunk),
+                q_chunk=int(q_chunk), monitor=mon, progress_label=f"W={wi}",
             )
             rep_w["exact_cell_parity_ok"] = bool(rep_w["exact_cell_parity_ok"] and self_test_ok)
             rep_w["acceptance_gates"] = evaluate_stage4_acceptance_gates_v80(rep_w)
             window_reports[f"W{wi}"] = rep_w
             if output_path is not None:
-                part_path = Path(f"{output_path}.partial.json")
                 part_payload = {
-                    "schema_version": DENSE_BRIDGE_SCHEMA_V80,
-                    "partial_checkpoint": True,
-                    "completed_windows": list(window_reports.keys()),
-                    "model_id": model_id,
-                    "model_revision": resolved_rev,
-                    "window_reports": window_reports,
+                    "schema_version": DENSE_BRIDGE_SCHEMA_V80, "partial_checkpoint": True,
+                    "completed_windows": list(window_reports.keys()), "model_id": model_id,
+                    "model_revision": resolved_rev, "window_reports": window_reports,
                 }
-                atomic_write_text(part_path, dumps_strict_rfc8259(part_payload))
+                atomic_write_text(Path(f"{output_path}.partial.json"), dumps_strict_rfc8259(part_payload))
         gpu_telemetry: dict[str, Any] = (
             {
                 "samples": list(mon.samples), "step_timings": list(mon.step_timings),

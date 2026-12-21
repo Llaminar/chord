@@ -23,6 +23,7 @@ import torch.nn as nn
 from chord_v80 import hub
 from chord_v80.hub import (
     citations,
+    derived_ledger,
     hf_unwrap,
     json_strict,
     lean_bridge,
@@ -629,14 +630,35 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["derived_ledger_executable_hub_ledgers"]["executable_hub_witnesses"].__setitem__(
             "core_theorems_verified", False
         ),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["executable_hub_witnesses"].__setitem__(
+            "all_59_theorems_verified", False
+        ),
         lambda d: d["derived_ledger_executable_hub_ledgers"]["executable_hub_witnesses"]["tiny_spec"].__setitem__(
             "ready", False
         ),
+        lambda d: d["derived_ledger_executable_hub_ledgers"]["derived_ledger_kernel_reference"][
+            "probe_main_seven_arch"
+        ].pop("hubQwen2505B", None),
         lambda d: d["dense_attention_bridge_ledgers"]["accounting_seven_arch_table"].pop("hubQwen2505B", None),
+        lambda d: d["dense_attention_bridge_ledgers"]["family_axes_seven_arch_table"].pop("hubQwen2505B", None),
         lambda d: d["dense_attention_bridge_ledgers"]["bridge_exact_constants"].__setitem__(
-            "all_30_theorems_verified", False
+            "all_81_theorems_verified", False
         ),
         lambda d: d["dense_attention_bridge_ledgers"]["bridge_exact_constants"].__setitem__(
+            "seven_architectures", ["hubQwen2505B"]
+        ),
+        lambda d: d["bridge_tail_tightening_ledgers"]["seven_arch_tail_bytes_table"].pop("hubQwen2505B", None),
+        lambda d: d["bridge_tail_tightening_ledgers"]["tail_exact_constants"].__setitem__(
+            "all_54_theorems_verified", False
+        ),
+        lambda d: d["bridge_tail_tightening_ledgers"]["tail_exact_constants"].__setitem__(
+            "seven_architectures", ["hubQwen2505B"]
+        ),
+        lambda d: d["decode_regime_optimization_ledgers"]["seven_arch_decode_table"].pop("hubQwen2505B", None),
+        lambda d: d["decode_regime_optimization_ledgers"]["decode_exact_constants"].__setitem__(
+            "all_149_theorems_verified", False
+        ),
+        lambda d: d["decode_regime_optimization_ledgers"]["decode_exact_constants"].__setitem__(
             "seven_architectures", ["hubQwen2505B"]
         ),
     ):
@@ -1394,3 +1416,109 @@ def test_run_provenance_runtime_env_probes(monkeypatch: pytest.MonkeyPatch) -> N
     )
     no_torch_env = provenance.collect_runtime_env_v80(probe_packages=True)
     assert no_torch_env["torch_version"] is None and no_torch_env["cuda_available"] is False
+
+
+def test_derived_ledger_module47_r12_full_parity_and_coverage() -> None:
+    """Verify Lean Module #47 R12 bit-exact kernel parity, Aligned predicate, and all derived_ledger branches."""
+    dl = derived_ledger
+    assert dl.dyadic_work_v80(0) == 0
+    for t_len in (1, 16, 259, 260, 275, 276, 324):
+        assert dl.dyadic_work_v80(t_len) == sum(dl.dyadic_cost_v80(i + 1) for i in range(t_len))
+    assert dl.dyadic_sinks_v80(100) == 0 and dl.dyadic_sinks_v80(260) == 4
+    assert dl.dyadic_pages_v80(276) == 1 and dl.dyadic_slots_v80(3, 8) == 14
+    assert dl.dyadic_closures_v80(dl.dyadic_depth_v80(324), 323) >= 1
+    assert dl.dyadic_charged_with_v80(24, 4096) < dl.dense_causal_pairs_v80(4096)
+    assert dl.ceil_ns_v80(1, 100) == 10**9
+    assert dl.PortV80().to_dict()["m"] == 1
+    assert dl.weakest_provenance_v80("PROVED", "MEASURED_HW") == "MEASURED_HW"
+    with pytest.raises(ValueError, match="at least one"):
+        dl.weakest_provenance_v80()
+    with pytest.raises(ValueError, match="Invalid provenance"):
+        dl.weakest_provenance_v80("BAD")  # type: ignore[arg-type]
+
+    live = specs_schema.load_lean_certified_specs(LIVE_SPECS_PATH, verify_hashes=False)
+    canon_specs = live["hub_specs"]["canonical"]
+    kref = live["derived_ledger_executable_hub_ledgers"]["derived_ledger_kernel_reference"]
+    probe_hw = dl.HardwareProfileV80(
+        name="probeHardware", vram_bytes=24_000_000_000, hbm_bytes_per_sec=300_000_000_000,
+        peak_flops_per_sec=121_000_000_000_000, compute_eff_pct=100, bw_eff_pct=100, sm_count=58,
+    )
+    fields = tuple(kref["canonical_t324_m2_resident_draft"].keys())
+    for aname, sentry in canon_specs.items():
+        d_m = sentry["d"]
+        for mode_k, en_draft in (("probe_main_seven_arch", False), ("probe_mtp_seven_arch", True)):
+            pol = dl.DeploymentPolicyV80(
+                weight_bytes=2, state_bytes_per_elem=4, kv_bytes_per_elem=2, batch_size=1, seq_len=1,
+                kv_dim_per_bank=2 * d_m, dyadic_node_groups=10, group_price=4 * d_m + 4, build_charge=24,
+                offload_external_tables=True, adam_master=False, enable_draft=en_draft,
+                mem_budget_bytes=24_000_000_000, latency_ceiling_ns=1_000_000_000, kl_ceiling=1.0,
+            )
+            assert dl.is_policy_aligned_v80(sentry, pol) is True
+            ld = dl.derive_resource_ledger_v80(sentry, pol, probe_hw, spec_name=aname)
+            for fk in fields:
+                assert getattr(ld, fk) == kref[mode_k][aname][fk]
+    # Misaligned policies fail is_policy_aligned_v80 cleanly
+    c_spec = canon_specs["v80ParetoHubCanonical"]
+    assert not dl.is_policy_aligned_v80(c_spec, dl.DeploymentPolicyV80(kv_dim_per_bank=1024))
+    assert not dl.is_policy_aligned_v80(c_spec, dl.DeploymentPolicyV80(kv_dim_per_bank=8192, group_price=100))
+    assert not dl.is_policy_aligned_v80(c_spec, dl.DeploymentPolicyV80(kv_dim_per_bank=8192, build_charge=19))
+    # T=324, M=2, resident tables, adamMaster, enableDraft=True matches kernel bit-for-bit!
+    pol324 = dl.DeploymentPolicyV80(
+        batch_size=2, seq_len=324, offload_external_tables=False, adam_master=True, enable_draft=True,
+    )
+    ld324 = dl.derive_resource_ledger_v80(c_spec, pol324, probe_hw, spec_name="C_324")
+    for fk in fields:
+        assert getattr(ld324, fk) == kref["canonical_t324_m2_resident_draft"][fk]
+    assert ld324.to_dict()["spec_name"] == "C_324"
+
+    # Dense attention, tied vocab, AdamW (non-master), and unsupported op branches
+    pol_def = dl.DeploymentPolicyV80(seq_len=4096)
+    ld_c = dl.derive_resource_ledger_v80(c_spec, None, dl.NVIDIA_L4_PROFILE_V80, spec_name="C")
+    ld_dense = dl.derive_resource_ledger_v80(live["hub_specs"]["ablations"]["ablateDenseAttn"], pol_def)
+    ld_adam = dl.derive_resource_ledger_v80(live["hub_specs"]["ablations"]["ablateAdamW"], pol_def)
+    ld_tied = dl.derive_resource_ledger_v80(live["hub_specs"]["ablations"]["ablateTiedVocab"], pol_def)
+    assert ld_dense.n_full_attn == 12 and ld_adam.optimizer_state_bytes == 8 * ld_adam.trainable_params
+    assert ld_c.trainable_params - ld_tied.trainable_params == ld_c.lexicon_params
+    # Unsupported op kind raises ValueError (bypass evaluate_pareto_hub_spec_v80 check via monkeypatch-free spec check)
+    with pytest.raises(ValueError, match="Materialize"):
+        dl.derive_resource_ledger_v80({"ablation": "x"})
+    bad_ready = {**c_spec, "chunk": 0}
+    with pytest.raises(ValueError, match="ready=False"):
+        dl.derive_resource_ledger_v80(bad_ready)
+    for bad_fn in (
+        lambda: dl.ProvenancedValueV80(1.0, "BAD", "s"),  # type: ignore[arg-type]
+        lambda: dl.ProvenancedValueV80(None, "PROVED", "s"),
+        lambda: dl.ProvenancedValueV80(float("nan"), "PROVED", "s"),
+        lambda: dl.DeploymentPolicyV80(kv_dim_per_bank=15),
+        lambda: dl.DeploymentPolicyV80(kl_ceiling=-0.1),
+        lambda: dl.HardwareProfileV80("x", 1, 1, 1, compute_eff_pct=0),
+    ):
+        with pytest.raises(ValueError):
+            bad_fn()
+
+    # solve_constrained_pareto_v80 full branch coverage (measured/analytical/inconsistent/mismatch/unmeasured/ceilings)
+    c_a = dl.ParetoCandidateV80(
+        "A", ld_c, dl.ProvenancedValueV80(0.02, "SAMPLED_EVAL", "t"),
+        60_000_000, "l4", timing_attested=True, execution_identity="A",
+    )
+    c_z = dl.ParetoCandidateV80(
+        "Z", ld_tied, dl.ProvenancedValueV80(0.01, "SAMPLED_EVAL", "t"),
+        60_000_000, "l4", timing_attested=True, execution_identity="Z",
+    )
+    c_an = dl.ParetoCandidateV80("AN", ld_tied, dl.ProvenancedValueV80(0.01, "PROVED", "t"))
+    c_bad = dl.ParetoCandidateV80("BAD", ld_tied, dl.ProvenancedValueV80(0.01, "PROVED", "t"), 1, "fake")
+    c_unm = dl.ParetoCandidateV80("UNM", ld_tied, dl.ProvenancedValueV80(None, "UNAVAILABLE", "none"))
+    res_m = dl.solve_constrained_pareto_v80(
+        [c_a, c_z, c_an, c_bad, c_unm], policy=pol_def, enforce_hw_vram=False, require_measured_latency=True,
+    )
+    assert res_m["selected_name"] == "Z" and res_m["selected_weakest_provenance"] == "SAMPLED_EVAL"
+    res_a = dl.solve_constrained_pareto_v80(
+        [c_an], policy=None, kl_ceiling=0.5, mem_budget_bytes=10**15, latency_ceiling_ns=10**12, enforce_hw_vram=False,
+    )
+    assert res_a["selected_name"] == "AN" and res_a["selected_weakest_provenance"] == "ANALYTICAL_ESTIMATE"
+    res_none = dl.solve_constrained_pareto_v80([c_a], policy=pol_def, mem_budget_bytes=1, enforce_hw_vram=True)
+    assert res_none["selected_name"] is None
+    with pytest.raises(ValueError, match="non-empty"):
+        dl.solve_constrained_pareto_v80([])
+    with pytest.raises(ValueError, match="5 strictly positive"):
+        dl.solve_constrained_pareto_v80([c_a], prices=(1.0, 0.0, 1.0, 1.0, 1.0))

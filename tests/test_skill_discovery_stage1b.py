@@ -151,79 +151,40 @@ def test_stage1b_config_validation_and_admission_plan() -> None:
     assert cli_mod.build_stage1b_arg_parser_v80().parse_args([]).exact_gram_dim_limit == 4096
 
     bad_configs = [
-        {"regime": "invalid"},
-        {"rank": True},
-        {"rank": 0},
-        {"rank": 8, "tc_rank_pad": 4},
-        {"source_ffn_layers": (), "recip_ffn_layers": ()},
-        {"source_ffn_layers": (1, 2), "recip_ffn_layers": (1,)},
-        {"n_train_steps": 4, "eval_checkpoints": (0, 2)},
-        {"learning_rate": 1e-5, "min_lr": 2e-5},
-        {"learning_rate": float("nan")},
-        {"learning_rate": 0.0},
-        {"learning_rate": True},
-        {"prose_ppl_val_cap": 0.9},
-        {"gkd_jsd_beta": 1.5},
-        {"dose_grid": ()},
-        {"tangent_alphas": (0.0, 0.5)},
+        {"regime": "invalid"}, {"rank": True}, {"rank": 0}, {"rank": 8, "tc_rank_pad": 4},
+        {"source_ffn_layers": (), "recip_ffn_layers": ()}, {"source_ffn_layers": (1, 2), "recip_ffn_layers": (1,)},
+        {"n_train_steps": 4, "eval_checkpoints": (0, 2)}, {"learning_rate": 1e-5, "min_lr": 2e-5},
+        {"learning_rate": float("nan")}, {"learning_rate": 0.0}, {"learning_rate": True},
+        {"prose_ppl_val_cap": 0.9}, {"gkd_jsd_beta": 1.5}, {"dose_grid": ()}, {"tangent_alphas": (0.0, 0.5)},
     ]
     for kw in bad_configs:
         with pytest.raises(ValueError):
             cfg_mod.Stage1BConfigV80(**kw).validate()
 
     # 1. Full admission with ample budget
+    opt_ok = {"mixer_controls": 100.0, "k7_byte": 100.0, "short_ablations": 50.0, "exploratory_alignments": 20.0}
     p_ok = cfg_mod.select_stage1b_admission_plan_v80(
-        t_fixed_sec=60.0,
-        stage_unit_costs_sec={"eval": (4, 10.0)},
-        t_sandbox_sec=10.0,
-        t_report_sec=5.0,
-        optional_stage_costs_sec={
-            "mixer_controls": 100.0,
-            "k7_byte": 100.0,
-            "short_ablations": 50.0,
-            "exploratory_alignments": 20.0,
-        },
-        measured_peak_vram_gib=12.0,
-        k7_coresident_vram_gib=18.0,
-        cfg=cfg,
+        t_fixed_sec=60.0, stage_unit_costs_sec={"eval": (4, 10.0)}, t_sandbox_sec=10.0, t_report_sec=5.0,
+        optional_stage_costs_sec=opt_ok, measured_peak_vram_gib=12.0, k7_coresident_vram_gib=18.0, cfg=cfg,
     )
-    assert p_ok["admitted"] is True
-    assert p_ok["run_k7_byte"] is True and p_ok["dropped_optional_stages"] == []
+    assert p_ok["admitted"] is True and p_ok["run_k7_byte"] is True and p_ok["dropped_optional_stages"] == []
 
     # 2. VRAM shedding of k7_byte + sequential wall shedding of remaining optional stages
+    opt_sh = {"mixer_controls": 300.0, "k7_byte": 300.0, "short_ablations": 200.0, "exploratory_alignments": 150.0}
     p_shed = cfg_mod.select_stage1b_admission_plan_v80(
-        t_fixed_sec=2800.0,
-        stage_unit_costs_sec={"eval": (1, 100.0)},
-        t_sandbox_sec=10.0,
-        t_report_sec=5.0,
-        optional_stage_costs_sec={
-            "mixer_controls": 300.0,
-            "k7_byte": 300.0,
-            "short_ablations": 200.0,
-            "exploratory_alignments": 150.0,
-        },
-        measured_peak_vram_gib=15.0,
-        k7_coresident_vram_gib=21.5,
-        cfg=cfg,
+        t_fixed_sec=2800.0, stage_unit_costs_sec={"eval": (1, 100.0)}, t_sandbox_sec=10.0, t_report_sec=5.0,
+        optional_stage_costs_sec=opt_sh, measured_peak_vram_gib=15.0, k7_coresident_vram_gib=21.5, cfg=cfg,
     )
-    assert p_shed["admitted"] is True
-    assert p_shed["run_k7_byte"] is False
-    assert "k7_byte_vram_exceeded" in p_shed["dropped_optional_stages"]
-    assert "mixer_controls" in p_shed["dropped_optional_stages"]
-    assert p_shed["run_mixer_controls"] is False
+    assert p_shed["admitted"] is True and p_shed["run_k7_byte"] is False and p_shed["run_mixer_controls"] is False
+    drops = p_shed["dropped_optional_stages"]
+    assert "k7_byte_vram_exceeded" in drops and "mixer_controls" in drops
 
     # 3. Fail-closed rejection when mandatory core exceeds wall OR measured VRAM exceeds cap
     p_rej = cfg_mod.select_stage1b_admission_plan_v80(
-        t_fixed_sec=3500.0,
-        stage_unit_costs_sec={"eval": (1, 100.0)},
-        t_sandbox_sec=5.0,
-        t_report_sec=5.0,
-        optional_stage_costs_sec={},
-        measured_peak_vram_gib=22.0,
-        cfg=cfg,
+        t_fixed_sec=3500.0, stage_unit_costs_sec={"eval": (1, 100.0)}, t_sandbox_sec=5.0, t_report_sec=5.0,
+        optional_stage_costs_sec={}, measured_peak_vram_gib=22.0, cfg=cfg,
     )
-    assert p_rej["admitted"] is False
-    assert p_rej["action"] == "fail_closed_feasibility_report"
+    assert p_rej["admitted"] is False and p_rej["action"] == "fail_closed_feasibility_report"
     assert len(p_rej["untestable_hypotheses"]) == 2
 
 
@@ -290,80 +251,49 @@ def test_stage1b_panels_subdivision_tokenizer_parity_and_complete_packing() -> N
     assert (in_tr == 2 and in_sel == 0) or (in_tr == 0 and in_sel == 2)
 
     # B02 Round 3 witness: 90 triplets + 4 singletons (= 274) MUST pack exact 128/16/130 via joint 2D subset-sum DP!
-    cal_triplets: list[dict[str, Any]] = []
-    for gi in range(90):
-        for k in range(3):
-            cal_triplets.append(
-                {"task_id": f"tri_{gi}_{k}", "prompt": f"def tri_{gi}(x):\n", "code": f"    return x + {gi}\n"}
-            )
-    for si in range(4):
-        cal_triplets.append(
-            {"task_id": f"sng_{si}", "prompt": f"def sng_{si}(x):\n", "code": f"    return x * {si + 1}\n"}
-        )
-    man_tri = {"splits": {**man["splits"], "cal_train": cal_triplets, "wt2_train": wt2_256}}
-    sp_tri = pan_mod.subdivide_stage1b_dev_manifest_v80(man_tri, seed=13)["splits"]
+    cal_triplets = [
+        {"task_id": f"tri_{gi}_{k}", "prompt": f"def tri_{gi}(x):\n", "code": f"    return x + {gi}\n"}
+        for gi in range(90) for k in range(3)
+    ] + [
+        {"task_id": f"sng_{si}", "prompt": f"def sng_{si}(x):\n", "code": f"    return x * {si + 1}\n"}
+        for si in range(4)
+    ]
+    sp_tri = pan_mod.subdivide_stage1b_dev_manifest_v80(
+        {"splits": {**man["splits"], "cal_train": cal_triplets, "wt2_train": wt2_256}}, seed=13
+    )["splits"]
     assert (len(sp_tri["source_train"]), len(sp_tri["source_sel"]), len(sp_tri["recip_cal"])) == (128, 16, 130)
     for gi in range(90):
-        buckets = {
-            nm
-            for nm in ("source_train", "source_sel", "recip_cal")
+        assert len({
+            nm for nm in ("source_train", "source_sel", "recip_cal")
             if any(str(r["task_id"]).startswith(f"tri_{gi}_") for r in sp_tri[nm])
-        }
-        assert len(buckets) == 1
-    # Infeasible duplicate fixture (91 triplets + 1 singleton = 274 -> 128 == 2 mod 3 impossible!) MUST fail closed!
-    cal_infeas: list[dict[str, Any]] = []
-    for gi in range(91):
-        for k in range(3):
-            cal_infeas.append(
-                {"task_id": f"inf_{gi}_{k}", "prompt": f"def inf_{gi}(x):\n", "code": f"    return x + {gi}\n"}
-            )
-    cal_infeas.append({"task_id": "inf_s0", "prompt": "def inf_s0(x):\n", "code": "    return 0\n"})
-    with pytest.raises(ValueError, match="No exact atomic cal_train partition"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(
-            {"splits": {**man["splits"], "cal_train": cal_infeas, "wt2_train": wt2_256}}, seed=13
-        )
-
-    # Negative guards on subdivision
-    with pytest.raises(ValueError, match="splits"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80({})
-    bad_forb = {"splits": {**man["splits"], "functional_test": []}}
-    with pytest.raises(ValueError, match="Forbidden"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(bad_forb)
-    bad_inv = {"splits": {k: v for k, v in man["splits"].items() if k != "wt2_val"}}
-    with pytest.raises(ValueError, match="Unexpected split inventory"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(bad_inv)
-    bad_ov = {
-        "splits": {
-            **man["splits"],
-            "functional_val": [dict(man["splits"]["cal_train"][0])],
-        }
-    }
-    with pytest.raises(ValueError, match="overlap"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(bad_ov)
-    bad_tiny = {"splits": {**man["splits"], "cal_train": man["splits"]["cal_train"][:2]}}
-    with pytest.raises(ValueError, match=">= 3"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(bad_tiny)
-    bad_wt2_tiny = {"splits": {**man["splits"], "wt2_train": ["only one doc"]}}
-    with pytest.raises(ValueError, match="wt2_train must have >= 2"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(bad_wt2_tiny)
-    all_dup_wt2 = {"splits": {**man["splits"], "wt2_train": ["same doc", "  SAME   DOC  "]}}
-    with pytest.raises(ValueError, match="No exact atomic wt2_train partition"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(all_dup_wt2)
-    # All identical cal_train rows -> single duplicate group cannot populate 3 nonempty splits
-    all_dup = {
-        "splits": {
-            **man["splits"],
-            "cal_train": [{**man["splits"]["cal_train"][0], "task_id": f"d{i}"} for i in range(4)],
-        }
-    }
-    with pytest.raises(ValueError, match="No exact atomic cal_train partition"):
-        pan_mod.subdivide_stage1b_dev_manifest_v80(all_dup)
+        }) == 1
+    # Infeasible duplicate fixture (91 triplets + 1 singleton = 274) & negative subdivision guards
+    cal_infeas = [
+        {"task_id": f"inf_{gi}_{k}", "prompt": f"def inf_{gi}(x):\n", "code": f"    return x + {gi}\n"}
+        for gi in range(91) for k in range(3)
+    ] + [{"task_id": "inf_s0", "prompt": "def inf_s0(x):\n", "code": "    return 0\n"}]
+    sp_base = man["splits"]
+    for pat, bad_m in (
+        ("No exact atomic cal_train partition", {"splits": {**sp_base, "cal_train": cal_infeas, "wt2_train": wt2_256}}),
+        ("splits", {}),
+        ("Forbidden", {"splits": {**sp_base, "functional_test": []}}),
+        ("Unexpected split inventory", {"splits": {k: v for k, v in sp_base.items() if k != "wt2_val"}}),
+        ("overlap", {"splits": {**sp_base, "functional_val": [dict(sp_base["cal_train"][0])]}}),
+        (">= 3", {"splits": {**sp_base, "cal_train": sp_base["cal_train"][:2]}}),
+        ("wt2_train must have >= 2", {"splits": {**sp_base, "wt2_train": ["only one doc"]}}),
+        ("No exact atomic wt2_train partition", {"splits": {**sp_base, "wt2_train": ["same doc", "  SAME   DOC  "]}}),
+        (
+            "No exact atomic cal_train partition",
+            {"splits": {**sp_base, "cal_train": [{**sp_base["cal_train"][0], "task_id": f"d{i}"} for i in range(4)]}},
+        ),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            pan_mod.subdivide_stage1b_dev_manifest_v80(bad_m, seed=13)
 
     # Tokenizer parity & B08 Round 3 fail-closed serialized-tokenizer enforcement
     tok_a = SyntheticByteTokenizerV80(vocab_size=130, offset=0)
     tok_b = SyntheticByteTokenizerV80(vocab_size=130, offset=0)
     tok_c = SyntheticByteTokenizerV80(vocab_size=130, offset=3)
-    # Default (live path): synthetic tokenizers WITHOUT tokenizer.json or backend_tokenizer MUST fail closed!
     with pytest.raises(ValueError, match="authentic serialized tokenizer specs"):
         pan_mod.verify_identical_tokenizers_v80(tok_a, tok_b, vocab_size_teacher=130, vocab_size_student=130)
     res_tok = pan_mod.verify_identical_tokenizers_v80(
@@ -374,29 +304,25 @@ def test_stage1b_panels_subdivision_tokenizer_parity_and_complete_packing() -> N
         tok_a, tok_b, expected_tokenizer_sha256=res_tok["student_tokenizer_sha256"], allow_synthetic_probe_fallback=True
     )
     assert res_pin["pinned_sha256_verified"] is True
-    with pytest.raises(ValueError, match="pinned expected_tokenizer_sha256"):
-        pan_mod.verify_identical_tokenizers_v80(
+    for pat, t_fn in (
+        ("pinned expected_tokenizer_sha256", lambda: pan_mod.verify_identical_tokenizers_v80(
             tok_a, tok_b, expected_tokenizer_sha256="0" * 64, allow_synthetic_probe_fallback=True
-        )
-    with pytest.raises(ValueError, match="vocab_size"):
-        pan_mod.verify_identical_tokenizers_v80(tok_a, tok_b, vocab_size_teacher=130, vocab_size_student=128)
-    with pytest.raises(ValueError, match="probe"):
-        pan_mod.verify_identical_tokenizers_v80(tok_a, tok_c)
+        )),
+        ("vocab_size", lambda: pan_mod.verify_identical_tokenizers_v80(
+            tok_a, tok_b, vocab_size_teacher=130, vocab_size_student=128
+        )),
+        ("probe", lambda: pan_mod.verify_identical_tokenizers_v80(tok_a, tok_c)),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            t_fn()
 
     class _MockVocabTok:
         def __init__(
-            self,
-            vocab: dict[str, int],
-            eos: int = 0,
-            specials: list[int] | None = None,
-            backend_json: str | None = None,
-            tok_file: Path | None = None,
+            self, vocab: dict[str, int], eos: int = 0, specials: list[int] | None = None,
+            backend_json: str | None = None, tok_file: Path | None = None,
         ) -> None:
-            self._v = vocab
-            self.vocab_size = len(vocab)
-            self.eos_token_id = eos
-            self.bos_token_id = None
-            self.pad_token_id = 1
+            self._v, self.vocab_size, self.eos_token_id = vocab, len(vocab), eos
+            self.bos_token_id, self.pad_token_id = None, 1
             self.all_special_ids = [0, 1] if specials is None else specials
             if backend_json is not None:
                 self.backend_tokenizer = types.SimpleNamespace(to_str=lambda: backend_json)
@@ -409,29 +335,19 @@ def test_stage1b_panels_subdivision_tokenizer_parity_and_complete_packing() -> N
         def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
             return [0]
 
-    t1 = _MockVocabTok({"a": 0, "b": 1})
-    t2 = _MockVocabTok({"a": 0, "b": 1})
-    t3 = _MockVocabTok({"a": 0, "c": 1})
-    t4 = _MockVocabTok({"a": 0, "b": 1}, eos=1)
-    t5 = _MockVocabTok({"a": 0, "b": 1}, specials=[0])
+    t1, t2, t3 = _MockVocabTok({"a": 0, "b": 1}), _MockVocabTok({"a": 0, "b": 1}), _MockVocabTok({"a": 0, "c": 1})
+    t4, t5 = _MockVocabTok({"a": 0, "b": 1}, eos=1), _MockVocabTok({"a": 0, "b": 1}, specials=[0])
     t_b1 = _MockVocabTok({"a": 0, "b": 1}, backend_json='{"merges":["a b"]}')
     t_b1_dup = _MockVocabTok({"a": 0, "b": 1}, backend_json='{"merges":["a b"]}')
     t_b2 = _MockVocabTok({"a": 0, "b": 1}, backend_json='{"merges":["b a"]}')
-    # Without backend_tokenizer/tokenizer.json -> rejected unless allow_synthetic_probe_fallback=True
-    with pytest.raises(ValueError, match="authentic serialized tokenizer specs"):
-        pan_mod.verify_identical_tokenizers_v80(t1, t2)
     assert pan_mod.verify_identical_tokenizers_v80(t1, t2, allow_synthetic_probe_fallback=True)["identical"] is True
-    # Authentic serialized backend_tokenizer JSON passes with default allow_synthetic_probe_fallback=False!
     assert pan_mod.verify_identical_tokenizers_v80(t_b1, t_b1_dup)["identical"] is True
-    with pytest.raises(ValueError, match="mapping mismatch"):
-        pan_mod.verify_identical_tokenizers_v80(t1, t3)
-    with pytest.raises(ValueError, match="eos_token_id"):
-        pan_mod.verify_identical_tokenizers_v80(t1, t4)
-    with pytest.raises(ValueError, match="all_special_ids"):
-        pan_mod.verify_identical_tokenizers_v80(t1, t5)
-    # B08: Same vocab & probes, DIFFERENT backend merges -> MUST reject via canonical digest!
-    with pytest.raises(ValueError, match="canonical digest mismatch"):
-        pan_mod.verify_identical_tokenizers_v80(t_b1, t_b2)
+    for pat, x_t, y_t in (
+        ("authentic serialized tokenizer specs", t1, t2), ("mapping mismatch", t1, t3),
+        ("eos_token_id", t1, t4), ("all_special_ids", t1, t5), ("canonical digest mismatch", t_b1, t_b2),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            pan_mod.verify_identical_tokenizers_v80(x_t, y_t)
 
     # B03 witnesses: completion "xy" AND already EOS-terminated over-length completion MUST BOTH preserve EOS!
     dev = torch.device("cpu")
@@ -553,17 +469,15 @@ def test_full_input_lora_adapter_spectral_metrics_placement_and_rollback() -> No
     spec_z = ad_z.spectral_metrics_f64()
     assert float(spec_z["frob_norm"].item()) == 0.0 and float(spec_z["effective_rank"].item()) == 0.0
 
-    # Validation guards on FullInputLoRAAdapterV80
-    with pytest.raises(ValueError):
-        fia_mod.FullInputLoRAAdapterV80(nn.Identity(), rank=2)
-    with pytest.raises(ValueError):
-        fia_mod.FullInputLoRAAdapterV80(base, rank=99)
-    with pytest.raises(ValueError):
-        fia_mod.FullInputLoRAAdapterV80(base, rank=2, init_a=torch.zeros(5, 2))
-    with pytest.raises(ValueError):
-        fia_mod.FullInputLoRAAdapterV80(base, rank=2, init_b=torch.zeros(5, 2))
-
-    # Placement controls across hybrid & dense models + transactional attach/detach/snapshot/restore
+    # Validation guards on FullInputLoRAAdapterV80 & placement controls across hybrid/dense models
+    for bad_fn in (
+        lambda: fia_mod.FullInputLoRAAdapterV80(nn.Identity(), rank=2),
+        lambda: fia_mod.FullInputLoRAAdapterV80(base, rank=99),
+        lambda: fia_mod.FullInputLoRAAdapterV80(base, rank=2, init_a=torch.zeros(5, 2)),
+        lambda: fia_mod.FullInputLoRAAdapterV80(base, rank=2, init_b=torch.zeros(5, 2)),
+    ):
+        with pytest.raises(ValueError):
+            bad_fn()
     mod_hyb = SyntheticCausalModelV80(64, 8, 16, [True, False, True, False], seed=1)
     mod_dns = SyntheticCausalModelV80(64, 8, 16, [False, False], seed=2)
     mod_gdn = SyntheticCausalModelV80(64, 8, 16, [True, True], seed=3)
@@ -574,12 +488,9 @@ def test_full_input_lora_adapter_spectral_metrics_placement_and_rollback() -> No
     assert fia_mod.select_stage1b_placement_sites_v80(mod_hyb, mode="gdn_mixer") == [(0, "mixer"), (2, "mixer")]
     assert fia_mod.select_stage1b_placement_sites_v80(mod_hyb, mode="full_attn_mixer") == [(1, "mixer"), (3, "mixer")]
     assert len(fia_mod.select_stage1b_placement_sites_v80(mod_hyb, mode="both_boundary")) == 6
-    with pytest.raises(ValueError):
-        fia_mod.select_stage1b_placement_sites_v80(mod_dns, mode="gdn_mixer")
-    with pytest.raises(ValueError):
-        fia_mod.select_stage1b_placement_sites_v80(mod_gdn, mode="full_attn_mixer")
-    with pytest.raises(ValueError):
-        fia_mod.select_stage1b_placement_sites_v80(mod_hyb, mode="unknown")
+    for m_chk, mode_chk in ((mod_dns, "gdn_mixer"), (mod_gdn, "full_attn_mixer"), (mod_hyb, "unknown")):
+        with pytest.raises(ValueError):
+            fia_mod.select_stage1b_placement_sites_v80(m_chk, mode=mode_chk)
 
     # Transactional rollback if a later site fails
     orig_l0_down = mod_hyb.layers[0].down_proj
@@ -693,16 +604,15 @@ def test_tiled_token_kd_exact_fwd_bwd_width_mismatch_and_chain_rule() -> None:
     assert float(loss_z.item()) == 0.0 and hs_z.grad is not None and float(hs_z.grad.abs().max().item()) == 0.0
 
     # Validation errors
-    with pytest.raises(ValueError):
-        kd_mod.tiled_token_kd_loss_v80(torch.zeros(4), h_t, w_s, w_t)
-    with pytest.raises(ValueError):
-        kd_mod.tiled_token_kd_loss_v80(h_s0[:2], h_t, w_s, w_t)
-    with pytest.raises(ValueError):
-        kd_mod.tiled_token_kd_loss_v80(h_s0, h_t, w_s[:5], w_t)
-    with pytest.raises(ValueError):
-        kd_mod.tiled_token_kd_loss_v80(h_s0, h_t, w_s, w_t, objective="bad")
-    with pytest.raises(ValueError):
-        kd_mod.tiled_token_kd_loss_v80(h_s0, h_t, w_s, w_t, objective="jsd", beta=1.0)
+    for bad_kd in (
+        lambda: kd_mod.tiled_token_kd_loss_v80(torch.zeros(4), h_t, w_s, w_t),
+        lambda: kd_mod.tiled_token_kd_loss_v80(h_s0[:2], h_t, w_s, w_t),
+        lambda: kd_mod.tiled_token_kd_loss_v80(h_s0, h_t, w_s[:5], w_t),
+        lambda: kd_mod.tiled_token_kd_loss_v80(h_s0, h_t, w_s, w_t, objective="bad"),
+        lambda: kd_mod.tiled_token_kd_loss_v80(h_s0, h_t, w_s, w_t, objective="jsd", beta=1.0),
+    ):
+        with pytest.raises(ValueError):
+            bad_kd()
 
     # Exact token-vs-byte chain rule decomposition (rev_kl & fwd_kl + 5 syntax classes + empty edge)
     bkt = torch.arange(v_sz, dtype=torch.int64) % 4  # intentionally many tokens per byte bucket!
@@ -893,10 +803,12 @@ def test_tangent_observatory_and_local_transport_rank8_and_nulls() -> None:
         lambda: (h0, torch.tensor(1.0, dtype=torch.float64)), [ad], w, alphas=(0.0, 1.0),
     )
     assert unres["unresolved"] is True and unres["deriv_converged"] is False
-    with pytest.raises(ValueError):
-        tan_mod.measure_fisher_tangent_and_barrier_v80(lambda: (h0, torch.tensor(0.0)), [], w)
-    with pytest.raises(ValueError):
-        tan_mod.measure_fisher_tangent_and_barrier_v80(lambda: (h0, torch.tensor(0.0)), [ad], w, h_step=0.0)
+    for bad_fn in (
+        lambda: tan_mod.measure_fisher_tangent_and_barrier_v80(lambda: (h0, torch.tensor(0.0)), [], w),
+        lambda: tan_mod.measure_fisher_tangent_and_barrier_v80(lambda: (h0, torch.tensor(0.0)), [ad], w, h_step=0.0),
+    ):
+        with pytest.raises(ValueError):
+            bad_fn()
 
     # Signed log-prob agreement & relative branch RMS dose
     sd_v = torch.tensor([1.0, -2.0, 0.5, 0.25], dtype=torch.float64)
@@ -904,18 +816,17 @@ def test_tangent_observatory_and_local_transport_rank8_and_nulls() -> None:
     assert abs(float(ag_pos["weighted_cosine"].item()) - 1.0) < 1e-12
     assert abs(float(ag_pos["sign_agreement"].item()) - 1.0) < 1e-12
     ag_neg = tan_mod.measure_signed_logprob_agreement_v80(sd_v, -sd_v, weights=torch.ones(4))
-    assert abs(float(ag_neg["weighted_cosine"].item()) + 1.0) < 1e-12
-    assert float(ag_neg["sign_agreement"].item()) == 0.0
-    with pytest.raises(ValueError):
-        tan_mod.measure_signed_logprob_agreement_v80(sd_v, sd_v[:2])
-
+    assert abs(float(ag_neg["weighted_cosine"].item()) + 1.0) < 1e-12 and float(ag_neg["sign_agreement"].item()) == 0.0
     dose = tan_mod.calibrate_relative_branch_rms_dose_v80(h0, h0 * 0.2, target_dose=0.05, row_mask=msk)
     assert abs(float(dose["current_dose"].item()) - 0.2) < 1e-12
     assert abs(float(dose["scale_to_target"].item()) - 0.25) < 1e-12
-    with pytest.raises(ValueError):
-        tan_mod.calibrate_relative_branch_rms_dose_v80(h0, h0[:2], target_dose=0.01)
-    with pytest.raises(ValueError):
-        tan_mod.calibrate_relative_branch_rms_dose_v80(h0, h0, target_dose=0.0)
+    for bad_fn in (
+        lambda: tan_mod.measure_signed_logprob_agreement_v80(sd_v, sd_v[:2]),
+        lambda: tan_mod.calibrate_relative_branch_rms_dose_v80(h0, h0[:2], target_dose=0.01),
+        lambda: tan_mod.calibrate_relative_branch_rms_dose_v80(h0, h0, target_dose=0.0),
+    ):
+        with pytest.raises(ValueError):
+            bad_fn()
 
     # Per-site alignment (exploratory True & False), sample-count invariance, rank-r tail cancellation & nulls
     hb_c, hr_c = torch.randn(20, 8, dtype=torch.float64), torch.randn(20, 6, dtype=torch.float64)
@@ -1034,13 +945,9 @@ def test_stage1b_exact_blocked_cholesky_woodbury_parity_and_live_shapes(
     assert bool(torch.isfinite(sol_nr).all().item()) and float(sol_nr.abs().max().item()) == 0.0
 
     # R1-07 witness: simulated CUDAGraph capture + 1-launch replay + clear_chol_panel_graph_cache_v80
-    cap_cnt = [0]
-    rep_cnt = [0]
+    cap_cnt, rep_cnt = [0], [0]
 
     class _SimGraph:
-        def __init__(self) -> None:
-            self._fn: Any = None
-
         def replay(self) -> None:
             rep_cnt[0] += 1
 
@@ -1060,30 +967,22 @@ def test_stage1b_exact_blocked_cholesky_woodbury_parity_and_live_shapes(
         assert bool(ok_g1.item()) and bool(ok_g2.item()) and cap_cnt[0] == 1 and rep_cnt[0] == 2
         assert torch.allclose(l_g1, l_g2) and torch.allclose(inv_g1, inv_g2)
         assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 1
-        # R1-07 exact retained static tensor byte ceiling (3*m^2*8 + 9 bytes/entry) & hit-before-eviction!
         ent_20 = next(iter(lt_mod._CHOL_PANEL_GRAPH_CACHE.values()))
         assert ll_mod._chol_entry_bytes(ent_20) == 3 * 20 * 20 * 8 + 9
-        # Replaying an existing cached entry at exact capacity MUST NOT evict or recapture!
         old_cap = cap_cnt[0]
         mp_ctx.setattr(ll_mod, "_MAX_CHOL_GRAPH_CACHE_BYTES", 3 * 20 * 20 * 8 + 9)
         l_g3, _, ok_g3 = lt_mod._chol_block_cached_f64(spd20)
         assert bool(ok_g3.item()) and cap_cnt[0] == old_cap and torch.allclose(l_g3, l_g1)
         mp_ctx.setattr(ll_mod, "_MAX_CHOL_GRAPH_CACHE_BYTES", 32 * 1024 * 1024)
-        # Astra Round-3 24-panel sequence (235..256 + 205 + 171): MUST NEVER exceed 32 MiB actual static bytes!
         lt_mod.clear_chol_panel_graph_cache_v80()
         for pm in list(range(235, 257)) + [205, 171]:
-            needed = 3 * pm * pm * 8 + 9
-            ll_mod._evict_chol_graph_cache_bytes(needed)
+            ll_mod._evict_chol_graph_cache_bytes(3 * pm * pm * 8 + 9)
+            e_m, e_b = torch.empty((pm, pm), dtype=torch.float64), torch.empty((), dtype=torch.bool)
             lt_mod._CHOL_PANEL_GRAPH_CACHE[(pm, "cpu")] = {
-                "in": (torch.empty((pm, pm), dtype=torch.float64), torch.empty((), dtype=torch.float64)),
-                "out": (
-                    torch.empty((pm, pm), dtype=torch.float64),
-                    torch.empty((pm, pm), dtype=torch.float64),
-                    torch.empty((), dtype=torch.bool),
-                ),
+                "in": (e_m, torch.empty((), dtype=torch.float64)),
+                "out": (torch.empty((pm, pm), dtype=torch.float64), torch.empty((pm, pm), dtype=torch.float64), e_b),
             }
-            tot_b = sum(ll_mod._chol_entry_bytes(e) for e in lt_mod._CHOL_PANEL_GRAPH_CACHE.values())
-            assert tot_b <= 32 * 1024 * 1024
+            assert sum(ll_mod._chol_entry_bytes(e) for e in lt_mod._CHOL_PANEL_GRAPH_CACHE.values()) <= 32 * 1024 * 1024
         ll_mod._evict_chol_graph_cache_bytes(ll_mod._MAX_CHOL_GRAPH_CACHE_BYTES)
         assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 0
         lt_mod.clear_chol_panel_graph_cache_v80()
@@ -1318,11 +1217,23 @@ def test_stage1b_exact_blocked_cholesky_woodbury_parity_and_live_shapes(
     )
     assert bool(f_null8["ok"].item())
     assert float(f_null8["obstructions"]["cal_full"]["e_access"].item()) == pytest.approx(1.0, abs=1e-12)
-    # R1-02 Round-4 Astra near-collinear kappa=1.55e11 witness: posterior ea_cert MUST fail closed (ok=False)!
-    o_nc = lt_mod.decompose_obstruction_scalable_f64(
-        xc_nc, yc_pr, rank=1, w_fitted=torch.zeros((3, 1), dtype=torch.float64)
+    # R1-02 Round-4 Astra near-collinear witnesses: sound if certified, and 2^-42 MUST truncate (no false lb)!
+    for p_nc in (33, 35):
+        x_p = torch.tensor([[7.0, 7.0, 7.0], [3.0, 3.0, 3.0 + 2.0**-p_nc], [2.0, 2.0, 2.0]], dtype=torch.float64)
+        o_p = lt_mod.decompose_obstruction_scalable_f64(
+            x_p, yc_pr, rank=1, w_fitted=torch.zeros((3, 1), dtype=torch.float64)
+        )
+        if bool(o_p["ok"].item()):
+            assert float(o_p["e_access"].item()) == pytest.approx(0.486522911051213, abs=2e-6)
+    xc_nc_ext = torch.tensor(
+        [[7.0, 7.0, 7.0], [3.0, 3.0, 3.0 + 2.0**-42], [2.0, 2.0, 2.0]], dtype=torch.float64
     )
-    assert not bool(o_nc["ok"].item())
+    o_nc_ext = lt_mod.decompose_obstruction_scalable_f64(
+        xc_nc_ext, yc_pr, rank=1, w_fitted=torch.zeros((3, 1), dtype=torch.float64)
+    )
+    assert bool(o_nc_ext["numerical_rank_truncated"].item()) and (
+        not bool(o_nc_ext["is_unrestricted_lower_bound"].item())
+    )
 
     # R1-06 input-side AND output-side obstruction cap > 4096 fail closed immediately with ValueError (0 ops)!
     with FakeTensorMode(), pytest.raises(ValueError, match="4096"):
@@ -1460,46 +1371,31 @@ def test_stage1b_exact_blocked_cholesky_woodbury_parity_and_live_shapes(
     live_stor: dict[int, int] = {}
     peak_live = [0]
 
-    def _on_free(sid: int) -> None:
-        live_stor.pop(sid, None)
-
     class _LiveStorageSpy(TorchDispatchMode):
         def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
             out = func(*args, **(kwargs or {}))
-            items = out if isinstance(out, (tuple, list)) else (out,)
-            for t in items:
+            for t in (out if isinstance(out, (tuple, list)) else (out,)):
                 if isinstance(t, torch.Tensor):
                     st = t.untyped_storage()
                     sid = id(st)
                     if sid not in live_stor:
                         live_stor[sid] = int(st.nbytes())
-                        weakref.finalize(st, _on_free, sid)
-            cur = sum(live_stor.values())
-            if cur > peak_live[0]:
-                peak_live[0] = cur
+                        weakref.finalize(st, live_stor.pop, sid, None)
+            peak_live[0] = max(peak_live[0], sum(live_stor.values()))
             return out
 
     with FakeTensorMode(), _LiveStorageSpy():
-        dev_fk = torch.device("cuda:0")
-        # Direct call with exact_gram_dim_limit=8960 MUST clamp <= 4096 (ZERO 8960x8960 = 612.5 MiB!)
-        x_q25_c = torch.randn((16, 8960), device=dev_fk, dtype=torch.bfloat16)
-        x_q25_d = torch.randn((12, 8960), device=dev_fk, dtype=torch.bfloat16)
-        x_q25_p = torch.randn((8, 8960), device=dev_fk, dtype=torch.bfloat16)
-        a_q25 = torch.randn((8960, 8), device=dev_fk, dtype=torch.float64)
-        b_q25 = torch.randn((8, 8), device=dev_fk, dtype=torch.float64)
+        dev_fk, bf, f64 = torch.device("cuda:0"), torch.bfloat16, torch.float64
+        def _rn(s: tuple[int, ...], dt: torch.dtype) -> torch.Tensor:
+            return torch.randn(s, device=dev_fk, dtype=dt)
         lt_mod.verify_source_identity_and_refit_v80(
-            x_q25_c, x_q25_p, a_q25, b_q25, x_src_diag=x_q25_d,
-            rank=8, exact_gram_dim_limit=8960, proj_dim_diagnostic=4,
+            _rn((16, 8960), bf), _rn((8, 8960), bf), _rn((8960, 8), f64), _rn((8, 8), f64),
+            x_src_diag=_rn((12, 8960), bf), rank=8, exact_gram_dim_limit=8960, proj_dim_diagnostic=4,
         )
         assert peak_live[0] < 64 * 1024 * 1024, f"Simultaneous peak too large: {peak_live[0] / (1024**2):.1f} MiB"
-
-        # Recipient width d_in=3584 transport + nulls (ZERO 3584x3584 u_id!)
-        peak_live[0] = 0
-        x_q35_c = torch.randn((16, 3584), device=dev_fk, dtype=torch.bfloat16)
-        y_q35_c = torch.randn((16, 8), device=dev_fk, dtype=torch.float64)
-        x_q35_p = torch.randn((8, 3584), device=dev_fk, dtype=torch.bfloat16)
+        peak_live[0], x_q35_c, y_q35_c = 0, _rn((16, 3584), bf), _rn((16, 8), f64)
         f_q35 = lt_mod.fit_sample_normalized_transport_v80(
-            x_q35_c, y_q35_c, x_q35_p, rank=8, lambda_prose=1.0, rho=1e-2,
+            x_q35_c, y_q35_c, _rn((8, 3584), bf), rank=8, lambda_prose=1.0, rho=1e-2,
             exact_gram_dim_limit=3072, proj_dim_diagnostic=4,
         )
         lt_mod.build_dose_matched_transport_and_nulls_v80(
@@ -1507,40 +1403,28 @@ def test_stage1b_exact_blocked_cholesky_woodbury_parity_and_live_shapes(
             target_dose=0.01, null_seeds=(101,), return_tensors=True,
         )
         assert peak_live[0] < 64 * 1024 * 1024
-
-        # Multi-block 136x136 Cholesky under FakeCUDA + recipient 3584 primal Gram allocation check
-        m_136 = torch.eye(136, device=dev_fk, dtype=torch.float64) * 2.0
+        m_136 = torch.eye(136, device=dev_fk, dtype=f64) * 2.0
         invs_136, _ = lt_mod.cholesky_factor_inplace_f64(m_136, block_size=128)
-        lt_mod.cholesky_solve_factored_f64(m_136, invs_136, torch.ones((136, 4), device=dev_fk, dtype=torch.float64))
-        # Recipient primal path (n_eff=6144 >= d_in=3584): forms 3584x3584 Gram (~98 MiB) honestly
-        x_p35 = torch.randn((4096, 3584), device=dev_fk, dtype=torch.bfloat16)
-        g_p35 = x_p35.to(torch.float64).transpose(0, 1) @ x_p35.to(torch.float64)
-        assert g_p35.shape == (3584, 3584) and peak_live[0] < 384 * 1024 * 1024
+        lt_mod.cholesky_solve_factored_f64(m_136, invs_136, torch.ones((136, 4), device=dev_fk, dtype=f64))
+        x_p35 = _rn((4096, 3584), bf)
+        assert (x_p35.to(f64).T @ x_p35.to(f64)).shape == (3584, 3584) and peak_live[0] < 384 * 1024 * 1024
 
     # 8. R1-09 witness: _flush_r1_cuda_cache_v80 MUST be a strict no-op inside FakeTensorMode!
-    flushed = [0]
-    te_mod._EIGH_GRAPH_CACHE[("sentinel",)] = {"k": 1}
-    lt_mod._CHOL_PANEL_GRAPH_CACHE[("sentinel",)] = {"k": 1}
-    vgc_mod._VOCAB_GRAPH_CACHE_V80[("sentinel",)] = {"k": 1}
+    flushed, caches_r1 = [0], (te_mod._EIGH_GRAPH_CACHE, lt_mod._CHOL_PANEL_GRAPH_CACHE, vgc_mod._VOCAB_GRAPH_CACHE_V80)
+    for c_m in caches_r1:
+        c_m[("sentinel",)] = {"k": 1}
     try:
         with monkeypatch.context() as mp_ctx:
             mp_ctx.setattr(torch.cuda, "is_available", lambda: True)
             mp_ctx.setattr(torch.cuda, "empty_cache", lambda: flushed.__setitem__(0, flushed[0] + 1))
             with FakeTensorMode():
                 r1_mod._flush_r1_cuda_cache_v80()
-            assert flushed[0] == 0
-            assert ("sentinel",) in te_mod._EIGH_GRAPH_CACHE
-            assert ("sentinel",) in lt_mod._CHOL_PANEL_GRAPH_CACHE
-            assert ("sentinel",) in vgc_mod._VOCAB_GRAPH_CACHE_V80
+            assert flushed[0] == 0 and all(("sentinel",) in c_m for c_m in caches_r1)
             r1_mod._flush_r1_cuda_cache_v80()
-            assert flushed[0] == 1
-            assert len(te_mod._EIGH_GRAPH_CACHE) == 0
-            assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 0
-            assert len(vgc_mod._VOCAB_GRAPH_CACHE_V80) == 0
+            assert flushed[0] == 1 and all(len(c_m) == 0 for c_m in caches_r1)
     finally:
-        te_mod._EIGH_GRAPH_CACHE.pop(("sentinel",), None)
-        lt_mod._CHOL_PANEL_GRAPH_CACHE.pop(("sentinel",), None)
-        vgc_mod._VOCAB_GRAPH_CACHE_V80.pop(("sentinel",), None)
+        for c_m in caches_r1:
+            c_m.pop(("sentinel",), None)
 
 
 def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1637,8 +1521,7 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
 
     # 1. B09 witnesses: default-stream + worker-stream CUDAGraph safety, graph-cache reuse & StaticCache fallbacks
     class _FakeGraph:
-        def __init__(self) -> None:
-            self.fn: Any = None
+        fn: Any = None
 
         def replay(self) -> None:
             if self.fn is not None:
@@ -1654,12 +1537,10 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
         g.fn = lambda: None
         yield
 
-    def_s = types.SimpleNamespace(cuda_stream=0)
-    wrk_s = types.SimpleNamespace(cuda_stream=42)
+    def_s, wrk_s = types.SimpleNamespace(cuda_stream=0), types.SimpleNamespace(cuda_stream=42)
     cur_stream_box = [def_s]
-    m_hf = _MockHFModel()
     dec_hf = br_mod.BatchedStaticRolloutDecoderV80(
-        m_hf, tok, device=dev, vocab_tile_size=32, prompt_buckets=(8, 16), use_cuda_graph=True,
+        _MockHFModel(), tok, device=dev, vocab_tile_size=32, prompt_buckets=(8, 16), use_cuda_graph=True,
     )
     monkeypatch.setattr(dec_hf, "_can_capture", lambda: True)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
@@ -1668,12 +1549,10 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
     monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: ("pool", 1))
     monkeypatch.setattr(torch.cuda, "graph", _fake_graph_ctx)
-    # First call on default stream captures (stream=None); second call REUSES cached graph (0 recapture!)
     out_g1 = dec_hf.generate_batch_rollouts(["def a():\n", "def bb(x):\n"], max_new_tokens=3, batch_size=2)
     out_g2 = dec_hf.generate_batch_rollouts(["def c():\n", "def dd(y):\n"], max_new_tokens=3, batch_size=2)
     assert out_g1["graph_captures"] == 1 and out_g2["graph_captures"] == 1 and out_g2["graph_replays"] == 4
     assert seen_streams == [None]
-    # Non-default worker stream captures with explicit stream=wrk_s
     cur_stream_box[0] = wrk_s
     out_g3 = dec_hf.generate_batch_rollouts(["def a():\n", "def bb(x):\n"], max_new_tokens=3, batch_size=2)
     assert out_g3["graph_captures"] == 2 and seen_streams[-1] is wrk_s
@@ -1682,22 +1561,15 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
     # B09b: Backbone returning foreign cache (prefill OR decode!), stalling seq_len on decode, or failing decode
     class _DecodeFailHFBackbone(_MockHFBackbone):
         def __init__(
-            self,
-            *,
-            foreign_cache: bool = False,
-            foreign_decode_cache: bool = False,
-            stall_decode_seq: bool = False,
-            fail_decode: bool = False,
+            self, *, foreign_cache: bool = False, foreign_decode_cache: bool = False,
+            stall_decode_seq: bool = False, fail_decode: bool = False,
         ) -> None:
             super().__init__()
-            self.foreign_cache = foreign_cache
-            self.foreign_decode_cache = foreign_decode_cache
-            self.stall_decode_seq = stall_decode_seq
-            self.fail_decode = fail_decode
+            self.foreign_cache, self.foreign_decode_cache = foreign_cache, foreign_decode_cache
+            self.stall_decode_seq, self.fail_decode = stall_decode_seq, fail_decode
 
         def forward(self, input_ids: torch.Tensor, **kw: Any) -> Any:
-            cache = kw.get("cache")
-            is_dec = int(input_ids.shape[1]) == 1
+            cache, is_dec = kw.get("cache"), int(input_ids.shape[1]) == 1
             if self.fail_decode and isinstance(cache, _FakeStaticCache) and is_dec:
                 raise RuntimeError("StaticCache decode failed")
             prev_l = cache.seq_len if isinstance(cache, _FakeStaticCache) else 0
@@ -1712,46 +1584,37 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
         def __init__(self, **kw: Any) -> None:
             super().__init__()
             self.config = types.SimpleNamespace(num_hidden_layers=1)
-            self.model = _DecodeFailHFBackbone(**kw)
-            self.lm_head = nn.Linear(8, 130, bias=False)
+            self.model, self.lm_head = _DecodeFailHFBackbone(**kw), nn.Linear(8, 130, bias=False)
+
+    def _mk_dec(m_in: nn.Module, tk_in: Any = tok, **kw: Any) -> br_mod.BatchedStaticRolloutDecoderV80:
+        return br_mod.BatchedStaticRolloutDecoderV80(
+            m_in, tk_in, device=dev, vocab_tile_size=32, use_cuda_graph=False, **kw
+        )
 
     for df_kw in (
-        {"foreign_cache": True},
-        {"foreign_decode_cache": True},
-        {"stall_decode_seq": True},
-        {"fail_decode": True},
+        {"foreign_cache": True}, {"foreign_decode_cache": True},
+        {"stall_decode_seq": True}, {"fail_decode": True},
     ):
-        dec_df = br_mod.BatchedStaticRolloutDecoderV80(
-            _DecodeFailHFModel(**df_kw), tok, device=dev, vocab_tile_size=32, use_cuda_graph=False,
-        )
-        out_df = dec_df.generate_batch_rollouts(["def a():\n"], max_new_tokens=3, batch_size=1)
-        assert len(out_df["generated_ids"][0]) == 3
-    # StaticCache with get_seq_length()==0 after prefill also falls back cleanly
+        d_df = _mk_dec(_DecodeFailHFModel(**df_kw))
+        g_df = d_df.generate_batch_rollouts(["def a():\n"], max_new_tokens=3, batch_size=1)
+        assert len(g_df["generated_ids"][0]) == 3
+
     class _UnpopStaticCache(_FakeStaticCache):
         def get_seq_length(self) -> int:
             return 0
 
     monkeypatch.setattr(fake_tf, "StaticCache", _UnpopStaticCache)
-    dec_unpop = br_mod.BatchedStaticRolloutDecoderV80(
-        _MockHFModel(), tok, device=dev, vocab_tile_size=32, use_cuda_graph=False,
-    )
-    out_unp = dec_unpop.generate_batch_rollouts(["def a():\n"], max_new_tokens=2, batch_size=1)
-    assert len(out_unp["generated_ids"][0]) == 2
+    d_unp = _mk_dec(_MockHFModel())
+    assert len(d_unp.generate_batch_rollouts(["def a():\n"], max_new_tokens=2, batch_size=1)["generated_ids"][0]) == 2
     monkeypatch.setattr(fake_tf, "StaticCache", _FakeStaticCache)
 
     # 2. n_new=1 early return, StaticCache fallback to DynamicCache, and empty-cache fail-closed error
-    dec_hf2 = br_mod.BatchedStaticRolloutDecoderV80(
-        _MockHFModel(fail_static=True, legacy_past=True), tok, device=dev, vocab_tile_size=32, use_cuda_graph=False,
-    )
+    dec_hf2 = _mk_dec(_MockHFModel(fail_static=True, legacy_past=True))
     assert dec_hf2._can_capture() is False
-    r_one = dec_hf2.generate_batch_rollouts(["def a():\n"], max_new_tokens=1, batch_size=1)
-    assert len(r_one["generated_ids"][0]) == 1
-    r_two = dec_hf2.generate_batch_rollouts(["def a():\n", "def bb():\n"], max_new_tokens=3, batch_size=2)
-    assert len(r_two["decoded_texts"]) == 2
-    # StaticCache n_new=1 early return
-    dec_sc1 = br_mod.BatchedStaticRolloutDecoderV80(
-        _MockHFModel(), tok, device=dev, vocab_tile_size=32, use_cuda_graph=False,
-    )
+    assert len(dec_hf2.generate_batch_rollouts(["def a():\n"], max_new_tokens=1, batch_size=1)["generated_ids"][0]) == 1
+    out_2 = dec_hf2.generate_batch_rollouts(["def a():\n", "def bb():\n"], max_new_tokens=3, batch_size=2)
+    assert len(out_2["decoded_texts"]) == 2
+    dec_sc1 = _mk_dec(_MockHFModel())
     assert len(dec_sc1.generate_batch_rollouts(["def a():\n"], max_new_tokens=1, batch_size=1)["generated_ids"][0]) == 1
     assert len(dec_sc1.generate_batch_rollouts(["def a():\n"], max_new_tokens=3, batch_size=1)["generated_ids"][0]) == 3
 
@@ -1759,8 +1622,7 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
     class _MinPastBackbone(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.emb = nn.Embedding(130, 8)
-            self.layers = nn.ModuleList([_MockHFLayer()])
+            self.emb, self.layers = nn.Embedding(130, 8), nn.ModuleList([_MockHFLayer()])
 
         def forward(self, input_ids: torch.Tensor, past_key_values: Any = None) -> tuple[torch.Tensor, Any]:
             return self.emb(input_ids), ({"k": 1} if past_key_values is None else None)
@@ -1768,30 +1630,21 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
     class _MinPastModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.model = _MinPastBackbone()
-            self.lm_head = nn.Linear(8, 130, bias=False)
+            self.model, self.lm_head = _MinPastBackbone(), nn.Linear(8, 130, bias=False)
 
     tok_no_eos = types.SimpleNamespace(encode=tok.encode, decode=tok.decode, eos_token_id=None, pad_token_id=1)
-    dec_min = br_mod.BatchedStaticRolloutDecoderV80(
-        _MinPastModel(), tok_no_eos, device=dev, vocab_tile_size=32, prompt_buckets=(2,), use_cuda_graph=False,
-    )
+    dec_min = _mk_dec(_MinPastModel(), tok_no_eos, prompt_buckets=(2,))
     out_min = dec_min.generate_batch_rollouts(["def very_long_prompt():\n"], max_new_tokens=3, batch_size=1)
     assert len(out_min["generated_ids"][0]) == 3
 
-    # 2c. StaticCache constructor failure falls back cleanly to non-StaticCache path
     class _BrokenStaticCache:
         def __init__(self, **_kw: Any) -> None:
             raise RuntimeError("boom")
 
     monkeypatch.setattr(fake_tf, "StaticCache", _BrokenStaticCache)
-    dec_brk = br_mod.BatchedStaticRolloutDecoderV80(
-        _MockHFModel(), tok, device=dev, vocab_tile_size=32, use_cuda_graph=False,
-    )
-    assert len(dec_brk.generate_batch_rollouts(["def a():\n"], max_new_tokens=2, batch_size=1)["generated_ids"][0]) == 2
-
-    dec_empty = br_mod.BatchedStaticRolloutDecoderV80(
-        _MockHFModel(fail_static=True, empty_cache=True), tok, device=dev, vocab_tile_size=32, use_cuda_graph=False,
-    )
+    out_brk = _mk_dec(_MockHFModel()).generate_batch_rollouts(["def a():\n"], max_new_tokens=2, batch_size=1)
+    assert len(out_brk["generated_ids"][0]) == 2
+    dec_empty = _mk_dec(_MockHFModel(fail_static=True, empty_cache=True))
     with pytest.raises(RuntimeError, match="empty cache"):
         dec_empty.generate_batch_rollouts(["def a():\n"], max_new_tokens=2, batch_size=1)
 
@@ -1802,21 +1655,16 @@ def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest
     assert br_mod._read_static_cache_seq_len_v80(c_t, allow_tensor_sync=False) is None
     assert br_mod._read_static_cache_seq_len_v80(c_t, allow_tensor_sync=True) == 5
     assert br_mod._read_static_cache_seq_len_v80(types.SimpleNamespace(), allow_tensor_sync=True) is None
-    dec_nodec = br_mod.BatchedStaticRolloutDecoderV80(
-        mod, tok, device=dev, vocab_tile_size=32, use_cuda_graph=False
-    )
-    out_nodec = dec_nodec.generate_batch_rollouts(["def a():\n"], max_new_tokens=3, batch_size=1, decode_texts=False)
+    out_nodec = _mk_dec(mod).generate_batch_rollouts(["def a():\n"], max_new_tokens=3, batch_size=1, decode_texts=False)
     assert out_nodec["decoded_texts"] == [""] and out_nodec["generated_ids"] == [[]]
     assert len(out_nodec["rollout_batches"]) == 1
 
     # 4. Syntax anchor fallback when no rollout is syntactically valid
     man = build_synthetic_dev_manifest_v80(n_cal=4, n_int=2, n_donor=2, n_val=2)
-    rb_m = extract_token_raw_bytes_v80(tok, 130)
     syn_b = tr_mod.build_syntax_anchor_batches_stage1b_v80(
         mod, tok, man["splits"]["cal_train"][:2], batch_size=2, max_new_tokens=4,
-        lm_w=mod.lm_head.weight, lm_b=None, raw_bytes_map=rb_m, margin_cap=0.25,
-        row_tile_size=8, vocab_tile_size=32, device=dev,
-        sandbox_eval_fn=lambda hdr, _gen, _t: (False, False, hdr),
+        lm_w=mod.lm_head.weight, lm_b=None, raw_bytes_map=extract_token_raw_bytes_v80(tok, 130), margin_cap=0.25,
+        row_tile_size=8, vocab_tile_size=32, device=dev, sandbox_eval_fn=lambda hdr, _gen, _t: (False, False, hdr),
     )
     assert len(syn_b) == 1
 
@@ -1876,13 +1724,16 @@ def test_batched_vs_scalar_parity_real_hf_qwen2_and_qwen35(monkeypatch: pytest.M
             yield
 
         with monkeypatch.context() as mp_ctx:
-            mp_ctx.setattr(dec, "_can_capture", lambda: True)
-            mp_ctx.setattr(torch.cuda, "synchronize", lambda _d=None: None)
-            mp_ctx.setattr(torch.cuda, "current_stream", lambda _d=None: def_s)
-            mp_ctx.setattr(torch.cuda, "default_stream", lambda _d=None: def_s)
-            mp_ctx.setattr(torch.cuda, "CUDAGraph", _ReplayGraph)
-            mp_ctx.setattr(torch.cuda, "graph_pool_handle", lambda: ("pool", 1))
-            mp_ctx.setattr(torch.cuda, "graph", _cap_ctx)
+            for obj_m, attr_m, val_m in (
+                (dec, "_can_capture", lambda: True),
+                (torch.cuda, "synchronize", lambda _d=None: None),
+                (torch.cuda, "current_stream", lambda _d=None: def_s),
+                (torch.cuda, "default_stream", lambda _d=None: def_s),
+                (torch.cuda, "CUDAGraph", _ReplayGraph),
+                (torch.cuda, "graph_pool_handle", lambda: ("pool", 1)),
+                (torch.cuda, "graph", _cap_ctx),
+            ):
+                mp_ctx.setattr(obj_m, attr_m, val_m)
             for call_i, p_batch in enumerate(prompt_batches):
                 out_b = dec.generate_batch_rollouts(p_batch, max_new_tokens=4, batch_size=3, preserve_order=True)
                 for p_txt, got_txt in zip(p_batch, out_b["decoded_texts"], strict=True):
@@ -1893,30 +1744,24 @@ def test_batched_vs_scalar_parity_real_hf_qwen2_and_qwen35(monkeypatch: pytest.M
             assert dec.graph_captures == 1 and dec.graph_replays == 3 * 3
             dec.clear_graph_cache()
 
-    cfg2 = tf.Qwen2Config(
+    def _chk_hf_model(m_hf: nn.Module) -> None:
+        p_res = br_mod.verify_batched_vs_scalar_greedy_parity_v80(
+            m_hf, tok, prompt_batches[0], max_new_tokens=4, vocab_tile_size=32, device=dev, batch_size=3,
+        )
+        assert p_res["exact_match"] is True and p_res["n_mismatches"] == 0
+        _verify_3call_graph_replay(m_hf)
+
+    _chk_hf_model(tf.Qwen2ForCausalLM(tf.Qwen2Config(
         vocab_size=64, hidden_size=32, intermediate_size=64,
         num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
-    )
-    m2 = tf.Qwen2ForCausalLM(cfg2).eval()
-    p2 = br_mod.verify_batched_vs_scalar_greedy_parity_v80(
-        m2, tok, prompt_batches[0], max_new_tokens=4, vocab_tile_size=32, device=dev, batch_size=3,
-    )
-    assert p2["exact_match"] is True and p2["n_mismatches"] == 0
-    _verify_3call_graph_replay(m2)
-
+    )).eval())
     if hasattr(tf, "Qwen3_5TextConfig") and hasattr(tf, "Qwen3_5ForCausalLM"):
-        cfg35 = tf.Qwen3_5TextConfig(
+        _chk_hf_model(tf.Qwen3_5ForCausalLM(tf.Qwen3_5TextConfig(
             vocab_size=64, hidden_size=32, intermediate_size=64,
             num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
             linear_num_key_heads=2, linear_num_value_heads=4,
             linear_key_head_dim=8, linear_value_head_dim=8, linear_conv_kernel_dim=4,
-        )
-        m35 = tf.Qwen3_5ForCausalLM(cfg35).eval()
-        p35 = br_mod.verify_batched_vs_scalar_greedy_parity_v80(
-            m35, tok, prompt_batches[0], max_new_tokens=4, vocab_tile_size=32, device=dev, batch_size=3,
-        )
-        assert p35["exact_match"] is True and p35["n_mismatches"] == 0
-        _verify_3call_graph_replay(m35)
+        )).eval())
 
     # B01/B02 real HF AutoTokenizer witness (transformers 5.24.1 init_kwargs["tokenizer_file"]=None + bilateral tamper)
     import tempfile
@@ -1926,32 +1771,23 @@ def test_batched_vs_scalar_parity_real_hf_qwen2_and_qwen35(monkeypatch: pytest.M
     core = Tokenizer(
         models.BPE(vocab={"a": 0, "b": 1, "ab": 2, "<|im_end|>": 3, "<|endoftext|>": 4}, merges=[("a", "b")])
     )
-    core.normalizer = normalizers.NFC()
+    core.normalizer, core.decoder = normalizers.NFC(), decoders.ByteLevel()
     core.pre_tokenizer = pre_tokenizers.Sequence([
-        pre_tokenizers.Split("(?i:a|b)", "isolated"),
-        pre_tokenizers.ByteLevel(add_prefix_space=False),
+        pre_tokenizers.Split("(?i:a|b)", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False),
     ])
-    core.decoder = decoders.ByteLevel()
     with tempfile.TemporaryDirectory() as td_tok:
         raw_tj = Path(td_tok) / "src_tok.json"
         core.save(str(raw_tj))
-        fast_tok = tf.PreTrainedTokenizerFast(
+        tf.PreTrainedTokenizerFast(
             tokenizer_file=str(raw_tj), eos_token="<|im_end|>", pad_token="<|endoftext|>", bos_token=None
-        )
-        fast_tok.save_pretrained(td_tok)
-        tj_saved = Path(td_tok) / "tokenizer.json"
-        tj_saved_sha = hashlib.sha256(tj_saved.read_bytes()).hexdigest()
-        t_a = tf.AutoTokenizer.from_pretrained(td_tok)
-        t_b = tf.AutoTokenizer.from_pretrained(td_tok)
-        # Simulate Colab transformers 5.24.1 setting init_kwargs["tokenizer_file"] = None
-        t_a.init_kwargs["tokenizer_file"] = None
-        t_b.init_kwargs["tokenizer_file"] = None
+        ).save_pretrained(td_tok)
+        tj_saved_sha = hashlib.sha256((Path(td_tok) / "tokenizer.json").read_bytes()).hexdigest()
+        t_a, t_b = tf.AutoTokenizer.from_pretrained(td_tok), tf.AutoTokenizer.from_pretrained(td_tok)
+        t_a.init_kwargs["tokenizer_file"] = t_b.init_kwargs["tokenizer_file"] = None
         chk_ok = pan_mod.verify_identical_tokenizers_v80(t_a, t_b, expected_tokenizer_sha256=tj_saved_sha)
         assert chk_ok["identical"] is True and chk_ok["digest_source"] == "tokenizer_json_file"
         assert chk_ok["pinned_sha256_verified"] is True
-        # Bilateral normalizer mutation on BOTH reloaded AutoTokenizers MUST fail closed (B01)!
-        t_a.backend_tokenizer.normalizer = normalizers.NFD()
-        t_b.backend_tokenizer.normalizer = normalizers.NFD()
+        t_a.backend_tokenizer.normalizer = t_b.backend_tokenizer.normalizer = normalizers.NFD()
         with pytest.raises(ValueError, match="normalizer"):
             pan_mod.verify_identical_tokenizers_v80(t_a, t_b, expected_tokenizer_sha256=tj_saved_sha)
 
@@ -1963,12 +1799,10 @@ def test_train_engine_all_objectives_rollback_and_preservation_ablation() -> Non
     lrw = tr_mod.cosine_warmup_lr_v80(2, total_steps=2, peak_lr=1e-4, min_lr=1e-5, warmup_steps=4)
     assert lr1 == pytest.approx(5e-5) and lr4 == pytest.approx(1e-5) and lrw == pytest.approx(1e-4)
 
-    dev = torch.device("cpu")
-    tok = SyntheticByteTokenizerV80(vocab_size=130, offset=0)
+    dev, tok = torch.device("cpu"), SyntheticByteTokenizerV80(vocab_size=130, offset=0)
     mod_s = SyntheticCausalModelV80(130, 8, 16, [True, False], seed=1)
     mod_t = SyntheticCausalModelV80(130, 12, 20, [True, False], seed=2).eval()
-    bkt = build_token_byte_bucket_map_v80(tok, 130, device=dev)
-    rb_m = extract_token_raw_bytes_v80(tok, 130)
+    bkt, rb_m = build_token_byte_bucket_map_v80(tok, 130, device=dev), extract_token_raw_bytes_v80(tok, 130)
     code_b, _ = pan_mod.make_balanced_stage1b_batches_v80(
         [("def f():\n", "    return 1\n"), ("def g():\n", "    return 2\n")], tok, batch_size=2, device=dev,
     )
@@ -1979,9 +1813,8 @@ def test_train_engine_all_objectives_rollback_and_preservation_ablation() -> Non
     man = build_synthetic_dev_manifest_v80(n_cal=4, n_int=2, n_donor=2, n_val=2)
     syn_b = tr_mod.build_syntax_anchor_batches_stage1b_v80(
         mod_s, tok, man["splits"]["cal_train"][:2], batch_size=2, max_new_tokens=4,
-        lm_w=mod_s.lm_head.weight, lm_b=None, raw_bytes_map=rb_m, margin_cap=0.25,
-        row_tile_size=8, vocab_tile_size=32, device=dev,
-        sandbox_eval_fn=lambda hdr, _gen, _t: (True, True, f"{hdr}    return 0\n"),
+        lm_w=mod_s.lm_head.weight, lm_b=None, raw_bytes_map=rb_m, margin_cap=0.25, row_tile_size=8,
+        vocab_tile_size=32, device=dev, sandbox_eval_fn=lambda hdr, _gen, _t: (True, True, f"{hdr}    return 0\n"),
     )
     ads, rb = fia_mod.attach_full_input_lora_v80(mod_s, [(0, "ffn"), (1, "ffn")], rank=2, tc_rank_pad=4)
     try:
@@ -1996,30 +1829,15 @@ def test_train_engine_all_objectives_rollback_and_preservation_ablation() -> Non
         }
 
         # Validation guards
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(fwd_s, {}, mod_s.lm_head.weight, prose_batches=prose_b)
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(fwd_s, ads, mod_s.lm_head.weight, prose_batches=[])
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(fwd_s, ads, mod_s.lm_head.weight, prose_batches=prose_b, objective="bad")
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(
-                fwd_s, ads, mod_s.lm_head.weight, prose_batches=prose_b, objective="native_ce"
-            )
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(
-                fwd_s, ads, mod_s.lm_head.weight, prose_batches=prose_b, objective="token_rev_kl"
-            )
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(
-                fwd_s, ads, mod_s.lm_head.weight, prose_batches=prose_b,
-                objective="token_rev_kl", rollout_step_fn=lambda _: roll_d,
-            )
-        with pytest.raises(ValueError):
-            tr_mod.train_stage1b_adapter_v80(
-                fwd_s, ads, mod_s.lm_head.weight, prose_batches=prose_b,
-                objective="byte_rev_kl", rollout_step_fn=lambda _: roll_d,
-            )
+        w_s = mod_s.lm_head.weight
+        for ad_a, pb_a, kw_a in (
+            ({}, prose_b, {}), (ads, [], {}), (ads, prose_b, {"objective": "bad"}),
+            (ads, prose_b, {"objective": "native_ce"}), (ads, prose_b, {"objective": "token_rev_kl"}),
+            (ads, prose_b, {"objective": "token_rev_kl", "rollout_step_fn": lambda _: roll_d}),
+            (ads, prose_b, {"objective": "byte_rev_kl", "rollout_step_fn": lambda _: roll_d}),
+        ):
+            with pytest.raises(ValueError):
+                tr_mod.train_stage1b_adapter_v80(fwd_s, ad_a, w_s, prose_batches=pb_a, **kw_a)
 
         # Exercise token_jsd, byte_jsd, and rollback when final checkpoint is infeasible
         for obj in ("token_jsd", "byte_jsd"):
@@ -2050,20 +1868,16 @@ def test_train_engine_all_objectives_rollback_and_preservation_ablation() -> Non
         assert float(tr_mod.clip_grad_norm_pure_v80([], 1.0).item()) == 0.0
         p_clip = nn.Parameter(torch.tensor([3.0, 4.0]))
         p_clip.grad = torch.tensor([3.0, 4.0])
-        gn_v = float(tr_mod.clip_grad_norm_pure_v80([p_clip], max_norm=2.5).item())
-        assert gn_v == pytest.approx(5.0)
+        assert float(tr_mod.clip_grad_norm_pure_v80([p_clip], max_norm=2.5).item()) == pytest.approx(5.0)
         assert float(torch.sqrt((p_clip.grad ** 2).sum()).item()) == pytest.approx(2.5, rel=1e-6)
 
         p_pure = nn.Parameter(torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64))
-        p_nograd = nn.Parameter(torch.tensor([0.25], dtype=torch.float64))
-        p_ref = nn.Parameter(p_pure.detach().clone())
+        p_nograd, p_ref = nn.Parameter(torch.tensor([0.25], dtype=torch.float64)), nn.Parameter(p_pure.detach().clone())
         opt_ref = torch.optim.AdamW([p_ref], lr=0.05, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.02)
         st_pure: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for st_i in range(1, 5):
             g_v = torch.tensor([0.3 * st_i, -0.2 * st_i, 0.1], dtype=torch.float64)
-            p_pure.grad = g_v.clone()
-            p_nograd.grad = None
-            p_ref.grad = g_v.clone()
+            p_pure.grad, p_nograd.grad, p_ref.grad = g_v.clone(), None, g_v.clone()
             tr_mod.adamw_step_pure_v80(
                 [p_pure, p_nograd], st_pure, st_i, lr=0.05, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.02
             )
@@ -2072,8 +1886,8 @@ def test_train_engine_all_objectives_rollback_and_preservation_ablation() -> Non
 
         # 4-arm preservation ablation restores initial snapshot cleanly
         ab = tr_mod.run_preservation_ablation_v80(
-            fwd_s, ads, mod_s.lm_head.weight, code_batches=code_b,
-            prose_batches_8=prose_b[:1], prose_batches_rot=prose_b, syntax_anchor_batches=syn_b,
+            fwd_s, ads, mod_s.lm_head.weight, code_batches=code_b, prose_batches_8=prose_b[:1],
+            prose_batches_rot=prose_b, syntax_anchor_batches=syn_b,
             selection_eval_fn=lambda _st: {"feasible": True, "selection_score": 1.0},
             n_steps=1, row_tile_size=8, vocab_tile_size=32, owner_model=mod_s,
         )
@@ -2156,56 +1970,35 @@ def test_evaluation_all_11_outcomes_gates_and_report_schema() -> None:
     assert g_rej["accepted"] is False and len(g_rej["rejection_reasons"]) == 6
 
     # All 10 branches of classify_stage1b_outcome_v80 + synthetic Lean lock
-    pres_gate = {"accepted": False, "newly_invalid_syntax": 0, "prose_kl": 0.002}
-    acc_gate = {"accepted": True, "newly_invalid_syntax": 0, "prose_kl": 0.002}
-    unpres_gate = {"accepted": False, "newly_invalid_syntax": 1, "prose_kl": 0.05}
+    pg = {"accepted": False, "newly_invalid_syntax": 0, "prose_kl": 0.002}
+    ag = {"accepted": True, "newly_invalid_syntax": 0, "prose_kl": 0.002}
+    ug = {"accepted": False, "newly_invalid_syntax": 1, "prose_kl": 0.05}
+    k4_p = {"R": 14, "K4": 18, "K4_frozen": 15, "K4_byte": 15}
+    g_ga, p_14 = {"R": pg, "G_all": pg}, {"R": 14, "G_all": 14}
     cases = [
-        (src_ok, False, {"R": pres_gate}, {"R": 14}, "source_identity_transport_defect", False),
+        (src_ok, False, {"R": pg}, {"R": 14}, "source_identity_transport_defect", False),
+        (src_ok, True, {"R": pg, "T": ag}, {"R": 14, "T": 18, "N": 14}, "direct_tangent_weight_transport_succeeded", 1),
         (
-            src_ok, True, {"R": pres_gate, "T": acc_gate}, {"R": 14, "T": 18, "N": 14},
-            "direct_tangent_weight_transport_succeeded", True,
+            src_ok, True, {"R": pg, "W": ag}, {"R": 14, "W": 18, "C_L": 15, "J": 15},
+            "tangent_transport_warm_start_succeeded", 1,
         ),
         (
-            src_ok, True, {"R": pres_gate, "W": acc_gate}, {"R": 14, "W": 18, "C_L": 15, "J": 15},
-            "tangent_transport_warm_start_succeeded", True,
+            None, True, {"R": pg, "K4": ag, "C7_sft": ag}, {**k4_p, "C7_sft": 18},
+            "both_on_policy_kd_and_cross_arch_sft_succeeded", 1,
         ),
-        (
-            None, True, {"R": pres_gate, "K4": acc_gate, "C7_sft": acc_gate},
-            {"R": 14, "K4": 18, "K4_frozen": 15, "K4_byte": 15, "C7_sft": 18},
-            "both_on_policy_kd_and_cross_arch_sft_succeeded", True,
-        ),
-        (
-            None, True, {"R": pres_gate, "K4": acc_gate},
-            {"R": 14, "K4": 18, "K4_frozen": 15, "K4_byte": 15},
-            "on_policy_token_gkd_succeeded", True,
-        ),
-        (
-            None, True, {"R": pres_gate, "C7_sft": acc_gate}, {"R": 14, "C7_sft": 18},
-            "cross_arch_verified_sft_succeeded", True,
-        ),
-        (
-            None, True, {"R": pres_gate, "G_all": pres_gate}, {"R": 14, "G_all": 18, "K4": 17},
-            "recipient_only_gold_matches_donors", False,
-        ),
-        (
-            src_bad, True, {"R": pres_gate, "G_all": pres_gate}, {"R": 14, "G_all": 14},
-            "failed_tangent_or_preservation", False,
-        ),
-        (
-            None, True, {"R": pres_gate, "G_all": unpres_gate}, {"R": 14, "G_all": 14},
-            "recipient_preservation_unresolved", False,
-        ),
-        (
-            None, True, {"R": pres_gate, "G_all": pres_gate}, {"R": 14, "G_all": 14},
-            "no_donor_arm_cleared_strict_discovery_gate", False,
-        ),
+        (None, True, {"R": pg, "K4": ag}, k4_p, "on_policy_token_gkd_succeeded", 1),
+        (None, True, {"R": pg, "C7_sft": ag}, {"R": 14, "C7_sft": 18}, "cross_arch_verified_sft_succeeded", 1),
+        (None, True, g_ga, {"R": 14, "G_all": 18, "K4": 17}, "recipient_only_gold_matches_donors", 0),
+        (src_bad, True, g_ga, p_14, "failed_tangent_or_preservation", 0),
+        (None, True, {"R": pg, "G_all": ug}, p_14, "recipient_preservation_unresolved", 0),
+        (None, True, g_ga, p_14, "no_donor_arm_cleared_strict_discovery_gate", 0),
     ]
     for se, id_ok, gates, passes, exp_lbl, exp_lean in cases:
         res_live = eval_mod.classify_stage1b_outcome_v80(
             source_elig=se, source_identity_ok=id_ok, arm_gates=gates, arm_passes=passes,
             synthetic_verification_only=False,
         )
-        assert res_live["outcome_label"] == exp_lbl and res_live["ready_for_lean_formalization"] is exp_lean
+        assert res_live["outcome_label"] == exp_lbl and res_live["ready_for_lean_formalization"] is bool(exp_lean)
         res_syn = eval_mod.classify_stage1b_outcome_v80(
             source_elig=se, source_identity_ok=id_ok, arm_gates=gates, arm_passes=passes,
             synthetic_verification_only=True,
@@ -2316,13 +2109,16 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
             return {"ok": False}
         return orig_build_dose(*a, **kw)
 
-    with monkeypatch.context() as mp_ctx:
-        mp_ctx.setattr(r1_mod, "build_dose_matched_transport_and_nulls_v80", _dose_wrap)
-        rep_infeas = run_mod.run_stage1b_live_discovery_v80(
+    def _run_infeas_live(sb_ok: bool = False) -> dict[str, Any]:
+        return run_mod.run_stage1b_live_discovery_v80(
             dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
             cfg=cfg_infeas, model_loader=_tracked_loader,
-            sandbox_eval_fn=lambda hdr, _g, _t: (True, True, hdr), allow_cpu_for_unit_test=True,
+            sandbox_eval_fn=lambda hdr, _g, _t: (sb_ok, True, hdr), allow_cpu_for_unit_test=True,
         )
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r1_mod, "build_dose_matched_transport_and_nulls_v80", _dose_wrap)
+        rep_infeas = _run_infeas_live(sb_ok=True)
     assert rep_infeas["regime1_tangent_transport"]["admissible_dose_found"] is False
     assert rep_infeas["regime1_tangent_transport"]["selected_dose"] is None
     assert all(k not in rep_infeas["arm_gates"] for k in ("T", "N", "W", "J"))
@@ -2336,11 +2132,7 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
             r1_mod, "fit_sample_normalized_transport_v80",
             lambda *a, **kw: {**orig_fit_tr(*a, **kw), "ok": False},
         )
-        rep_badfit = run_mod.run_stage1b_live_discovery_v80(
-            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
-            cfg=cfg_infeas, model_loader=_tracked_loader,
-            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
-        )
+        rep_badfit = _run_infeas_live()
     r1_bf = rep_badfit["regime1_tangent_transport"]
     assert r1_bf["recipient_fits_ok"] is False and r1_bf["admissible_dose_found"] is False
     assert r1_bf["mean_e_rank_cal_full"] is None and r1_bf["mean_e_access_heldout_full"] is None
@@ -2354,11 +2146,7 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
 
     with monkeypatch.context() as mp_ctx:
         mp_ctx.setattr(r1_mod, "fit_sample_normalized_transport_v80", _nan_efit_fit)
-        rep_nan = run_mod.run_stage1b_live_discovery_v80(
-            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
-            cfg=cfg_infeas, model_loader=_tracked_loader,
-            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
-        )
+        rep_nan = _run_infeas_live()
     assert rep_nan["regime1_tangent_transport"]["admissible_dose_found"] is False
     assert rep_nan["regime1_tangent_transport"]["mean_e_rank_cal_full"] is None
     assert rep_nan["regime1_tangent_transport"]["mean_e_access_heldout_full"] is None
@@ -2369,11 +2157,7 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
             r1_mod, "verify_source_identity_and_refit_v80",
             lambda *a, **kw: {**orig_ver_src(*a, **kw), "refit_ok": False},
         )
-        rep_badsrc = run_mod.run_stage1b_live_discovery_v80(
-            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
-            cfg=cfg_infeas, model_loader=_tracked_loader,
-            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
-        )
+        rep_badsrc = _run_infeas_live()
     r1_bs = rep_badsrc["regime1_tangent_transport"]
     assert r1_bs["admissible_dose_found"] is False and r1_bs["selected_dose"] is None
     assert r1_bs["mean_e_rank_cal_full"] is None and r1_bs["mean_e_access_heldout_full"] is None
@@ -2385,11 +2169,7 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
             r1_mod, "fit_per_site_alignments_v80",
             lambda *a, **kw: {k: {**v, "ok": False} for k, v in orig_fit_al(*a, **kw).items()},
         )
-        rep_badal = run_mod.run_stage1b_live_discovery_v80(
-            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
-            cfg=cfg_infeas, model_loader=_tracked_loader,
-            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
-        )
+        rep_badal = _run_infeas_live()
     r1_ba = rep_badal["regime1_tangent_transport"]
     assert r1_ba["per_site_alignment_ok"] is False and r1_ba["admissible_dose_found"] is False
     assert r1_ba["mean_e_rank_cal_full"] is None and r1_ba["mean_e_access_heldout_full"] is None
@@ -2424,101 +2204,61 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
     tok_dir = tmp_path / "tok_bundle"
     tok_dir.mkdir()
     tj = tok_dir / "tokenizer.json"
+
+    def _sp_tok(tid: int | None, content: str) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "content": content, "single_word": False, "lstrip": False,
+            "rstrip": False, "normalized": False, "special": True,
+        }
+        return d if tid is None else {"id": tid, **d}
+
     tj_obj = {
-        "version": "1.0",
-        "normalizer": {"type": "NFC"},
-        "pre_tokenizer": {
-            "type": "Sequence",
-            "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": "(?i:a|b)"}, "behavior": "Isolated", "invert": False},
-                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
-            ],
-        },
+        "version": "1.0", "normalizer": {"type": "NFC"}, "post_processor": None,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": "(?i:a|b)"}, "behavior": "Isolated", "invert": False},
+            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
+        ]},
         "decoder": {"type": "ByteLevel", "add_prefix_space": False},
-        "post_processor": None,
-        "added_tokens": [
-            {
-                "id": 2, "content": "<|eos|>", "single_word": False, "lstrip": False,
-                "rstrip": False, "normalized": False, "special": True,
-            },
-        ],
+        "added_tokens": [_sp_tok(2, "<|eos|>")],
         "model": {
             "type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
             "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
             "vocab": {"a": 0, "b": 1}, "merges": ["a b"],
         },
     }
-    tj_str = json.dumps(tj_obj)
-    tj.write_text(tj_str, encoding="utf-8")
-    (tok_dir / "tokenizer_config.json").write_text(
-        json.dumps({
-            "eos_token": {"content": "<|eos|>"},
-            "pad_token": "b",
-            "bos_token": None,
-            "added_tokens_decoder": {
-                "3": {
-                    "content": "<|audio_start|>", "single_word": False, "lstrip": False,
-                    "rstrip": False, "normalized": False, "special": True,
-                }
-            },
-        }),
-        encoding="utf-8",
-    )
+    tj.write_text(json.dumps(tj_obj), encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(json.dumps({
+        "eos_token": {"content": "<|eos|>"}, "pad_token": "b", "bos_token": None,
+        "added_tokens_decoder": {"3": _sp_tok(None, "<|audio_start|>")},
+    }), encoding="utf-8")
     tj_sha = hashlib.sha256(tj.read_bytes()).hexdigest()
-    tok_f = types.SimpleNamespace(init_kwargs={"tokenizer_file": str(tj)})
-    assert pan_mod.compute_tokenizer_digest_v80(tok_f) == (tj_sha, "tokenizer_json_file")
-    # 1. init_kwargs["tokenizer_file"]=None + local directory name_or_path containing tokenizer.json
-    tok_local = types.SimpleNamespace(init_kwargs={"tokenizer_file": None}, name_or_path=str(tok_dir))
-    assert pan_mod.compute_tokenizer_digest_v80(tok_local) == (tj_sha, "tokenizer_json_file")
-    # Oversized path component (OSError ENAMETOOLONG) falls through cleanly without crashing
-    tok_long_p = types.SimpleNamespace(
+    assert pan_mod.compute_tokenizer_digest_v80(
+        types.SimpleNamespace(init_kwargs={"tokenizer_file": str(tj)})
+    ) == (tj_sha, "tokenizer_json_file")
+    assert pan_mod.compute_tokenizer_digest_v80(
+        types.SimpleNamespace(init_kwargs={"tokenizer_file": None}, name_or_path=str(tok_dir))
+    ) == (tj_sha, "tokenizer_json_file")
+    assert pan_mod.compute_tokenizer_digest_v80(types.SimpleNamespace(
         init_kwargs={"tokenizer_file": None}, name_or_path="x" * 4096,
         backend_tokenizer=types.SimpleNamespace(to_str=lambda: '{"ok":1}'),
-    )
-    assert pan_mod.compute_tokenizer_digest_v80(tok_long_p)[1] == "backend_tokenizer_json"
+    ))[1] == "backend_tokenizer_json"
 
     # Mirror live Colab transformers 5.24.1 Qwen3_5Tokenizer: trim_offsets=True, list merges, added_tokens_decoder!
     bt_qwen35_live = {
         **tj_obj,
-        "pre_tokenizer": {
-            "type": "Sequence",
-            "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": "(?i:a|b)"}, "behavior": "Isolated", "invert": False},
-                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
-            ],
-        },
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": "(?i:a|b)"}, "behavior": "Isolated", "invert": False},
+            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+        ]},
         "decoder": {"type": "ByteLevel", "add_prefix_space": True},
-        "added_tokens": [
-            {
-                "id": 2, "content": "<|eos|>", "single_word": False, "lstrip": False,
-                "rstrip": False, "normalized": False, "special": True,
-            },
-            {
-                "id": 3, "content": "<|audio_start|>", "single_word": False, "lstrip": False,
-                "rstrip": False, "normalized": False, "special": True,
-            },
-            {
-                "id": 1, "content": "b", "single_word": False, "lstrip": False,
-                "rstrip": False, "normalized": False, "special": True,
-            },
-        ],
-        "model": {
-            **tj_obj["model"],
-            "continuing_subword_prefix": None,
-            "merges": [["a", "b"]],
-        },
+        "added_tokens": [_sp_tok(2, "<|eos|>"), _sp_tok(3, "<|audio_start|>"), _sp_tok(1, "b")],
+        "model": {**tj_obj["model"], "continuing_subword_prefix": None, "merges": [["a", "b"]]},
     }
 
     def _mk_bound_tok(
-        *,
-        bt_payload: dict[str, Any] | None = None,
-        vocab: dict[str, int] | None = None,
-        eos_id: int | None = 2,
-        eos_tok: str | None = "<|eos|>",
-        bos_id: int | None = None,
-        pad_id: int | None = 1,
-        has_bt: bool = True,
-        repo: str = "Qwen/Qwen3.5-4B",
+        *, bt_payload: dict[str, Any] | None = None, vocab: dict[str, int] | None = None,
+        eos_id: int | None = 2, eos_tok: str | None = "<|eos|>", bos_id: int | None = None,
+        pad_id: int | None = 1, has_bt: bool = True, repo: str = "Qwen/Qwen3.5-4B",
     ) -> Any:
         v_map = {"a": 0, "b": 1, "<|eos|>": 2, "<|audio_start|>": 3} if vocab is None else vocab
         bt_s = json.dumps(bt_qwen35_live if bt_payload is None else bt_payload)
@@ -2568,22 +2308,13 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
             pan_mod.verify_identical_tokenizers_v80(tok_hf_t, tok_hf_tamper)
 
         # B01: Bilateral identical mutations on BOTH teacher & student MUST ALL fail closed against tokenizer.json!
-        bad_pre = {
-            "type": "Sequence",
-            "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": "(?i:c|d)"}, "behavior": "Isolated", "invert": False},
-                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
-            ],
-        }
-        bad_lstrip = [
-            {**bt_qwen35_live["added_tokens"][0], "lstrip": True},
-            bt_qwen35_live["added_tokens"][1],
-        ]
-        bad_base_lstrip = [
-            bt_qwen35_live["added_tokens"][0],
-            bt_qwen35_live["added_tokens"][1],
-            {**bt_qwen35_live["added_tokens"][2], "lstrip": True},
-        ]
+        bad_pre = {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": "(?i:c|d)"}, "behavior": "Isolated", "invert": False},
+            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+        ]}
+        at = bt_qwen35_live["added_tokens"]
+        bad_lstrip = [{**at[0], "lstrip": True}, at[1]]
+        bad_base_lstrip = [at[0], at[1], {**at[2], "lstrip": True}]
         for pat, payload in (
             ("normalizer", {**bt_qwen35_live, "normalizer": {"type": "NFD"}}),
             ("model.vocab", {**bt_qwen35_live, "model": {**bt_qwen35_live["model"], "vocab": {"a": 0, "z": 1}}}),
@@ -2598,51 +2329,33 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
             t_mut = _mk_bound_tok(bt_payload=payload)
             with pytest.raises(ValueError, match=pat):
                 pan_mod.verify_identical_tokenizers_v80(t_mut, _mk_bound_tok(bt_payload=payload))
-        with pytest.raises(ValueError, match="get_vocab"):
-            pan_mod.verify_identical_tokenizers_v80(
-                _mk_bound_tok(vocab={"a": 0, "b": 1, "<|eos|>": 9}),
-                _mk_bound_tok(vocab={"a": 0, "b": 1, "<|eos|>": 9}),
-            )
-        with pytest.raises(ValueError, match="not present"):
-            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(eos_id=99), _mk_bound_tok(eos_id=99))
-        with pytest.raises(ValueError, match="eos_token"):
-            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(eos_id=1), _mk_bound_tok(eos_id=1))
-        with pytest.raises(ValueError, match="in config"):
-            pan_mod.verify_identical_tokenizers_v80(
-                _mk_bound_tok(eos_id=1, eos_tok="b"), _mk_bound_tok(eos_id=1, eos_tok="b")
-            )
-        with pytest.raises(ValueError, match="!= None"):
-            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(bos_id=0), _mk_bound_tok(bos_id=0))
-        # Minimal mock JSON file (without "model") rejects mismatched backend JSON & passes matching backend JSON
+        for pat, kw in (
+            ("get_vocab", {"vocab": {"a": 0, "b": 1, "<|eos|>": 9}}),
+            ("not present", {"eos_id": 99}), ("eos_token", {"eos_id": 1}),
+            ("in config", {"eos_id": 1, "eos_tok": "b"}), ("!= None", {"bos_id": 0}),
+        ):
+            with pytest.raises(ValueError, match=pat):
+                pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(**kw), _mk_bound_tok(**kw))
         t_min_ok = _mk_bound_tok(bt_payload={"custom": 1}, repo="Qwen/MinimalMock")
         assert pan_mod.verify_identical_tokenizers_v80(t_min_ok, t_min_ok)["identical"] is True
         t_min_bad = _mk_bound_tok(bt_payload={"custom": 2}, repo="Qwen/MinimalMock")
         with pytest.raises(ValueError, match="does not match"):
             pan_mod.verify_identical_tokenizers_v80(t_min_bad, t_min_bad)
-
-        # B02: Missing/asymmetric backend_tokenizer & synthetic tokenizer referencing file fail closed!
-        with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
-            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(has_bt=False), _mk_bound_tok(has_bt=False))
-        with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
-            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(has_bt=True), _mk_bound_tok(has_bt=False))
+        for hb1, hb2 in ((False, False), (True, False)):
+            with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
+                pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(has_bt=hb1), _mk_bound_tok(has_bt=hb2))
         with pytest.raises(ValueError, match="missing callable"):
             pan_mod._verify_tokenizer_matches_file_v80(_mk_bound_tok(has_bt=False), tj, "teacher")
         syn_spoof = SyntheticByteTokenizerV80(vocab_size=130, offset=0)
         syn_spoof.name_or_path = str(tok_dir)  # type: ignore[attr-defined]
         with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
             pan_mod.verify_identical_tokenizers_v80(syn_spoof, syn_spoof)
-
-        # Non-file sentinel (_CACHED_NO_EXIST) & cache exception fall through cleanly to backend_tokenizer_json
-        tok_miss = types.SimpleNamespace(
-            init_kwargs={"tokenizer_file": None}, name_or_path="Qwen/Qwen3.5-missing",
-            backend_tokenizer=types.SimpleNamespace(to_str=lambda: '{"b":1}'),
-        )
-        assert pan_mod.compute_tokenizer_digest_v80(tok_miss)[1] == "backend_tokenizer_json"
-        tok_err = types.SimpleNamespace(
-            init_kwargs={"tokenizer_file": None}, name_or_path="Qwen/Qwen3.5-err",
-            backend_tokenizer=types.SimpleNamespace(to_str=lambda: '{"b":2}'),
-        )
-        assert pan_mod.compute_tokenizer_digest_v80(tok_err)[1] == "backend_tokenizer_json"
+        for repo_m, pay_m in (("Qwen/Qwen3.5-missing", '{"b":1}'), ("Qwen/Qwen3.5-err", '{"b":2}')):
+            t_m = types.SimpleNamespace(
+                init_kwargs={"tokenizer_file": None}, name_or_path=repo_m,
+                backend_tokenizer=types.SimpleNamespace(to_str=lambda _p=pay_m: _p),
+            )
+            assert pan_mod.compute_tokenizer_digest_v80(t_m)[1] == "backend_tokenizer_json"
 
     # CUDA --smoke allow_syn_tok guard: strict_dev_hash_check=True MUST still reject synthetic tokenizers!
     cfg_r2_strict = cfg_mod.Stage1BConfigV80(
@@ -2693,41 +2406,29 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
         )
 
     # Simulated CUDA fail-closed guards (B02 pinned manifest SHA, strict hash, Ozaki env, unauth manifest)
-    pin_man_sha = cfg_mod.LOCKED_DEV_MANIFEST_SHA256_V80
+    pin_man_sha, def_cfg = cfg_mod.LOCKED_DEV_MANIFEST_SHA256_V80, cfg_mod.Stage1BConfigV80()
     with monkeypatch.context() as mp_ctx:
         mp_ctx.setattr(torch.cuda, "is_available", lambda: True)
-        with pytest.raises(ValueError, match="LOCKED_DEV_MANIFEST_SHA256_V80"):
-            run_mod.run_stage1b_live_discovery_v80(
-                dev_manifest_path=mp, cfg=cfg_mod.Stage1BConfigV80(), expected_manifest_sha256="a" * 64,
-            )
-        with pytest.raises(ValueError, match="strict_dev_hash_check"):
-            run_mod.run_stage1b_live_discovery_v80(
-                dev_manifest_path=mp, cfg=cfg_mod.Stage1BConfigV80(strict_dev_hash_check=False),
-            )
-        with pytest.raises(ValueError, match="expected_manifest_sha256"):
-            run_mod.run_stage1b_live_discovery_v80(dev_manifest_path=mp, cfg=cfg_mod.Stage1BConfigV80())
-        mp_ctx.setattr(
-            run_mod, "load_verified_dev_manifest_v80",
-            lambda *_a, **_k: {"independently_authenticated": False, "splits": {}, "manifest_sha256": pin_man_sha},
-        )
+        for pat, c_kw in (
+            ("LOCKED_DEV_MANIFEST_SHA256_V80", {"cfg": def_cfg, "expected_manifest_sha256": "a" * 64}),
+            ("strict_dev_hash_check", {"cfg": cfg_mod.Stage1BConfigV80(strict_dev_hash_check=False)}),
+            ("expected_manifest_sha256", {"cfg": def_cfg}),
+        ):
+            with pytest.raises(ValueError, match=pat):
+                run_mod.run_stage1b_live_discovery_v80(dev_manifest_path=mp, **c_kw)
         mp_ctx.setattr(run_mod, "verify_ozaki_fp64_env_v80", lambda strict_import_order=True: {"ok": True})
-        with pytest.raises(ValueError, match="independent authentication"):
-            run_mod.run_stage1b_live_discovery_v80(
-                dev_manifest_path=mp, cfg=cfg_mod.Stage1BConfigV80(), expected_manifest_sha256=pin_man_sha,
-            )
-        mp_ctx.setattr(
-            run_mod, "load_verified_dev_manifest_v80",
-            lambda *_a, **_k: {"independently_authenticated": True, "splits": {}, "manifest_sha256": "b" * 64},
-        )
-        with pytest.raises(ValueError, match="Authenticated manifest SHA-256"):
-            run_mod.run_stage1b_live_discovery_v80(
-                dev_manifest_path=mp, cfg=cfg_mod.Stage1BConfigV80(), expected_manifest_sha256=pin_man_sha,
-            )
+        pin_kw = {"dev_manifest_path": mp, "cfg": def_cfg, "expected_manifest_sha256": pin_man_sha}
+        for pat, ok_auth, sha_m in (
+            ("independent authentication", False, pin_man_sha),
+            ("Authenticated manifest SHA-256", True, "b" * 64),
+        ):
+            m_d = {"independently_authenticated": ok_auth, "splits": {}, "manifest_sha256": sha_m}
+            mp_ctx.setattr(run_mod, "load_verified_dev_manifest_v80", lambda *_a, _d=m_d, **_k: _d)
+            with pytest.raises(ValueError, match=pat):
+                run_mod.run_stage1b_live_discovery_v80(**pin_kw)
         mp_ctx.setattr(run_mod, "verify_ozaki_fp64_env_v80", lambda strict_import_order=True: {"ok": False})
         with pytest.raises(RuntimeError, match="Ozaki"):
-            run_mod.run_stage1b_live_discovery_v80(
-                dev_manifest_path=mp, cfg=cfg_mod.Stage1BConfigV80(), expected_manifest_sha256=pin_man_sha,
-            )
+            run_mod.run_stage1b_live_discovery_v80(**pin_kw)
         mp_ctx.setattr(run_mod, "verify_triton_byte_gkd_digest_v80", lambda: {"ok": False})
         with pytest.raises(RuntimeError, match="TRITON_BYTE_GKD_KERNEL_SRC"):
             run_mod.run_stage1b_live_discovery_v80(dev_manifest_path=mp, cfg=cfg_full, allow_cpu_for_unit_test=True)
@@ -2736,9 +2437,11 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
     from chord_v80 import reasoning_anatomy as ra_mod
 
     class _TripMonitor:
+        samples: list[Any] = []
+        stop_and_fix_triggered = True
+
         def __init__(self, **_kw: Any) -> None:
-            self.samples: list[Any] = []
-            self.stop_and_fix_triggered = True
+            self.samples = []
 
         def __enter__(self) -> _TripMonitor:
             return self
@@ -2750,15 +2453,13 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
         mp_ctx.setattr(ra_mod, "GPUMonitorThreadV80", _TripMonitor)
         with pytest.raises(RuntimeError, match="stop-and-fix"):
             run_mod.run_stage1b_live_discovery_v80(
-                dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip",
-                d4_hf="syn_d4", d7_hf="syn_d7", cfg=cfg_full,
-                model_loader=_tracked_loader, sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr),
+                dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+                cfg=cfg_full, model_loader=_tracked_loader, sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr),
                 allow_cpu_for_unit_test=True,
             )
 
     # CLI modes (--self-test, --smoke with/without output_json, --live-hf success/missing/refusal, help RC=2)
-    st_json = tmp_path / "self_test.json"
-    sm_json = tmp_path / "smoke.json"
+    st_json, sm_json = tmp_path / "self_test.json", tmp_path / "smoke.json"
     assert cli_mod.main_stage1b_v80(["--self-test", "--output-json", str(st_json)]) == 0
     st_data = json.loads(st_json.read_text(encoding="utf-8"))
     assert st_data["passed"] is True and st_data["fakecuda_4dtype_audit"]["passed"] is True
@@ -2778,3 +2479,521 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
         )
         assert cli_mod.main_stage1b_v80(["--live-hf", "--dev-manifest", str(mp)]) == 0
     assert s1b.STAGE1B_SCHEMA_V80 == cfg_mod.STAGE1B_SCHEMA_V80
+
+
+def test_train_engine_sequential_backward_grad_parity_and_graph_release() -> None:
+    """Certify `#1714`: exact FP64/FP32 gradient parity + h_code/h_prose graph release before h_syn + zero-mask."""
+    from chord_v80.skill_discovery.recomputing_losses import chunked_completion_ce_loss_v80
+
+    def _run_parity_case(dt_p: torch.dtype, g_tol: float, obj_p: str) -> None:
+        torch.manual_seed(1714)
+        v_sz, d_m, b_sz, t_len, syn_w = 24, 12, 2, 6, 0.25
+        emb, lm_w, t_lm_w = (torch.randn((v_sz, d_m), dtype=dt_p) * 0.2 for _ in range(3))
+        base_seq = nn.Linear(d_m, d_m, bias=False).to(dt_p).requires_grad_(False)
+        base_sim = nn.Linear(d_m, d_m, bias=False).to(dt_p).requires_grad_(False)
+        base_sim.weight.copy_(base_seq.weight)
+        ad_seq = fia_mod.FullInputLoRAAdapterV80(base_seq, rank=3, tc_rank_pad=4).to(dt_p)
+        ad_sim = fia_mod.FullInputLoRAAdapterV80(base_sim, rank=3, tc_rank_pad=4).to(dt_p)
+        with torch.no_grad():
+            ad_seq.factor_a.data = torch.randn((d_m, 4), dtype=dt_p) * 0.15
+            ad_seq.factor_b.data = torch.randn((d_m, 4), dtype=dt_p) * 0.15
+            ad_sim.factor_a.data = ad_seq.factor_a.data.clone()
+            ad_sim.factor_b.data = ad_seq.factor_b.data.clone()
+        c_ids, c_tgt, p_ids, p_tgt, s_ids, s_win = (torch.randint(0, v_sz, (b_sz, t_len)) for _ in range(6))
+        c_msk, p_msk, s_msk = (torch.ones((b_sz, t_len), dtype=torch.float32) for _ in range(3))
+        c_att, p_att, s_att = (torch.ones((b_sz, t_len), dtype=torch.int64) for _ in range(3))
+        p_ref_h, s_tau = emb[p_ids].clone(), torch.full((b_sz, t_len), 0.5, dtype=dt_p)
+        t_hid = torch.randn((b_sz, t_len, d_m), dtype=dt_p) * 0.2
+
+        def _fwd_sim(ids: torch.Tensor, _att: torch.Tensor | None) -> torch.Tensor:
+            return emb[ids] + ad_sim(emb[ids])
+
+        ctrl_sim = ptr_mod.ProseTrustRegionControllerV80(lambda_init=1.2, mu_init=0.8)
+        h_c_ref = _fwd_sim(c_ids, c_att)
+        l_c_ref = (
+            chunked_completion_ce_loss_v80(
+                h_c_ref.reshape(-1, d_m), c_tgt.reshape(-1), c_msk.reshape(-1), lm_w, vocab_chunk_size=8
+            ) if obj_p == "native_ce" else kd_mod.tiled_token_kd_loss_v80(
+                h_c_ref.reshape(-1, d_m), t_hid.reshape(-1, d_m), lm_w, t_lm_w,
+                row_mask=c_msk.reshape(-1), objective="rev_kl", row_tile_size=4, vocab_tile_size=8,
+            )
+        )
+        lam_r, mu_r = ctrl_sim.current_duals_tensor(lm_w.device)
+        p_out_ref = ptr_mod.compute_exact_prose_trust_losses_v80(
+            _fwd_sim(p_ids, p_att), p_ref_h, p_tgt, p_msk, lm_w,
+            ref_nll_scalar=1.5, lambda_kl=lam_r, mu_nll=mu_r, row_tile_size=4, vocab_tile_size=8,
+        )
+        l_s_ref = syn_mod.chunked_syntax_margin_hinge_loss_v80(
+            _fwd_sim(s_ids, s_att).reshape(-1, d_m), s_win.reshape(-1), s_tau.reshape(-1), s_msk.reshape(-1),
+            lm_w, row_tile_size=4, vocab_tile_size=8,
+        )
+        tot_ref = l_c_ref + p_out_ref["reg_loss"] + syn_w * l_s_ref
+        tot_ref.backward()
+        ref_ga = ad_sim.factor_a.grad.detach().clone()  # type: ignore[union-attr]
+        ref_gb = ad_sim.factor_b.grad.detach().clone()  # type: ignore[union-attr]
+
+        class _SavedBox:
+            __slots__ = ("t", "__weakref__")
+
+            def __init__(self, t: torch.Tensor) -> None:
+                self.t = t
+
+        seen_refs: list[weakref.ref[torch.Tensor]] = []
+        saved_boxes: list[weakref.ref[_SavedBox]] = []
+        live_before_call: list[list[bool]] = []
+        live_saved_at_boundary: list[int] = []
+        captured_seq_grads: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def _pack(t: torch.Tensor) -> _SavedBox:
+            box = _SavedBox(t)
+            saved_boxes.append(weakref.ref(box))
+            return box
+
+        def _fwd_seq(ids: torch.Tensor, _att: torch.Tensor | None) -> torch.Tensor:
+            gc.collect()
+            live_before_call.append([r() is not None for r in seen_refs])
+            live_saved_at_boundary.append(sum(1 for r in saved_boxes if r() is not None))
+            h = emb[ids] + ad_seq(emb[ids])
+            seen_refs.append(weakref.ref(h))
+            return h
+
+        orig_clip = tr_mod.clip_grad_norm_pure_v80
+
+        def _capture_clip(ps: Any, max_norm: float) -> torch.Tensor:
+            gc.collect()
+            live_saved_at_boundary.append(sum(1 for r in saved_boxes if r() is not None))
+            captured_seq_grads.append((
+                ad_seq.factor_a.grad.detach().clone(),  # type: ignore[union-attr]
+                ad_seq.factor_b.grad.detach().clone(),  # type: ignore[union-attr]
+            ))
+            return orig_clip(ps, max_norm=max_norm)
+
+        def _rollout_fn(_s: int) -> dict[str, torch.Tensor]:
+            return {
+                "input_ids": c_ids, "attention_mask": c_att, "completion_mask": c_msk,
+                "teacher_hidden": t_hid.clone(),
+            }
+
+        tr_mod.clip_grad_norm_pure_v80 = _capture_clip  # type: ignore[assignment]
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(_pack, lambda box: box.t):
+                res_seq = tr_mod.train_stage1b_adapter_v80(
+                    _fwd_seq, {(0, "ffn"): ad_seq}, lm_w, prose_batches=[(p_ids, p_tgt, p_msk, p_att, p_ref_h, 1.5)],
+                    n_steps=1, eval_checkpoints=(1,), peak_lr=1e-3, min_lr=1e-3, warmup_steps=0,
+                    grad_clip_norm=100.0, objective=obj_p,
+                    code_batches=[(c_ids, c_tgt, c_msk, c_att)] if obj_p == "native_ce" else None,
+                    rollout_step_fn=_rollout_fn if obj_p != "native_ce" else None,
+                    teacher_lm_weight=t_lm_w if obj_p != "native_ce" else None,
+                    syntax_anchor_batches=[(s_ids, s_att, s_win, s_tau, s_msk)], syntax_anchor_weight=syn_w,
+                    prose_controller=ptr_mod.ProseTrustRegionControllerV80(lambda_init=1.2, mu_init=0.8),
+                    row_tile_size=4, vocab_tile_size=8,
+                )
+        finally:
+            tr_mod.clip_grad_norm_pure_v80 = orig_clip  # type: ignore[assignment]
+
+        assert len(saved_boxes) > 0 and live_before_call == [[], [False], [False, False]]
+        assert live_saved_at_boundary == [0, 0, 0, 0]
+        seq_ga, seq_gb = captured_seq_grads[0]
+        assert float((seq_ga - ref_ga).abs().max().item()) <= g_tol
+        assert float((seq_gb - ref_gb).abs().max().item()) <= g_tol
+        assert abs(res_seq["checkpoints"][0]["total_loss"] - float(tot_ref.item())) <= g_tol
+
+    for dt_p, g_tol in ((torch.float64, 1e-12), (torch.float32, 1e-6)):
+        for obj_p in ("native_ce", "token_rev_kl"):
+            _run_parity_case(dt_p, g_tol, obj_p)
+
+    # 2. Genuine partial-detached terms (each of 3 terms detached individually) pass; ALL-3-detached fails closed!
+    torch.manual_seed(1715)
+    ad_z = fia_mod.FullInputLoRAAdapterV80(nn.Linear(8, 8, bias=False).requires_grad_(False), rank=2, tc_rank_pad=4)
+    lm_z, emb_z = torch.randn((12, 8)) * 0.2, torch.randn((12, 8)) * 0.2
+    z_ids, z_msk, z_att = torch.randint(0, 12, (1, 4)), torch.ones((1, 4)), torch.ones((1, 4), dtype=torch.int64)
+    z_kw: dict[str, Any] = {
+        "prose_batches": [(z_ids, z_ids, z_msk, z_att, emb_z[z_ids].clone(), 0.0)],
+        "n_steps": 1, "eval_checkpoints": (1,), "objective": "native_ce",
+        "code_batches": [(z_ids, z_ids, z_msk, z_att)],
+        "syntax_anchor_batches": [(z_ids, z_att, z_ids, torch.full((1, 4), 0.5), z_msk)],
+        "syntax_anchor_weight": 0.1, "row_tile_size": 4, "vocab_tile_size": 8,
+    }
+    for detach_slots in ((0,), (1,), (2,)):
+        call_i = [0]
+
+        def _fwd_partial(
+            ids: torch.Tensor, _att: torch.Tensor | None, _ds: tuple[int, ...] = detach_slots, _ci: list[int] = call_i
+        ) -> torch.Tensor:
+            idx = _ci[0]
+            _ci[0] += 1
+            return emb_z[ids].detach() if idx in _ds else (emb_z[ids] + ad_z(emb_z[ids]))
+
+        res_p = tr_mod.train_stage1b_adapter_v80(
+            _fwd_partial, {(0, "ffn"): ad_z}, lm_z,
+            prose_controller=ptr_mod.ProseTrustRegionControllerV80(lambda_init=1.0, mu_init=0.5), **z_kw,
+        )
+        assert res_p["checkpoints"][0]["params_finite"] is True
+
+    with pytest.raises(RuntimeError, match="requires grad"):
+        tr_mod.train_stage1b_adapter_v80(
+            lambda ids, _att: emb_z[ids].detach(), {(0, "ffn"): ad_z}, lm_z,
+            prose_controller=ptr_mod.ProseTrustRegionControllerV80(lambda_init=1.0, mu_init=0.5), **z_kw,
+        )
+
+
+def test_k4_byte_oom_fix_row_tiling_cpu_staging_and_cache_flushes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Certify `#1775` & `#1782`: row-tiled matmul bounds, autograd parity, CPU staging & exception cleanup."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    import chord_v80.skill_discovery.recomputing_losses as rl_mod
+    import chord_v80.skill_discovery.stage1b.regime2_stage as r2_mod
+    from chord_v80.skill_discovery.hf_hooks import extract_hf_backbone_hidden_v80
+    from chord_v80.skill_discovery.triton_byte_gkd import compute_byte_level_divergences_v80
+    from chord_v80.skill_discovery.vocab_graph_cache import _VOCAB_GRAPH_CACHE_V80
+
+    class _MatmulTileSpy(TorchDispatchMode):
+        def __init__(self) -> None:
+            self.shapes: list[tuple[int, int, int]] = []
+
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            if func is torch.ops.aten.mm.default:
+                self.shapes.append((int(args[0].shape[0]), int(args[0].shape[1]), int(args[1].shape[1])))
+            return func(*args, **(kwargs or {}))
+
+    # 1. Exact FP64 (<=1e-12) & FP32 (<=1e-6) fwd/bwd parity + TorchDispatchMode tile bounds + byte_probs bwd
+    for dt_p, tol in ((torch.float64, 1e-12), (torch.float32, 1e-6)):
+        torch.manual_seed(1775)
+        n_r, d_m, v_sz = 11, 6, 29
+        h0, w_lm = torch.randn((n_r, d_m), dtype=dt_p) * 0.4, torch.randn((v_sz, d_m), dtype=dt_p) * 0.4
+        b_lm, tgts = torch.randn((v_sz,), dtype=dt_p) * 0.2, torch.randint(0, v_sz, (n_r,), dtype=torch.int64)
+        msk = torch.tensor([1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0], dtype=torch.float64)
+        bkt = torch.arange(v_sz, dtype=torch.int64) % 19
+        p_don = torch.softmax(torch.randn((n_r, 259), dtype=torch.float64), dim=-1)
+        for bias_opt in (b_lm, None):
+            h_ref = h0.clone().requires_grad_(True)
+            z_ref = (h_ref @ w_lm.T + (0 if bias_opt is None else bias_opt.unsqueeze(0))).to(torch.float64)
+            tz = z_ref.gather(1, tgts.unsqueeze(-1)).squeeze(-1)
+            l_ce_ref = ((torch.logsumexp(z_ref, dim=-1) - tz) * msk).sum() / msk.sum()
+            (g_ce_ref,) = torch.autograd.grad(l_ce_ref, (h_ref,), retain_graph=True)
+            for r_tile in (1, 3, 7, n_r):
+                h_t = h0.clone().requires_grad_(True)
+                spy = _MatmulTileSpy() if (dt_p is torch.float64 and bias_opt is b_lm and r_tile == 3) else None
+                with (spy if spy is not None else contextlib.nullcontext()):
+                    l_ce = rl_mod.chunked_completion_ce_loss_v80(
+                        h_t, tgts, msk, w_lm, lm_bias=bias_opt, vocab_chunk_size=7, row_tile_size=r_tile
+                    )
+                    (g_ce,) = torch.autograd.grad(l_ce, (h_t,))
+                if spy is not None:
+                    assert spy.shapes and all(m <= 3 and (n <= 7 or k <= 7) for m, k, n in spy.shapes)
+                assert abs(float(l_ce.item()) - float(l_ce_ref.item())) <= tol
+                assert float((g_ce - g_ce_ref).abs().max().item()) <= tol
+            p_ref = torch.zeros((n_r, 259), dtype=torch.float64).scatter_add(
+                1, bkt.unsqueeze(0).expand(n_r, -1), torch.softmax(z_ref, dim=-1)
+            )
+            (g_pd_ref,) = torch.autograd.grad((p_ref * p_don).sum(), (h_ref,), retain_graph=True)
+            for obj, key in (("byte_jsd", "jsd_mean"), ("byte_rev_kl", "rev_kl_mean"), ("byte_fwd_kl", "fwd_kl_mean")):
+                l_b_ref = compute_byte_level_divergences_v80(p_don, p_ref, beta=0.9, row_mask=msk)[key]
+                (g_b_ref,) = torch.autograd.grad(l_b_ref, (h_ref,), retain_graph=True)
+                for r_tile in (1, 3, 7, n_r):
+                    h_t = h0.clone().requires_grad_(True)
+                    spy = (
+                        _MatmulTileSpy()
+                        if (dt_p is torch.float64 and bias_opt is b_lm and obj == "byte_rev_kl" and r_tile == 3)
+                        else None
+                    )
+                    with (spy if spy is not None else contextlib.nullcontext()):
+                        l_b = rl_mod.chunked_masked_byte_gkd_loss_v80(
+                            h_t, p_don, msk, w_lm, bkt, lm_bias=bias_opt, beta=0.9,
+                            objective=obj, vocab_chunk_size=7, row_tile_size=r_tile,
+                        )
+                        (g_b,) = torch.autograd.grad(l_b, (h_t,))
+                    if spy is not None:
+                        assert spy.shapes and all(m <= 3 and (n <= 7 or k <= 7) for m, k, n in spy.shapes)
+                    assert abs(float(l_b.item()) - float(l_b_ref.item())) <= tol
+                    assert float((g_b - g_b_ref).abs().max().item()) <= tol
+            for r_tile in (3, n_r):
+                h_t = h0.clone().requires_grad_(True)
+                p_d = rl_mod.chunked_byte_probs_differentiable_v80(
+                    h_t, w_lm, bkt, lm_bias=bias_opt, vocab_chunk_size=7, row_tile_size=r_tile
+                )
+                (g_pd,) = torch.autograd.grad((p_d * p_don).sum(), (h_t,))
+                assert float((p_d - p_ref.detach()).abs().max().item()) <= tol
+                assert float((g_pd - g_pd_ref).abs().max().item()) <= tol
+
+    # Empty n_rows==0 autograd parity (Finding A: requires_grad=True & [0, D] zero grad with/without lm_bias)
+    h_empty = torch.zeros((0, 6), dtype=torch.float64, requires_grad=True)
+    w_e = torch.randn((16, 6), dtype=torch.float64, requires_grad=True)
+    b_e = torch.randn((16,), dtype=torch.float64, requires_grad=True)
+    bkt_e = torch.arange(16, dtype=torch.int64) % 8
+    for b_opt in (b_e, None):
+        p_e = rl_mod.chunked_byte_probs_differentiable_v80(
+            h_empty, w_e, bkt_e, lm_bias=b_opt, vocab_chunk_size=5, row_tile_size=2
+        )
+        assert p_e.shape == (0, 259) and p_e.requires_grad is True
+        inps = (h_empty, w_e, b_e) if b_opt is not None else (h_empty, w_e)
+        gs_e = torch.autograd.grad(p_e.sum(), inps)
+        assert gs_e[0].shape == (0, 6)
+        assert all(g.shape == x.shape and float(g.abs().sum().item()) == 0.0 for g, x in zip(gs_e, inps, strict=True))
+    z_i0, z_f0 = torch.zeros((0,), dtype=torch.int64), torch.zeros((0,))
+    l_ce_0 = rl_mod.chunked_completion_ce_loss_v80(
+        h_empty, z_i0, z_f0, w_e.detach(), vocab_chunk_size=5, row_tile_size=2
+    )
+    l_bg_0 = rl_mod.chunked_masked_byte_gkd_loss_v80(
+        h_empty, torch.zeros((0, 259), dtype=torch.float64), z_f0, w_e.detach(), bkt_e,
+        vocab_chunk_size=5, row_tile_size=2,
+    )
+    assert float(l_ce_0.item()) == 0.0 and float(l_bg_0.item()) == 0.0
+    assert torch.autograd.grad(l_ce_0, (h_empty,))[0].shape == (0, 6)
+    assert torch.autograd.grad(l_bg_0, (h_empty,))[0].shape == (0, 6)
+
+    # Tiled donor_byte_probs helper: downstream replay_or_capture use_cuda_graph flags, <=1e-12 parity & empty guard
+    import chord_v80.skill_discovery.triton_byte_gkd as tb_mod
+
+    ht_u, pb_calls_u, rep_calls_u = torch.randn((2, 5, 6), dtype=torch.float64), [], []
+    orig_agg, orig_rep = r2_mod.aggregate_chunked_byte_probs_v80, tb_mod.replay_or_capture_vocab_graph_v80
+
+    def _rec_agg(h: torch.Tensor, *a: Any, **kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        pb_calls_u.append((int(h.shape[0]), bool(kw.get("use_cuda_graph", True))))
+        return orig_agg(h, *a, **kw)
+
+    def _rec_rep(tag: str, inps: Any, *a: Any, **kw: Any) -> Any:
+        rep_calls_u.append((int(inps[0].shape[0]), bool(kw.get("use_cuda_graph", True))))
+        return orig_rep(tag, inps, *a, **kw)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r2_mod, "aggregate_chunked_byte_probs_v80", _rec_agg)
+        mp_ctx.setattr(tb_mod, "replay_or_capture_vocab_graph_v80", _rec_rep)
+        pb_t = r2_mod._compute_tiled_donor_byte_probs_v80(
+            ht_u, w_e.detach(), bkt_e, d4_lm_b=b_e.detach(), row_tile_size=4, vocab_tile_size=5
+        )
+        pb_0 = r2_mod._compute_tiled_donor_byte_probs_v80(
+            torch.zeros((0, 0, 6), dtype=torch.float64), w_e.detach(), bkt_e, d4_lm_b=None,
+            row_tile_size=4, vocab_tile_size=5,
+        )
+    pb_ref_u = orig_agg(
+        ht_u.reshape(-1, 6), w_e.detach(), bkt_e, lm_bias=b_e.detach(), vocab_chunk_size=5, use_cuda_graph=False
+    )[0].view(2, 5, -1)
+    assert pb_calls_u == [(4, True), (4, True), (2, False)] and rep_calls_u == [(4, True), (4, True), (2, False)]
+    assert pb_0.shape == (0, 0, 259) and float((pb_t - pb_ref_u).abs().max().item()) <= 1e-12
+
+    class _FakeCtx:
+        saved_tensors: tuple[torch.Tensor, ...] = ()
+
+        def save_for_backward(self, *ts: torch.Tensor) -> None:
+            self.saved_tensors = ts
+
+    with FakeTensorMode():
+        cuda_dev, g_one = torch.device("cuda:0"), torch.ones((), dtype=torch.float64, device="cuda:0")
+        for f_dt in (torch.float64, torch.float32, torch.float16, torch.bfloat16):
+            hf = torch.empty((9, 8), dtype=f_dt, device=cuda_dev, requires_grad=True)
+            wf = torch.empty((16, 8), dtype=f_dt, device=cuda_dev)
+            tgf, mkf = torch.zeros((9,), dtype=torch.int64, device=cuda_dev), torch.ones((9,), device=cuda_dev)
+            bkf = torch.zeros((16,), dtype=torch.int64, device=cuda_dev)
+            pdf = torch.full((9, 259), 1.0 / 259.0, dtype=torch.float64, device=cuda_dev)
+            c1, c2 = _FakeCtx(), _FakeCtx()
+            rl_mod._RecomputingChunkedCELossFn.forward(c1, hf, tgf, mkf, wf, None, 6, 3)
+            g1 = rl_mod._RecomputingChunkedCELossFn.backward(c1, g_one)[0]
+            l2 = rl_mod._RecomputingMaskedByteGKDLossFn.forward(
+                c2, hf, pdf, mkf, wf, bkf, None, 0.9, "byte_rev_kl", 6, 3
+            )
+            assert g1 is not None and g1.device.type == "cuda" and g1.dtype == f_dt and l2.device.type == "cuda"
+        cpu_staged = r2_mod._stage_batch_to_cpu_v80({"input_ids": tgf, "teacher_hidden": hf})
+        assert all(v.device.type == "cpu" and not v.requires_grad for v in cpu_staged.values())
+        assert all(v.device.type == "cuda" for v in r2_mod._stage_batch_to_device_v80(cpu_staged, cuda_dev).values())
+
+    # 2. Live Regime 2 contract + real _VOCAB_GRAPH_CACHE_V80 sentinel + K4_byte probs parity + fault cleanup
+    sync_cnt, empty_cnt = [0], [0]
+    _VOCAB_GRAPH_CACHE_V80[("k4b_s",)] = {"nbytes": 64}
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(torch.cuda, "is_available", lambda: True)
+        mp_ctx.setattr(torch.cuda, "synchronize", lambda _d=None: sync_cnt.__setitem__(0, sync_cnt[0] + 1))
+        mp_ctx.setattr(torch.cuda, "empty_cache", lambda: empty_cnt.__setitem__(0, empty_cnt[0] + 1))
+        r2_mod._flush_cuda_cache()
+    assert sync_cnt[0] == 1 and empty_cnt[0] == 1 and ("k4b_s",) not in _VOCAB_GRAPH_CACHE_V80
+
+    mp, gdn_t = _make_manifest_file(tmp_path), [True, False, True, False]
+    tok_s = SyntheticByteTokenizerV80(vocab_size=130, offset=0)
+    tok_d7 = SyntheticByteTokenizerV80(vocab_size=134, offset=5)
+    spec_m = {"syn_d4": (130, 12, 20, gdn_t, 4, tok_s), "syn_d7": (134, 12, 20, [False] * 4, 7, tok_d7)}
+    live_mods: dict[str, nn.Module] = {}
+    mod_refs: dict[str, weakref.ref[nn.Module]] = {}
+
+    def _loader(mid: str, *, device: torch.device, dtype: torch.dtype, revision: str) -> tuple[nn.Module, Any]:
+        v_s, d_m, d_f, gdn, sd, tk = spec_m.get(mid, (130, 8, 16, gdn_t, 2, tok_s))
+        m = SyntheticCausalModelV80(v_s, d_m, d_f, gdn, seed=sd).to(device=device, dtype=dtype)
+        mod_refs[mid] = weakref.ref(m)
+        if mid in ("syn_d4", "syn_recip"):
+            live_mods[mid] = m
+        return m, tk
+
+    def _mk_r2_cfg(n_st: int, r_ts: int, hor: int) -> cfg_mod.Stage1BConfigV80:
+        return cfg_mod.Stage1BConfigV80(
+            regime="regime2", rank=2, tc_rank_pad=4, source_ffn_layers=(1, 3), recip_ffn_layers=(1, 3),
+            n_train_steps=n_st, code_tasks_per_step=2, prose_docs_per_step=2, eval_checkpoints=(0, n_st),
+            warmup_steps=0, source_n_train_steps=1, source_batch_size=2, source_warmup_steps=0, source_train_n=4,
+            source_sel_n=2, prose_train_n=4, rollout_horizon=hor, max_new_tokens=hor, max_prompt_tokens=32,
+            row_tile_size=r_ts, vocab_tile_size=32, exact_gram_dim_limit=32, strict_dev_hash_check=False,
+            enable_short_ablations=False,
+        )
+
+    cfg_r2, cfg_f = _mk_r2_cfg(2, 5, 3), _mk_r2_cfg(1, 4, 2)
+    cpu_cnt, dev_log, agg_log, roll_keys = [0], [], [], {}
+    flushes_at, sent_cleared, k4b_parity_ok = {}, [], []
+    cur_obj, flush_calls, clear_calls = ["pre"], [0], [0]
+    orig_cpu, orig_dev = r2_mod._stage_batch_to_cpu_v80, r2_mod._stage_batch_to_device_v80
+    orig_flush, orig_tr = r2_mod._flush_cuda_cache, r2_mod.train_stage1b_adapter_v80
+    orig_clr = r2_mod.BatchedStaticRolloutDecoderV80.clear_graph_cache
+
+    def _spy_cpu(b: Any) -> dict[str, torch.Tensor]:
+        out = orig_cpu(b)
+        assert all(v.device.type == "cpu" and not v.requires_grad for v in out.values())
+        cpu_cnt[0] += 1
+        return out
+
+    def _spy_tr(*a: Any, **kw: Any) -> dict[str, Any]:
+        obj_k = str(kw.get("objective", ""))
+        cur_obj[0], flushes_at[obj_k] = obj_k, flush_calls[0]
+        sent_cleared.append(("k4b_s",) not in _VOCAB_GRAPH_CACHE_V80)
+        _VOCAB_GRAPH_CACHE_V80[("k4b_s",)] = {"nbytes": 64}
+        rfn = kw.get("rollout_step_fn")
+        if rfn is not None:
+            bkt_arg = kw["bucket_map"]
+
+            def _wrap_roll(si: int, _f: Any = rfn, _o: str = obj_k, _bk: Any = bkt_arg) -> dict[str, torch.Tensor]:
+                bd = _f(si)
+                roll_keys.setdefault(_o, []).append(set(bd.keys()))
+                if _o == "byte_rev_kl":
+                    d4m = live_mods["syn_d4"]
+                    with torch.no_grad():
+                        ht_r = extract_hf_backbone_hidden_v80(d4m, bd["input_ids"], attention_mask=bd["attention_mask"])
+                        pb_u = orig_agg(
+                            ht_r.reshape(-1, int(ht_r.shape[-1])), d4m.lm_head.weight, _bk,
+                            lm_bias=getattr(d4m.lm_head, "bias", None),
+                            vocab_chunk_size=cfg_r2.vocab_tile_size, use_cuda_graph=False,
+                        )[0].view(int(ht_r.shape[0]), int(ht_r.shape[1]), -1)
+                    k4b_parity_ok.append(float((bd["donor_byte_probs"] - pb_u).abs().max().item()) <= 1e-6)
+                return bd
+            kw = {**kw, "rollout_step_fn": _wrap_roll}
+        return orig_tr(*a, **kw)
+
+    def _spy_dev(b: Any, d: torch.device) -> dict[str, torch.Tensor]:
+        dev_log.append((cur_obj[0], d.type))
+        return orig_dev(b, d)
+
+    def _spy_fl() -> None:
+        flush_calls[0] += 1
+        orig_flush()
+
+    def _spy_ag(h: torch.Tensor, *a: Any, **kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        agg_log.append((int(h.shape[0]), bool(kw.get("use_cuda_graph", True))))
+        return orig_agg(h, *a, **kw)
+
+    _VOCAB_GRAPH_CACHE_V80[("k4b_s",)] = {"nbytes": 64}
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r2_mod, "_stage_batch_to_cpu_v80", _spy_cpu)
+        mp_ctx.setattr(r2_mod, "_stage_batch_to_device_v80", _spy_dev)
+        mp_ctx.setattr(r2_mod, "_flush_cuda_cache", _spy_fl)
+        mp_ctx.setattr(r2_mod, "aggregate_chunked_byte_probs_v80", _spy_ag)
+        mp_ctx.setattr(r2_mod, "train_stage1b_adapter_v80", _spy_tr)
+        mp_ctx.setattr(
+            r2_mod.BatchedStaticRolloutDecoderV80, "clear_graph_cache",
+            lambda self: (clear_calls.__setitem__(0, clear_calls[0] + 1), orig_clr(self))[1],
+        )
+        run_mod.run_stage1b_live_discovery_v80(
+            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+            cfg=cfg_r2, model_loader=_loader, sandbox_eval_fn=lambda hdr, _g, _t: (True, True, hdr),
+            allow_cpu_for_unit_test=True,
+        )
+    live_mods.clear()
+    gc.collect()
+    assert cpu_cnt[0] == cfg_r2.n_train_steps and dev_log == [("token_rev_kl_frozen", "cpu")] * cfg_r2.n_train_steps
+    assert all("teacher_hidden" in ks and "donor_byte_probs" not in ks for ks in roll_keys["token_rev_kl"])
+    assert all("donor_byte_probs" in ks and "teacher_hidden" not in ks for ks in roll_keys["byte_rev_kl"])
+    assert all("teacher_hidden" in ks for ks in roll_keys["token_rev_kl_frozen"])
+    assert k4b_parity_ok and all(k4b_parity_ok)
+    assert agg_log and all(1 <= r <= cfg_r2.row_tile_size and u is (r == cfg_r2.row_tile_size) for r, u in agg_log)
+    assert flushes_at["token_rev_kl"] < flushes_at["byte_rev_kl"] < flushes_at["token_rev_kl_frozen"]
+    assert clear_calls[0] >= 3 and all(sent_cleared) and ("k4b_s",) not in _VOCAB_GRAPH_CACHE_V80
+    assert mod_refs["syn_d4"]() is None
+
+    # 3. Fault-injected exception cleanup (Finding E): D7, G7/G4 SFT clear, D4 prep & dec_arm.clear_graph_cache fail
+    def _run_fault(match_s: str, *, sb_ok: bool = False) -> None:
+        with pytest.raises(RuntimeError, match=match_s):
+            run_mod.run_stage1b_live_discovery_v80(
+                dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+                cfg=cfg_f, model_loader=_loader, sandbox_eval_fn=lambda hdr, _g, _t: (sb_ok, True, hdr),
+                allow_cpu_for_unit_test=True,
+            )
+
+    def _raise_err(msg: str) -> Any:
+        raise RuntimeError(msg)
+
+    def _gc_clear() -> None:
+        live_mods.clear()
+        gc.collect()
+
+    _VOCAB_GRAPH_CACHE_V80[("f_d7",)] = {"nbytes": 32}
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r2_mod, "discover_decoder_projections_v80", lambda _m: _raise_err("d7_boom"))
+        _run_fault("d7_boom")
+    _gc_clear()
+    assert mod_refs["syn_d7"]() is None and ("f_d7",) not in _VOCAB_GRAPH_CACHE_V80
+
+    # G7 & G4 SFT exception -> SFT batch lists cleared in place (0 tensors retained in caught traceback frame!)
+    for fail_on, tag_s in ((1, "g7_boom"), (3, "g4_boom")):
+        tr_calls, seen_cb = [0], []
+
+        def _sft_boom(
+            *a: Any, _fo: int = fail_on, _tg: str = tag_s,
+            _tc: list[int] = tr_calls, _sc: list[Any] = seen_cb, **kw: Any,
+        ) -> dict[str, Any]:
+            if kw.get("objective") == "native_ce":
+                _tc[0] += 1
+                if _tc[0] == _fo:
+                    _sc.append(kw["code_batches"])
+                    raise RuntimeError(_tg)
+            return orig_tr(*a, **kw)
+
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(r2_mod, "train_stage1b_adapter_v80", _sft_boom)
+            _run_fault(tag_s, sb_ok=True)
+        _gc_clear()
+        assert len(seen_cb) == 1 and len(seen_cb[0]) == 0 and (tag_s != "g4_boom" or mod_refs["syn_d4"]() is None)
+
+    prep_clrs, staged_ref = [0], []
+
+    def _track_stage(b: Any, dst: list[weakref.ref[torch.Tensor]] = staged_ref) -> dict[str, torch.Tensor]:
+        out = orig_cpu(b)
+        dst.append(weakref.ref(out["teacher_hidden"]))
+        return out
+
+    _VOCAB_GRAPH_CACHE_V80[("f_prep",)] = {"nbytes": 32}
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r2_mod, "compute_token_vs_byte_chain_decomp_v80", lambda *_a, **_k: _raise_err("prep_boom"))
+        mp_ctx.setattr(r2_mod, "_stage_batch_to_cpu_v80", _track_stage)
+        mp_ctx.setattr(
+            r2_mod.BatchedStaticRolloutDecoderV80, "clear_graph_cache",
+            lambda self: (prep_clrs.__setitem__(0, prep_clrs[0] + 1), orig_clr(self))[1],
+        )
+        _run_fault("prep_boom")
+    _gc_clear()
+    assert prep_clrs[0] >= 1 and mod_refs["syn_d4"]() is None and staged_ref and staged_ref[0]() is None
+    assert ("f_prep",) not in _VOCAB_GRAPH_CACHE_V80
+
+    clr_n, staged_ref2 = [0], []
+
+    def _boom_on_k4(self: Any) -> None:
+        clr_n[0] += 1
+        orig_clr(self)
+        if clr_n[0] >= 2:
+            raise RuntimeError("clr_boom")
+
+    _VOCAB_GRAPH_CACHE_V80[("f_clr",)] = {"nbytes": 32}
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r2_mod, "_stage_batch_to_cpu_v80", lambda b: _track_stage(b, staged_ref2))
+        mp_ctx.setattr(r2_mod.BatchedStaticRolloutDecoderV80, "clear_graph_cache", _boom_on_k4)
+        _run_fault("clr_boom")
+    live_r = live_mods.pop("syn_recip")
+    _gc_clear()
+    assert not any(isinstance(m, fia_mod.FullInputLoRAAdapterV80) for m in live_r.modules())
+    assert mod_refs["syn_d4"]() is None and staged_ref2 and staged_ref2[0]() is None
+    assert ("f_clr",) not in _VOCAB_GRAPH_CACHE_V80

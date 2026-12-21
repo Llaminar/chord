@@ -452,6 +452,7 @@ def run_dense_bridge_ablation_v80(
                             middle_b_open=middle_b_open, anchor_b_open=anchor_b_open,
                             tau_wake=tau_wake, calib_table=calib_table,
                             token_kl=tok_kl, retrieval_meta=ret_m, q_chunk=q_chunk,
+                            compute_routing_tv=(li in ds_tv_set),
                         )
                         if li in ds_tv_set:
                             diag_acc["tv_sum"] += ld["routing_tv_sum"]
@@ -513,7 +514,7 @@ def run_dense_bridge_ablation_v80(
                     sink_len=sink_len, local_window=local_window, page_size=page_size,
                     middle_b_open=middle_b_open, anchor_b_open=anchor_b_open,
                     tau_wake=tau_wake, calib_table=calib_table,
-                    retrieval_meta=two_hop_meta, q_chunk=q_chunk,
+                    retrieval_meta=two_hop_meta, q_chunk=q_chunk, compute_routing_tv=False,
                 )
                 th_dense_sum += d2.get("needle_mass_dense_sum", 0.0)
                 th_bridge_sum += d2.get("needle_mass_bridge_sum", 0.0)

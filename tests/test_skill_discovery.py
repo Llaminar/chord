@@ -1340,9 +1340,10 @@ def test_b03_b04_b08_b15_b16_b23_b25_b26_live_runner_staged_and_gkd(
     m_tup = _MockHFCausalLM(64, 8, 12, [False], seed=10)
     m_tup.model.layers[0].self_attn.o_proj = _TupleLin(m_tup.model.layers[0].self_attn.o_proj)
     m_tup.model.layers[0].forward = lambda h, **kw: h + m_tup.model.layers[0].self_attn.o_proj(h)[0]
+    delta_nonconst = torch.linspace(-0.5, 0.5, 8).view(1, 1, 8).expand(2, 6, 8).contiguous()
     assert not torch.allclose(
         sd.extract_hf_backbone_hidden_v80(m_tup, ids_t),
-        sd.forward_with_residual_injections_v80(m_tup, ids_t, {(0, "mixer"): torch.ones((2, 6, 8)) * 0.2}),
+        sd.forward_with_residual_injections_v80(m_tup, ids_t, {(0, "mixer"): delta_nonconst}),
     )
 
     # Monitor summary & check_monitor_and_vram_budget_v80 fail-closed

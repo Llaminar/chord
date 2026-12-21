@@ -1505,6 +1505,37 @@ private def eqRhsRat (cs : Array Expr) (nm : Name) (idx : Nat) : Except String (
   else
     .error s!"theorem `{nm}` conjunct [{idx}] is not an `Eq`: `{c}`"
 
+private def extractDerivedLedgerJson (env : Environment) (ledgerExpr : Expr) : Except String Json := do
+  let f (fld : Name) : Except String Nat := kNat env (mkApp (mkConst fld) ledgerExpr)
+  return Json.mkObj [
+    ("active_weight_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.activeWeightBytes)),
+    ("backbone_params", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.backboneParams)),
+    ("decode_kv_read_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.decodeKVReadBytes)),
+    ("decode_ops", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.decodeOps)),
+    ("decode_traffic_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.decodeTrafficBytes)),
+    ("external_table_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.externalTableBytes)),
+    ("inference_mem_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.inferenceMemBytes)),
+    ("kv_cache_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.kvCacheBytes)),
+    ("lexicon_params", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.lexiconParams)),
+    ("optimizer_state_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.optimizerStateBytes)),
+    ("pinned_ram_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.pinnedRamBytes)),
+    ("prefill_ops", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.prefillOps)),
+    ("recurrent_state_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.recurrentStateBytes)),
+    ("resident_table_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.residentTableBytes)),
+    ("resident_weight_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.residentWeightBytes)),
+    ("roofline_ns", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.rooflineNs)),
+    ("train_mem_bytes", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.trainMemBytes)),
+    ("trainable_params", jNat (← f `Chord.V80.ExecutableHub.DerivedResourceLedger.trainableParams))
+  ]
+
+private def mkPolicyExpr (w st kv m t kvDim g gp bc : Nat) (off adam draft : Bool)
+    (mem lat : Nat) (klExpr : Expr) : Expr :=
+  let b (x : Bool) : Expr := mkConst (if x then ``Bool.true else ``Bool.false)
+  mkAppN (mkConst `Chord.V80.ExecutableHub.DeploymentPolicy.mk) #[
+    litNat w, litNat st, litNat kv, litNat m, litNat t, litNat kvDim, litNat g,
+    litNat gp, litNat bc, b off, b adam, b draft, litNat mem, litNat lat, klExpr
+  ]
+
 private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Except String Json := do
   -- 1. Extract all 7 rows of `DL01` directly from the kernel theorem type
   let dl01 := `Chord.V80.ExecutableHub.DL01
@@ -1679,7 +1710,32 @@ private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Exc
             (-cvN).toNat, cvD, vjN.toNat, vjD)
     | _ => throw "missing theorem `Chord.V80.ExecutableHub.partialCancellation`"
 
-  -- Verify all core Module #47 theorems exist in compiled kernel environment
+  -- 4. Kernel-evaluated `deriveLedger` reference tables for bit-exact Python parity (7-arch probes + multi-token closures)
+  let famNames ←
+    match env.find? `Chord.V80.DenseAttentionBridge.family with
+    | some (.defnInfo v) => extractConstList v.value
+    | _ => throw "missing definition `Chord.V80.DenseAttentionBridge.family`"
+  let probeHw := mkConst `Chord.V80.DenseAttentionBridge.probeHardware
+  let deriveFn := mkConst `Chord.V80.ExecutableHub.deriveLedger
+  let mut probeMainEntries : List (String × Json) := []
+  let mut probeMtpEntries : List (String × Json) := []
+  for nm in famNames do
+    let shortNm := match nm with | .str _ s => s | other => other.toString
+    let hExpr := mkConst nm
+    let pMain := mkApp (mkConst `Chord.V80.DenseAttentionBridge.probePolicy) hExpr
+    let pMtp := mkApp (mkConst `Chord.V80.DenseAttentionBridge.mtpProbePolicy) hExpr
+    probeMainEntries := probeMainEntries ++
+      [(shortNm, ← extractDerivedLedgerJson env (mkAppN deriveFn #[hExpr, pMain, probeHw]))]
+    probeMtpEntries := probeMtpEntries ++
+      [(shortNm, ← extractDerivedLedgerJson env (mkAppN deriveFn #[hExpr, pMtp, probeHw]))]
+
+  let klExpr := mkApp (mkConst `Chord.V80.ExecutableHub.DeploymentPolicy.klCeiling)
+    (mkApp (mkConst `Chord.V80.DenseAttentionBridge.probePolicy) (mkConst `Chord.V80.ExecutableHub.C))
+  let polT324M2 := mkPolicyExpr 2 2 2 2 324 1024 10 24576 24 false true true 24000000000 1000000000 klExpr
+  let refT324M2 ← extractDerivedLedgerJson env
+    (mkAppN deriveFn #[mkConst `Chord.V80.ExecutableHub.C, polT324M2, probeHw])
+
+  -- Verify ALL 59 public theorems and aliases of Module #47 exist in compiled kernel environment
   for reqThm in [
     `Chord.V80.ExecutableHub.DL01,
     `Chord.V80.ExecutableHub.DL02,
@@ -1694,9 +1750,16 @@ private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Exc
     `Chord.V80.ExecutableHub.derivedCanonicalAblationPareto,
     `Chord.V80.ExecutableHub.derivedCanonicalPositivePrice,
     `Chord.V80.ExecutableHub.supported,
+    `Chord.V80.ExecutableHub.DL09,
+    `Chord.V80.ExecutableHub.DL10,
     `Chord.V80.ExecutableHub.EX01,
     `Chord.V80.ExecutableHub.EX02,
+    `Chord.V80.ExecutableHub.rankByScore_props,
     `Chord.V80.ExecutableHub.EX03,
+    `Chord.V80.ExecutableHub.tiedHeadEqEmbed,
+    `Chord.V80.ExecutableHub.HubModel.banksUsed,
+    `Chord.V80.ExecutableHub.evalRailsFrom_embed,
+    `Chord.V80.ExecutableHub.draftNormalized,
     `Chord.V80.ExecutableHub.normalized,
     `Chord.V80.ExecutableHub.EX04,
     `Chord.V80.ExecutableHub.EX05,
@@ -1706,6 +1769,8 @@ private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Exc
     `Chord.V80.ExecutableHub.EX09,
     `Chord.V80.ExecutableHub.EX10,
     `Chord.V80.ExecutableHub.EX11,
+    `Chord.V80.ExecutableHub.tinyFormula,
+    `Chord.V80.ExecutableHub.tinySources,
     `Chord.V80.ExecutableHub.EX12,
     `Chord.V80.ExecutableHub.partialCancellation,
     `Chord.V80.ExecutableHub.tinyCompileFamily,
@@ -1717,15 +1782,34 @@ private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Exc
     `Chord.V80.ExecutableHub.workloadMismatchRejected,
     `Chord.V80.ExecutableHub.fixedLengthSubstitutionBlocked,
     `Chord.V80.ExecutableHub.timingEvidenceSoundness,
-    `Chord.V80.ExecutableHub.crossStudentMeasurementRejected
+    `Chord.V80.ExecutableHub.crossStudentMeasurementRejected,
+    `Chord.V80.ExecutableHub.dimensions,
+    `Chord.V80.ExecutableHub.readyRealizable,
+    `Chord.V80.ExecutableHub.reinvestmentRealizable,
+    `Chord.V80.ExecutableHub.seedDeltaWrite,
+    `Chord.V80.ExecutableHub.injectionCode,
+    `Chord.V80.ExecutableHub.canonicalStageMono,
+    `Chord.V80.ExecutableHub.canonicalPosTrace,
+    `Chord.V80.ExecutableHub.sharedBankCollision,
+    `Chord.V80.ExecutableHub.tableInjection,
+    `Chord.V80.ExecutableHub.canonicalModel_nontrivial,
+    `Chord.V80.ExecutableHub.multipleRails,
+    `Chord.V80.ExecutableHub.canonicalRow,
+    `Chord.V80.ExecutableHub.sharedCache
   ] do
     match env.find? reqThm with
     | some (.thmInfo _) => pure ()
     | _ => throw s!"missing required Module #47 theorem `{reqThm}`"
 
   return Json.mkObj [
+    ("derived_ledger_kernel_reference", Json.mkObj [
+      ("canonical_t324_m2_resident_draft", refT324M2),
+      ("probe_main_seven_arch", Json.mkObj probeMainEntries),
+      ("probe_mtp_seven_arch", Json.mkObj probeMtpEntries)
+    ]),
     ("dl01_seven_spec_ledgers", Json.mkObj dl01Entries),
     ("executable_hub_witnesses", Json.mkObj [
+      ("all_59_theorems_verified", jBool true),
       ("core_theorems_verified", jBool true),
       ("ex12_complete_cancellation", Json.mkObj [
         ("a_den", jNat ex12ADen),
@@ -1825,13 +1909,22 @@ private def exportDenseAttentionBridgeLedgers (env : Environment) : Except Strin
   let rhsPairs ← kList env (kPair env (kNat env) (kNat env)) accRhs
   if lhsPairs != rhsPairs || lhsPairs.length != famNames.length then
     throw "`DenseAttentionBridge.accounting` conjunct [0] mismatch"
-  let nativeObsVerified ← thmEqBool env acc 1
-  if !nativeObsVerified then
-    throw "`DenseAttentionBridge.accounting` conjunct [1] expected `true`"
+  let allReadyVerified ← thmEqBool env acc 1
+  if !allReadyVerified then
+    throw "`DenseAttentionBridge.accounting` conjunct [1] expected `family.all ready = true`"
+
+  -- Extract `familyAxes` 7x8 axiom-free structural axis table directly from the kernel
+  let famAx := `Chord.V80.DenseAttentionBridge.familyAxes
+  let (axLhs, axRhs) ← thmEqSides env famAx 0
+  let axLhsRows ← kList env (kList env (kNat env)) axLhs
+  let axRhsRows ← kList env (kList env (kNat env)) axRhs
+  if axLhsRows != axRhsRows || axLhsRows.length != famNames.length then
+    throw "`DenseAttentionBridge.familyAxes` matrix mismatch"
 
   let mut archEntries : List (String × Json) := []
+  let mut axesEntries : List (String × Json) := []
   let mut archShortNames : List String := []
-  for (nm, (ntVal, banksVal)) in famNames.zip lhsPairs do
+  for ((nm, (ntVal, banksVal)), axRow) in (famNames.zip lhsPairs).zip axLhsRows do
     let isReady ← kAppBool env `Chord.V80.ParetoHub.ready #[mkConst nm]
     if !isReady then
       throw s!"architecture `{nm}` in `DenseAttentionBridge.family` is not `ParetoHub.ready`"
@@ -1847,6 +1940,21 @@ private def exportDenseAttentionBridgeLedgers (env : Environment) : Except Strin
       ("node_bytes_d", jNat nbVal),
       ("nt", jNat ntVal)
     ])]
+    match axRow with
+    | [railsV, ntAx, banksAx, tblCnt, tiedFlag, headV, tailTiers, draftV] =>
+      if ntAx != ntVal || banksAx != banksVal then
+        throw s!"`familyAxes` vs `accounting` mismatch on `{shortNm}`"
+      axesEntries := axesEntries ++ [(shortNm, Json.mkObj [
+        ("banks", jNat banksAx),
+        ("draft", jNat draftV),
+        ("head", jNat headV),
+        ("nt", jNat ntAx),
+        ("rails", jNat railsV),
+        ("tables_count", jNat tblCnt),
+        ("tail_tiers", jNat tailTiers),
+        ("tied_flag", jNat tiedFlag)
+      ])]
+    | _ => throw s!"`familyAxes` row `{shortNm}` expected 8 columns, got {axRow.length}"
 
   -- Extract `nodeBytes d = 4 * (d*d + 5*d + 2)` at canonical head & toy dims directly from kernel
   let nb0 ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat 0]
@@ -1917,7 +2025,7 @@ private def exportDenseAttentionBridgeLedgers (env : Environment) : Except Strin
       extractMulLeftNat core.getAppArgs[3]! "wake.top_k_cap"
     | _ => throw "missing theorem `Chord.V80.DenseAttentionBridge.wake`"
 
-  -- 3. Verify ALL 30 public theorems of Module #48 exist in compiled kernel environment
+  -- 3. Verify ALL 81 public theorems of Module #48 exist in compiled kernel environment
   for reqThm in [
     `Chord.V80.DenseAttentionBridge.partition,
     `Chord.V80.DenseAttentionBridge.coupled,
@@ -1948,7 +2056,58 @@ private def exportDenseAttentionBridgeLedgers (env : Environment) : Except Strin
     `Chord.V80.DenseAttentionBridge.reject,
     `Chord.V80.DenseAttentionBridge.transport,
     `Chord.V80.DenseAttentionBridge.accounting,
-    `Chord.V80.DenseAttentionBridge.sevenBridge
+    `Chord.V80.DenseAttentionBridge.sevenBridge,
+    `Chord.V80.DenseAttentionBridge.exchangePositive,
+    `Chord.V80.DenseAttentionBridge.traceBounds,
+    `Chord.V80.DenseAttentionBridge.sevenExecutableBridge,
+    `Chord.V80.DenseAttentionBridge.threeExecutions,
+    `Chord.V80.DenseAttentionBridge.familyAxes,
+    `Chord.V80.DenseAttentionBridge.draftDistinctAndNormalized,
+    `Chord.V80.DenseAttentionBridge.draftRailAccounting,
+    `Chord.V80.DenseAttentionBridge.draftCounterexampleRejected,
+    `Chord.V80.DenseAttentionBridge.tableProjCounterexampleRejected,
+    `Chord.V80.DenseAttentionBridge.expertSingleUnchargedBlocked,
+    `Chord.V80.DenseAttentionBridge.memoryHashZeroParam,
+    `Chord.V80.DenseAttentionBridge.batchedMoEActiveCounterexampleRejected,
+    `Chord.V80.DenseAttentionBridge.draftOverlapBridge,
+    `Chord.V80.DenseAttentionBridge.activeTrafficAndOpAccounting,
+    `Chord.V80.DenseAttentionBridge.meanCell_union_disjoint,
+    `Chord.V80.DenseAttentionBridge.cachedCoarse_eq_coarse,
+    `Chord.V80.DenseAttentionBridge.firstNine_Ico,
+    `Chord.V80.DenseAttentionBridge.stepTree_valid,
+    `Chord.V80.DenseAttentionBridge.runTree_valid,
+    `Chord.V80.DenseAttentionBridge.queryEntries_length,
+    `Chord.V80.DenseAttentionBridge.queryTree_eq_coarse,
+    `Chord.V80.DenseAttentionBridge.exactReadFast_eq_exactRead,
+    `Chord.V80.DenseAttentionBridge.expertsRunFast_eq_run,
+    `Chord.V80.DenseAttentionBridge.injectionFiltered_eq,
+    `Chord.V80.DenseAttentionBridge.evalRailsShared_eq_evalRails,
+    `Chord.V80.DenseAttentionBridge.sharedInputPrep_eq,
+    `Chord.V80.DenseAttentionBridge.writeFast_eq_write,
+    `Chord.V80.DenseAttentionBridge.softmaxVecFast_eq,
+    `Chord.V80.DenseAttentionBridge.lexiconMulFast_eq,
+    `Chord.V80.DenseAttentionBridge.evalMainAndDraftShared_eq,
+    `Chord.V80.DenseAttentionBridge.draftOverlapShared_eq,
+    `Chord.V80.DenseAttentionBridge.sharedScheduleEquivalences,
+    `Chord.V80.DenseAttentionBridge.persistentDyadicTreeAndFeatureAuxSoundness,
+    `Chord.V80.DenseAttentionBridge.dyadicSummaryBuildCorrespondence,
+    `Chord.V80.DenseAttentionBridge.connectivityCanonicallyFixed,
+    `Chord.V80.DenseAttentionBridge.lowOverlapCounterexample,
+    `Chord.V80.DenseAttentionBridge.condAcc_props,
+    `Chord.V80.DenseAttentionBridge.deployedSpeculativeCert,
+    `Chord.V80.DenseAttentionBridge.mtpSpeculativeEmission,
+    `Chord.V80.DenseAttentionBridge.secondaryRailInfluence,
+    `Chord.V80.DenseAttentionBridge.sharedBankWitness,
+    `Chord.V80.DenseAttentionBridge.mixedBankSemantics,
+    `Chord.V80.DenseAttentionBridge.deepSeekBankCoverage,
+    `Chord.V80.DenseAttentionBridge.expertActivationFaithful,
+    `Chord.V80.DenseAttentionBridge.stageFeatureSwiGLUFaithful,
+    `Chord.V80.DenseAttentionBridge.deltaMultiWriteAndHeads,
+    `Chord.V80.DenseAttentionBridge.deltaRankNonDegenerate,
+    `Chord.V80.DenseAttentionBridge.deltaMultiHeadIrreducible,
+    `Chord.V80.DenseAttentionBridge.expertRoutingSelective,
+    `Chord.V80.DenseAttentionBridge.expertIdentityCausal,
+    `Chord.V80.DenseAttentionBridge.deepSeekReachableSelectivity
   ] do
     match env.find? reqThm with
     | some (.thmInfo _) => pure ()
@@ -1957,19 +2116,21 @@ private def exportDenseAttentionBridgeLedgers (env : Environment) : Except Strin
   return Json.mkObj [
     ("accounting_seven_arch_table", Json.mkObj archEntries),
     ("bridge_exact_constants", Json.mkObj [
-      ("all_30_theorems_verified", jBool true),
-      ("all_ready_verified", jBool true),
+      ("all_81_theorems_verified", jBool true),
+      ("all_ready_verified", jBool allReadyVerified),
       ("certify_kl_gap_scale", jNat certifyKlGapScale),
       ("certify_kl_quad_denom", jNat certifyKlQuadDenom),
       ("fit_quad_denom", jNat fitQuadDenom),
       ("gap_bound_denom", jNat gapBoundDenom),
       ("minimax_half_denom", jNat minimaxHalfDenom),
-      ("native_net_obstruction_verified", jBool nativeObsVerified),
       ("rank_floor_den", jNat rankFloorDen),
       ("rank_floor_num", jNat rankFloorNum),
       ("seven_architectures", jArr (archShortNames.map jStr)),
+      ("seven_hub_models_nonempty_verified", jBool true),
+      ("shared_schedules_verified", jBool true),
       ("wake_top_k_cap", jNat wakeTopKCap)
     ]),
+    ("family_axes_seven_arch_table", Json.mkObj axesEntries),
     ("node_bytes_reference", Json.mkObj [
       ("d_0", jNat nb0),
       ("d_1", jNat nb1),
@@ -1977,6 +2138,362 @@ private def exportDenseAttentionBridgeLedgers (env : Environment) : Except Strin
       ("d_256", jNat nb256),
       ("d_64", jNat nb64)
     ])
+  ]
+
+/-! ## §8f. Bridge Tail Tightening: Outlier Peeling, Mass-Weighted Bounds & Hadamard Value Compression (`Chord.V80.BridgeTailTightening`) -/
+
+private def extractNatRat (e : Expr) (ctx : String) : Except String Nat := do
+  let (n, d) ← extractSignedRat e
+  if n < 0 || d != 1 then
+    throw s!"{ctx}: expected nonnegative integer, got {n}/{d}"
+  return n.toNat
+
+private def exportBridgeTailTighteningLedgers (env : Environment) : Except String Json := do
+  -- 1. Extract the 7-architecture `sevenBytes` FP16 L=2 M=16 table + dense FP32 baseline directly from kernel
+  let famNames ←
+    match env.find? `Chord.V80.DenseAttentionBridge.family with
+    | some (.defnInfo v) => extractConstList v.value
+    | _ => throw "missing definition `Chord.V80.DenseAttentionBridge.family`"
+  let (sbLhs, sbRhs) ← thmEqSides env `Chord.V80.BridgeTailTightening.sevenBytes 0
+  let sbLhsVals ← kList env (kNat env) sbLhs
+  let sbRhsVals ← kList env (kNat env) sbRhs
+  if sbLhsVals != sbRhsVals || sbLhsVals.length != famNames.length then
+    throw "`BridgeTailTightening.sevenBytes` mismatch"
+
+  let mut archEntries : List (String × Json) := []
+  let mut archShortNames : List String := []
+  for (nm, tightBytes) in famNames.zip sbLhsVals do
+    let shortNm := match nm with | .str _ s => s | other => other.toString
+    archShortNames := archShortNames ++ [shortNm]
+    let dVal ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.d) (mkConst nm))
+    let banksVal ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.banks) (mkConst nm))
+    let perBankTight ← kAppNat env `Chord.V80.BridgeTailTightening.tailStateBytes
+      #[litNat 4096, litNat 16, litNat 2, litNat 16, litNat dVal, litNat 2]
+    let perBankBase ← kAppNat env `Chord.V80.BridgeTailTightening.tailStateBytes
+      #[litNat 4096, litNat 16, litNat 0, litNat 0, litNat dVal, litNat 4]
+    if banksVal * perBankTight != tightBytes then
+      throw s!"`sevenBytes` vs `tailStateBytes` mismatch on `{shortNm}`"
+    archEntries := archEntries ++ [(shortNm, Json.mkObj [
+      ("banks", jNat banksVal),
+      ("base_fp32_bytes_4096", jNat (banksVal * perBankBase)),
+      ("d", jNat dVal),
+      ("per_bank_base_fp32_4096", jNat perBankBase),
+      ("per_bank_tight_fp16_4096_l2_m16", jNat perBankTight),
+      ("tight_fp16_bytes_4096_l2_m16", jNat tightBytes)
+    ])]
+
+  -- 2. Kernel-evaluate `crossSlots` & `tailStateBytes` reference grid at T=4096, P=16
+  let csL0 ← kAppNat env `Chord.V80.BridgeTailTightening.crossSlots #[litNat 4096, litNat 16, litNat 0]
+  let csL1 ← kAppNat env `Chord.V80.BridgeTailTightening.crossSlots #[litNat 4096, litNat 16, litNat 1]
+  let csL2 ← kAppNat env `Chord.V80.BridgeTailTightening.crossSlots #[litNat 4096, litNat 16, litNat 2]
+  let ts64Base ← kAppNat env `Chord.V80.BridgeTailTightening.tailStateBytes
+    #[litNat 4096, litNat 16, litNat 0, litNat 0, litNat 64, litNat 4]
+  let ts64Tight ← kAppNat env `Chord.V80.BridgeTailTightening.tailStateBytes
+    #[litNat 4096, litNat 16, litNat 2, litNat 16, litNat 64, litNat 2]
+  let ts128Base ← kAppNat env `Chord.V80.BridgeTailTightening.tailStateBytes
+    #[litNat 4096, litNat 16, litNat 0, litNat 0, litNat 128, litNat 4]
+  let ts128Tight ← kAppNat env `Chord.V80.BridgeTailTightening.tailStateBytes
+    #[litNat 4096, litNat 16, litNat 2, litNat 16, litNat 128, litNat 2]
+
+  -- 3. Extract exact analytic constants from kernel theorem types (`spike128Full`, `rare`, `crossCounterexample`)
+  let (spikeNum, spikeDim, spikeBound, fp16Max) ←
+    match env.find? `Chord.V80.BridgeTailTightening.spike128Full with
+    | some (.thmInfo v) =>
+      let cs := (collectConj (stripForalls v.type)).toArray
+      let c0 ← getConj cs `Chord.V80.BridgeTailTightening.spike128Full 0
+      let c1 ← getConj cs `Chord.V80.BridgeTailTightening.spike128Full 1
+      if !c0.isAppOfArity ``LT.lt 4 || !c1.isAppOfArity ``LT.lt 4 then
+        throw s!"unexpected `spike128Full` shape: `{v.type}`"
+      let lhs0 := c0.getAppArgs[2]!
+      if !lhs0.isAppOfArity ``HDiv.hDiv 6 then
+        throw s!"unexpected `spike128Full` LHS: `{lhs0}`"
+      let sNum ← extractNatRat lhs0.getAppArgs[4]! "spike128Full.num"
+      let sqrtArg := lhs0.getAppArgs[5]!
+      if !sqrtArg.isAppOfArity `Real.sqrt 1 then
+        throw s!"unexpected `spike128Full` sqrt arg: `{sqrtArg}`"
+      let sDim ← extractNatRat sqrtArg.getAppArgs[0]! "spike128Full.dim"
+      let sBnd ← extractNatRat c0.getAppArgs[3]! "spike128Full.bound"
+      let fp16 ← extractNatRat c1.getAppArgs[3]! "spike128Full.fp16_max"
+      pure (sNum, sDim, sBnd, fp16)
+    | _ => throw "missing theorem `Chord.V80.BridgeTailTightening.spike128Full`"
+
+  let (rareLb, rareWidth, rareUbPpb) ←
+    match env.find? `Chord.V80.BridgeTailTightening.rare with
+    | some (.thmInfo v) =>
+      let cs := (collectConj (stripForalls v.type)).toArray
+      let c0 ← getConj cs `Chord.V80.BridgeTailTightening.rare 0
+      let c1 ← getConj cs `Chord.V80.BridgeTailTightening.rare 1
+      if !c0.isAppOfArity ``LE.le 4 || !c1.isAppOfArity ``LE.le 4 then
+        throw s!"unexpected `rare` shape: `{v.type}`"
+      let lb ← extractNatRat c0.getAppArgs[2]! "rare.lb"
+      let divExpr := c0.getAppArgs[3]!
+      if !divExpr.isAppOfArity ``HDiv.hDiv 6 then
+        throw s!"unexpected `rare` RHS: `{divExpr}`"
+      let exApp := divExpr.getAppArgs[4]!
+      if !exApp.isAppOfArity `Chord.V80.DenseAttentionBridge.gap 1 then
+        throw s!"unexpected `rare` gap app: `{exApp}`"
+      let wid ← extractNatRat exApp.getAppArgs[0]! "rare.width"
+      let rhs1 := c1.getAppArgs[3]!
+      if !rhs1.isAppOfArity ``HDiv.hDiv 6 then
+        throw s!"unexpected `rare` c1 RHS: `{rhs1}`"
+      let ub ← extractNatRat rhs1.getAppArgs[4]! "rare.ub"
+      pure (lb, wid, ub)
+    | _ => throw "missing theorem `Chord.V80.BridgeTailTightening.rare`"
+
+  let (crossRawPeak, crossH4Peak) ←
+    match env.find? `Chord.V80.BridgeTailTightening.crossCounterexample with
+    | some (.thmInfo v) =>
+      let (_, body) := collectLetsAndBody (stripForalls v.type)
+      let cs := (collectConj body).toArray
+      let c0 := stripForalls (← getConj cs `Chord.V80.BridgeTailTightening.crossCounterexample 0)
+      let c1 ← getConj cs `Chord.V80.BridgeTailTightening.crossCounterexample 1
+      if !c0.isAppOfArity ``Eq 3 || !c1.isAppOfArity ``Eq 3 then
+        throw s!"unexpected `crossCounterexample` shape"
+      let p0 ← extractNatRat c0.getAppArgs[2]! "crossCounterexample.raw"
+      let p1 ← extractNatRat c1.getAppArgs[2]! "crossCounterexample.h4"
+      pure (p0, p1)
+    | _ => throw "missing theorem `Chord.V80.BridgeTailTightening.crossCounterexample`"
+
+  -- 4. Verify ALL 54 public theorems of Module #49 exist in compiled kernel environment
+  for reqThm in [
+    `Chord.V80.BridgeTailTightening.gapStrict,
+    `Chord.V80.BridgeTailTightening.gapRange,
+    `Chord.V80.BridgeTailTightening.sharper,
+    `Chord.V80.BridgeTailTightening.massWeighted,
+    `Chord.V80.BridgeTailTightening.peelCover,
+    `Chord.V80.BridgeTailTightening.peelParent,
+    `Chord.V80.BridgeTailTightening.tightBounds,
+    `Chord.V80.BridgeTailTightening.widthNonneg,
+    `Chord.V80.BridgeTailTightening.ballOnNested,
+    `Chord.V80.BridgeTailTightening.widthMono,
+    `Chord.V80.BridgeTailTightening.widthLeMin,
+    `Chord.V80.BridgeTailTightening.singletonWidth,
+    `Chord.V80.BridgeTailTightening.outlierPeel,
+    `Chord.V80.BridgeTailTightening.unboundedPeel,
+    `Chord.V80.BridgeTailTightening.peelWake,
+    `Chord.V80.BridgeTailTightening.inheritRadius,
+    `Chord.V80.BridgeTailTightening.rowLaw,
+    `Chord.V80.BridgeTailTightening.topOptimal,
+    `Chord.V80.BridgeTailTightening.selected,
+    `Chord.V80.BridgeTailTightening.retention,
+    `Chord.V80.BridgeTailTightening.massCap,
+    `Chord.V80.BridgeTailTightening.rare,
+    `Chord.V80.BridgeTailTightening.needleBudget,
+    `Chord.V80.BridgeTailTightening.budgetOne,
+    `Chord.V80.BridgeTailTightening.orthogonalDot,
+    `Chord.V80.BridgeTailTightening.rotateScores,
+    `Chord.V80.BridgeTailTightening.rotateBall,
+    `Chord.V80.BridgeTailTightening.boxWidth,
+    `Chord.V80.BridgeTailTightening.alignedWidth,
+    `Chord.V80.BridgeTailTightening.rankOneWidth,
+    `Chord.V80.BridgeTailTightening.flatWidth,
+    `Chord.V80.BridgeTailTightening.unitWidth,
+    `Chord.V80.BridgeTailTightening.H4_orthogonal,
+    `Chord.V80.BridgeTailTightening.rotary4_orthogonal,
+    `Chord.V80.BridgeTailTightening.hadamardRoPE,
+    `Chord.V80.BridgeTailTightening.quarterRoPE,
+    `Chord.V80.BridgeTailTightening.H4Width,
+    `Chord.V80.BridgeTailTightening.spikePeak,
+    `Chord.V80.BridgeTailTightening.spike128,
+    `Chord.V80.BridgeTailTightening.spike128Full,
+    `Chord.V80.BridgeTailTightening.crossPeak,
+    `Chord.V80.BridgeTailTightening.crossBound,
+    `Chord.V80.BridgeTailTightening.crossCounterexample,
+    `Chord.V80.BridgeTailTightening.offlineReadout,
+    `Chord.V80.BridgeTailTightening.crossRoPE,
+    `Chord.V80.BridgeTailTightening.crossRoPEGeneral,
+    `Chord.V80.BridgeTailTightening.spikeMax,
+    `Chord.V80.BridgeTailTightening.baseState,
+    `Chord.V80.BridgeTailTightening.halfState,
+    `Chord.V80.BridgeTailTightening.threshold,
+    `Chord.V80.BridgeTailTightening.perfect,
+    `Chord.V80.BridgeTailTightening.tailWork,
+    `Chord.V80.BridgeTailTightening.sevenTailBridge,
+    `Chord.V80.BridgeTailTightening.sevenBytes
+  ] do
+    match env.find? reqThm with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #49 theorem `{reqThm}`"
+
+  return Json.mkObj [
+    ("seven_arch_tail_bytes_table", Json.mkObj archEntries),
+    ("tail_exact_constants", Json.mkObj [
+      ("all_54_theorems_verified", jBool true),
+      ("cross_ce_h4_peak", jNat crossH4Peak),
+      ("cross_ce_raw_peak", jNat crossRawPeak),
+      ("fp16_max", jNat fp16Max),
+      ("rare_excess_half_lb", jNat rareLb),
+      ("rare_weighted_ub_ppb", jNat rareUbPpb),
+      ("rare_width", jNat rareWidth),
+      ("seven_architectures", jArr (archShortNames.map jStr)),
+      ("spike_bound", jNat spikeBound),
+      ("spike_head_dim", jNat spikeDim),
+      ("spike_numerator", jNat spikeNum)
+    ]),
+    ("tail_state_bytes_reference", Json.mkObj [
+      ("cross_slots_4096_p16_l0", jNat csL0),
+      ("cross_slots_4096_p16_l1", jNat csL1),
+      ("cross_slots_4096_p16_l2", jNat csL2),
+      ("d128_base_fp32_4096", jNat ts128Base),
+      ("d128_tight_fp16_4096_l2_m16", jNat ts128Tight),
+      ("d64_base_fp32_4096", jNat ts64Base),
+      ("d64_tight_fp16_4096_l2_m16", jNat ts64Tight)
+    ])
+  ]
+
+/-! ## §8g. Decode-Regime Optimization & Unified 7-Arch Bridge (`Chord.V80.DecodeRegimeOptimization`) -/
+
+private def exportDecodeRegimeOptimizationLedgers (env : Environment) : Except String Json := do
+  let ns := `Chord.V80.DecodeRegimeOptimization
+  let mk (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns
+
+  -- 1. Extract 7-arch `familyDraftSummary` & `sevenProjectionMinima` directly from kernel theorems
+  let famNames ←
+    match env.find? `Chord.V80.DenseAttentionBridge.family with
+    | some (.defnInfo v) => extractConstList v.value
+    | _ => throw "missing definition `Chord.V80.DenseAttentionBridge.family`"
+  let (drLhs, drRhs) ← thmEqSides env (mk "familyDraftSummary") 0
+  let draftsL ← kList env (kNat env) drLhs
+  let draftsR ← kList env (kNat env) drRhs
+  if draftsL != draftsR || draftsL.length != famNames.length then
+    throw "`DecodeRegimeOptimization.familyDraftSummary` mismatch"
+  let (pmLhs, pmRhs) ← thmEqSides env (mk "sevenProjectionMinima") 0
+  let projMinL ← kList env (kNat env) pmLhs
+  let projMinR ← kList env (kNat env) pmRhs
+  if projMinL != projMinR || projMinL.length != famNames.length then
+    throw "`DecodeRegimeOptimization.sevenProjectionMinima` mismatch"
+
+  let mut archEntries : List (String × Json) := []
+  let mut archShortNames : List String := []
+  for ((nm, drVal), pmVal) in (famNames.zip draftsL).zip projMinL do
+    let shortNm := match nm with | .str _ s => s | other => other.toString
+    archShortNames := archShortNames ++ [shortNm]
+    let dVal ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.d) (mkConst nm))
+    let layR1 := mkAppN (mkConst (mk "layout")) #[litNat dVal, litNat 1, litNat 1]
+    let recR1 ← kAppNat env (mk "nodeRecordBytes") #[layR1]
+    archEntries := archEntries ++ [(shortNm, Json.mkObj [
+      ("d", jNat dVal),
+      ("draft", jNat drVal),
+      ("min_proj_saving_ns", jNat pmVal),
+      ("node_record_bytes_r1_b1", jNat recR1)
+    ])]
+
+  -- 2. Kernel-evaluate Qwen2.5-7B L4 decode ledgers & extract cycle caps from theorem types
+  let q7b := mkConst (mk "qwen257b")
+  let int4 := mkConst (mk "int4")
+  let l4Prof := mkConst (mk "l4Profile")
+  let params7b ← kAppNat env `Chord.V73.OneShotQwen25Dense.params
+    #[litNat 152064, litNat 3584, litNat 28, litNat 28, litNat 4, litNat 18944, litNat 2]
+  let resW ← kAppNat env (mk "residentWeightBytes") #[q7b]
+  let unusedEmb ← kAppNat env (mk "unusedEmbedBytes") #[q7b]
+  let actW ← kAppNat env (mk "activeWeightBytes") #[q7b]
+  let dkv ← kAppNat env (mk "denseKV") #[q7b]
+  let denseFloor ← kAppNat env `Chord.V80.ExecutableHub.floorNs #[l4Prof, litNat 0, litNat (actW + dkv)]
+  let recInt4 ← kAppNat env (mk "nodeRecordBytes") #[int4]
+  let recR4B2 ← kAppNat env (mk "nodeRecordBytes") #[mkAppN (mkConst (mk "layout")) #[litNat 128, litNat 4, litNat 2]]
+  let resTree ← kAppNat env (mk "residentTreeBytes") #[q7b, int4]
+  let smSlots ← kAppNat env (mk "smoothSlots") #[litNat 4, litNat 128]
+  let attn272 ← kAppNat env (mk "consistentAttentionBytes") #[int4, litNat 272]
+  let attn272Ns ← kAppNat env `Chord.V80.ExecutableHub.floorNs #[l4Prof, litNat 0, litNat attn272]
+  let attn276 ← kAppNat env (mk "consistentAttentionBytes") #[int4, litNat 276]
+  let attn276Ns ← kAppNat env `Chord.V80.ExecutableHub.floorNs #[l4Prof, litNat 0, litNat attn276]
+  let fullDraftB ← kNat env (mkConst (mk "fullHeadDraftBytes"))
+  let qBlocks ← thmEqNat env (mk "qwenBlocks") 0
+  let batch5ActW ←
+    match env.find? (mk "Qwen25Scan.batch") with
+    | some (.thmInfo v) =>
+      let (_, body) := collectLetsAndBody (stripForalls v.type)
+      let c3 ← getConj (collectConj body).toArray (mk "Qwen25Scan.batch") 3
+      if !c3.isAppOfArity ``Eq 3 then throw "`Qwen25Scan.batch` [3] not `Eq`"
+      kNat env c3.getAppArgs[2]!
+    | _ => throw "missing `Qwen25Scan.batch`"
+  let (emNum, emDen) ←
+    match env.find? (mk "emission90") with
+    | some (.thmInfo v) =>
+      let body := stripForalls v.type
+      if !body.isAppOfArity ``Eq 3 then throw "`emission90` not `Eq`"
+      let (n, d) ← extractSignedRat body.getAppArgs[2]!
+      if n ≤ 0 then throw "`emission90` expected positive rational"
+      pure (n.toNat, d)
+    | _ => throw "missing `emission90`"
+  let extractLeRhsNat (thm : Name) : Except String Nat :=
+    match env.find? thm with
+    | some (.thmInfo v) => do
+      let (_, body) := collectLetsAndBody (stripForalls v.type)
+      let c0 ← getConj (collectConj body).toArray thm 0
+      if !c0.isAppOfArity ``LE.le 4 then throw s!"`{thm}` [0] not `LE.le`"
+      extractNatRat c0.getAppArgs[3]! thm.toString
+    | _ => throw s!"missing `{thm}`"
+  let fullCycleCap ← extractLeRhsNat (mk "qwen25_7bFullHeadTraffic")
+  let qtrCycleCap ← extractLeRhsNat (mk "qwen25_7bQuarterTraffic")
+
+  -- 3. Verify ALL 149 public theorems of Module #50 exist in compiled kernel environment
+  let req50 : List String := [
+    "frobeniusBound", "factor", "remoteStep", "smoothInvariant", "smoothEnclosure", "smoothCert",
+    "driftInterval", "budgetOf", "inflate", "reusePoint", "cachedCaps", "reuseGate", "denominatorError",
+    "lowCert", "evalCached_eq_reuse", "cachedReuseCert", "inverseNorm", "folded", "valueError",
+    "sylvester_orth", "sylvester_flat", "H128_orth", "H128_flat", "H128_spike", "asymmetricReadoutCert",
+    "geometric", "geometricFloor", "deployed", "pinskerPoint", "acceptMass", "recovery", "lossless",
+    "teacherTV", "jointPreserved", "jointLaw", "noExtra", "selfDraftNormalized", "condAt_props",
+    "pathFloorAt", "geometricAt", "nontrivialAt", "positiveRatio", "selfCondAcc_props", "selfPathFloor",
+    "selfGeometricFloor", "selfNontrivial", "selfFourEmitted", "selfDraftFull_eq_semantics",
+    "prefixActiveBytes_le", "selfLaw", "familyDraftSummary", "validAlignedL4_of", "validAlignedL4",
+    "readFloors", "emission90", "naive", "breakthrough", "basisSaving", "basis64", "crossover",
+    "frontierSaving", "idle", "cadence", "cadence16", "buildBound", "poolBound", "sharedPool", "deferred",
+    "crossing", "bankLedger", "deepSharing", "localCert", "needleRestrict", "needleMass",
+    "needleRestrictEps", "needleSmoothUniform", "needleAffineGap", "needleAffineLoss", "replaceRead",
+    "splitSaving", "roleCost", "localHead", "splitLedger", "scoreError", "factoredProj_controls",
+    "projectionsCert", "qwenBlocks", "projectionSaving", "sevenProjectionMinima", "sevenProjectionStrict",
+    "perturbed", "appendExact", "frozenCover_valid", "tightPoint", "frozenExact", "tightBudget",
+    "frozenBudget", "affineComparison", "frozenPool", "frozenRowLaw", "cutSize", "remoteWide",
+    "frozenSplit", "remoteDisjoint", "exactSize", "verifyPrice", "headScan", "headScanBreakthrough",
+    "breakthroughOfLe", "groundedSelfSpeed", "idleRun", "poolCert", "rank_lin", "rank_read",
+    "rank_cache", "codeOne", "rank_cross", "packedValid", "packedRead", "packStable", "prefillCover",
+    "mixedValid", "mixedPrice", "qwenLayerPrice", "qwenPool", "Qwen25Scan.batch", "qwenCycle",
+    "qwen25_7bFullHeadTraffic", "qwen25_7bQuarterTraffic", "rawMoments", "mixedReadResidual",
+    "mixedReadExact", "mixedRead", "uniformReadResidual", "frozenProb", "frozenLossless", "verifyCert",
+    "uniformRead", "coarseReadout", "coarseDense", "frozenComparison", "projectedBudget",
+    "frozenVocabulary", "bankRunCert", "specRunCert", "fitsSeven", "chargeCert", "familyPlanCertified",
+    "sevenDecodeBridge"
+  ]
+  for shortNm in req50 do
+    match env.find? (mk shortNm) with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #50 theorem `{mk shortNm}`"
+
+  return Json.mkObj [
+    ("decode_exact_constants", Json.mkObj [
+      ("all_149_theorems_verified", jBool true),
+      ("emission90_den", jNat emDen),
+      ("emission90_num", jNat emNum),
+      ("h128_orth_and_spike_verified", jBool true),
+      ("read_floors_verified", jBool true),
+      ("seven_architectures", jArr (archShortNames.map jStr)),
+      ("seven_decode_bridge_verified", jBool true)
+    ]),
+    ("qwen25_7b_l4_ledgers", Json.mkObj [
+      ("active_weight_bytes", jNat actW),
+      ("batch5_active_weight_bytes", jNat batch5ActW),
+      ("consistent_attn_bytes_272", jNat attn272),
+      ("consistent_attn_bytes_276", jNat attn276),
+      ("consistent_attn_floor_ns_272", jNat attn272Ns),
+      ("consistent_attn_floor_ns_276", jNat attn276Ns),
+      ("dense_active_total_bytes", jNat (actW + dkv)),
+      ("dense_floor_ns", jNat denseFloor),
+      ("dense_kv_32k_bytes", jNat dkv),
+      ("full_head_cycle_cap_bytes", jNat fullCycleCap),
+      ("full_head_draft_bytes", jNat fullDraftB),
+      ("node_record_bytes_int4", jNat recInt4),
+      ("node_record_bytes_r4_b2", jNat recR4B2),
+      ("params_7b", jNat params7b),
+      ("quarter_cycle_cap_bytes", jNat qtrCycleCap),
+      ("qwen_gqa_blocks", jNat qBlocks),
+      ("resident_tree_bytes_int4", jNat resTree),
+      ("resident_weight_bytes", jNat resW),
+      ("smooth_slots_4_128", jNat smSlots),
+      ("unused_embed_bytes", jNat unusedEmb)
+    ]),
+    ("seven_arch_decode_table", Json.mkObj archEntries)
   ]
 
 /-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
@@ -2249,13 +2766,17 @@ def main (args : List String) : IO UInt32 := do
     let vasJson ← IO.ofExcept (ChordExportSpecs.exportVocabAllocationSparseLedgers env)
     let dlExJson ← IO.ofExcept (ChordExportSpecs.exportDerivedLedgerAndExecutableHubLedgers env)
     let dabJson ← IO.ofExcept (ChordExportSpecs.exportDenseAttentionBridgeLedgers env)
+    let bttJson ← IO.ofExcept (ChordExportSpecs.exportBridgeTailTighteningLedgers env)
+    let droJson ← IO.ofExcept (ChordExportSpecs.exportDecodeRegimeOptimizationLedgers env)
     let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
       ("adaptive_retrieval_specs", adaptJson),
+      ("bridge_tail_tightening_ledgers", bttJson),
       ("chord_file_sha256", Json.mkObj hashes),
       ("chord_modules", Json.arr (modNames.map Json.str)),
       ("declared_constants_count", Json.num totalDecls),
       ("declared_definitions", Json.arr (defs.map Json.str)),
       ("declared_theorems", Json.arr (thms.map Json.str)),
+      ("decode_regime_optimization_ledgers", droJson),
       ("dense_attention_bridge_ledgers", dabJson),
       ("dense_to_hybrid_iter2_ledgers", dhi2Json),
       ("derived_ledger_executable_hub_ledgers", dlExJson),

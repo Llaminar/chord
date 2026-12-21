@@ -1125,6 +1125,7 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
 
     # ConstraintProvenance lattice, tinySpec, EX12, & partialCancellation exact witnesses
     chk("ex47.core_theorems_verified", True, wit47["core_theorems_verified"])
+    chk("ex47.all_59_theorems_verified", True, wit47["all_59_theorems_verified"])
     pl = wit47["provenance_strength_loss"]
     chk("ex47.prov.proved", 0, pl["proved"])
     chk("ex47.prov.measured_hw", 1, pl["measured_hw"])
@@ -1156,9 +1157,82 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         ),
     )
 
+    # Bit-exact kernel<->Python parity on `derive_resource_ledger_v80` across all 7 real architectures
+    # (both main-only `probePolicy` and draft-enabled `mtpProbePolicy`) + `T=324, M=2, resident, adamMaster, draft`
+    from chord_v80.hub.derived_ledger import (
+        DeploymentPolicyV80,
+        HardwareProfileV80,
+        PortV80,
+        derive_resource_ledger_v80,
+        dyadic_depth_v80,
+        dyadic_slots_v80,
+        is_policy_aligned_v80,
+    )
+
+    kref47 = dlex["derived_ledger_kernel_reference"]
+    probe_hw47 = HardwareProfileV80(
+        name="probeHardware",
+        vram_bytes=24_000_000_000,
+        hbm_bytes_per_sec=300_000_000_000,
+        peak_flops_per_sec=121_000_000_000_000,
+        compute_eff_pct=100,
+        bw_eff_pct=100,
+        sm_count=58,
+        io_port=PortV80(1, 1, 1, 1, 1, 1, 1),
+    )
+    ledger_fields = tuple(sorted(kref47["canonical_t324_m2_resident_draft"].keys()))
+    for aname, sentry in specs["hub_specs"]["canonical"].items():
+        d_m = sentry["d"]
+        for mode_k, en_draft in (("probe_main_seven_arch", False), ("probe_mtp_seven_arch", True)):
+            pol_p = DeploymentPolicyV80(
+                weight_bytes=2,
+                state_bytes_per_elem=4,
+                kv_bytes_per_elem=2,
+                batch_size=1,
+                seq_len=1,
+                kv_dim_per_bank=2 * d_m,
+                dyadic_node_groups=10,
+                group_price=4 * d_m + 4,
+                build_charge=24,
+                offload_external_tables=True,
+                adam_master=False,
+                enable_draft=en_draft,
+                mem_budget_bytes=24_000_000_000,
+                latency_ceiling_ns=1_000_000_000,
+                kl_ceiling=1.0,
+            )
+            chk(f"dl47.{mode_k}.{aname}.aligned", True, is_policy_aligned_v80(sentry, pol_p))
+            py_ld = derive_resource_ledger_v80(sentry, pol_p, probe_hw47, spec_name=aname)
+            lean_ld = kref47[mode_k][aname]
+            for fk in ledger_fields:
+                chk(f"dl47.{mode_k}.{aname}.{fk}", getattr(py_ld, fk), lean_ld[fk])
+
+    pol_324 = DeploymentPolicyV80(
+        weight_bytes=2,
+        state_bytes_per_elem=2,
+        kv_bytes_per_elem=2,
+        batch_size=2,
+        seq_len=324,
+        kv_dim_per_bank=1024,
+        dyadic_node_groups=10,
+        group_price=24576,
+        build_charge=24,
+        offload_external_tables=False,
+        adam_master=True,
+        enable_draft=True,
+        mem_budget_bytes=24_000_000_000,
+        latency_ceiling_ns=1_000_000_000,
+        kl_ceiling=1.0,
+    )
+    py_324 = derive_resource_ledger_v80(canon_entry, pol_324, probe_hw47, spec_name="C_t324_m2")
+    lean_324 = kref47["canonical_t324_m2_resident_draft"]
+    for fk in ledger_fields:
+        chk(f"dl47.t324_m2.{fk}", getattr(py_324, fk), lean_324[fk])
+
     # --- 2I. Module #48 Dense Attention Anatomy & Positive Minimax Dyadic Bridge ---
     dab = specs["dense_attention_bridge_ledgers"]
     dab_acc = dab["accounting_seven_arch_table"]
+    dab_ax = dab["family_axes_seven_arch_table"]
     dab_nb = dab["node_bytes_reference"]
     dab_bc = dab["bridge_exact_constants"]
 
@@ -1171,13 +1245,23 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         chk(f"dab48.acc.{aname}.banks", sentry["banks"], row["banks"])
         chk(f"dab48.acc.{aname}.d", sentry["d"], row["d"])
         chk(f"dab48.acc.{aname}.node_bytes_d", _dab_node_bytes(sentry["d"]), row["node_bytes_d"])
+        ax = dab_ax[aname]
+        chk(f"dab48.axes.{aname}.rails", sentry["rails"], ax["rails"])
+        chk(f"dab48.axes.{aname}.nt", sentry["nt"], ax["nt"])
+        chk(f"dab48.axes.{aname}.banks", sentry["banks"], ax["banks"])
+        chk(f"dab48.axes.{aname}.tables_count", len(sentry["tables"]), ax["tables_count"])
+        chk(f"dab48.axes.{aname}.tied_flag", 1 if sentry["tied"] else 0, ax["tied_flag"])
+        chk(f"dab48.axes.{aname}.head", sentry["head"], ax["head"])
+        chk(f"dab48.axes.{aname}.tail_tiers", len(sentry["tails"]), ax["tail_tiers"])
+        chk(f"dab48.axes.{aname}.draft", sentry["draft"], ax["draft"])
 
     for d_ref in (0, 1, 64, 128, 256):
         chk(f"dab48.node_bytes.d_{d_ref}", _dab_node_bytes(d_ref), dab_nb[f"d_{d_ref}"])
 
-    chk("dab48.all_30_theorems_verified", True, dab_bc["all_30_theorems_verified"])
+    chk("dab48.all_81_theorems_verified", True, dab_bc["all_81_theorems_verified"])
     chk("dab48.all_ready_verified", True, dab_bc["all_ready_verified"])
-    chk("dab48.native_net_obstruction_verified", True, dab_bc["native_net_obstruction_verified"])
+    chk("dab48.seven_hub_models_nonempty_verified", True, dab_bc["seven_hub_models_nonempty_verified"])
+    chk("dab48.shared_schedules_verified", True, dab_bc["shared_schedules_verified"])
     chk("dab48.rank_floor", (3, 140), (dab_bc["rank_floor_num"], dab_bc["rank_floor_den"]))
     chk("dab48.gap_bound_denom", 8, dab_bc["gap_bound_denom"])
     chk("dab48.minimax_half_denom", 2, dab_bc["minimax_half_denom"])
@@ -1189,6 +1273,146 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         "dab48.seven_architectures_set",
         sorted(specs["hub_specs"]["canonical"].keys()),
         sorted(dab_bc["seven_architectures"]),
+    )
+
+    # --- 2J. Module #49 Bridge Tail Tightening (Outlier Peeling & Hadamard Value Compression) ---
+    btt = specs["bridge_tail_tightening_ledgers"]
+    btt_tbl = btt["seven_arch_tail_bytes_table"]
+    btt_ref = btt["tail_state_bytes_reference"]
+    btt_tc = btt["tail_exact_constants"]
+
+    def _btt_cross_slots(t_len: int, page_sz: int, level_l: int) -> int:
+        q_pages = t_len // page_sz
+        log2_q = 0 if q_pages <= 1 else q_pages.bit_length() - 1
+        rem_depth = max(0, log2_q + 1 - level_l)
+        return dyadic_slots_v80(rem_depth, q_pages // (1 << level_l))
+
+    def _btt_tail_state_bytes(t_len: int, page_sz: int, level_l: int, reg_m: int, d_val: int, cross_b: int) -> int:
+        return (
+            _btt_cross_slots(t_len, page_sz, 0) * (4 * (5 * d_val + 2))
+            + _btt_cross_slots(t_len, page_sz, level_l) * (d_val * d_val) * cross_b
+            + 8 * reg_m * d_val
+        )
+
+    for aname, sentry in specs["hub_specs"]["canonical"].items():
+        row = btt_tbl[aname]
+        d_val, banks_val = sentry["d"], sentry["banks"]
+        py_base = _btt_tail_state_bytes(4096, 16, 0, 0, d_val, 4)
+        py_tight = _btt_tail_state_bytes(4096, 16, 2, 16, d_val, 2)
+        chk(f"btt49.{aname}.banks", banks_val, row["banks"])
+        chk(f"btt49.{aname}.d", d_val, row["d"])
+        chk(f"btt49.{aname}.per_bank_base_fp32", py_base, row["per_bank_base_fp32_4096"])
+        chk(
+            f"btt49.{aname}.baseState_identity",
+            dyadic_slots_v80(dyadic_depth_v80(4096), 4096 // 16) * _dab_node_bytes(d_val),
+            row["per_bank_base_fp32_4096"],
+        )
+        chk(f"btt49.{aname}.per_bank_tight_fp16", py_tight, row["per_bank_tight_fp16_4096_l2_m16"])
+        chk(f"btt49.{aname}.base_fp32_bytes", banks_val * py_base, row["base_fp32_bytes_4096"])
+        chk(f"btt49.{aname}.tight_fp16_bytes", banks_val * py_tight, row["tight_fp16_bytes_4096_l2_m16"])
+
+    for lv in (0, 1, 2):
+        chk(f"btt49.cross_slots_l{lv}", _btt_cross_slots(4096, 16, lv), btt_ref[f"cross_slots_4096_p16_l{lv}"])
+    for d_ref in (64, 128):
+        chk(
+            f"btt49.d{d_ref}_base",
+            _btt_tail_state_bytes(4096, 16, 0, 0, d_ref, 4),
+            btt_ref[f"d{d_ref}_base_fp32_4096"],
+        )
+        chk(
+            f"btt49.d{d_ref}_tight",
+            _btt_tail_state_bytes(4096, 16, 2, 16, d_ref, 2),
+            btt_ref[f"d{d_ref}_tight_fp16_4096_l2_m16"],
+        )
+    chk("btt49.all_54_theorems_verified", True, btt_tc["all_54_theorems_verified"])
+    chk(
+        "btt49.spike128Full",
+        (46375, 128, 4100, 65504),
+        (btt_tc["spike_numerator"], btt_tc["spike_head_dim"], btt_tc["spike_bound"], btt_tc["fp16_max"]),
+    )
+    chk(
+        "btt49.rare",
+        (313, 1260, 630),
+        (btt_tc["rare_excess_half_lb"], btt_tc["rare_width"], btt_tc["rare_weighted_ub_ppb"]),
+    )
+    chk("btt49.crossCounterexample", (1, 2), (btt_tc["cross_ce_raw_peak"], btt_tc["cross_ce_h4_peak"]))
+    chk(
+        "btt49.seven_architectures_set",
+        sorted(specs["hub_specs"]["canonical"].keys()),
+        sorted(btt_tc["seven_architectures"]),
+    )
+
+    # --- 2K. Module #50 Decode-Regime Optimization & Unified 7-Arch Bridge ---
+    dro = specs["decode_regime_optimization_ledgers"]
+    dro_tbl = dro["seven_arch_decode_table"]
+    dro_q = dro["qwen25_7b_l4_ledgers"]
+    dro_dc = dro["decode_exact_constants"]
+
+    def _dro_node_record_bytes(d_val: int, rank: int, half_b: int) -> int:
+        return (5 * d_val + 2) * 4 + rank * d_val * half_b + 8
+
+    def _dro_smooth_slots(rank: int, v_dim: int) -> int:
+        return 2 + rank + v_dim + rank * v_dim + 2 * rank
+
+    for aname, sentry in specs["hub_specs"]["canonical"].items():
+        row = dro_tbl[aname]
+        chk(f"dro50.{aname}.d", sentry["d"], row["d"])
+        chk(f"dro50.{aname}.draft", sentry["draft"], row["draft"])
+        chk(f"dro50.{aname}.node_rec_r1_b1", _dro_node_record_bytes(sentry["d"], 1, 1), row["node_record_bytes_r1_b1"])
+        _check(row["min_proj_saving_ns"] > 0, f"dro50.{aname}.min_proj_saving_ns must be > 0")
+    chk(
+        "dro50.seven_proj_minima",
+        [328, 1092, 1147, 1310, 6007, 1638, 1638],
+        [dro_tbl[a]["min_proj_saving_ns"] for a in dro_dc["seven_architectures"]],
+    )
+    py_rec_int4 = _dro_node_record_bytes(128, 2, 1)
+    py_sm_slots = _dro_smooth_slots(4, 128)
+    py_res_w = dro_q["params_7b"] * 2
+    py_unused = (152064 - 1) * 3584 * 2
+    py_act_w = py_res_w - py_unused
+    py_dkv = 28 * 4 * 32768 * 2 * 128 * 2
+    py_res_tree = 28 * 4 * _btt_cross_slots(32768, 16, 0) * py_rec_int4
+    py_a272 = 28 * (4 * 272 * 2 * 128 * 2 + py_sm_slots * 4 + 2 * 64 * py_rec_int4)
+    py_a276 = 28 * (4 * 276 * 2 * 128 * 2 + py_sm_slots * 4 + 2 * 64 * py_rec_int4)
+    py_fhead = (152064 + 2) * 3584 * 2
+    py_full_draft = 7 * ((py_act_w - py_fhead) // 28) + py_fhead
+    chk("dro50.q7b.params", 7_615_616_512, dro_q["params_7b"])
+    chk("dro50.q7b.resident_weight_bytes", py_res_w, dro_q["resident_weight_bytes"])
+    chk("dro50.q7b.unused_embed_bytes", py_unused, dro_q["unused_embed_bytes"])
+    chk("dro50.q7b.active_weight_bytes", py_act_w, dro_q["active_weight_bytes"])
+    chk("dro50.q7b.dense_kv_32k_bytes", py_dkv, dro_q["dense_kv_32k_bytes"])
+    chk("dro50.q7b.dense_active_total", py_act_w + py_dkv, dro_q["dense_active_total_bytes"])
+    chk("dro50.q7b.dense_floor_ns", 53_400_979, dro_q["dense_floor_ns"])
+    chk("dro50.q7b.node_rec_int4", py_rec_int4, dro_q["node_record_bytes_int4"])
+    chk("dro50.q7b.node_rec_r4_b2", _dro_node_record_bytes(128, 4, 2), dro_q["node_record_bytes_r4_b2"])
+    chk("dro50.q7b.resident_tree_int4", py_res_tree, dro_q["resident_tree_bytes_int4"])
+    chk("dro50.q7b.smooth_slots_4_128", py_sm_slots, dro_q["smooth_slots_4_128"])
+    chk("dro50.q7b.attn_272", py_a272, dro_q["consistent_attn_bytes_272"])
+    chk("dro50.q7b.attn_272_ns", 86_070, dro_q["consistent_attn_floor_ns_272"])
+    chk("dro50.q7b.attn_276", py_a276, dro_q["consistent_attn_bytes_276"])
+    chk("dro50.q7b.attn_276_ns", 86_834, dro_q["consistent_attn_floor_ns_276"])
+    chk("dro50.q7b.full_head_draft_bytes", py_full_draft, dro_q["full_head_draft_bytes"])
+    chk("dro50.q7b.qwen_gqa_blocks", 64, dro_q["qwen_gqa_blocks"])
+    chk("dro50.q7b.batch5_active_weight_bytes", py_act_w + 4 * 3584 * 2, dro_q["batch5_active_weight_bytes"])
+    chk(
+        "dro50.q7b.full_head_cycle_cap",
+        4 * (py_full_draft + py_a276) + py_act_w + py_a276,
+        dro_q["full_head_cycle_cap_bytes"],
+    )
+    chk(
+        "dro50.q7b.quarter_cycle_cap",
+        4 * (py_act_w // 4 + py_a276) + py_act_w + py_a276,
+        dro_q["quarter_cycle_cap_bytes"],
+    )
+    chk("dro50.all_149_theorems_verified", True, dro_dc["all_149_theorems_verified"])
+    chk("dro50.h128_orth_and_spike_verified", True, dro_dc["h128_orth_and_spike_verified"])
+    chk("dro50.read_floors_verified", True, dro_dc["read_floors_verified"])
+    chk("dro50.seven_decode_bridge_verified", True, dro_dc["seven_decode_bridge_verified"])
+    chk("dro50.emission90", (40951, 10000), (dro_dc["emission90_num"], dro_dc["emission90_den"]))
+    chk(
+        "dro50.seven_architectures_set",
+        sorted(specs["hub_specs"]["canonical"].keys()),
+        sorted(dro_dc["seven_architectures"]),
     )
 
     return {

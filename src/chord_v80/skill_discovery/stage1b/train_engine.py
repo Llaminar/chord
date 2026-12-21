@@ -239,7 +239,8 @@ def train_stage1b_adapter_v80(
         for p in params:
             p.grad = None
 
-        # 1. Primary code supervision objective (CE, on-policy token KD, or byte GKD)
+        any_backward = False
+        # 1. Primary code supervision objective (sequential .backward() frees graph #1 before prose forward!)
         if objective == "native_ce":
             assert_cb = code_batches[(step - 1) % len(code_batches)]  # type: ignore[index,arg-type]
             c_ids, c_tgt, c_msk, c_att = assert_cb
@@ -269,8 +270,14 @@ def train_stage1b_adapter_v80(
                     m_flat, lm_weight, bucket_map,  # type: ignore[arg-type]
                     lm_bias=lm_bias, beta=gkd_jsd_beta, objective=objective, vocab_chunk_size=vocab_tile_size,
                 )
+            del h_flat, m_flat, rb
+        code_loss_det = code_loss.detach().to(torch.float64)
+        if code_loss.requires_grad:
+            code_loss.backward()
+            any_backward = True
+        del h_code, code_loss
 
-        # 2. Exact full-vocabulary prose trust-region penalty (ZERO per-step .item() host sync!)
+        # 2. Exact full-vocabulary prose trust-region penalty (sequential .backward() frees graph #2!)
         p_ids, p_tgt, p_msk, p_att, p_ref_h, p_ref_nll = prose_batches[(step - 1) % len(prose_batches)]
         h_prose = forward_hidden_fn(p_ids, p_att)
         lam_t, mu_t = ctrl.current_duals_tensor(lm_weight.device)
@@ -281,9 +288,19 @@ def train_stage1b_adapter_v80(
             row_tile_size=row_tile_size, vocab_tile_size=vocab_tile_size,
             use_mse_ablation=use_mse_ablation,
         )
+        reg_loss = prose_out["reg_loss"]
+        reg_loss_det = reg_loss.detach().to(torch.float64)
+        prose_kl_det = prose_out["prose_kl"].detach().to(torch.float64)
+        prose_nll_delta_det = prose_out["prose_nll_delta"].detach().to(torch.float64)
+        prose_mse_det = prose_out["prose_hidden_mse"].detach().to(torch.float64)
+        if reg_loss.requires_grad:
+            reg_loss.backward()
+            any_backward = True
+        del h_prose, prose_out, reg_loss
 
-        # 3. Structural syntax-margin self-distillation anchoring (Astra §7.3)
-        if syntax_anchor_batches and float(syntax_anchor_weight) > 0.0:
+        # 3. Structural syntax-margin self-distillation anchoring (sequential .backward() frees graph #3!)
+        syn_w = float(syntax_anchor_weight)
+        if syntax_anchor_batches and syn_w > 0.0:
             s_ids, s_att, s_win, s_tau, s_msk = syntax_anchor_batches[(step - 1) % len(syntax_anchor_batches)]
             h_syn = forward_hidden_fn(s_ids, s_att)
             syn_loss = chunked_syntax_margin_hinge_loss_v80(
@@ -291,27 +308,33 @@ def train_stage1b_adapter_v80(
                 s_win.reshape(-1), s_tau.reshape(-1), s_msk.reshape(-1),
                 lm_weight, lm_bias=lm_bias, row_tile_size=row_tile_size, vocab_tile_size=vocab_tile_size,
             )
+            syn_loss_det = syn_loss.detach().to(torch.float64)
+            if syn_loss.requires_grad:
+                (syn_w * syn_loss).backward()
+                any_backward = True
+            del h_syn, syn_loss
         else:
-            syn_loss = torch.zeros((), dtype=torch.float64, device=lm_weight.device)
+            syn_loss_det = torch.zeros((), dtype=torch.float64, device=lm_weight.device)
 
-        total_loss = code_loss + prose_out["reg_loss"] + float(syntax_anchor_weight) * syn_loss
-        total_loss.backward()
+        if not any_backward:
+            raise RuntimeError("No Stage 1B loss term requires grad")
+        total_loss_det = code_loss_det + reg_loss_det + syn_w * syn_loss_det
         grad_norm_t = clip_grad_norm_pure_v80(params, max_norm=float(grad_clip_norm))
         adamw_step_pure_v80(params, adamw_state, step, lr=cur_lr, beta1=0.9, beta2=0.95, weight_decay=0.0)
 
         if not use_mse_ablation:
-            ctrl.update_tensor(prose_out["prose_kl"].detach(), prose_out["prose_nll_delta"].detach())
+            ctrl.update_tensor(prose_kl_det, prose_nll_delta_det)
 
         if step in ckpt_set:
             # Single checkpoint-boundary host transfer (ZERO mid-training-loop sync!)
             vals = torch.stack(
                 [
-                    total_loss.detach().to(torch.float64),
-                    code_loss.detach().to(torch.float64),
-                    prose_out["prose_kl"].detach().to(torch.float64),
-                    prose_out["prose_nll_delta"].detach().to(torch.float64),
-                    prose_out["prose_hidden_mse"].detach().to(torch.float64),
-                    syn_loss.detach().to(torch.float64),
+                    total_loss_det,
+                    code_loss_det,
+                    prose_kl_det,
+                    prose_nll_delta_det,
+                    prose_mse_det,
+                    syn_loss_det,
                     grad_norm_t.detach().to(torch.float64),
                 ]
             ).cpu().tolist()
