@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +132,150 @@ def format_coverage_table(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _is_test_module(path: Path) -> bool:
+    if path.suffix != ".py":
+        return False
+    if any(part == "__pycache__" or part.startswith(".") for part in path.parts):
+        return False
+    return path.name.startswith("test_") or path.name.endswith("_test.py")
+
+
+def _discover_parallel_test_targets(
+    repo_root: Path,
+    tests: str,
+    extra_pytest_args: list[str] | None,
+) -> tuple[list[str], list[str]]:
+    """Split a test directory (or leading `.py` file arguments) for parallel LPT sharding."""
+    extra = list(extra_pytest_args or [])
+    raw_target = Path(tests)
+    resolved = raw_target if raw_target.is_absolute() else (repo_root / raw_target)
+
+    file_paths: list[Path] = []
+    remaining: list[str] = extra
+    if resolved.is_dir():
+        file_paths = [p for p in resolved.rglob("*.py") if _is_test_module(p.relative_to(resolved))]
+    elif resolved.is_file():
+        file_paths = [resolved]
+        idx = 0
+        while idx < len(extra) and not extra[idx].startswith("-"):
+            cand = Path(extra[idx])
+            cand_res = cand if cand.is_absolute() else (repo_root / cand)
+            if cand_res.is_file() and cand_res.suffix == ".py":
+                file_paths.append(cand_res)
+                idx += 1
+            else:
+                break
+        remaining = extra[idx:]
+
+    if len(file_paths) <= 1:
+        return [], extra
+
+    # Deterministic Longest-Processing-Time-first (file size descending, path ascending)
+    # so large suites start immediately without straggler bucket imbalance.
+    def _rel_str(p: Path) -> str:
+        try:
+            return str(p.relative_to(repo_root))
+        except ValueError:
+            return str(p)
+
+    ordered = sorted(
+        file_paths,
+        key=lambda p: (-p.stat().st_size, _rel_str(p)),
+    )
+    return [_rel_str(p) for p in ordered], remaining
+
+
+def _run_parallel_coverage_shards(
+    *,
+    repo_root: Path,
+    source: str,
+    test_targets: list[str],
+    extra_pytest_args: list[str],
+    env: dict[str, str],
+    td: Path,
+    cov_file: Path,
+    jobs: int,
+    quiet_pytest: bool,
+) -> None:
+    effective_jobs = max(1, min(int(jobs), len(test_targets)))
+    allow_empty_shard = bool(extra_pytest_args)
+
+    def _run_one(item: tuple[int, str]) -> tuple[int, str, Path, subprocess.CompletedProcess[bytes]]:
+        idx, test_target = item
+        shard_cov = td / f".coverage.shard_{idx}"
+        shard_env = dict(env)
+        shard_env["COVERAGE_FILE"] = str(shard_cov)
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "coverage",
+            "run",
+            "--branch",
+            f"--source={source}",
+            "-m",
+            "pytest",
+            test_target,
+        ]
+        if quiet_pytest:
+            cmd.append("-q")
+        if extra_pytest_args:
+            cmd.extend(extra_pytest_args)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            env=shard_env,
+            capture_output=True,
+            check=False,
+        )
+        return idx, test_target, shard_cov, proc
+
+    with ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+        results = list(pool.map(_run_one, enumerate(test_targets)))
+
+    failures: list[tuple[str, int]] = []
+    passed_shards = 0
+    shard_cov_files: list[str] = []
+    for _idx, test_target, shard_cov, proc in results:
+        rc = proc.returncode
+        shard_ok = (rc == 0) or (allow_empty_shard and rc == 5)
+        if not shard_ok:
+            failures.append((test_target, rc))
+            sys.stderr.write(f"=== Shard FAILED ({test_target}, rc={rc}) ===\n")
+            sys.stderr.write((proc.stdout or b"").decode("utf-8", errors="replace"))
+            sys.stderr.write((proc.stderr or b"").decode("utf-8", errors="replace"))
+        else:
+            if rc == 0:
+                passed_shards += 1
+            if not quiet_pytest:
+                sys.stdout.write((proc.stdout or b"").decode("utf-8", errors="replace"))
+                sys.stderr.write((proc.stderr or b"").decode("utf-8", errors="replace"))
+            if shard_cov.is_file():
+                shard_cov_files.append(str(shard_cov))
+
+    if failures:
+        summary = ", ".join(f"{t}(rc={rc})" for t, rc in failures)
+        raise RuntimeError(f"pytest under coverage failed in {len(failures)}/{len(test_targets)} shard(s): {summary}")
+    if passed_shards == 0:
+        raise RuntimeError("pytest under coverage collected zero tests across all shards (rc=5)")
+    if not shard_cov_files:
+        raise RuntimeError("coverage combine failed: no shard coverage data files were produced")
+
+    combine_env = dict(env)
+    combine_env["COVERAGE_FILE"] = str(cov_file)
+    cproc = subprocess.run(
+        [sys.executable, "-B", "-m", "coverage", "combine", *shard_cov_files],
+        cwd=str(repo_root),
+        env=combine_env,
+        capture_output=True,
+        check=False,
+    )
+    if cproc.returncode != 0 or not cov_file.is_file():
+        err = (cproc.stderr or b"").decode("utf-8", errors="replace")
+        out = (cproc.stdout or b"").decode("utf-8", errors="replace")
+        raise RuntimeError(f"coverage combine failed (rc={cproc.returncode}): {out}{err}")
+
+
 def run_coverage_gate(
     *,
     repo_root: Path = REPO_ROOT,
@@ -140,7 +285,10 @@ def run_coverage_gate(
     min_branch: float = 90.0,
     extra_pytest_args: list[str] | None = None,
     quiet_pytest: bool = False,
+    jobs: int = 1,
 ) -> dict[str, Any]:
+    if int(jobs) < 1:
+        raise ValueError(f"--jobs must be >= 1, got {jobs}")
     env = dict(os.environ)
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("MKL_NUM_THREADS", "1")
@@ -152,40 +300,63 @@ def run_coverage_gate(
     env["PYTHONPATH"] = os.pathsep.join(py_path_parts)
 
     with tempfile.TemporaryDirectory(prefix="chord_cov_gate_") as td:
-        cov_file = Path(td) / ".coverage"
-        cov_json = Path(td) / "coverage.json"
+        td_path = Path(td)
+        cov_file = td_path / ".coverage"
+        cov_json = td_path / "coverage.json"
         env["COVERAGE_FILE"] = str(cov_file)
 
-        run_cmd = [
-            sys.executable,
-            "-B",
-            "-m",
-            "coverage",
-            "run",
-            "--branch",
-            f"--source={source}",
-            "-m",
-            "pytest",
-            tests,
-        ]
-        if quiet_pytest:
-            run_cmd.append("-q")
-        if extra_pytest_args:
-            run_cmd.extend(extra_pytest_args)
+        parallel_targets: list[str] = []
+        remaining_args: list[str] = list(extra_pytest_args or [])
+        if int(jobs) > 1:
+            parallel_targets, remaining_args = _discover_parallel_test_targets(
+                repo_root,
+                tests,
+                extra_pytest_args,
+            )
 
-        proc = subprocess.run(
-            run_cmd,
-            cwd=str(repo_root),
-            env=env,
-            stdout=subprocess.PIPE if quiet_pytest else None,
-            stderr=subprocess.PIPE if quiet_pytest else None,
-            check=False,
-        )
-        if proc.returncode != 0:
+        if len(parallel_targets) > 1:
+            _run_parallel_coverage_shards(
+                repo_root=repo_root,
+                source=source,
+                test_targets=parallel_targets,
+                extra_pytest_args=remaining_args,
+                env=env,
+                td=td_path,
+                cov_file=cov_file,
+                jobs=int(jobs),
+                quiet_pytest=quiet_pytest,
+            )
+        else:
+            run_cmd = [
+                sys.executable,
+                "-B",
+                "-m",
+                "coverage",
+                "run",
+                "--branch",
+                f"--source={source}",
+                "-m",
+                "pytest",
+                tests,
+            ]
             if quiet_pytest:
-                sys.stderr.write((proc.stdout or b"").decode("utf-8", errors="replace"))
-                sys.stderr.write((proc.stderr or b"").decode("utf-8", errors="replace"))
-            raise RuntimeError(f"pytest under coverage exited with code {proc.returncode}")
+                run_cmd.append("-q")
+            if extra_pytest_args:
+                run_cmd.extend(extra_pytest_args)
+
+            proc = subprocess.run(
+                run_cmd,
+                cwd=str(repo_root),
+                env=env,
+                stdout=subprocess.PIPE if quiet_pytest else None,
+                stderr=subprocess.PIPE if quiet_pytest else None,
+                check=False,
+            )
+            if proc.returncode != 0:
+                if quiet_pytest:
+                    sys.stderr.write((proc.stdout or b"").decode("utf-8", errors="replace"))
+                    sys.stderr.write((proc.stderr or b"").decode("utf-8", errors="replace"))
+                raise RuntimeError(f"pytest under coverage exited with code {proc.returncode}")
 
         json_cmd = [sys.executable, "-B", "-m", "coverage", "json", "-o", str(cov_json)]
         jproc = subprocess.run(
@@ -217,6 +388,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root")
     ap.add_argument("--json", action="store_true", help="Emit strict RFC-8259 JSON summary")
     ap.add_argument("--quiet-pytest", action="store_true", help="Suppress pytest stdout unless failing")
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="Parallel pytest/coverage worker processes across test files (default: 1)",
+    )
     ap.add_argument("pytest_args", nargs="*", help="Extra arguments forwarded to pytest")
     return ap.parse_args(argv)
 
@@ -232,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
             min_branch=float(args.min_branch),
             extra_pytest_args=args.pytest_args or None,
             quiet_pytest=bool(args.quiet_pytest or args.json),
+            jobs=int(args.jobs),
         )
     except Exception as exc:
         print(f"Coverage gate FAILED: {exc}", file=sys.stderr)

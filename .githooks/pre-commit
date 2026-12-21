@@ -110,7 +110,7 @@ else
   exit 1
 fi
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_COMPILE_DISABLE=1 \
-  "${COV_PY[@]}" "$REPO_ROOT/scripts/check_coverage_gate.py" --quiet-pytest
+  "${COV_PY[@]}" "$REPO_ROOT/scripts/check_coverage_gate.py" --quiet-pytest --jobs 4
 
 # 6. Full repository unit test suite (enforce --require-lean whenever lake is installed).
 LEAN_ARGS=()

@@ -152,3 +152,91 @@ def test_coverage_gate_evaluator_pass_and_fail_cases() -> None:
     # Empty source files fails closed
     with pytest.raises(ValueError, match="no measured files"):
         check_coverage_gate.evaluate_coverage_json({"files": {}}, min_line=90.0, min_branch=90.0)
+
+
+def test_coverage_gate_parallel_jobs_parity_and_failure_propagation(tmp_path: Path) -> None:
+    """Verify `--jobs 2` / `--jobs > len(files)` matches `--jobs 1` bit-for-bit & fails closed."""
+    pkg = tmp_path / "src" / "mini_pkg"
+    tests_dir = tmp_path / "tests"
+    pkg.mkdir(parents=True)
+    tests_dir.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "mod.py").write_text(
+        "def classify(x: int) -> str:\n"
+        "    if x > 0:\n"
+        "        return 'pos'\n"
+        "    return 'nonpos'\n",
+        encoding="utf-8",
+    )
+    # Split opposite branches across two separate test files + a zero-hit test file!
+    (tests_dir / "test_pos.py").write_text(
+        "from mini_pkg.mod import classify\n"
+        "def test_pos() -> None:\n"
+        "    assert classify(3) == 'pos'\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_nonpos.py").write_text(
+        "from mini_pkg.mod import classify\n"
+        "def test_nonpos() -> None:\n"
+        "    assert classify(0) == 'nonpos'\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_unrelated.py").write_text(
+        "def test_unrelated() -> None:\n"
+        "    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+
+    res_j1 = check_coverage_gate.run_coverage_gate(
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+        tests="tests",
+        quiet_pytest=True,
+        jobs=1,
+    )
+    res_j2 = check_coverage_gate.run_coverage_gate(
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+        tests="tests",
+        quiet_pytest=True,
+        jobs=2,
+    )
+    # `--jobs > len(test_files)` caps cleanly to `len(test_files)` and preserves exact parity.
+    res_j8 = check_coverage_gate.run_coverage_gate(
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+        tests="tests",
+        quiet_pytest=True,
+        jobs=8,
+    )
+    assert res_j1["passed"] is True
+    assert res_j2 == res_j1
+    assert res_j8 == res_j1
+    assert res_j2["overall"]["line_pct"] == 100.0
+    assert res_j2["overall"]["branch_pct"] == 100.0
+
+    # Explicit multi-file `--tests tests/test_pos.py tests/test_nonpos.py` preserves parity with `--jobs 2`
+    res_multi = check_coverage_gate.run_coverage_gate(
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+        tests="tests/test_pos.py",
+        extra_pytest_args=["tests/test_nonpos.py"],
+        quiet_pytest=True,
+        jobs=2,
+    )
+    assert res_multi == res_j1
+
+    # Invalid `--jobs 0` fails closed
+    with pytest.raises(ValueError, match="--jobs must be >= 1"):
+        check_coverage_gate.run_coverage_gate(repo_root=tmp_path, source="src/mini_pkg", tests="tests", jobs=0)
+
+    # Failing shard propagates non-zero error strictly
+    (tests_dir / "test_boom.py").write_text("def test_boom() -> None:\n    assert False\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="shard"):
+        check_coverage_gate.run_coverage_gate(
+            repo_root=tmp_path,
+            source="src/mini_pkg",
+            tests="tests",
+            quiet_pytest=True,
+            jobs=2,
+        )
