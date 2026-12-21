@@ -1781,6 +1781,204 @@ private def exportDerivedLedgerAndExecutableHubLedgers (env : Environment) : Exc
     ])
   ]
 
+/-! ## §8e. Dense Softmax Attention Anatomy & Positive Minimax Dyadic Bridge (`Chord.V80.DenseAttentionBridge`) -/
+
+private partial def stripExistsAndMem (e : Expr) : Expr :=
+  if e.isAppOfArity ``Exists 2 then
+    match e.getAppArgs[1]! with
+    | .lam _ _ b _ => stripExistsAndMem b
+    | other => other
+  else if e.isAppOfArity ``And 2 then
+    stripExistsAndMem e.getAppArgs[1]!
+  else e
+
+private def extractDivDenomNat (e : Expr) (ctx : String) : Except String Nat := do
+  if e.isAppOfArity ``HDiv.hDiv 6 then
+    let (n, d) ← extractSignedRat e.getAppArgs[5]!
+    if n ≤ 0 || d != 1 then
+      throw s!"{ctx}: expected positive integer denominator, got {n}/{d}"
+    return n.toNat
+  else
+    throw s!"{ctx}: expected `HDiv.hDiv`, got `{e}`"
+
+private def extractMulLeftNat (e : Expr) (ctx : String) : Except String Nat := do
+  if e.isAppOfArity ``HMul.hMul 6 then
+    let (n, d) ← extractSignedRat e.getAppArgs[4]!
+    if n ≤ 0 || d != 1 then
+      throw s!"{ctx}: expected positive integer left factor, got {n}/{d}"
+    return n.toNat
+  else
+    throw s!"{ctx}: expected `HMul.hMul`, got `{e}`"
+
+private def exportDenseAttentionBridgeLedgers (env : Environment) : Except String Json := do
+  -- 1. Extract the 7-architecture `family` list & `accounting` `(nt, banks)` table directly from the kernel
+  let famNames ←
+    match env.find? `Chord.V80.DenseAttentionBridge.family with
+    | some (.defnInfo v) => extractConstList v.value
+    | _ => throw "missing definition `Chord.V80.DenseAttentionBridge.family`"
+  if famNames.length != 7 then
+    throw s!"expected 7 architectures in `DenseAttentionBridge.family`, got {famNames.length}"
+
+  let acc := `Chord.V80.DenseAttentionBridge.accounting
+  let (accLhs, accRhs) ← thmEqSides env acc 0
+  let lhsPairs ← kList env (kPair env (kNat env) (kNat env)) accLhs
+  let rhsPairs ← kList env (kPair env (kNat env) (kNat env)) accRhs
+  if lhsPairs != rhsPairs || lhsPairs.length != famNames.length then
+    throw "`DenseAttentionBridge.accounting` conjunct [0] mismatch"
+  let nativeObsVerified ← thmEqBool env acc 1
+  if !nativeObsVerified then
+    throw "`DenseAttentionBridge.accounting` conjunct [1] expected `true`"
+
+  let mut archEntries : List (String × Json) := []
+  let mut archShortNames : List String := []
+  for (nm, (ntVal, banksVal)) in famNames.zip lhsPairs do
+    let isReady ← kAppBool env `Chord.V80.ParetoHub.ready #[mkConst nm]
+    if !isReady then
+      throw s!"architecture `{nm}` in `DenseAttentionBridge.family` is not `ParetoHub.ready`"
+    let dVal ← kNat env (mkApp (mkConst `Chord.V80.ParetoHub.HubSpec.d) (mkConst nm))
+    let nbVal ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat dVal]
+    let shortNm := match nm with
+      | .str _ s => s
+      | other => other.toString
+    archShortNames := archShortNames ++ [shortNm]
+    archEntries := archEntries ++ [(shortNm, Json.mkObj [
+      ("banks", jNat banksVal),
+      ("d", jNat dVal),
+      ("node_bytes_d", jNat nbVal),
+      ("nt", jNat ntVal)
+    ])]
+
+  -- Extract `nodeBytes d = 4 * (d*d + 5*d + 2)` at canonical head & toy dims directly from kernel
+  let nb0 ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat 0]
+  let nb1 ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat 1]
+  let nb64 ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat 64]
+  let nb128 ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat 128]
+  let nb256 ← kAppNat env `Chord.V80.DenseAttentionBridge.nodeBytes #[litNat 256]
+
+  -- 2. Extract exact analytic constants from kernel theorem types (`rankFloor`, `gapBound`, `fit`, `certify`, `wake`)
+  let (rankFloorNum, rankFloorDen) ←
+    match env.find? `Chord.V80.DenseAttentionBridge.rankFloor with
+    | some (.thmInfo v) =>
+      let core := stripExistsAndMem (stripForalls v.type)
+      if !core.isAppOfArity ``LE.le 4 then
+        throw s!"unexpected `rankFloor` core: `{core}`"
+      let (num, den) ← extractSignedRat core.getAppArgs[2]!
+      if num ≤ 0 then
+        throw s!"expected positive `rankFloor` bound, got {num}/{den}"
+      pure (num.toNat, den)
+    | _ => throw "missing theorem `Chord.V80.DenseAttentionBridge.rankFloor`"
+
+  let gapBoundDenom ←
+    match env.find? `Chord.V80.DenseAttentionBridge.gapBound with
+    | some (.thmInfo v) =>
+      let core := stripForalls v.type
+      if !core.isAppOfArity ``LE.le 4 then
+        throw s!"unexpected `gapBound` core: `{core}`"
+      extractDivDenomNat core.getAppArgs[3]! "gapBound"
+    | _ => throw "missing theorem `Chord.V80.DenseAttentionBridge.gapBound`"
+
+  let (minimaxHalfDenom, fitQuadDenom) ←
+    match env.find? `Chord.V80.DenseAttentionBridge.fit with
+    | some (.thmInfo v) =>
+      let cs := (collectConj (stripForalls v.type)).toArray
+      let c1 ← getConj cs `Chord.V80.DenseAttentionBridge.fit 1
+      if !c1.isAppOfArity ``LE.le 4 then
+        throw s!"unexpected `fit` conjunct [1]: `{c1}`"
+      let lhsDen ← extractDivDenomNat c1.getAppArgs[2]! "fit.lhs"
+      let rhsDen ← extractDivDenomNat c1.getAppArgs[3]! "fit.rhs"
+      pure (lhsDen, rhsDen)
+    | _ => throw "missing theorem `Chord.V80.DenseAttentionBridge.fit`"
+
+  let certifyKlGapScale ←
+    match env.find? `Chord.V80.DenseAttentionBridge.certify with
+    | some (.thmInfo v) =>
+      let (_, body) := collectLetsAndBody (stripForalls v.type)
+      let cs := (collectConj body).toArray
+      let c2 ← getConj cs `Chord.V80.DenseAttentionBridge.certify 2
+      if !c2.isAppOfArity ``LE.le 4 then
+        throw s!"unexpected `certify` conjunct [2]: `{c2}`"
+      let rhs := c2.getAppArgs[3]!
+      if !rhs.isAppOfArity `Chord.V80.DenseAttentionBridge.gap 1 then
+        throw s!"unexpected `certify` conjunct [2] RHS: `{rhs}`"
+      extractMulLeftNat rhs.getAppArgs[0]! "certify.kl_gap_scale"
+    | _ => throw "missing theorem `Chord.V80.DenseAttentionBridge.certify`"
+
+  let scaleSq := certifyKlGapScale * certifyKlGapScale
+  if scaleSq == 0 || gapBoundDenom % scaleSq != 0 then
+    throw s!"inconsistent `gapBound` ({gapBoundDenom}) vs `certify` scale ({certifyKlGapScale})"
+  let certifyKlQuadDenom := gapBoundDenom / scaleSq
+
+  let wakeTopKCap ←
+    match env.find? `Chord.V80.DenseAttentionBridge.wake with
+    | some (.thmInfo v) =>
+      let core := stripExistsAndMem (stripForalls v.type)
+      if !core.isAppOfArity ``LE.le 4 then
+        throw s!"unexpected `wake` core: `{core}`"
+      extractMulLeftNat core.getAppArgs[3]! "wake.top_k_cap"
+    | _ => throw "missing theorem `Chord.V80.DenseAttentionBridge.wake`"
+
+  -- 3. Verify ALL 30 public theorems of Module #48 exist in compiled kernel environment
+  for reqThm in [
+    `Chord.V80.DenseAttentionBridge.partition,
+    `Chord.V80.DenseAttentionBridge.coupled,
+    `Chord.V80.DenseAttentionBridge.reversal,
+    `Chord.V80.DenseAttentionBridge.terminalSign,
+    `Chord.V80.DenseAttentionBridge.tiltRead,
+    `Chord.V80.DenseAttentionBridge.rankFloor,
+    `Chord.V80.DenseAttentionBridge.twins,
+    `Chord.V80.DenseAttentionBridge.firing,
+    `Chord.V80.DenseAttentionBridge.wake,
+    `Chord.V80.DenseAttentionBridge.decoys,
+    `Chord.V80.DenseAttentionBridge.nearTies,
+    `Chord.V80.DenseAttentionBridge.cosine,
+    `Chord.V80.DenseAttentionBridge.gapBound,
+    `Chord.V80.DenseAttentionBridge.minimax,
+    `Chord.V80.DenseAttentionBridge.fit,
+    `Chord.V80.DenseAttentionBridge.momentEq,
+    `Chord.V80.DenseAttentionBridge.route,
+    `Chord.V80.DenseAttentionBridge.twoHop,
+    `Chord.V80.DenseAttentionBridge.envelope,
+    `Chord.V80.DenseAttentionBridge.geometric,
+    `Chord.V80.DenseAttentionBridge.certify,
+    `Chord.V80.DenseAttentionBridge.alignedExact,
+    `Chord.V80.DenseAttentionBridge.pool,
+    `Chord.V80.DenseAttentionBridge.packetMean,
+    `Chord.V80.DenseAttentionBridge.execute,
+    `Chord.V80.DenseAttentionBridge.blowup,
+    `Chord.V80.DenseAttentionBridge.reject,
+    `Chord.V80.DenseAttentionBridge.transport,
+    `Chord.V80.DenseAttentionBridge.accounting,
+    `Chord.V80.DenseAttentionBridge.sevenBridge
+  ] do
+    match env.find? reqThm with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #48 theorem `{reqThm}`"
+
+  return Json.mkObj [
+    ("accounting_seven_arch_table", Json.mkObj archEntries),
+    ("bridge_exact_constants", Json.mkObj [
+      ("all_30_theorems_verified", jBool true),
+      ("all_ready_verified", jBool true),
+      ("certify_kl_gap_scale", jNat certifyKlGapScale),
+      ("certify_kl_quad_denom", jNat certifyKlQuadDenom),
+      ("fit_quad_denom", jNat fitQuadDenom),
+      ("gap_bound_denom", jNat gapBoundDenom),
+      ("minimax_half_denom", jNat minimaxHalfDenom),
+      ("native_net_obstruction_verified", jBool nativeObsVerified),
+      ("rank_floor_den", jNat rankFloorDen),
+      ("rank_floor_num", jNat rankFloorNum),
+      ("seven_architectures", jArr (archShortNames.map jStr)),
+      ("wake_top_k_cap", jNat wakeTopKCap)
+    ]),
+    ("node_bytes_reference", Json.mkObj [
+      ("d_0", jNat nb0),
+      ("d_1", jNat nb1),
+      ("d_128", jNat nb128),
+      ("d_256", jNat nb256),
+      ("d_64", jNat nb64)
+    ])
+  ]
+
 /-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
 
 private def isChordModule (modName : Name) : Bool :=
@@ -2050,6 +2248,7 @@ def main (args : List String) : IO UInt32 := do
     let dhi2Json ← IO.ofExcept (ChordExportSpecs.exportDenseToHybridIter2Ledgers env)
     let vasJson ← IO.ofExcept (ChordExportSpecs.exportVocabAllocationSparseLedgers env)
     let dlExJson ← IO.ofExcept (ChordExportSpecs.exportDerivedLedgerAndExecutableHubLedgers env)
+    let dabJson ← IO.ofExcept (ChordExportSpecs.exportDenseAttentionBridgeLedgers env)
     let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
       ("adaptive_retrieval_specs", adaptJson),
       ("chord_file_sha256", Json.mkObj hashes),
@@ -2057,6 +2256,7 @@ def main (args : List String) : IO UInt32 := do
       ("declared_constants_count", Json.num totalDecls),
       ("declared_definitions", Json.arr (defs.map Json.str)),
       ("declared_theorems", Json.arr (thms.map Json.str)),
+      ("dense_attention_bridge_ledgers", dabJson),
       ("dense_to_hybrid_iter2_ledgers", dhi2Json),
       ("derived_ledger_executable_hub_ledgers", dlExJson),
       ("five_lane_ledgers", fiveJson),

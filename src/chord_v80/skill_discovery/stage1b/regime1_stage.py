@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import gc
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -15,6 +16,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from chord_v80.numerics.triton_eigh import clear_eigh_graph_cache
 from chord_v80.skill_discovery.byte_align import align_packed_histories_v80, extract_token_raw_bytes_v80
 from chord_v80.skill_discovery.config import DEFAULT_NULL_SEEDS_V80
 from chord_v80.skill_discovery.hf_hooks import (
@@ -39,6 +41,7 @@ from chord_v80.skill_discovery.stage1b.full_input_adapter import (
 )
 from chord_v80.skill_discovery.stage1b.local_transport import (
     build_dose_matched_transport_and_nulls_v80,
+    clear_chol_panel_graph_cache_v80,
     fit_per_site_alignments_v80,
     fit_sample_normalized_transport_v80,
     verify_source_identity_and_refit_v80,
@@ -54,7 +57,47 @@ from chord_v80.skill_discovery.stage1b.tangent_observatory import (
 from chord_v80.skill_discovery.stage1b.tiled_token_kd import tiled_token_kd_loss_v80
 from chord_v80.skill_discovery.stage1b.train_engine import train_stage1b_adapter_v80
 from chord_v80.skill_discovery.synthetic_models import discover_decoder_projections_v80
-from chord_v80.skill_discovery.vocab_graph_cache import clear_vocab_cuda_graph_cache_v80
+from chord_v80.skill_discovery.vocab_graph_cache import (
+    clear_vocab_cuda_graph_cache_v80,
+    is_fake_mode_active_v80,
+)
+
+
+def _flush_r1_cuda_cache_v80() -> None:
+    """Release cached eigh/Cholesky/vocab CUDA graphs & transient FP64 slabs (no-op in FakeTensorMode)."""
+    if is_fake_mode_active_v80():
+        return
+    clear_eigh_graph_cache()
+    clear_chol_panel_graph_cache_v80()
+    clear_vocab_cuda_graph_cache_v80()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _capture_ffn_io_v80(
+    model: nn.Module, pk: Mapping[str, Any], layers: Sequence[int]
+) -> dict[tuple[int, str], dict[str, Tensor]]:
+    """Capture and retain only FFN site tensors, freeing unused mixer activations immediately."""
+    cap = capture_layer_site_io_v80(model, pk["input_ids"], layers, attention_mask=pk["attention_mask"])[1]
+    return {k: v for k, v in cap.items() if k[1] == "ffn"}
+
+
+def _as_bool_v80(val: Any) -> bool:
+    return bool(val.all().item()) if isinstance(val, Tensor) else bool(val)
+
+
+def _as_float_v80(val: Any) -> float:
+    return float(val.item()) if isinstance(val, Tensor) else float(val)
+
+
+def _obs_all_finite_v80(obs: Mapping[str, Any]) -> bool:
+    return all(
+        math.isfinite(_as_float_v80(v))
+        for sp_d in obs.values()
+        for v in sp_d.values()
+        if not (isinstance(v, bool) or (isinstance(v, Tensor) and v.dtype == torch.bool))
+    )
 
 
 @torch.no_grad()
@@ -156,19 +199,13 @@ def run_regime1_tangent_stage_v80(
             tok_b, max_len=128, device=dev, raw_bytes_map=raw_bytes_b,
         )
         src_l_list = [sl for sl, _ in layer_pairs]
-        _, cap_b_cal = capture_layer_site_io_v80(
-            mod_b, b_cal_pk["input_ids"], src_l_list, attention_mask=b_cal_pk["attention_mask"]
-        )
-        _, cap_b_diag = capture_layer_site_io_v80(
-            mod_b, b_diag_pk["input_ids"], src_l_list, attention_mask=b_diag_pk["attention_mask"]
-        )
+        cap_b_cal = _capture_ffn_io_v80(mod_b, b_cal_pk, src_l_list)
+        cap_b_diag = _capture_ffn_io_v80(mod_b, b_diag_pk, src_l_list)
         b_ptrain_pk = pack_complete_code_buckets_v80(
             [("", s) for s in sp["prose_train"][: min(16, len(sp["prose_train"]))]], tok_b, device=dev,
             max_prompt_tokens=8, max_completion_tokens=128, append_eos=False, bucket_step=16, raw_bytes_map=raw_bytes_b,
         )
-        _, cap_b_prose = capture_layer_site_io_v80(
-            mod_b, b_ptrain_pk["input_ids"], src_l_list, attention_mask=b_ptrain_pk["attention_mask"]
-        )
+        cap_b_prose = _capture_ffn_io_v80(mod_b, b_ptrain_pk, src_l_list)
 
     src_batches, src_st = make_balanced_stage1b_batches_v80(
         [task_to_prompt_completion_v80(t) for t in sp["source_train"]], tok_b,
@@ -248,36 +285,36 @@ def run_regime1_tangent_stage_v80(
         id_checks: dict[str, Any] = {}
         for sl, _ in layer_pairs:
             a_s, b_s = ads_l[(sl, "ffn")].active_factors_f64()
-            xb_c = cap_b_cal[(sl, "ffn")]["x"].to(torch.float64)
-            xb_d = cap_b_diag[(sl, "ffn")]["x"].to(torch.float64)
+            xb_c = cap_b_cal[(sl, "ffn")].pop("x").to(torch.float64)
+            xb_d = cap_b_diag[(sl, "ffn")].pop("x").to(torch.float64)
+            xp_b = cap_b_prose.pop((sl, "ffn"))["x"].reshape(-1, int(xb_c.shape[-1])).to(torch.float64)
             d_b_cal[sl] = (xb_c @ a_s) @ b_s.transpose(0, 1)
             d_b_diag[sl] = (xb_d @ a_s) @ b_s.transpose(0, 1)
             idc = verify_source_identity_and_refit_v80(
                 xb_c.reshape(-1, int(xb_c.shape[-1])),
-                cap_b_prose[(sl, "ffn")]["x"].reshape(-1, int(xb_c.shape[-1])).to(torch.float64),
+                xp_b,
                 a_s, b_s, x_src_diag=xb_d.reshape(-1, int(xb_d.shape[-1])),
                 rank=cfg.rank, exact_gram_dim_limit=cfg.effective_gram_dim_limit(),
             )
+            id_err_f = _as_float_v80(idc["identity_max_err"])
+            ref_er_f = _as_float_v80(idc["refit_e_rank"])
+            ref_rel_f = _as_float_v80(idc.get("refit_rel_err", 0.0))
+            ref_ok_b = _as_bool_v80(idc["refit_ok"]) and math.isfinite(ref_er_f) and math.isfinite(ref_rel_f)
             source_identity_ok = (
-                source_identity_ok and bool(idc["identity_ok"].item()) and bool(idc["refit_ok"].item())
+                source_identity_ok and _as_bool_v80(idc["identity_ok"]) and ref_ok_b and math.isfinite(id_err_f)
             )
-            id_checks[str(sl)] = {
-                "identity_max_err": float(idc["identity_max_err"].item()),
-                "refit_e_rank": float(idc["refit_e_rank"].item()),
-                "refit_ok": bool(idc["refit_ok"].item()),
-            }
+            id_checks[str(sl)] = {"identity_max_err": id_err_f, "refit_e_rank": ref_er_f, "refit_ok": ref_ok_b}
+            del xb_c, xb_d, xp_b, idc
+            _flush_r1_cuda_cache_v80()
     finally:
         detach_full_input_lora_v80(rb_l)
         ads_l.clear()
         rb_l.clear()
-    clear_vocab_cuda_graph_cache_v80()
     mod_b = None  # type: ignore[assignment]
     b_info = None  # type: ignore[assignment]
     b_lm_w = None  # type: ignore[assignment]
     b_lm_b = None
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _flush_r1_cuda_cache_v80()
 
     # Recipient per-site alignment, direct mapped injection & sample-normalized transport
     r_cal_pk = pack_completion_masked_ids_v80(
@@ -296,19 +333,13 @@ def run_regime1_tangent_stage_v80(
     rec_l_list = [rl for _, rl in layer_pairs]
     with torch.no_grad():
         r_diag_nll_base = _per_example_nll_v80(mod_r, r_diag_sign_pk, r_lm_w, r_lm_b, cfg.vocab_tile_size)
-        _, cap_r_cal = capture_layer_site_io_v80(
-            mod_r, r_cal_pk["input_ids"], rec_l_list, attention_mask=r_cal_pk["attention_mask"]
-        )
-        _, cap_r_diag = capture_layer_site_io_v80(
-            mod_r, r_diag_pk["input_ids"], rec_l_list, attention_mask=r_diag_pk["attention_mask"]
-        )
+        cap_r_cal = _capture_ffn_io_v80(mod_r, r_cal_pk, rec_l_list)
+        cap_r_diag = _capture_ffn_io_v80(mod_r, r_diag_pk, rec_l_list)
         r_ptrain_pk = pack_complete_code_buckets_v80(
             [("", s) for s in sp["prose_train"][: min(16, len(sp["prose_train"]))]], tok_r, device=dev,
             max_prompt_tokens=8, max_completion_tokens=128, append_eos=False, bucket_step=16, raw_bytes_map=raw_bytes_r,
         )
-        _, cap_r_prose = capture_layer_site_io_v80(
-            mod_r, r_ptrain_pk["input_ids"], rec_l_list, attention_mask=r_ptrain_pk["attention_mask"]
-        )
+        cap_r_prose = _capture_ffn_io_v80(mod_r, r_ptrain_pk, rec_l_list)
 
     cal_s_i, cal_r_i = build_flat_alignment_indices_v80(
         align_packed_histories_v80(b_cal_pk["prefix_bytes"], r_cal_pk["prefix_bytes"]),
@@ -323,15 +354,17 @@ def run_regime1_tangent_stage_v80(
     hb_c_m, hr_c_m, hb_d_m, hr_d_m = {}, {}, {}, {}
     for sl, rl in layer_pairs:
         hb_c_m[sl], hr_c_m[rl] = gather_verified_byte_aligned_rows_tensor_v80(
-            cap_b_cal[(sl, "ffn")]["y"], cap_r_cal[(rl, "ffn")]["y"], cal_s_i, cal_r_i
+            cap_b_cal.pop((sl, "ffn"))["y"], cap_r_cal[(rl, "ffn")]["y"], cal_s_i, cal_r_i
         )
         hb_d_m[sl], hr_d_m[rl] = gather_verified_byte_aligned_rows_tensor_v80(
-            cap_b_diag[(sl, "ffn")]["y"], cap_r_diag[(rl, "ffn")]["y"], diag_s_i, diag_r_i
+            cap_b_diag.pop((sl, "ffn"))["y"], cap_r_diag[(rl, "ffn")]["y"], diag_s_i, diag_r_i
         )
 
     site_al = fit_per_site_alignments_v80(
         hb_c_m, hr_c_m, hb_d_m, hr_d_m, layer_pairs, include_exploratory=run_exploratory_alignments
     )
+    all_align_ok = all(_as_bool_v80(v.get("ok", False)) for v in site_al.values())
+    _flush_r1_cuda_cache_v80()
 
     # Direct mapped recipient injection diagnostic at top matched site (Astra §5.5)
     top_sl, top_rl = layer_pairs[-1]
@@ -365,12 +398,12 @@ def run_regime1_tangent_stage_v80(
     for sl, rl in layer_pairs:
         q_l = site_al[(sl, rl)]["q_mat"]
         db_al, xr_al = gather_verified_byte_aligned_rows_tensor_v80(
-            d_b_cal[sl], cap_r_cal[(rl, "ffn")]["x"], cal_s_i, cal_r_i
+            d_b_cal[sl], cap_r_cal[(rl, "ffn")].pop("x"), cal_s_i, cal_r_i
         )
         db_dal, xr_dal = gather_verified_byte_aligned_rows_tensor_v80(
-            d_b_diag[sl], cap_r_diag[(rl, "ffn")]["x"], diag_s_i, diag_r_i
+            d_b_diag[sl], cap_r_diag.pop((rl, "ffn"))["x"], diag_s_i, diag_r_i
         )
-        xp_r = cap_r_prose[(rl, "ffn")]["x"].reshape(-1, int(xr_al.shape[-1]))
+        xp_r = cap_r_prose.pop((rl, "ffn"))["x"].reshape(-1, int(xr_al.shape[-1]))
         fit_l = fit_sample_normalized_transport_v80(
             xr_al, db_al.to(torch.float64) @ q_l, xp_r,
             x_code_diag=xr_dal, y_code_diag=db_dal.to(torch.float64) @ q_l,
@@ -380,11 +413,18 @@ def run_regime1_tangent_stage_v80(
         site_fits[(rl, "ffn")] = fit_l
         site_x_cal[(rl, "ffn")] = xr_al
         site_y_base[(rl, "ffn")] = hr_c_m[rl]
+        del db_al, db_dal, xr_dal, xp_r
+        _flush_r1_cuda_cache_v80()
 
+    all_fits_ok = all(_as_bool_v80(f.get("ok", False)) for f in site_fits.values())
+    raw_eranks = [_as_float_v80(f["obstructions"]["cal_full"]["e_rank"]) for f in site_fits.values()]
+    raw_eaccs = [_as_float_v80(f["obstructions"]["heldout_full"]["e_access"]) for f in site_fits.values()]
+    obs_valid = all_fits_ok and all(_obs_all_finite_v80(f["obstructions"]) for f in site_fits.values())
+    admission_ok = bool(source_identity_ok) and all_align_ok and obs_valid
     selected_dose: float | None = None
     admissible_dose_found = False
     best_bundle: dict[str, Any] | None = None
-    for cand_d in cfg.dose_grid:
+    for cand_d in (cfg.dose_grid if admission_ok else ()):
         bnd = build_dose_matched_transport_and_nulls_v80(
             site_fits, site_y_base, site_x_cal, target_dose=float(cand_d),
             null_seeds=DEFAULT_NULL_SEEDS_V80, seed=cfg.seed, rms_tol=cfg.null_rms_tol,
@@ -510,22 +550,20 @@ def run_regime1_tangent_stage_v80(
                     detach_full_input_lora_v80(rb_j)
 
     n_sf = float(max(1, len(site_fits)))
-    mean_erank_cal = sum(float(f["obstructions"]["cal_full"]["e_rank"].item()) for f in site_fits.values()) / n_sf
-    mean_eacc_ho = sum(float(f["obstructions"]["heldout_full"]["e_access"].item()) for f in site_fits.values()) / n_sf
+    mean_erank_cal: float | None = (sum(raw_eranks) / n_sf) if admission_ok else None
+    mean_eacc_ho: float | None = (sum(raw_eaccs) / n_sf) if admission_ok else None
+    _flush_r1_cuda_cache_v80()
     return {
         "source_stage": {
-            "eligibility": src_elig,
-            "source_tangent": src_tan,
-            "source_identity_and_refit": id_checks,
-            "n_verified_l_trajectories": len(l_ver_recs),
+            "eligibility": src_elig, "source_tangent": src_tan,
+            "source_identity_and_refit": id_checks, "n_verified_l_trajectories": len(l_ver_recs),
         },
         "source_identity_ok": bool(source_identity_ok),
         "regime1": {
-            "layer_pairs": [list(p) for p in layer_pairs],
-            "selected_dose": selected_dose,
+            "layer_pairs": [list(p) for p in layer_pairs], "selected_dose": selected_dose,
             "admissible_dose_found": bool(admissible_dose_found),
-            "direct_injection_gain": float(direct_inj_gain),
-            "recipient_tangent": rec_tan,
+            "per_site_alignment_ok": bool(all_align_ok), "recipient_fits_ok": bool(all_fits_ok),
+            "direct_injection_gain": float(direct_inj_gain), "recipient_tangent": rec_tan,
             "signed_logprob_agreement": (
                 None if sign_agree is None else {k: float(v.item()) for k, v in sign_agree.items()}
             ),
@@ -533,19 +571,16 @@ def run_regime1_tangent_stage_v80(
                 f"{k[0]}->{k[1]}": {kk: vv for kk, vv in v.items() if not isinstance(vv, Tensor)}
                 for k, v in site_al.items()
             },
-            "mean_e_rank_cal_full": float(mean_erank_cal),
-            "mean_e_access_heldout_full": float(mean_eacc_ho),
+            "mean_e_rank_cal_full": mean_erank_cal, "mean_e_access_heldout_full": mean_eacc_ho,
         },
         "observables": {
-            "source_max_rel_disp": float(max_rel_d),
-            "source_max_eff_rank": float(max_eff_r),
+            "source_max_rel_disp": float(max_rel_d), "source_max_eff_rank": float(max_eff_r),
             "source_barrier": float(src_tan["interpolation_barrier"]),
             "source_tangent_error": float(src_tan["max_tangent_error_fisher"]),
             "recipient_barrier": None if rec_tan is None else float(rec_tan["interpolation_barrier"]),
             "recipient_tangent_error": None if rec_tan is None else float(rec_tan["max_tangent_error_fisher"]),
             "direct_injection_gain": float(direct_inj_gain),
-            "regime1_mean_e_rank_cal_full": float(mean_erank_cal),
-            "regime1_mean_e_access_heldout_full": float(mean_eacc_ho),
+            "regime1_mean_e_rank_cal_full": mean_erank_cal, "regime1_mean_e_access_heldout_full": mean_eacc_ho,
             "signed_logprob_cosine": None if sign_agree is None else float(sign_agree["weighted_cosine"].item()),
             "regime1_train_truncation_events": int(r1_train_trunc_events),
         },

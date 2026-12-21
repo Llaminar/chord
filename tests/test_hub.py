@@ -632,6 +632,13 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["derived_ledger_executable_hub_ledgers"]["executable_hub_witnesses"]["tiny_spec"].__setitem__(
             "ready", False
         ),
+        lambda d: d["dense_attention_bridge_ledgers"]["accounting_seven_arch_table"].pop("hubQwen2505B", None),
+        lambda d: d["dense_attention_bridge_ledgers"]["bridge_exact_constants"].__setitem__(
+            "all_30_theorems_verified", False
+        ),
+        lambda d: d["dense_attention_bridge_ledgers"]["bridge_exact_constants"].__setitem__(
+            "seven_architectures", ["hubQwen2505B"]
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)

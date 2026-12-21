@@ -1156,6 +1156,41 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         ),
     )
 
+    # --- 2I. Module #48 Dense Attention Anatomy & Positive Minimax Dyadic Bridge ---
+    dab = specs["dense_attention_bridge_ledgers"]
+    dab_acc = dab["accounting_seven_arch_table"]
+    dab_nb = dab["node_bytes_reference"]
+    dab_bc = dab["bridge_exact_constants"]
+
+    def _dab_node_bytes(d_val: int) -> int:
+        return 4 * (d_val * d_val + 5 * d_val + 2)
+
+    for aname, sentry in specs["hub_specs"]["canonical"].items():
+        row = dab_acc[aname]
+        chk(f"dab48.acc.{aname}.nt", sentry["nt"], row["nt"])
+        chk(f"dab48.acc.{aname}.banks", sentry["banks"], row["banks"])
+        chk(f"dab48.acc.{aname}.d", sentry["d"], row["d"])
+        chk(f"dab48.acc.{aname}.node_bytes_d", _dab_node_bytes(sentry["d"]), row["node_bytes_d"])
+
+    for d_ref in (0, 1, 64, 128, 256):
+        chk(f"dab48.node_bytes.d_{d_ref}", _dab_node_bytes(d_ref), dab_nb[f"d_{d_ref}"])
+
+    chk("dab48.all_30_theorems_verified", True, dab_bc["all_30_theorems_verified"])
+    chk("dab48.all_ready_verified", True, dab_bc["all_ready_verified"])
+    chk("dab48.native_net_obstruction_verified", True, dab_bc["native_net_obstruction_verified"])
+    chk("dab48.rank_floor", (3, 140), (dab_bc["rank_floor_num"], dab_bc["rank_floor_den"]))
+    chk("dab48.gap_bound_denom", 8, dab_bc["gap_bound_denom"])
+    chk("dab48.minimax_half_denom", 2, dab_bc["minimax_half_denom"])
+    chk("dab48.fit_quad_denom", 16, dab_bc["fit_quad_denom"])
+    chk("dab48.certify_kl_gap_scale", 2, dab_bc["certify_kl_gap_scale"])
+    chk("dab48.certify_kl_quad_denom", 2, dab_bc["certify_kl_quad_denom"])
+    chk("dab48.wake_top_k_cap", 8, dab_bc["wake_top_k_cap"])
+    chk(
+        "dab48.seven_architectures_set",
+        sorted(specs["hub_specs"]["canonical"].keys()),
+        sorted(dab_bc["seven_architectures"]),
+    )
+
     return {
         "passed": True,
         "exact_field_assertions": checks,

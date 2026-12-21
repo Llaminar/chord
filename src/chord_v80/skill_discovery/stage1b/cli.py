@@ -21,6 +21,7 @@ from chord_v80.hub.run_provenance import build_run_provenance_v80
 from chord_v80.numerics.purity_spy import run_fakecuda_purity_audit_v80
 from chord_v80.skill_discovery.stage1b.batched_rollout import BatchedStaticRolloutDecoderV80
 from chord_v80.skill_discovery.stage1b.config import (
+    MAX_SAFE_GRAM_DIM_LIMIT_V80,
     VALID_STAGE1B_REGIMES_V80,
     Stage1BConfigV80,
     verify_triton_byte_gkd_digest_v80,
@@ -28,6 +29,8 @@ from chord_v80.skill_discovery.stage1b.config import (
 from chord_v80.skill_discovery.stage1b.full_input_adapter import FullInputLoRAAdapterV80
 from chord_v80.skill_discovery.stage1b.local_transport import (
     build_dose_matched_transport_and_nulls_v80,
+    cholesky_factor_inplace_f64,
+    cholesky_solve_factored_f64,
     fit_per_site_alignments_v80,
     fit_sample_normalized_transport_v80,
     verify_source_identity_and_refit_v80,
@@ -239,6 +242,19 @@ def run_fakecuda_stage1b_audit_v80() -> dict[str, Any]:
         fit_r = fit_sample_normalized_transport_v80(
             h_t, h_s, x_p, x_code_diag=h_t, y_code_diag=h_s, rank=2, exact_gram_dim_limit=8, proj_dim_diagnostic=4,
         )
+        # Exercise exact dual smaller-Gram (n_eff<=lim<d_in), Gaussian >lim, wide SVD & recursive m>16 Cholesky
+        x_w = torch.randn((6, 12), device=dev, dtype=dtype)
+        y_w = torch.randn((6, d_s), device=dev, dtype=dtype)
+        fit_sample_normalized_transport_v80(
+            x_w, y_w, x_w[:2], x_code_diag=x_w[:4], y_code_diag=y_w[:4],
+            rank=2, lambda_prose=0.5, rho=1e-2, exact_gram_dim_limit=4, proj_dim_diagnostic=2,
+        )
+        fit_sample_normalized_transport_v80(
+            x_w, y_w, x_w[:2], rank=2, lambda_prose=0.5, rho=1e-2, exact_gram_dim_limit=8, proj_dim_diagnostic=2,
+        )
+        m_spd = torch.eye(18, device=dev, dtype=torch.float64) * 2.0
+        invs_fk, _ = cholesky_factor_inplace_f64(m_spd, block_size=18)
+        cholesky_solve_factored_f64(m_spd, invs_fk, torch.ones((18, 2), device=dev, dtype=torch.float64), block_size=18)
         build_dose_matched_transport_and_nulls_v80(
             {(0, "ffn"): fit_r}, {(0, "ffn"): h_s}, {(0, "ffn"): h_t},
             target_dose=0.01, null_seeds=(101,), return_tensors=True,
@@ -321,7 +337,7 @@ def build_stage1b_arg_parser_v80() -> argparse.ArgumentParser:
     parser.add_argument("--d7-hf", type=str, default="Qwen/Qwen2.5-Coder-7B-Instruct")
     parser.add_argument("--max-wall-sec", type=float, default=3600.0)
     parser.add_argument("--max-census-gram-dim", type=int, default=2048)
-    parser.add_argument("--exact-gram-dim-limit", type=int, default=3072)
+    parser.add_argument("--exact-gram-dim-limit", type=int, default=MAX_SAFE_GRAM_DIM_LIMIT_V80)
     parser.add_argument("--seed", type=int, default=20260902)
     parser.add_argument("--output-json", type=str, default=None)
     return parser

@@ -416,6 +416,66 @@ def _validate_derived_ledger_executable_hub_section(dlex: Mapping[str, Any]) -> 
         raise ValueError("executable_hub_witnesses.tiny_spec.ready must be True")
 
 
+def _validate_dense_attention_bridge_section(dab: Mapping[str, Any]) -> None:
+    acc = validate_mapping(
+        dab.get("accounting_seven_arch_table"),
+        "dense_attention_bridge_ledgers.accounting_seven_arch_table",
+        non_empty=True,
+    )
+    req_archs = (
+        "hubQwen3508B",
+        "hubQwen354B",
+        "hubQwen2505B",
+        "hubNemoChonk95B",
+        "hubDeepSeekV41",
+        "hubQwen38Flash180B",
+        "v80ParetoHubCanonical",
+    )
+    missing_archs = [k for k in req_archs if k not in acc]
+    if missing_archs:
+        raise ValueError(f"accounting_seven_arch_table missing architectures: {missing_archs}")
+    for aname in req_archs:
+        _validate_exact_keys_int(
+            acc.get(aname),
+            f"accounting_seven_arch_table.{aname}",
+            ("nt", "banks", "d", "node_bytes_d"),
+        )
+
+    _validate_exact_keys_int(
+        dab.get("node_bytes_reference"),
+        "dense_attention_bridge_ledgers.node_bytes_reference",
+        ("d_0", "d_1", "d_64", "d_128", "d_256"),
+    )
+
+    bc = validate_mapping(
+        dab.get("bridge_exact_constants"),
+        "dense_attention_bridge_ledgers.bridge_exact_constants",
+        non_empty=True,
+    )
+    for fk in (
+        "rank_floor_num",
+        "rank_floor_den",
+        "gap_bound_denom",
+        "minimax_half_denom",
+        "fit_quad_denom",
+        "certify_kl_gap_scale",
+        "certify_kl_quad_denom",
+        "wake_top_k_cap",
+    ):
+        validate_int(bc.get(fk), f"bridge_exact_constants.{fk}", min_val=1)
+    for bk in ("all_30_theorems_verified", "all_ready_verified", "native_net_obstruction_verified"):
+        if not validate_bool(bc.get(bk), f"bridge_exact_constants.{bk}"):
+            raise ValueError(f"bridge_exact_constants.{bk} must be True")
+    archs = bc.get("seven_architectures")
+    if (
+        not isinstance(archs, list)
+        or len(archs) != 7
+        or not all(isinstance(x, str) and x for x in archs)
+        or len(set(archs)) != 7
+    ):
+        raise ValueError("bridge_exact_constants.seven_architectures must be 7 unique non-empty strings")
+
+
 def validate_specs_schema(data: Mapping[str, Any]) -> None:
     """Recursively validate ALL exported sections, required keys, and scalar/vector types."""
     validate_nonempty_str(data.get("lean_version"), "lean_version")
@@ -565,6 +625,13 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
         validate_mapping(
             data.get("derived_ledger_executable_hub_ledgers"),
             "derived_ledger_executable_hub_ledgers",
+            non_empty=True,
+        )
+    )
+    _validate_dense_attention_bridge_section(
+        validate_mapping(
+            data.get("dense_attention_bridge_ledgers"),
+            "dense_attention_bridge_ledgers",
             non_empty=True,
         )
     )

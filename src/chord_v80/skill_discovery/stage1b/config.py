@@ -37,6 +37,7 @@ DEFAULT_SOURCE_FFN_LAYERS_V80: tuple[int, ...] = (12, 18, 21, 27)
 DEFAULT_RECIP_FFN_LAYERS_V80: tuple[int, ...] = (10, 15, 18, 23)
 DEFAULT_DOSE_GRID_V80: tuple[float, ...] = (0.001, 0.003, 0.01, 0.03)
 DEFAULT_TANGENT_ALPHAS_V80: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0)
+MAX_SAFE_GRAM_DIM_LIMIT_V80: int = 4096
 
 
 def verify_triton_byte_gkd_digest_v80() -> dict[str, Any]:
@@ -114,7 +115,7 @@ class Stage1BConfigV80:
     max_scored_train_pos: int = 32
     row_tile_size: int = 128
     vocab_tile_size: int = 4096
-    exact_gram_dim_limit: int = 3072
+    exact_gram_dim_limit: int = MAX_SAFE_GRAM_DIM_LIMIT_V80
     max_census_gram_dim: int = 2048
     ridge_lambda_prose: float = 1.0
     ridge_rho: float = 1e-2
@@ -194,8 +195,8 @@ class Stage1BConfigV80:
         _chk_int(self.max_scored_train_pos, "max_scored_train_pos", lo=1, hi=1024)
         _chk_int(self.row_tile_size, "row_tile_size", lo=1, hi=4096)
         _chk_int(self.vocab_tile_size, "vocab_tile_size", lo=1, hi=131072)
-        _chk_int(self.exact_gram_dim_limit, "exact_gram_dim_limit", lo=1, hi=16384)
-        _chk_int(self.max_census_gram_dim, "max_census_gram_dim", lo=1, hi=16384)
+        _chk_int(self.exact_gram_dim_limit, "exact_gram_dim_limit", lo=1, hi=MAX_SAFE_GRAM_DIM_LIMIT_V80)
+        _chk_int(self.max_census_gram_dim, "max_census_gram_dim", lo=1, hi=MAX_SAFE_GRAM_DIM_LIMIT_V80)
         _chk_flt(self.ridge_lambda_prose, "ridge_lambda_prose", lo=0.0)
         _chk_flt(self.ridge_rho, "ridge_rho", pos=True)
         _chk_flt(self.gkd_jsd_beta, "gkd_jsd_beta", lo=0.0, hi=1.0)
@@ -226,8 +227,10 @@ class Stage1BConfigV80:
         _chk_int(self.seed, "seed", lo=0, hi=MAX_DISCOVERY_SEED_V80)
 
     def effective_gram_dim_limit(self) -> int:
-        """Exact dual-Gram limit incorporating #1563 (`max(3072, exact_gram_dim_limit, max_census_gram_dim)`)."""
-        return max(3072, int(self.exact_gram_dim_limit), int(self.max_census_gram_dim))
+        """Exact dual-Gram limit incorporating #1563 floor (3072) and safe L4 cap (<= 4096)."""
+        return min(
+            MAX_SAFE_GRAM_DIM_LIMIT_V80, max(3072, int(self.exact_gram_dim_limit), int(self.max_census_gram_dim))
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize Stage 1B configuration to strict RFC-8259 JSON-safe dictionary."""

@@ -110,6 +110,37 @@ def _vectorized_causal_conv1d_prefill(
 
 
 @torch.no_grad()
+def _invert_unit_lower_tri_v80(m_strict_lower: Tensor) -> Tensor:
+    """Exact ``O(log C)`` block-recursive FP64 inverse ``(I + M)^{-1}`` for strictly lower ``[..., C, C]``."""
+    c = int(m_strict_lower.shape[-1])
+    if c <= 1:
+        return torch.ones_like(m_strict_lower)
+    orig_dt = m_strict_lower.dtype
+    dev = m_strict_lower.device
+    lead = m_strict_lower.shape[:-2]
+    c_pad = 1 << (c - 1).bit_length()
+    m64 = m_strict_lower.to(dtype=torch.float64)
+    m_pad = m64 if c_pad == c else F.pad(m64, (0, c_pad - c, 0, c_pad - c))
+
+    inv_blk = torch.ones((*lead, c_pad, 1, 1), device=dev, dtype=torch.float64)
+    s = 1
+    while s < c_pad:
+        n_pair = c_pad // (2 * s)
+        inv_pair = inv_blk.reshape(*lead, n_pair, 2, s, s)
+        inv11 = inv_pair[..., 0, :, :]
+        inv22 = inv_pair[..., 1, :, :]
+        blk_2x2 = torch.diagonal(
+            m_pad.reshape(*lead, n_pair, 2, s, n_pair, 2, s), dim1=-6, dim2=-3
+        ).movedim(-1, -5)
+        l21 = blk_2x2[..., 1, :, 0, :]
+        inv21 = -torch.matmul(inv22, torch.matmul(l21, inv11))
+        z_blk = torch.zeros_like(inv11)
+        inv_blk = torch.cat((torch.cat((inv11, z_blk), dim=-1), torch.cat((inv21, inv22), dim=-1)), dim=-2)
+        s *= 2
+    return inv_blk.squeeze(-3)[..., :c, :c].to(dtype=orig_dt)
+
+
+@torch.no_grad()
 def prefill_gdn_mixer_v80(
     mixer: nn.Module,
     xn: Tensor,
@@ -183,15 +214,7 @@ def prefill_gdn_mixer_v80(
 
             kk = torch.matmul(kc, kc.transpose(-1, -2))
             m_mat = bc.unsqueeze(-1) * decay_strict * kk
-            eye_c = torch.eye(clen, device=dev, dtype=work_dt).view(1, 1, clen, clen)
-            inv = eye_c - m_mat
-            p_pow = torch.matmul(m_mat, m_mat)
-            step = 2
-            while step < clen:
-                inv = torch.matmul(inv, eye_c + p_pow)
-                step *= 2
-                if step < clen:
-                    p_pow = torch.matmul(p_pow, p_pow)
+            inv = _invert_unit_lower_tri_v80(m_mat)
 
             exp_g = torch.exp(gc)
             s_k = torch.matmul(kc, s_cur.transpose(-1, -2))

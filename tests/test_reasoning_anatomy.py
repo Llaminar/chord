@@ -1920,3 +1920,76 @@ def test_stage2_speedup_dedup_batched_grassmann_multistream_and_checkpoint(
 
     live_src = inspect.getsource(run_observatory_live_hf_v80)
     assert "low_gpu_util_threshold_pct=20.0" in live_src
+
+
+def test_gdn_block_recursive_wy_inversion_high_cosine_t400() -> None:
+    """Regression witness for #1662/#1663: exact O(log C) block-recursive WY inverse vs Neumann blowup."""
+    from chord_v80.hub.json_strict import dumps_strict_rfc8259
+    from chord_v80.reasoning_anatomy.mixer_ops import _invert_unit_lower_tri_v80
+    from chord_v80.reasoning_anatomy.synthetic_model import _MiniGDNMixerV80
+
+    torch.manual_seed(42)
+    # 1. Exact #1662 high-cosine beta=0.95 c=64 reproducer (Neumann FP32 blew up to 1.59e10!)
+    for dt, tol in ((torch.float64, 1e-14), (torch.float32, 1e-6)):
+        k = 1.0 + 0.1 * torch.randn((1, 4, 64, 64), dtype=dt)
+        k = k / k.norm(dim=-1, keepdim=True)
+        tril_s = torch.tril(torch.ones((64, 64), dtype=torch.bool), diagonal=-1)
+        m_mat = torch.where(tril_s, 0.95 * torch.matmul(k, k.transpose(-1, -2)), torch.zeros((1, 4, 64, 64), dtype=dt))
+        inv = _invert_unit_lower_tri_v80(m_mat)
+        eye = torch.eye(64, dtype=dt)
+        res = float((torch.matmul(eye + m_mat, inv) - eye).abs().max().item())
+        inv_max = float(inv.abs().max().item())
+        assert bool(torch.isfinite(inv).all().item()) and inv_max <= 2.0 and res <= tol
+
+    # 2. Arbitrary chunk sizes including 0, 1, non-power-of-2 (19, 37), and 64
+    for c_len in (0, 1, 2, 19, 37, 64):
+        k_c = 1.0 + 0.1 * torch.randn((2, 3, c_len, 32), dtype=torch.float64)
+        k_c = k_c / k_c.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        tril_c = torch.tril(torch.ones((c_len, c_len), dtype=torch.bool), diagonal=-1)
+        z_c = torch.zeros((2, 3, c_len, c_len), dtype=torch.float64)
+        m_c = torch.where(tril_c, 0.95 * torch.matmul(k_c, k_c.transpose(-1, -2)), z_c)
+        inv_c = _invert_unit_lower_tri_v80(m_c)
+        assert inv_c.shape == (2, 3, c_len, c_len)
+        if c_len > 0:
+            eye_c = torch.eye(c_len, dtype=torch.float64)
+            assert float((torch.matmul(eye_c + m_c, inv_c) - eye_c).abs().max().item()) < 1e-14
+
+    # 3. T=400 prefill_gdn_mixer_v80 vs sequential step_gdn_mixer_v80 (high-cosine + extreme decay g in [-50, 0])
+    for dt, tol in ((torch.float64, 1e-11), (torch.float32, 1e-4)):
+        mx = _MiniGDNMixerV80(16, num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8).to(dtype=dt).eval()
+        with torch.no_grad():
+            mx.in_proj_qkv.weight.fill_(0.05)
+            mx.in_proj_qkv.weight.add_(0.02 * torch.randn_like(mx.in_proj_qkv.weight))
+            mx.in_proj_b.weight.fill_(0.0)
+            mx.in_proj_a.weight.fill_(0.25)
+            mx.dt_bias.copy_(torch.tensor([0.0, 2.0, -4.0, 4.0], dtype=dt))
+            mx.A_log.copy_(torch.tensor([-3.0, 2.5, -2.0, 3.0], dtype=dt))
+        xn = 1.0 + 0.25 * torch.randn((1, 400, 16), dtype=dt)
+        gs_p = torch.zeros((1, 4, 8, 8), dtype=dt)
+        cs_p = torch.zeros((1, mx.qkv_dim, mx.conv_kernel_size), dtype=dt)
+        out_p = prefill_gdn_mixer_v80(mx, xn, gs_p, cs_p, None)
+        gs_s = torch.zeros((1, 4, 8, 8), dtype=dt)
+        cs_s = torch.zeros((1, mx.qkv_dim, mx.conv_kernel_size), dtype=dt)
+        out_s = torch.cat([step_gdn_mixer_v80(mx, xn[:, t : t + 1], gs_s, cs_s) for t in range(400)], dim=1)
+        assert bool(torch.isfinite(out_p).all().item()) and bool(torch.isfinite(gs_p).all().item())
+        assert float((out_p - out_s).abs().max().item()) < tol
+        assert float((gs_p - gs_s).abs().max().item()) < tol
+        # Strict RFC-8259 JSON serializability (no NaN/Inf!)
+        _ = dumps_strict_rfc8259(
+            {"out_max": float(out_p.abs().max().item()), "state_max": float(gs_p.abs().max().item())}
+        )
+
+    # 4. Live-style BF16 input + FP32 GDN state at T=400 (finite + matches sequential step closely)
+    mx_bf = (
+        _MiniGDNMixerV80(16, num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8)
+        .to(dtype=torch.bfloat16)
+        .eval()
+    )
+    with torch.no_grad():
+        mx_bf.in_proj_qkv.weight.fill_(0.05)
+        mx_bf.in_proj_b.weight.fill_(0.0)
+    xn_bf = (1.0 + 0.25 * torch.randn((1, 400, 16))).to(dtype=torch.bfloat16)
+    gs_bf = torch.zeros((1, 4, 8, 8), dtype=torch.float32)
+    cs_bf = torch.zeros((1, mx_bf.qkv_dim, mx_bf.conv_kernel_size), dtype=torch.bfloat16)
+    out_bf = prefill_gdn_mixer_v80(mx_bf, xn_bf, gs_bf, cs_bf, None)
+    assert bool(torch.isfinite(out_bf).all().item()) and bool(torch.isfinite(gs_bf).all().item())

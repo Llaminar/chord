@@ -52,3 +52,4 @@ import Chord.DenseToHybridRecipeV80
 import Chord.DenseToHybridIteration2V80
 import Chord.VocabAllocationSparseV80
 import Chord.DerivedLedgerAndExecutableHubV80
+import Chord.DenseAttentionBridgeV80

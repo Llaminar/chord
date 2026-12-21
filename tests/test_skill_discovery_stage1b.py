@@ -87,7 +87,7 @@ def test_stage1b_static_hygiene_pinned_triton_digest_and_ozaki_order() -> None:
     assert pin["actual_sha256"] == PINNED_TRITON_SHA256
 
     src_files = sorted(STAGE1B_DIR.glob("*.py"))
-    assert len(src_files) == 16
+    assert len(src_files) == 17
     assert FACADE_PATH.is_file()
     facade_lines = FACADE_PATH.read_text(encoding="utf-8").splitlines()
     assert len(facade_lines) < 250
@@ -144,10 +144,11 @@ def test_stage1b_config_validation_and_admission_plan() -> None:
     """Exercise Stage1BConfigV80 validation guards, #1563 Gram floor & 4-step admission shedding."""
     cfg = cfg_mod.Stage1BConfigV80()
     cfg.validate()
-    assert cfg.effective_gram_dim_limit() >= 3072
+    assert cfg.exact_gram_dim_limit == 4096 and cfg.effective_gram_dim_limit() == 4096
     assert cfg_mod.Stage1BConfigV80(exact_gram_dim_limit=128, max_census_gram_dim=64).effective_gram_dim_limit() == 3072
     d = cfg.to_dict()
-    assert d["regime"] == "full" and d["exact_gram_dim_limit"] >= 3072
+    assert d["regime"] == "full" and d["exact_gram_dim_limit"] == 4096
+    assert cli_mod.build_stage1b_arg_parser_v80().parse_args([]).exact_gram_dim_limit == 4096
 
     bad_configs = [
         {"regime": "invalid"},
@@ -976,6 +977,572 @@ def test_tangent_observatory_and_local_transport_rank8_and_nulls() -> None:
     assert bundle["site_telemetry"]["1:ffn"]["null_max_bf16_rel_rms_diff"] <= 0.05
 
 
+def test_stage1b_exact_blocked_cholesky_woodbury_parity_and_live_shapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Certify R1-01..R1-10: <1e-12 parity, 2-level obstruction, Gaussian subspace, BF16 gate & VRAM."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from chord_v80.numerics import triton_eigh as te_mod
+    from chord_v80.skill_discovery import vocab_graph_cache as vgc_mod
+    from chord_v80.skill_discovery.functional_transport import (
+        decompose_fixed_feature_obstruction_v80,
+        fit_rank_r_protected_projection_v80,
+    )
+    from chord_v80.skill_discovery.stage1b import local_linalg as ll_mod
+    from chord_v80.skill_discovery.stage1b import regime1_stage as r1_mod
+
+    torch.manual_seed(2026)
+
+    # 1. Multi-block FP64 Cholesky, CUDAGraph capture/replay (R1-07), invalid-input sanitization (R1-08/R1-10)
+    for n_m, b_sz in ((45, 16), (45, 32)):
+        raw = torch.randn(n_m, n_m, dtype=torch.float64)
+        spd = raw.T @ raw + 0.25 * torch.eye(n_m, dtype=torch.float64)
+        rhs = torch.randn(n_m, 7, dtype=torch.float64)
+        ref_x = torch.linalg.solve(spd, rhs)
+        mat_ip = spd.clone()
+        invs, ok_c = lt_mod.cholesky_factor_inplace_f64(mat_ip, block_size=b_sz)
+        assert bool(ok_c.item())
+        # Upper-triangle NaN poisoning after factorization must yield bitwise-identical solve (R1-10)
+        got_x0 = lt_mod.cholesky_solve_factored_f64(mat_ip, invs, rhs, block_size=b_sz)
+        mat_poison = mat_ip.clone()
+        mat_poison[torch.triu(torch.ones((n_m, n_m), dtype=torch.bool), diagonal=1)] = float("nan")
+        got_x1 = lt_mod.cholesky_solve_factored_f64(mat_poison, invs, rhs, block_size=b_sz)
+        assert torch.equal(got_x0, got_x1)
+        assert float((got_x0 - ref_x).abs().max().item()) < 1e-12
+
+    # R1-08 witnesses: indefinite, singular [[2,2],[2,2]], slightly indef [[2,2],[2,2-eps]], NaN, asym -> finite 0!
+    for bad_m in (
+        torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64),
+        torch.tensor([[2.0, 2.0], [2.0, 2.0]], dtype=torch.float64),
+        torch.tensor([[2.0, 2.0], [2.0, 1.9999999999999998]], dtype=torch.float64),
+        torch.tensor([[1.0, 2.0, 0.0], [2.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float64),
+        torch.tensor([[1.0, float("nan")], [float("nan"), 1.0]], dtype=torch.float64),
+        torch.tensor([[1.0, 100.0], [0.0, 1.0]], dtype=torch.float64),
+    ):
+        m_w = bad_m.clone()
+        invs_b, ok_b = lt_mod.cholesky_factor_inplace_f64(m_w, block_size=16)
+        sol_b = lt_mod.cholesky_solve_factored_f64(m_w, invs_b, torch.ones((m_w.shape[0], 2), dtype=torch.float64))
+        assert not bool(ok_b.item())
+        assert bool(torch.isfinite(m_w).all().item()) and bool(torch.isfinite(sol_b).all().item())
+        assert float(sol_b.abs().max().item()) == 0.0
+    invs_ok, _ = lt_mod.cholesky_factor_inplace_f64(torch.eye(4, dtype=torch.float64), block_size=16)
+    sol_nr = lt_mod.cholesky_solve_factored_f64(
+        torch.eye(4, dtype=torch.float64), invs_ok, torch.full((4, 1), float("nan"), dtype=torch.float64)
+    )
+    assert bool(torch.isfinite(sol_nr).all().item()) and float(sol_nr.abs().max().item()) == 0.0
+
+    # R1-07 witness: simulated CUDAGraph capture + 1-launch replay + clear_chol_panel_graph_cache_v80
+    cap_cnt = [0]
+    rep_cnt = [0]
+
+    class _SimGraph:
+        def __init__(self) -> None:
+            self._fn: Any = None
+
+        def replay(self) -> None:
+            rep_cnt[0] += 1
+
+    @contextlib.contextmanager
+    def _sim_graph_ctx(_g: _SimGraph, pool: Any = None, stream: Any = None):
+        cap_cnt[0] += 1
+        yield
+
+    spd20 = torch.eye(20, dtype=torch.float64) * 2.0
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(ll_mod, "_can_capture_chol_graph", lambda _t: True)
+        mp_ctx.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+        mp_ctx.setattr(torch.cuda, "CUDAGraph", _SimGraph)
+        mp_ctx.setattr(torch.cuda, "graph", _sim_graph_ctx)
+        l_g1, inv_g1, ok_g1 = lt_mod._chol_block_cached_f64(spd20)
+        l_g2, inv_g2, ok_g2 = lt_mod._chol_block_cached_f64(spd20)
+        assert bool(ok_g1.item()) and bool(ok_g2.item()) and cap_cnt[0] == 1 and rep_cnt[0] == 2
+        assert torch.allclose(l_g1, l_g2) and torch.allclose(inv_g1, inv_g2)
+        assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 1
+        # R1-07 exact retained static tensor byte ceiling (3*m^2*8 + 9 bytes/entry) & hit-before-eviction!
+        ent_20 = next(iter(lt_mod._CHOL_PANEL_GRAPH_CACHE.values()))
+        assert ll_mod._chol_entry_bytes(ent_20) == 3 * 20 * 20 * 8 + 9
+        # Replaying an existing cached entry at exact capacity MUST NOT evict or recapture!
+        old_cap = cap_cnt[0]
+        mp_ctx.setattr(ll_mod, "_MAX_CHOL_GRAPH_CACHE_BYTES", 3 * 20 * 20 * 8 + 9)
+        l_g3, _, ok_g3 = lt_mod._chol_block_cached_f64(spd20)
+        assert bool(ok_g3.item()) and cap_cnt[0] == old_cap and torch.allclose(l_g3, l_g1)
+        mp_ctx.setattr(ll_mod, "_MAX_CHOL_GRAPH_CACHE_BYTES", 32 * 1024 * 1024)
+        # Astra Round-3 24-panel sequence (235..256 + 205 + 171): MUST NEVER exceed 32 MiB actual static bytes!
+        lt_mod.clear_chol_panel_graph_cache_v80()
+        for pm in list(range(235, 257)) + [205, 171]:
+            needed = 3 * pm * pm * 8 + 9
+            ll_mod._evict_chol_graph_cache_bytes(needed)
+            lt_mod._CHOL_PANEL_GRAPH_CACHE[(pm, "cpu")] = {
+                "in": (torch.empty((pm, pm), dtype=torch.float64), torch.empty((), dtype=torch.float64)),
+                "out": (
+                    torch.empty((pm, pm), dtype=torch.float64),
+                    torch.empty((pm, pm), dtype=torch.float64),
+                    torch.empty((), dtype=torch.bool),
+                ),
+            }
+            tot_b = sum(ll_mod._chol_entry_bytes(e) for e in lt_mod._CHOL_PANEL_GRAPH_CACHE.values())
+            assert tot_b <= 32 * 1024 * 1024
+        ll_mod._evict_chol_graph_cache_bytes(ll_mod._MAX_CHOL_GRAPH_CACHE_BYTES)
+        assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 0
+        lt_mod.clear_chol_panel_graph_cache_v80()
+        assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 0
+
+    # 2. Strict <1e-12 differential parity vs Stage 1A + R1-04 small-ridge rank-def & ill-cond balance witnesses
+    parity_specs = [
+        ("woodbury_gen", 18, 10, 40, 10, 4, 1.5, 1e-2, False),
+        ("primal_gen", 28, 16, 20, 8, 4, 1.5, 1e-2, False),
+        ("refit_woodbury", 20, 10, 36, 8, 4, 0.0, 1e-10, False),
+        ("refit_primal", 36, 10, 20, 8, 4, 0.0, 1e-10, False),
+        ("weighted_prose", 18, 12, 38, 8, 3, 2.0, 1e-2, True),
+    ]
+    for _lbl, n_c, n_p, d_in, d_out, r_k, lam_p, rho_v, use_w in parity_specs:
+        xc = torch.randn(n_c, d_in, dtype=torch.float64)
+        xp = torch.randn(n_p, d_in, dtype=torch.float64)
+        if lam_p == 0.0:
+            yc = (xc @ torch.randn(d_in, r_k, dtype=torch.float64)) @ torch.randn(d_out, r_k, dtype=torch.float64).T
+        else:
+            yc = torch.randn(n_c, d_out, dtype=torch.float64)
+        p_w = torch.linspace(0.5, 2.5, n_p, dtype=torch.float64) if use_w else None
+        got = lt_mod.fit_sample_normalized_transport_v80(
+            xc, yc, xp, x_code_diag=xc[:8], y_code_diag=yc[:8],
+            rank=r_k, lambda_prose=lam_p, rho=rho_v, prose_row_weights=p_w,
+            exact_gram_dim_limit=64, proj_dim_diagnostic=min(12, d_in),
+        )
+        inv_sc = 1.0 / math.sqrt(float(n_c))
+        xc_n, yc_n = xc * inv_sc, yc * inv_sc
+        norm_pw: torch.Tensor | None = (p_w / p_w.sum().clamp_min(1.0)) if p_w is not None else None
+        xp_ref = xp if p_w is not None else (xp / math.sqrt(float(n_p)))
+        ref = fit_rank_r_protected_projection_v80(
+            xc_n, yc_n, xp_ref, rank=r_k, input_subspace_dim=d_in,
+            lambda_prose=lam_p, rho=rho_v, prose_row_weights=norm_pw,
+            obstruction_ranks=(r_k,), exact_gram_dim_limit=64,
+        )
+        assert bool(got["ok"].item()) and bool(ref["ok"].item())
+        assert float((got["w_full"] - ref["w_full"]).abs().max().item()) < 1e-12
+        fa_n = float(torch.sqrt((got["factor_a"] ** 2).sum()).item())
+        fb_n = float(torch.sqrt((got["factor_b"] ** 2).sum()).item())
+        assert abs(fa_n - fb_n) < 1e-12
+        for k_m in ("e_access", "e_fit", "e_fit_excess"):
+            assert abs(
+                float(got["obstructions"]["cal_full"][k_m].item()) - float(ref["obstruction_projected"][k_m].item())
+            ) < 1e-11
+        assert abs(
+            float(got["obstructions"]["cal_full"]["e_rank"].item())
+            - float(ref["obstruction_projected"]["e_rank"][r_k].item())
+        ) < 1e-11
+
+    # R1-04 exact Astra reproducers: dual rank-def, primal repeated cols, ill-cond balance & Cholesky fallback!
+    xc_dr = torch.tensor([[7.0, 0.0, 0.0], [7.0, 0.0, 0.0]], dtype=torch.float64)
+    yc_dr = torch.tensor([[1.0], [0.0]], dtype=torch.float64)
+    s_dr = lt_mod._solve_exact_g_metric_rank_r_f64(xc_dr, yc_dr, xc_dr[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert bool(s_dr["ok"].item()) and abs(float(s_dr["w_full"][0, 0].item()) - 7.0 / (98.0 + 1e-10)) < 1e-14
+    xc_pr = torch.tensor([[7.0, 7.0], [3.0, 3.0], [1.0, 1.0]], dtype=torch.float64)
+    yc_pr = torch.tensor([[1.0], [2.0], [3.0]], dtype=torch.float64)
+    s_pr = lt_mod._solve_exact_g_metric_rank_r_f64(xc_pr, yc_pr, xc_pr[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert bool(s_pr["ok"].item()) and abs(float(s_pr["w_full"][0, 0].item()) - 16.0 / (118.0 + 1e-10)) < 1e-11
+    # R1-04 Round-2 Astra primal nullspace 1/rho amplification witness: [[7,7,0],[3,3,1],[1,1,0]] -> equal coeffs!
+    xc_pn = torch.tensor([[7.0, 7.0, 0.0], [3.0, 3.0, 1.0], [1.0, 1.0, 0.0]], dtype=torch.float64)
+    s_pn = lt_mod._solve_exact_g_metric_rank_r_f64(xc_pn, yc_pr, xc_pn[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert bool(s_pn["ok"].item())
+    assert abs(float(s_pn["w_full"][0, 0].item()) - float(s_pn["w_full"][1, 0].item())) < 1e-13
+    assert abs(float(s_pn["w_full"][0, 0].item()) - 0.1000000000041) < 1e-10
+    # R1-04 Round-3 Astra scaled repeated-column witness: [[7,7,0],[3,3,1e-6],[1,1,0]], rho=1e-10 (primal & dual)!
+    xc_sc = torch.tensor([[7.0, 7.0, 0.0], [3.0, 3.0, 1e-6], [1.0, 1.0, 0.0]], dtype=torch.float64)
+    s_sc_p = lt_mod._solve_exact_g_metric_rank_r_f64(xc_sc, yc_pr, xc_sc[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert bool(s_sc_p["ok"].item())
+    assert abs(float(s_sc_p["w_full"][0, 0].item()) - float(s_sc_p["w_full"][1, 0].item())) < 1e-13
+    assert abs(float(s_sc_p["w_full"][0, 0].item()) - 0.135294117646944) < 1e-11
+    xc_sc_d = torch.cat([xc_sc, torch.zeros((3, 2), dtype=torch.float64)], dim=1)
+    s_sc_d = lt_mod._solve_exact_g_metric_rank_r_f64(xc_sc_d, yc_pr, xc_sc_d[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert bool(s_sc_d["ok"].item())
+    assert abs(float(s_sc_d["w_full"][0, 0].item()) - float(s_sc_d["w_full"][1, 0].item())) < 1e-13
+    assert abs(float(s_sc_d["w_full"][0, 0].item()) - 0.135294117646944) < 1e-11
+    # R1-04 Round-3 Cholesky fallback fails closed on 1/8-scaled embedded rank-deficient primal & dual witnesses!
+    for fb_dual in (False, True):
+        x_fb = torch.eye(16, 17 if fb_dual else 16, dtype=torch.float64)
+        x_fb[:3, :3] = xc_pn / 8.0
+        y_fb = torch.zeros((16, 1), dtype=torch.float64)
+        y_fb[:3] = yc_pr
+        s_fb_bad = lt_mod._solve_exact_g_metric_rank_r_f64(
+            x_fb, y_fb, x_fb[:0], rank=1, lambda_prose=0.0, rho=1e-10, eigh_dim_limit=1
+        )
+        assert not bool(s_fb_bad["ok"].item())
+    # R1-04 Round-4 Astra near-collinear kappa=1.55e11 witness: posterior w_cert MUST fail closed (primal & dual)!
+    xc_nc = torch.tensor(
+        [[7.0, 7.0, 7.0], [3.0, 3.0, 3.0 + 2.0**-33], [2.0, 2.0, 2.0]], dtype=torch.float64
+    )
+    s_nc_p = lt_mod._solve_exact_g_metric_rank_r_f64(xc_nc, yc_pr, xc_nc[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert not bool(s_nc_p["ok"].item())
+    xc_nc_d = torch.cat([xc_nc, torch.zeros((3, 2), dtype=torch.float64)], dim=1)
+    s_nc_d = lt_mod._solve_exact_g_metric_rank_r_f64(xc_nc_d, yc_pr, xc_nc_d[:0], rank=1, lambda_prose=0.0, rho=1e-10)
+    assert not bool(s_nc_d["ok"].item())
+    # R1-04 Round-4 distributed-null Cholesky fallback (primal, dual & white-box orthogonal-to-8-probes) MUST fail!
+    n_dn = 36
+    for fb_dual in (False, True):
+        x_dn = torch.eye(n_dn, n_dn + int(fb_dual), dtype=torch.float64)
+        x_dn[1:, 1:n_dn] -= 1.0 / float(n_dn - 1)
+        y_dn = torch.ones((n_dn, 1), dtype=torch.float64)
+        y_dn[1::2] = 2.0
+        s_dn = lt_mod._solve_exact_g_metric_rank_r_f64(
+            x_dn, y_dn, x_dn[:0], rank=1, lambda_prose=0.0, rho=1e-10, eigh_dim_limit=1, block_size=16
+        )
+        assert not bool(s_dn["ok"].item())
+    # White-box adversary: distributed null vector orthogonal to ALL 8 fixed structural probes!
+    idx_dn = torch.arange(n_dn, dtype=torch.float64)
+    p_8 = torch.cat(
+        [
+            torch.ones((n_dn, 1), dtype=torch.float64),
+            torch.where((torch.arange(n_dn) % 2) == 0, 1.0, -1.0).to(torch.float64).unsqueeze(1),
+            torch.where(torch.arange(n_dn) == (n_dn - 1), 1.0, 0.0).to(torch.float64).unsqueeze(1),
+        ]
+        + [torch.cos((idx_dn + 0.5) * (float(k_c) * math.pi / n_dn)).unsqueeze(1) for k_c in range(1, 6)],
+        dim=1,
+    )
+    q_8, _ = torch.linalg.qr(p_8)
+    w_wb = torch.cos((idx_dn + 0.5) * (7.0 * math.pi / n_dn))
+    w_wb = w_wb - q_8 @ (q_8.T @ w_wb)
+    w_wb = w_wb / torch.linalg.norm(w_wb)
+    x_wb = torch.eye(n_dn, dtype=torch.float64) - torch.outer(w_wb, w_wb)
+    y_wb = torch.ones((n_dn, 1), dtype=torch.float64) + 0.1 * w_wb.unsqueeze(1)
+    s_wb = lt_mod._solve_exact_g_metric_rank_r_f64(
+        x_wb, y_wb, x_wb[:0], rank=1, lambda_prose=0.0, rho=1e-10, eigh_dim_limit=1, block_size=16
+    )
+    assert not bool(s_wb["ok"].item())
+    # Clean identity Cholesky fallback passes with cond=1.0 even at rho=1e-10!
+    s_fb_id = lt_mod._solve_exact_g_metric_rank_r_f64(
+        torch.eye(8, dtype=torch.float64), torch.ones((8, 1), dtype=torch.float64),
+        torch.empty((0, 8), dtype=torch.float64), rank=1, lambda_prose=0.0, rho=1e-10, eigh_dim_limit=1,
+    )
+    assert bool(s_fb_id["ok"].item())
+    # R1-06 output-side d_out > 4096 guard in _solve_exact_g_metric_rank_r_f64 fails closed BEFORE allocation!
+    with FakeTensorMode(), pytest.raises(ValueError, match="4096"):
+        lt_mod._solve_exact_g_metric_rank_r_f64(
+            torch.empty((8, 8), device="cuda:0", dtype=torch.float64),
+            torch.empty((8, 4097), device="cuda:0", dtype=torch.float64),
+            torch.empty((0, 8), device="cuda:0", dtype=torch.float64),
+            rank=2, lambda_prose=0.0, rho=1e-2,
+        )
+    xc_ib = torch.diag(torch.tensor([10000.0, 1e-5], dtype=torch.float64))
+    yc_ib = torch.tensor([[1.0, -0.5], [math.sqrt(2.0), math.sqrt(2.0) / 2.0]], dtype=torch.float64)
+    s_ib = lt_mod._solve_exact_g_metric_rank_r_f64(xc_ib, yc_ib, xc_ib[:0], rank=2, lambda_prose=0.0, rho=1e-10)
+    assert bool(s_ib["ok"].item()) and float(s_ib["factor_balance_err"].item()) < 1e-12
+    assert float(s_ib["factor_recon_err"].item()) < 1e-12
+    # Exercise Cholesky fallback branch (eigh_dim_limit=1) in both dual and primal modes with prose
+    s_cd = lt_mod._solve_exact_g_metric_rank_r_f64(
+        torch.randn(6, 12, dtype=torch.float64), torch.randn(6, 4, dtype=torch.float64),
+        torch.randn(4, 12, dtype=torch.float64), rank=2, lambda_prose=1.0, rho=1e-2, eigh_dim_limit=1,
+    )
+    s_cp = lt_mod._solve_exact_g_metric_rank_r_f64(
+        torch.randn(12, 6, dtype=torch.float64), torch.randn(12, 4, dtype=torch.float64),
+        torch.randn(6, 6, dtype=torch.float64), rank=2, lambda_prose=1.0, rho=1e-2, eigh_dim_limit=1,
+    )
+    assert bool(s_cd["ok"].item()) and bool(s_cp["ok"].item())
+
+    # 3. Validation guards + R1-06 config cap <= 4096
+    with pytest.raises(ValueError):
+        cfg_mod.Stage1BConfigV80(exact_gram_dim_limit=8960).validate()
+    with pytest.raises(ValueError):
+        cfg_mod.Stage1BConfigV80(max_census_gram_dim=8960).validate()
+    assert cfg_mod.Stage1BConfigV80(exact_gram_dim_limit=8960).effective_gram_dim_limit() == 4096
+    x_ok = torch.randn(6, 8, dtype=torch.float64)
+    y_ok = torch.randn(6, 4, dtype=torch.float64)
+    for bad_args, bad_kw in (
+        ((x_ok[:0], y_ok[:0], x_ok), {}),
+        ((x_ok, y_ok[:4], x_ok), {}),
+        ((x_ok, y_ok, torch.randn(4, 7, dtype=torch.float64)), {}),
+        ((x_ok, y_ok, x_ok), {"rho": 0.0}),
+        ((x_ok, y_ok, x_ok), {"lambda_prose": -1.0}),
+        ((x_ok, y_ok, x_ok), {"prose_row_weights": torch.ones(3)}),
+        ((x_ok, y_ok, torch.empty((6, 8), device="meta")), {}),
+    ):
+        with pytest.raises(ValueError):
+            lt_mod.fit_sample_normalized_transport_v80(*bad_args, **bad_kw)
+
+    # 4. R1-02 witnesses: geometric & power-law spectra to 1e-12, eye(257,256)@1e-8, diag(1,1e-14), w=1e200!
+    for n_m, d_m, mode, end_s, rdef in (
+        (24, 40, "geom", 1e-10, False),
+        (40, 24, "geom", 1e-10, False),
+        (24, 40, "pow", 1e-12, False),
+        (40, 24, "pow", 1e-12, False),
+        (24, 40, "geom", 1e-4, True),
+        (40, 24, "geom", 1e-4, True),
+        (8, 12, "geom", 1e-2, False),  # n < d_out (d_out=16)
+    ):
+        k_m = min(n_m, d_m)
+        u_q, _ = torch.linalg.qr(torch.randn(n_m, k_m, dtype=torch.float64))
+        v_q, _ = torch.linalg.qr(torch.randn(d_m, k_m, dtype=torch.float64))
+        if mode == "geom":
+            sv = torch.logspace(0.0, math.log10(end_s), k_m, dtype=torch.float64)
+        else:
+            p_exp = -math.log(end_s) / math.log(k_m)
+            sv = torch.arange(1, k_m + 1, dtype=torch.float64) ** (-p_exp)
+        if rdef:
+            sv[-6:] = 0.0
+        xm = u_q @ torch.diag(sv) @ v_q.T
+        if rdef and n_m <= d_m:
+            xm[0], xm[1] = 0.0, xm[2]
+        d_y = 16 if n_m == 8 else 10
+        ym = torch.randn(n_m, d_y, dtype=torch.float64)
+        wm = torch.zeros(d_m, d_y, dtype=torch.float64)
+        o_got = lt_mod.decompose_obstruction_scalable_f64(xm, ym, rank=4, w_fitted=wm)
+        o_ref = decompose_fixed_feature_obstruction_v80(xm, ym, ranks=(4,), w_fitted=wm)
+        assert bool(o_got["ok"].item()) and bool(o_ref["ok"].item())
+        assert float(o_got["pythagorean_rel_err"].item()) < 1e-10
+        assert abs(float(o_got["e_access"].item()) - float(o_ref["e_access"].item())) < 1e-6
+        assert abs(float(o_got["e_rank"].item()) - float(o_ref["e_rank"][4].item())) < 1e-6
+
+    # R1-02 Round-2 Astra exact null-vector promotion witness: X^T Y == 0 -> exact e_access == 1.0!
+    x_null = torch.tensor([[1.0, 1e-5, 0.0], [2.0, -1e-5, 0.0], [3.0, 0.0, 0.0]], dtype=torch.float64)
+    y_null = torch.tensor([[1.0], [1.0], [-1.0]], dtype=torch.float64)
+    o_null = lt_mod.decompose_obstruction_scalable_f64(
+        x_null, y_null, rank=1, w_fitted=torch.zeros(3, 1, dtype=torch.float64)
+    )
+    assert bool(o_null["ok"].item()) and float(o_null["e_access"].item()) == pytest.approx(1.0, abs=1e-12)
+    assert bool(o_null["is_unrestricted_lower_bound"].item())
+
+    # R1-02 Round-3 Astra 8x8 extension (3x3 embedded in eye(8)): exact e_access == 1.0 + public BF16 fit ok=True!
+    x_null8 = torch.eye(8, dtype=torch.float64)
+    x_null8[:3, :3] = x_null
+    y_null8 = torch.zeros((8, 1), dtype=torch.float64)
+    y_null8[:3] = y_null / math.sqrt(3.0)
+    o_null8 = lt_mod.decompose_obstruction_scalable_f64(
+        x_null8, y_null8, rank=1, w_fitted=torch.zeros((8, 1), dtype=torch.float64)
+    )
+    assert bool(o_null8["ok"].item()) and float(o_null8["e_access"].item()) == pytest.approx(1.0, abs=1e-12)
+    assert bool(o_null8["is_unrestricted_lower_bound"].item())
+    f_null8 = lt_mod.fit_sample_normalized_transport_v80(
+        x_null8.to(torch.bfloat16), y_null8.to(torch.bfloat16), x_null8[:0].to(torch.bfloat16),
+        rank=1, lambda_prose=0.0, rho=1e-10, proj_dim_diagnostic=4,
+    )
+    assert bool(f_null8["ok"].item())
+    assert float(f_null8["obstructions"]["cal_full"]["e_access"].item()) == pytest.approx(1.0, abs=1e-12)
+    # R1-02 Round-4 Astra near-collinear kappa=1.55e11 witness: posterior ea_cert MUST fail closed (ok=False)!
+    o_nc = lt_mod.decompose_obstruction_scalable_f64(
+        xc_nc, yc_pr, rank=1, w_fitted=torch.zeros((3, 1), dtype=torch.float64)
+    )
+    assert not bool(o_nc["ok"].item())
+
+    # R1-06 input-side AND output-side obstruction cap > 4096 fail closed immediately with ValueError (0 ops)!
+    with FakeTensorMode(), pytest.raises(ValueError, match="4096"):
+        lt_mod.decompose_obstruction_scalable_f64(
+            torch.empty((4097, 8960), device="cuda:0", dtype=torch.bfloat16),
+            torch.empty((4097, 8), device="cuda:0", dtype=torch.float64),
+            rank=4, w_fitted=torch.empty((8960, 8), device="cuda:0", dtype=torch.float64),
+        )
+    with FakeTensorMode(), pytest.raises(ValueError, match="4096"):
+        lt_mod.decompose_obstruction_scalable_f64(
+            torch.empty((8960, 1), device="cuda:0", dtype=torch.bfloat16),
+            torch.empty((8960, 8960), device="cuda:0", dtype=torch.float64),
+            rank=4, w_fitted=torch.empty((1, 8960), device="cuda:0", dtype=torch.float64),
+        )
+
+    x_e8 = torch.eye(41, 40, dtype=torch.float64)
+    x_e8[39, 39] = 1e-8
+    y_e8 = torch.zeros(41, 1, dtype=torch.float64)
+    y_e8[39, 0] = 1.0
+    o_e8 = lt_mod.decompose_obstruction_scalable_f64(
+        x_e8, y_e8, rank=1, w_fitted=torch.zeros(40, 1, dtype=torch.float64)
+    )
+    assert bool(o_e8["ok"].item()) and float(o_e8["e_access"].item()) < 1e-12
+    x_tr = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1e-14, 0.0]], dtype=torch.float64)
+    o_tr = lt_mod.decompose_obstruction_scalable_f64(
+        x_tr, torch.eye(2, dtype=torch.float64), rank=1, w_fitted=torch.zeros(3, 2, dtype=torch.float64)
+    )
+    assert bool(o_tr["numerical_rank_truncated"].item()) and (not bool(o_tr["is_unrestricted_lower_bound"].item()))
+    o_inf = lt_mod.decompose_obstruction_scalable_f64(
+        torch.eye(2, dtype=torch.float64), torch.eye(2, dtype=torch.float64),
+        rank=1, w_fitted=torch.full((2, 2), 1e200, dtype=torch.float64),
+    )
+    assert not bool(o_inf["ok"].item())
+    o_zx = lt_mod.decompose_obstruction_scalable_f64(
+        torch.zeros(10, 12, dtype=torch.float64), torch.randn(10, 6, dtype=torch.float64),
+        rank=2, w_fitted=torch.zeros(12, 6, dtype=torch.float64),
+    )
+    assert bool(o_zx["ok"].item()) and float(o_zx["e_access"].item()) == pytest.approx(1.0)
+    o_zy = lt_mod.decompose_obstruction_scalable_f64(
+        torch.randn(10, 12, dtype=torch.float64), torch.zeros(10, 6, dtype=torch.float64),
+        rank=2, w_fitted=torch.zeros(12, 6, dtype=torch.float64),
+    )
+    assert bool(o_zy["ok"].item()) and float(o_zy["e_access"].item()) == 0.0
+
+    # 5. R1-03 witnesses: exact smaller-Gram dual path (n_eff <= lim < d_in) + above-cap Gaussian + Stiefel!
+    d_adv = 96
+    idx_d = torch.arange(d_adv, dtype=torch.float64).unsqueeze(0)
+    idx_k = torch.arange(0, 25, dtype=torch.float64).unsqueeze(1)
+    sc_v = torch.where(
+        idx_k == 0.0,
+        torch.full((), math.sqrt(1.0 / d_adv), dtype=torch.float64),
+        torch.full((), math.sqrt(2.0 / d_adv), dtype=torch.float64),
+    )
+    dct_rows = torch.cos((idx_d + 0.5) * idx_k * (math.pi / d_adv)) * sc_v
+    sv_adv = torch.cat([
+        torch.full((15,), 1.5, dtype=torch.float64),
+        torch.full((9,), 1.0, dtype=torch.float64),
+        torch.tensor([2.5], dtype=torch.float64),
+    ])
+    x_adv = dct_rows * sv_adv.unsqueeze(1)
+    r_dom = dct_rows[24]
+    # Exact smaller-Gram routing (R1-03): when n_eff=25 < d_in=96 <= lim=4096, MUST dispatch 25x25 (NOT 96x96)!
+    gram_dims_seen: list[int] = []
+    orig_ll_eigh = ll_mod._eigh_f64
+
+    def _spy_eigh(m_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gram_dims_seen.append(int(m_in.shape[0]))
+        return orig_ll_eigh(m_in)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(ll_mod, "_eigh_f64", _spy_eigh)
+        u_ex, ok_ex = lt_mod._top_k_right_subspace_f64(
+            x_adv, x_adv[:0], k_sub=16, lambda_prose=0.0, exact_gram_dim_limit=4096,
+        )
+    assert gram_dims_seen == [25]
+    assert bool(ok_ex.item())
+    assert float(torch.sqrt(((u_ex.T @ u_ex - torch.eye(16, dtype=torch.float64)) ** 2).sum()).item()) < 1e-10
+    assert float(torch.sqrt(((r_dom - u_ex @ (u_ex.T @ r_dom)) ** 2).sum()).item()) < 1e-12
+    # And when d_in=25 <= n_eff=96 <= lim=4096, MUST dispatch 25x25 primal Gram!
+    gram_dims_seen.clear()
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(ll_mod, "_eigh_f64", _spy_eigh)
+        u_pr_ex, ok_pr_ex = lt_mod._top_k_right_subspace_f64(
+            x_adv.T, x_adv.T[:4], k_sub=16, lambda_prose=1.0, exact_gram_dim_limit=4096,
+        )
+    assert gram_dims_seen == [25] and bool(ok_pr_ex.item()) and u_pr_ex.shape == (25, 16)
+    # Above-cap randomized Gaussian + Frobenius/Rayleigh cert (n_eff=25 > lim=8)
+    u_adv, ok_adv = lt_mod._top_k_right_subspace_f64(
+        x_adv, x_adv[:0], k_sub=16, lambda_prose=0.0, exact_gram_dim_limit=8,
+    )
+    assert bool(ok_adv.item())
+    assert float(torch.sqrt(((u_adv.T @ u_adv - torch.eye(16, dtype=torch.float64)) ** 2).sum()).item()) < 1e-10
+    assert float(torch.sqrt(((r_dom - u_adv @ (u_adv.T @ r_dom)) ** 2).sum()).item()) < 1e-4
+    # Rank-4 & all-zero inputs MUST still produce full orthonormal Stiefel frames!
+    for x_deg in (x_adv[:4], torch.zeros(8, d_adv, dtype=torch.float64)):
+        u_deg, ok_deg = lt_mod._top_k_right_subspace_f64(
+            x_deg, x_deg[:0], k_sub=16, lambda_prose=0.0, exact_gram_dim_limit=4,
+        )
+        assert bool(ok_deg.item())
+        assert float(torch.sqrt(((u_deg.T @ u_deg - torch.eye(16, dtype=torch.float64)) ** 2).sum()).item()) < 1e-10
+
+    # 6. R1-01 & R1-05 witnesses: failed fit['ok'] & BF16 zero-cancellation MUST fail closed!
+    x_f1 = torch.randn(12, 8, dtype=torch.float64)
+    y_f1 = torch.randn(12, 6, dtype=torch.float64)
+    a_f1, b_f1 = torch.randn(8, 2, dtype=torch.float64) * 0.2, torch.randn(6, 2, dtype=torch.float64) * 0.2
+    for bad_ok_val in (False, torch.tensor(False, dtype=torch.bool)):
+        bnd_bad = lt_mod.build_dose_matched_transport_and_nulls_v80(
+            {(1, "ffn"): {"factor_a": a_f1, "factor_b": b_f1, "ok": bad_ok_val}},
+            {(1, "ffn"): y_f1}, {(1, "ffn"): x_f1}, target_dose=0.01, null_seeds=(101,),
+        )
+        assert bnd_bad["ok"] is False
+    # Exact Astra R1-05 BF16 cancellation witness: FP64 achieved_dose==0.01, deployed BF16 output==0 -> MUST reject!
+    eye8 = torch.eye(8, dtype=torch.float64)
+    x_bf = torch.cat([eye8, eye8], dim=1)
+    a_bf = torch.cat([eye8, -0.9999 * eye8], dim=0) / math.sqrt(1.0 + 0.9999**2)
+    b_bf = torch.eye(16, 8, dtype=torch.float64)
+    y_bf = torch.ones(8, 16, dtype=torch.float64)
+    bnd_bf = lt_mod.build_dose_matched_transport_and_nulls_v80(
+        {(1, "ffn"): {"factor_a": a_bf, "factor_b": b_bf, "ok": True}},
+        {(1, "ffn"): y_bf}, {(1, "ffn"): x_bf}, target_dose=0.01, null_seeds=(101, 202, 303),
+    )
+    assert bnd_bf["ok"] is False and bnd_bf["site_telemetry"]["1:ffn"]["bf16_deployed_dose"] == 0.0
+    # Exact Astra R1-05 Round-2 FP64 -> FP32 -> BF16 double-rounding cancellation witness!
+    p_dr, q_dr = 1.01953125 + 2.0**-26, 1.01171875 + 2.0**-26
+    a_dr = torch.cat([p_dr * eye8, -q_dr * eye8], dim=0)
+    b_dr = torch.eye(16, 8, dtype=torch.float64) * math.hypot(p_dr, q_dr)
+    y_dr = torch.full((8, 16), (p_dr - q_dr) * math.hypot(p_dr, q_dr) / 0.04, dtype=torch.float64)
+    bnd_dr = lt_mod.build_dose_matched_transport_and_nulls_v80(
+        {(1, "ffn"): {"factor_a": a_dr, "factor_b": b_dr, "ok": True}},
+        {(1, "ffn"): y_dr}, {(1, "ffn"): x_bf}, target_dose=0.01, null_seeds=(101, 202, 303),
+    )
+    assert bnd_dr["ok"] is False and bnd_dr["site_telemetry"]["1:ffn"]["bf16_deployed_dose"] == 0.0
+
+    # 7. R1-06 + Simultaneous Storage-Deduplicated Live-Width (8960 & 3584) FakeCUDA Peak Audit
+    live_stor: dict[int, int] = {}
+    peak_live = [0]
+
+    def _on_free(sid: int) -> None:
+        live_stor.pop(sid, None)
+
+    class _LiveStorageSpy(TorchDispatchMode):
+        def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+            out = func(*args, **(kwargs or {}))
+            items = out if isinstance(out, (tuple, list)) else (out,)
+            for t in items:
+                if isinstance(t, torch.Tensor):
+                    st = t.untyped_storage()
+                    sid = id(st)
+                    if sid not in live_stor:
+                        live_stor[sid] = int(st.nbytes())
+                        weakref.finalize(st, _on_free, sid)
+            cur = sum(live_stor.values())
+            if cur > peak_live[0]:
+                peak_live[0] = cur
+            return out
+
+    with FakeTensorMode(), _LiveStorageSpy():
+        dev_fk = torch.device("cuda:0")
+        # Direct call with exact_gram_dim_limit=8960 MUST clamp <= 4096 (ZERO 8960x8960 = 612.5 MiB!)
+        x_q25_c = torch.randn((16, 8960), device=dev_fk, dtype=torch.bfloat16)
+        x_q25_d = torch.randn((12, 8960), device=dev_fk, dtype=torch.bfloat16)
+        x_q25_p = torch.randn((8, 8960), device=dev_fk, dtype=torch.bfloat16)
+        a_q25 = torch.randn((8960, 8), device=dev_fk, dtype=torch.float64)
+        b_q25 = torch.randn((8, 8), device=dev_fk, dtype=torch.float64)
+        lt_mod.verify_source_identity_and_refit_v80(
+            x_q25_c, x_q25_p, a_q25, b_q25, x_src_diag=x_q25_d,
+            rank=8, exact_gram_dim_limit=8960, proj_dim_diagnostic=4,
+        )
+        assert peak_live[0] < 64 * 1024 * 1024, f"Simultaneous peak too large: {peak_live[0] / (1024**2):.1f} MiB"
+
+        # Recipient width d_in=3584 transport + nulls (ZERO 3584x3584 u_id!)
+        peak_live[0] = 0
+        x_q35_c = torch.randn((16, 3584), device=dev_fk, dtype=torch.bfloat16)
+        y_q35_c = torch.randn((16, 8), device=dev_fk, dtype=torch.float64)
+        x_q35_p = torch.randn((8, 3584), device=dev_fk, dtype=torch.bfloat16)
+        f_q35 = lt_mod.fit_sample_normalized_transport_v80(
+            x_q35_c, y_q35_c, x_q35_p, rank=8, lambda_prose=1.0, rho=1e-2,
+            exact_gram_dim_limit=3072, proj_dim_diagnostic=4,
+        )
+        lt_mod.build_dose_matched_transport_and_nulls_v80(
+            {(1, "ffn"): f_q35}, {(1, "ffn"): y_q35_c}, {(1, "ffn"): x_q35_c},
+            target_dose=0.01, null_seeds=(101,), return_tensors=True,
+        )
+        assert peak_live[0] < 64 * 1024 * 1024
+
+        # Multi-block 136x136 Cholesky under FakeCUDA + recipient 3584 primal Gram allocation check
+        m_136 = torch.eye(136, device=dev_fk, dtype=torch.float64) * 2.0
+        invs_136, _ = lt_mod.cholesky_factor_inplace_f64(m_136, block_size=128)
+        lt_mod.cholesky_solve_factored_f64(m_136, invs_136, torch.ones((136, 4), device=dev_fk, dtype=torch.float64))
+        # Recipient primal path (n_eff=6144 >= d_in=3584): forms 3584x3584 Gram (~98 MiB) honestly
+        x_p35 = torch.randn((4096, 3584), device=dev_fk, dtype=torch.bfloat16)
+        g_p35 = x_p35.to(torch.float64).transpose(0, 1) @ x_p35.to(torch.float64)
+        assert g_p35.shape == (3584, 3584) and peak_live[0] < 384 * 1024 * 1024
+
+    # 8. R1-09 witness: _flush_r1_cuda_cache_v80 MUST be a strict no-op inside FakeTensorMode!
+    flushed = [0]
+    te_mod._EIGH_GRAPH_CACHE[("sentinel",)] = {"k": 1}
+    lt_mod._CHOL_PANEL_GRAPH_CACHE[("sentinel",)] = {"k": 1}
+    vgc_mod._VOCAB_GRAPH_CACHE_V80[("sentinel",)] = {"k": 1}
+    try:
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(torch.cuda, "is_available", lambda: True)
+            mp_ctx.setattr(torch.cuda, "empty_cache", lambda: flushed.__setitem__(0, flushed[0] + 1))
+            with FakeTensorMode():
+                r1_mod._flush_r1_cuda_cache_v80()
+            assert flushed[0] == 0
+            assert ("sentinel",) in te_mod._EIGH_GRAPH_CACHE
+            assert ("sentinel",) in lt_mod._CHOL_PANEL_GRAPH_CACHE
+            assert ("sentinel",) in vgc_mod._VOCAB_GRAPH_CACHE_V80
+            r1_mod._flush_r1_cuda_cache_v80()
+            assert flushed[0] == 1
+            assert len(te_mod._EIGH_GRAPH_CACHE) == 0
+            assert len(lt_mod._CHOL_PANEL_GRAPH_CACHE) == 0
+            assert len(vgc_mod._VOCAB_GRAPH_CACHE_V80) == 0
+    finally:
+        te_mod._EIGH_GRAPH_CACHE.pop(("sentinel",), None)
+        lt_mod._CHOL_PANEL_GRAPH_CACHE.pop(("sentinel",), None)
+        vgc_mod._VOCAB_GRAPH_CACHE_V80.pop(("sentinel",), None)
+
+
 def test_batched_static_rollout_parity_hf_mock_and_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
     """Certify batched-vs-scalar greedy parity on synthetic & mock HF (StaticCache + CUDAGraph + fallback)."""
     dev = torch.device("cpu")
@@ -1760,6 +2327,73 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
     assert rep_infeas["regime1_tangent_transport"]["selected_dose"] is None
     assert all(k not in rep_infeas["arm_gates"] for k in ("T", "N", "W", "J"))
     assert "G_L" in rep_infeas["arm_gates"] and "C_L" in rep_infeas["arm_gates"]
+
+    # R1-01 witnesses: Python bool ok=False, NaN obs with ok=True, & failed source refit_ok=False MUST block selection!
+    orig_fit_tr = r1_mod.fit_sample_normalized_transport_v80
+    orig_ver_src = r1_mod.verify_source_identity_and_refit_v80
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            r1_mod, "fit_sample_normalized_transport_v80",
+            lambda *a, **kw: {**orig_fit_tr(*a, **kw), "ok": False},
+        )
+        rep_badfit = run_mod.run_stage1b_live_discovery_v80(
+            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+            cfg=cfg_infeas, model_loader=_tracked_loader,
+            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
+        )
+    r1_bf = rep_badfit["regime1_tangent_transport"]
+    assert r1_bf["recipient_fits_ok"] is False and r1_bf["admissible_dose_found"] is False
+    assert r1_bf["mean_e_rank_cal_full"] is None and r1_bf["mean_e_access_heldout_full"] is None
+    assert all(k not in rep_badfit["arm_gates"] for k in ("T", "N", "W", "J"))
+
+    def _nan_efit_fit(*a: Any, **kw: Any) -> dict[str, Any]:
+        out = orig_fit_tr(*a, **kw)
+        out["obstructions"]["cal_full"]["e_fit"] = torch.tensor(float("nan"), dtype=torch.float64)
+        out["ok"] = torch.tensor(True, dtype=torch.bool)
+        return out
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(r1_mod, "fit_sample_normalized_transport_v80", _nan_efit_fit)
+        rep_nan = run_mod.run_stage1b_live_discovery_v80(
+            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+            cfg=cfg_infeas, model_loader=_tracked_loader,
+            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
+        )
+    assert rep_nan["regime1_tangent_transport"]["admissible_dose_found"] is False
+    assert rep_nan["regime1_tangent_transport"]["mean_e_rank_cal_full"] is None
+    assert rep_nan["regime1_tangent_transport"]["mean_e_access_heldout_full"] is None
+    assert all(k not in rep_nan["arm_gates"] for k in ("T", "N", "W", "J"))
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            r1_mod, "verify_source_identity_and_refit_v80",
+            lambda *a, **kw: {**orig_ver_src(*a, **kw), "refit_ok": False},
+        )
+        rep_badsrc = run_mod.run_stage1b_live_discovery_v80(
+            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+            cfg=cfg_infeas, model_loader=_tracked_loader,
+            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
+        )
+    r1_bs = rep_badsrc["regime1_tangent_transport"]
+    assert r1_bs["admissible_dose_found"] is False and r1_bs["selected_dose"] is None
+    assert r1_bs["mean_e_rank_cal_full"] is None and r1_bs["mean_e_access_heldout_full"] is None
+    assert all(k not in rep_badsrc["arm_gates"] for k in ("T", "N", "W", "J"))
+
+    orig_fit_al = r1_mod.fit_per_site_alignments_v80
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            r1_mod, "fit_per_site_alignments_v80",
+            lambda *a, **kw: {k: {**v, "ok": False} for k, v in orig_fit_al(*a, **kw).items()},
+        )
+        rep_badal = run_mod.run_stage1b_live_discovery_v80(
+            dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+            cfg=cfg_infeas, model_loader=_tracked_loader,
+            sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
+        )
+    r1_ba = rep_badal["regime1_tangent_transport"]
+    assert r1_ba["per_site_alignment_ok"] is False and r1_ba["admissible_dose_found"] is False
+    assert r1_ba["mean_e_rank_cal_full"] is None and r1_ba["mean_e_access_heldout_full"] is None
+    assert all(k not in rep_badal["arm_gates"] for k in ("T", "N", "W", "J"))
 
     # B08 witness: chain-rule certification failure in Regime 2 fails closed with RuntimeError
     orig_chain_fn = r2_mod.compute_token_vs_byte_chain_decomp_v80
