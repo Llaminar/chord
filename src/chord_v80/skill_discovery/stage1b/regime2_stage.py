@@ -83,6 +83,7 @@ def run_regime2_behavioral_gkd_stage_v80(
     poll_stop_fn: Callable[[int], None],
     sandbox_eval_fn: Callable[[str, str, Mapping[str, Any]], tuple[bool, bool, str]] | None,
     allow_synthetic_probe_fallback: bool = False,
+    recip_rev: str | None = None,
 ) -> dict[str, Any]:
     """Execute Regime 2: staged D7 verified SFT + co-resident D4 SFT/on-policy K4/K4_byte/K4_frozen."""
     def _fwd_r(inp: Tensor, att: Tensor | None = None) -> Tensor:
@@ -162,10 +163,11 @@ def run_regime2_behavioral_gkd_stage_v80(
     d4_info = discover_decoder_projections_v80(mod_d4)
     d4_lm_w, d4_lm_b = d4_info["lm_head"].weight, getattr(d4_info["lm_head"], "bias", None)
     exp_tok_sha = PINNED_QWEN35_TOKENIZER_SHA256_V80 if (cfg.strict_dev_hash_check and dev.type == "cuda") else None
-    allow_syn_tok = bool(allow_synthetic_probe_fallback and dev.type != "cuda")
+    allow_syn_tok = bool(allow_synthetic_probe_fallback and (not cfg.strict_dev_hash_check))
     tok_check = verify_identical_tokenizers_v80(
         tok_d4, tok_r, vocab_size_teacher=int(d4_lm_w.shape[0]), vocab_size_student=int(r_lm_w.shape[0]),
         expected_tokenizer_sha256=exp_tok_sha, allow_synthetic_probe_fallback=allow_syn_tok,
+        teacher_revision=d4_rev, student_revision=recip_rev,
     )
     d4_scr_p, _, _, _ = eval_tasks_fn(
         mod_d4, tok_d4, sp["donor_screen_val"], max_new_tokens=cfg.max_new_tokens,

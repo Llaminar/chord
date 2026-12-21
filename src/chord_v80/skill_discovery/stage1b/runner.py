@@ -431,6 +431,7 @@ def run_stage1b_live_discovery_v80(
                 eval_and_record_arm_fn=_eval_and_record, arm_passes=arm_passes,
                 poll_stop_fn=_poll_stop, sandbox_eval_fn=sandbox_eval_fn,
                 allow_synthetic_probe_fallback=bool(allow_cpu_for_unit_test),
+                recip_rev=revs["recipient"],
             )
             regime2_rep = r2["regime2"]
             obs_ledger.update(r2["observables"])

@@ -288,7 +288,7 @@ def collect_layer_geometry_gpu_v80(
     grassmann_ks: Sequence[int] = (16, 64, 128),
     device: torch.device,
     dtype: torch.dtype,
-    site_batch_size: int = 24,
+    site_batch_size: int = 12,
     prefill_batch_size: int = 8,
     n_eigh_streams: int = 2,
     teacher_student_pair: tuple[nn.Module, nn.Module] | None = None,
@@ -317,15 +317,29 @@ def collect_layer_geometry_gpu_v80(
     packed_clusters = _pack_dedup_prefill_clusters(
         population_sequences, pops, prefill_batch_size=prefill_batch_size, device=device
     )
-    use_multi_s = int(n_eigh_streams) > 1 and can_use_cuda_triton(torch.empty((0,), device=device))
+    real_cuda = can_use_cuda_triton(torch.empty((0,), device=device))
+    use_multi_s = int(n_eigh_streams) > 1 and real_cuda
     eigh_streams = [torch.cuda.Stream(device=device) for _ in range(int(n_eigh_streams))] if use_multi_s else []
+
+    if real_cuda:
+        torch.cuda.empty_cache()
+
+    def _solve_keep_k(mat: Tensor) -> dict[str, Tensor]:
+        prof = compute_gram_rank_metrics_f64(mat)
+        prof["evecs"] = prof["evecs"][:, :max_k_keep].detach().clone()
+        return prof
+
+    def _solve_drop_evecs(mat: Tensor) -> dict[str, Tensor]:
+        prof = compute_gram_rank_metrics_f64(mat)
+        prof.pop("evecs", None)
+        return prof
 
     rank_profiles: dict[str, dict[str, dict[str, Tensor]]] = {}
     trunc_bases: dict[tuple[str, str], tuple[Tensor, Tensor]] = {}
     max_grams_budget = max(1, int(site_batch_size))
 
     try:
-        # Per disjoint population cluster: Teacher {arith,prose,answer} uses 12 sites/pass; FCD & WT2 use 36 sites/pass!
+        # Per disjoint population cluster: Teacher {arith,prose,answer} uses 4 sites/pass; FCD & WT2 use 12 sites/pass!
         for c_idx, (c_pops, batches) in enumerate(packed_clusters):
             step_sites = max(1, max_grams_budget // len(c_pops))
             for s0 in range(0, len(all_sites), step_sites):
@@ -353,13 +367,20 @@ def collect_layer_geometry_gpu_v80(
                                 accumulate_masked_gram_gpu_v80(act, m_p, _pg[(p, site)])
 
                     decoder.prefill(b_ids, cache, attention_mask=b_attn, layer_hook=_hook)
+                    del cache, _hook
 
-                solve_items = [(p, st, g_mat, denoms[p]) for (p, st), g_mat in pop_grams.items()]
-                solved = _solve_grams_concurrent_f64(solve_items, eigh_streams, compute_gram_rank_metrics_f64)
+                key_items = [
+                    (p, st, g_mat, denoms[p]) for (p, st), g_mat in pop_grams.items() if st in key_grassmann_sites
+                ]
+                other_items = [
+                    (p, st, g_mat, denoms[p]) for (p, st), g_mat in pop_grams.items() if st not in key_grassmann_sites
+                ]
+                solved = _solve_grams_concurrent_f64(
+                    key_items, eigh_streams, _solve_keep_k
+                ) + _solve_grams_concurrent_f64(other_items, eigh_streams, _solve_drop_evecs)
                 for pop, site, prof in solved:
                     if site in key_grassmann_sites:
-                        basis_k = prof["evecs"][:, :max_k_keep].detach().clone()
-                        trunc_bases[(pop, site)] = (basis_k, prof["positive_rank"])
+                        trunc_bases[(pop, site)] = (prof["evecs"], prof["positive_rank"])
                     rank_profiles.setdefault(pop, {})[site] = {
                         "n_tokens": counts[pop],
                         "positive_rank": prof["positive_rank"],
@@ -372,12 +393,14 @@ def collect_layer_geometry_gpu_v80(
                         "leading_singular_decay": prof["leading_singular_decay"],
                         "ok": prof["ok"],
                     }
-                del pop_grams, solve_items, solved
+                del pop_grams, key_items, other_items, solved
+                if real_cuda:
+                    torch.cuda.empty_cache()
                 if monitor is not None and hasattr(monitor, "record_step"):
                     monitor.record_step(f"stage2_geom_c{c_idx}_s{s0}", time.perf_counter() - t_pass)
 
         # Free [d, d] QR tapes before allocating small [k, k] Grassmann graphs
-        if use_multi_s:
+        if real_cuda:
             clear_eigh_graph_cache()
 
         # Pure-GPU batched cross-Grams + multi-stream CUDA-Graph Grassmann angles across ALL (site, pa, pb) pairs
@@ -415,7 +438,7 @@ def collect_layer_geometry_gpu_v80(
                 for p_idx, (site, pa, pb) in enumerate(pair_meta):
                     grassmann_pairs[site][f"{pa}__vs__{pb}"][k_lbl] = {fld: val[p_idx] for fld, val in b_res.items()}
     finally:
-        if use_multi_s:
+        if real_cuda:
             clear_eigh_graph_cache()
             torch.cuda.empty_cache()
 
@@ -446,7 +469,7 @@ def collect_layer_geometry_v80(
     grassmann_ks: Sequence[int] = (16, 64, 128),
     device: torch.device,
     dtype: torch.dtype,
-    site_batch_size: int = 24,
+    site_batch_size: int = 12,
     prefill_batch_size: int = 8,
     n_eigh_streams: int = 2,
     teacher_student_pair: tuple[nn.Module, nn.Module] | None = None,

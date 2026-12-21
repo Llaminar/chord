@@ -1351,6 +1351,43 @@ def test_batched_vs_scalar_parity_real_hf_qwen2_and_qwen35(monkeypatch: pytest.M
         assert p35["exact_match"] is True and p35["n_mismatches"] == 0
         _verify_3call_graph_replay(m35)
 
+    # B01/B02 real HF AutoTokenizer witness (transformers 5.24.1 init_kwargs["tokenizer_file"]=None + bilateral tamper)
+    import tempfile
+
+    from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
+
+    core = Tokenizer(
+        models.BPE(vocab={"a": 0, "b": 1, "ab": 2, "<|im_end|>": 3, "<|endoftext|>": 4}, merges=[("a", "b")])
+    )
+    core.normalizer = normalizers.NFC()
+    core.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split("(?i:a|b)", "isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space=False),
+    ])
+    core.decoder = decoders.ByteLevel()
+    with tempfile.TemporaryDirectory() as td_tok:
+        raw_tj = Path(td_tok) / "src_tok.json"
+        core.save(str(raw_tj))
+        fast_tok = tf.PreTrainedTokenizerFast(
+            tokenizer_file=str(raw_tj), eos_token="<|im_end|>", pad_token="<|endoftext|>", bos_token=None
+        )
+        fast_tok.save_pretrained(td_tok)
+        tj_saved = Path(td_tok) / "tokenizer.json"
+        tj_saved_sha = hashlib.sha256(tj_saved.read_bytes()).hexdigest()
+        t_a = tf.AutoTokenizer.from_pretrained(td_tok)
+        t_b = tf.AutoTokenizer.from_pretrained(td_tok)
+        # Simulate Colab transformers 5.24.1 setting init_kwargs["tokenizer_file"] = None
+        t_a.init_kwargs["tokenizer_file"] = None
+        t_b.init_kwargs["tokenizer_file"] = None
+        chk_ok = pan_mod.verify_identical_tokenizers_v80(t_a, t_b, expected_tokenizer_sha256=tj_saved_sha)
+        assert chk_ok["identical"] is True and chk_ok["digest_source"] == "tokenizer_json_file"
+        assert chk_ok["pinned_sha256_verified"] is True
+        # Bilateral normalizer mutation on BOTH reloaded AutoTokenizers MUST fail closed (B01)!
+        t_a.backend_tokenizer.normalizer = normalizers.NFD()
+        t_b.backend_tokenizer.normalizer = normalizers.NFD()
+        with pytest.raises(ValueError, match="normalizer"):
+            pan_mod.verify_identical_tokenizers_v80(t_a, t_b, expected_tokenizer_sha256=tj_saved_sha)
+
 
 def test_train_engine_all_objectives_rollback_and_preservation_ablation() -> None:
     """Exercise all 6 training objectives, automatic checkpoint rollback, stop hook & 4-arm ablation."""
@@ -1749,12 +1786,254 @@ def test_runner_staged_residency_gc_fail_closed_guards_and_cli(
                 sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
             )
 
-    # B08 witness: tokenizer.json on-disk SHA-256 verification
-    tj = tmp_path / "tokenizer.json"
-    tj.write_text('{"version":"1.0","model":{"vocab":{"a":0,"b":1}}}', encoding="utf-8")
+    # B01/B02 & live Colab transformers 5.24.1 witnesses: file-bound tokenizer.json + bilateral tamper + missing backend
+    tok_dir = tmp_path / "tok_bundle"
+    tok_dir.mkdir()
+    tj = tok_dir / "tokenizer.json"
+    tj_obj = {
+        "version": "1.0",
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "(?i:a|b)"}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
+            ],
+        },
+        "decoder": {"type": "ByteLevel", "add_prefix_space": False},
+        "post_processor": None,
+        "added_tokens": [
+            {
+                "id": 2, "content": "<|eos|>", "single_word": False, "lstrip": False,
+                "rstrip": False, "normalized": False, "special": True,
+            },
+        ],
+        "model": {
+            "type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
+            "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+            "vocab": {"a": 0, "b": 1}, "merges": ["a b"],
+        },
+    }
+    tj_str = json.dumps(tj_obj)
+    tj.write_text(tj_str, encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps({
+            "eos_token": {"content": "<|eos|>"},
+            "pad_token": "b",
+            "bos_token": None,
+            "added_tokens_decoder": {
+                "3": {
+                    "content": "<|audio_start|>", "single_word": False, "lstrip": False,
+                    "rstrip": False, "normalized": False, "special": True,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
     tj_sha = hashlib.sha256(tj.read_bytes()).hexdigest()
     tok_f = types.SimpleNamespace(init_kwargs={"tokenizer_file": str(tj)})
     assert pan_mod.compute_tokenizer_digest_v80(tok_f) == (tj_sha, "tokenizer_json_file")
+    # 1. init_kwargs["tokenizer_file"]=None + local directory name_or_path containing tokenizer.json
+    tok_local = types.SimpleNamespace(init_kwargs={"tokenizer_file": None}, name_or_path=str(tok_dir))
+    assert pan_mod.compute_tokenizer_digest_v80(tok_local) == (tj_sha, "tokenizer_json_file")
+    # Oversized path component (OSError ENAMETOOLONG) falls through cleanly without crashing
+    tok_long_p = types.SimpleNamespace(
+        init_kwargs={"tokenizer_file": None}, name_or_path="x" * 4096,
+        backend_tokenizer=types.SimpleNamespace(to_str=lambda: '{"ok":1}'),
+    )
+    assert pan_mod.compute_tokenizer_digest_v80(tok_long_p)[1] == "backend_tokenizer_json"
+
+    # Mirror live Colab transformers 5.24.1 Qwen3_5Tokenizer: trim_offsets=True, list merges, added_tokens_decoder!
+    bt_qwen35_live = {
+        **tj_obj,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "(?i:a|b)"}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ],
+        },
+        "decoder": {"type": "ByteLevel", "add_prefix_space": True},
+        "added_tokens": [
+            {
+                "id": 2, "content": "<|eos|>", "single_word": False, "lstrip": False,
+                "rstrip": False, "normalized": False, "special": True,
+            },
+            {
+                "id": 3, "content": "<|audio_start|>", "single_word": False, "lstrip": False,
+                "rstrip": False, "normalized": False, "special": True,
+            },
+            {
+                "id": 1, "content": "b", "single_word": False, "lstrip": False,
+                "rstrip": False, "normalized": False, "special": True,
+            },
+        ],
+        "model": {
+            **tj_obj["model"],
+            "continuing_subword_prefix": None,
+            "merges": [["a", "b"]],
+        },
+    }
+
+    def _mk_bound_tok(
+        *,
+        bt_payload: dict[str, Any] | None = None,
+        vocab: dict[str, int] | None = None,
+        eos_id: int | None = 2,
+        eos_tok: str | None = "<|eos|>",
+        bos_id: int | None = None,
+        pad_id: int | None = 1,
+        has_bt: bool = True,
+        repo: str = "Qwen/Qwen3.5-4B",
+    ) -> Any:
+        v_map = {"a": 0, "b": 1, "<|eos|>": 2, "<|audio_start|>": 3} if vocab is None else vocab
+        bt_s = json.dumps(bt_qwen35_live if bt_payload is None else bt_payload)
+        ns = types.SimpleNamespace(
+            vocab_size=len(v_map), eos_token_id=eos_id, eos_token=eos_tok, bos_token_id=bos_id,
+            pad_token_id=pad_id, all_special_ids=[x for x in (eos_id, pad_id) if x is not None],
+            init_kwargs={"tokenizer_file": None}, name_or_path=repo,
+            get_vocab=lambda: dict(v_map), encode=lambda _s, add_special_tokens=False: [0],
+        )
+        if has_bt:
+            ns.backend_tokenizer = types.SimpleNamespace(to_str=lambda: bt_s)
+        return ns
+
+    # 2. HF cache fallback via try_to_load_from_cache(repo, "tokenizer.json", revision=...) + B01/B02 witnesses
+    seen_hf_calls: list[tuple[str, str, Any]] = []
+    fake_hf_hub = types.ModuleType("huggingface_hub")
+    sentinel_no_exist = object()
+    tj_min = tmp_path / "min_tok.json"
+    tj_min.write_text('{"custom": 1}', encoding="utf-8")
+
+    def _fake_try_cache(repo: str, fname: str, *, revision: Any = None) -> Any:
+        seen_hf_calls.append((repo, fname, revision))
+        if repo == "Qwen/Qwen3.5-4B":
+            return str(tj)
+        if repo == "Qwen/MinimalMock":
+            return str(tj_min)
+        if repo == "Qwen/Qwen3.5-missing":
+            return sentinel_no_exist
+        raise RuntimeError("offline cache boom")
+
+    fake_hf_hub.try_to_load_from_cache = _fake_try_cache  # type: ignore[attr-defined]
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setitem(sys.modules, "huggingface_hub", fake_hf_hub)
+        tok_hf_t = _mk_bound_tok()
+        tok_hf_s = _mk_bound_tok()
+        v_hf = pan_mod.verify_identical_tokenizers_v80(
+            tok_hf_t, tok_hf_s, expected_tokenizer_sha256=tj_sha,
+            teacher_revision="rev_d4", student_revision="rev_r",
+        )
+        assert v_hf["digest_source"] == "tokenizer_json_file" and v_hf["pinned_sha256_verified"] is True
+        assert ("Qwen/Qwen3.5-4B", "tokenizer.json", "rev_d4") in seen_hf_calls
+        assert ("Qwen/Qwen3.5-4B", "tokenizer.json", "rev_r") in seen_hf_calls
+
+        # Asymmetric tamper vs clean -> rejected by live backend_tokenizer JSON equality
+        tok_hf_tamper = _mk_bound_tok(bt_payload={**tj_obj, "normalizer": {"type": "NFD"}})
+        with pytest.raises(ValueError, match="backend_tokenizer JSON mismatch"):
+            pan_mod.verify_identical_tokenizers_v80(tok_hf_t, tok_hf_tamper)
+
+        # B01: Bilateral identical mutations on BOTH teacher & student MUST ALL fail closed against tokenizer.json!
+        bad_pre = {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "(?i:c|d)"}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ],
+        }
+        bad_lstrip = [
+            {**bt_qwen35_live["added_tokens"][0], "lstrip": True},
+            bt_qwen35_live["added_tokens"][1],
+        ]
+        bad_base_lstrip = [
+            bt_qwen35_live["added_tokens"][0],
+            bt_qwen35_live["added_tokens"][1],
+            {**bt_qwen35_live["added_tokens"][2], "lstrip": True},
+        ]
+        for pat, payload in (
+            ("normalizer", {**bt_qwen35_live, "normalizer": {"type": "NFD"}}),
+            ("model.vocab", {**bt_qwen35_live, "model": {**bt_qwen35_live["model"], "vocab": {"a": 0, "z": 1}}}),
+            ("model.merges", {**bt_qwen35_live, "model": {**bt_qwen35_live["model"], "merges": [["b", "a"]]}}),
+            ("model parameters", {**bt_qwen35_live, "model": {**bt_qwen35_live["model"], "dropout": 1.0}}),
+            ("pre_tokenizer", {**bt_qwen35_live, "pre_tokenizer": bad_pre}),
+            ("decoder", {**bt_qwen35_live, "decoder": {"type": "Metaspace"}}),
+            ("added_tokens", {**bt_qwen35_live, "added_tokens": [{"id": 9, "content": "<|eos|>"}]}),
+            ("added_tokens flags", {**bt_qwen35_live, "added_tokens": bad_lstrip}),
+            ("added_tokens flags", {**bt_qwen35_live, "added_tokens": bad_base_lstrip}),
+        ):
+            t_mut = _mk_bound_tok(bt_payload=payload)
+            with pytest.raises(ValueError, match=pat):
+                pan_mod.verify_identical_tokenizers_v80(t_mut, _mk_bound_tok(bt_payload=payload))
+        with pytest.raises(ValueError, match="get_vocab"):
+            pan_mod.verify_identical_tokenizers_v80(
+                _mk_bound_tok(vocab={"a": 0, "b": 1, "<|eos|>": 9}),
+                _mk_bound_tok(vocab={"a": 0, "b": 1, "<|eos|>": 9}),
+            )
+        with pytest.raises(ValueError, match="not present"):
+            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(eos_id=99), _mk_bound_tok(eos_id=99))
+        with pytest.raises(ValueError, match="eos_token"):
+            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(eos_id=1), _mk_bound_tok(eos_id=1))
+        with pytest.raises(ValueError, match="in config"):
+            pan_mod.verify_identical_tokenizers_v80(
+                _mk_bound_tok(eos_id=1, eos_tok="b"), _mk_bound_tok(eos_id=1, eos_tok="b")
+            )
+        with pytest.raises(ValueError, match="!= None"):
+            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(bos_id=0), _mk_bound_tok(bos_id=0))
+        # Minimal mock JSON file (without "model") rejects mismatched backend JSON & passes matching backend JSON
+        t_min_ok = _mk_bound_tok(bt_payload={"custom": 1}, repo="Qwen/MinimalMock")
+        assert pan_mod.verify_identical_tokenizers_v80(t_min_ok, t_min_ok)["identical"] is True
+        t_min_bad = _mk_bound_tok(bt_payload={"custom": 2}, repo="Qwen/MinimalMock")
+        with pytest.raises(ValueError, match="does not match"):
+            pan_mod.verify_identical_tokenizers_v80(t_min_bad, t_min_bad)
+
+        # B02: Missing/asymmetric backend_tokenizer & synthetic tokenizer referencing file fail closed!
+        with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
+            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(has_bt=False), _mk_bound_tok(has_bt=False))
+        with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
+            pan_mod.verify_identical_tokenizers_v80(_mk_bound_tok(has_bt=True), _mk_bound_tok(has_bt=False))
+        with pytest.raises(ValueError, match="missing callable"):
+            pan_mod._verify_tokenizer_matches_file_v80(_mk_bound_tok(has_bt=False), tj, "teacher")
+        syn_spoof = SyntheticByteTokenizerV80(vocab_size=130, offset=0)
+        syn_spoof.name_or_path = str(tok_dir)  # type: ignore[attr-defined]
+        with pytest.raises(ValueError, match="backend_tokenizer.to_str"):
+            pan_mod.verify_identical_tokenizers_v80(syn_spoof, syn_spoof)
+
+        # Non-file sentinel (_CACHED_NO_EXIST) & cache exception fall through cleanly to backend_tokenizer_json
+        tok_miss = types.SimpleNamespace(
+            init_kwargs={"tokenizer_file": None}, name_or_path="Qwen/Qwen3.5-missing",
+            backend_tokenizer=types.SimpleNamespace(to_str=lambda: '{"b":1}'),
+        )
+        assert pan_mod.compute_tokenizer_digest_v80(tok_miss)[1] == "backend_tokenizer_json"
+        tok_err = types.SimpleNamespace(
+            init_kwargs={"tokenizer_file": None}, name_or_path="Qwen/Qwen3.5-err",
+            backend_tokenizer=types.SimpleNamespace(to_str=lambda: '{"b":2}'),
+        )
+        assert pan_mod.compute_tokenizer_digest_v80(tok_err)[1] == "backend_tokenizer_json"
+
+    # CUDA --smoke allow_syn_tok guard: strict_dev_hash_check=True MUST still reject synthetic tokenizers!
+    cfg_r2_strict = cfg_mod.Stage1BConfigV80(
+        regime="regime2", rank=2, tc_rank_pad=4, source_ffn_layers=(1, 3), recip_ffn_layers=(1, 3),
+        n_train_steps=1, code_tasks_per_step=2, prose_docs_per_step=2, eval_checkpoints=(0, 1), warmup_steps=0,
+        source_n_train_steps=1, source_batch_size=2, source_warmup_steps=0,
+        source_train_n=4, source_sel_n=2, prose_train_n=4, rollout_horizon=2, max_new_tokens=2,
+        max_prompt_tokens=32, row_tile_size=8, vocab_tile_size=32, exact_gram_dim_limit=32,
+        strict_dev_hash_check=True, enable_short_ablations=False,
+    )
+    mp_splits = json.loads(mp.read_text(encoding="utf-8"))["splits"]
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            run_mod, "load_verified_dev_manifest_v80",
+            lambda *_a, **_k: {
+                "independently_authenticated": True, "splits": mp_splits,
+                "manifest_sha256": cfg_mod.LOCKED_DEV_MANIFEST_SHA256_V80,
+            },
+        )
+        with pytest.raises(ValueError, match="authentic serialized tokenizer specs"):
+            run_mod.run_stage1b_live_discovery_v80(
+                dev_manifest_path=mp, base_hf="syn_base", recipient_hf="syn_recip", d4_hf="syn_d4", d7_hf="syn_d7",
+                cfg=cfg_r2_strict, model_loader=_tracked_loader,
+                sandbox_eval_fn=lambda hdr, _g, _t: (False, True, hdr), allow_cpu_for_unit_test=True,
+            )
 
     # Regime-only slices
     r1_only = run_mod.run_stage1b_synthetic_discovery_v80(regime="regime1")

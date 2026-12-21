@@ -1774,13 +1774,68 @@ def test_stage2_speedup_dedup_batched_grassmann_multistream_and_checkpoint(
     )
     geom_ms = collect_layer_geometry_gpu_v80(
         dec, pop_seqs, grassmann_ks=(2, 4), device=torch.device("cpu"), dtype=torch.float64,
-        site_batch_size=24, prefill_batch_size=4, n_eigh_streams=2, monitor=_MonSpy(),
+        site_batch_size=12, prefill_batch_size=4, n_eigh_streams=2, monitor=_MonSpy(),
     )
-    assert ev_log["cleared"] == 2 and ev_log["emptied"] == 1 and len(ev_log["steps"]) >= 3
+    assert ev_log["cleared"] == 2 and ev_log["emptied"] >= 5 and len(ev_log["steps"]) >= 3
     assert "worker" in ev_log["rec_streams"] and "main" in ev_log["rec_streams"]
     assert int(geom_ms["rank_profiles"]["P_arith"]["h_post"]["positive_rank"].item()) == (
         geom_fast["rank_profiles"]["P_arith"]["h_post"]["positive_rank"]
     )
+
+    # Verify #1609/#1610 VRAM fix: default site_batch_size==12, evecs sliced to max_k_keep & mixer_out dropped!
+    import inspect as _inspect
+
+    assert _inspect.signature(collect_layer_geometry_gpu_v80).parameters["site_batch_size"].default == 12
+    assert _inspect.signature(collect_layer_geometry_v80).parameters["site_batch_size"].default == 12
+    orig_solve_conc = _solve_grams_concurrent_f64
+    seen_evec_shapes: dict[str, tuple[int, ...] | None] = {}
+
+    def _spy_solve_conc(items: Any, streams: Any, solver_fn: Any) -> Any:
+        out = orig_solve_conc(items, streams, solver_fn)
+        for _pop, st, prof in out:
+            seen_evec_shapes[st] = tuple(prof["evecs"].shape) if "evecs" in prof else None
+        return out
+
+    monkeypatch.setattr("chord_v80.reasoning_anatomy.subspace_geometry._solve_grams_concurrent_f64", _spy_solve_conc)
+    geom_12 = collect_layer_geometry_v80(
+        dec, pop_seqs, grassmann_ks=(2, 4), device=torch.device("cpu"), dtype=torch.float64,
+        site_batch_size=12, prefill_batch_size=4, n_eigh_streams=1,
+    )
+    assert seen_evec_shapes["h_post"] == (16, 4)
+    assert seen_evec_shapes["h_in_0"] == (16, 4) and seen_evec_shapes["ffn_out_0"] == (16, 4)
+    assert seen_evec_shapes["mixer_out_0"] is None
+    assert geom_12["rank_profiles"] == geom_fast["rank_profiles"]
+    assert geom_12["grassmann_overlaps"] == geom_fast["grassmann_overlaps"]
+
+    # B01 regression witness: verify _hook releases pop_grams so 0 Grams stay alive at empty_cache & <= site_batch_size!
+    import weakref as _weakref
+
+    gram_refs: list[_weakref.ReferenceType[torch.Tensor]] = []
+    max_live_grams = {"n": 0}
+    live_at_empty_cache: list[int] = []
+    orig_zeros_sg = torch.zeros
+
+    def _track_zeros(*args: Any, **kwargs: Any) -> torch.Tensor:
+        out = orig_zeros_sg(*args, **kwargs)
+        if args and args[0] == (16, 16) and kwargs.get("dtype") == torch.float64:
+            gram_refs.append(_weakref.ref(out))
+            cur_live = sum(1 for r in gram_refs if r() is not None)
+            if cur_live > max_live_grams["n"]:
+                max_live_grams["n"] = cur_live
+        return out
+
+    def _track_empty_cache() -> None:
+        live_at_empty_cache.append(sum(1 for r in gram_refs if r() is not None))
+
+    monkeypatch.setattr("chord_v80.reasoning_anatomy.subspace_geometry.torch.zeros", _track_zeros)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _track_empty_cache)
+    _ = collect_layer_geometry_gpu_v80(
+        dec, pop_seqs, grassmann_ks=(2, 4), device=torch.device("cpu"), dtype=torch.float64,
+        site_batch_size=6, prefill_batch_size=4, n_eigh_streams=1,
+    )
+    assert len(gram_refs) > 6 and max_live_grams["n"] <= 6
+    assert len(live_at_empty_cache) >= 4 and all(c == 0 for c in live_at_empty_cache)
+    assert sum(1 for r in gram_refs if r() is not None) == 0
 
     # Mid-loop exception injection: verify finally ALWAYS joins ALL worker streams back to main_s!
     w_streams = [_MockStream(tag="worker"), _MockStream(tag="worker")]
