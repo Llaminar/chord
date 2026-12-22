@@ -2496,6 +2496,128 @@ private def exportDecodeRegimeOptimizationLedgers (env : Environment) : Except S
     ("seven_arch_decode_table", Json.mkObj archEntries)
   ]
 
+/-! ## §8h. Prompt-Compiled Active Sub-Networks & Zero-Backprop MTP (`Chord.V80.PromptSubcircuitAndMTP`) -/
+
+private def kOptNat (env : Environment) (e : Expr) : Except String Nat := do
+  let w ← kWhnf env e
+  if w.isAppOfArity ``Option.some 2 then
+    kNat env w.getAppArgs[1]!
+  else
+    throw s!"expected `Option.some _`, got `{w}`"
+
+private def exportPromptSubcircuitAndMTPLedgers (env : Environment) : Except String Json := do
+  let ns := `Chord.V80.PromptSubcircuitAndMTP
+  let mk (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns
+  let bFalse := mkConst ``Bool.false
+  let bTrue := mkConst ``Bool.true
+
+  -- 1. Kernel-evaluate concrete Qwen2.5-7B, physical Qwen3.5-4B (`q35`), & Hub Qwen3.5-4B tariffs + `capExtraOpt`
+  let draft7 ← kNat env (mkConst (mk "draftSeven"))
+  let draft4Phys ← kNat env (mkConst (mk "draftFourPhys"))
+  let draft4Hub ← kNat env (mkConst (mk "draftFour"))
+  let evalTariff (fn : String) (flag : Expr) : Except String (Nat × Nat) :=
+    kPair env (kNat env) (kNat env) (mkApp (mkConst (mk fn)) flag)
+  let t7d ← evalTariff "sevenTariff" bFalse
+  let t7s ← evalTariff "sevenTariff" bTrue
+  let t4pd ← evalTariff "fourPhysTariff" bFalse
+  let t4ps ← evalTariff "fourPhysTariff" bTrue
+  let t4hd ← evalTariff "fourTariff" bFalse
+  let t4hs ← evalTariff "fourTariff" bTrue
+
+  let l7Expr := mkAppN (mkConst (mk "sevenLedger")) #[bFalse, litNat 0, litNat 0, litNat 0, litNat 0, litNat 0, litNat 0]
+  let l4Expr := mkAppN (mkConst (mk "fourPhysLedger")) #[bFalse, litNat 0, litNat 0, litNat 0, litNat 0, litNat 0, litNat 0]
+  let clFld (fld : String) (e : Expr) : Except String Nat := kNat env (mkApp (mkConst (mk ("CycleLedger." ++ fld))) e)
+  let l7Back ← clFld "verifyBackbone" l7Expr
+  let l7In ← clFld "verifyInput" l7Expr
+  let l7Out ← clFld "verifyOutput" l7Expr
+  let l4Back ← clFld "verifyBackbone" l4Expr
+  let l4In ← clFld "verifyInput" l4Expr
+  let l4Out ← clFld "verifyOutput" l4Expr
+
+  let mut tariffEntries : List (String × Json) := []
+  for (tName, (bVal, cVal)) in [
+    ("four_hub_dense", t4hd), ("four_hub_split", t4hs),
+    ("four_phys_dense", t4pd), ("four_phys_split", t4ps),
+    ("seven_dense", t7d), ("seven_split", t7s)
+  ] do
+    let cap34 ← kOptNat env (mkAppN (mkConst (mk "capExtraOpt")) #[litNat bVal, litNat cVal, litNat 34, litNat 10])
+    let cap27 ← kOptNat env (mkAppN (mkConst (mk "capExtraOpt")) #[litNat bVal, litNat cVal, litNat 27, litNat 10])
+    let cap10 ← kOptNat env (mkAppN (mkConst (mk "capExtraOpt")) #[litNat bVal, litNat cVal, litNat 1, litNat 1])
+    let spd512 := (40951 * bVal * 100) / (cVal + 512 * 1024 * 1024)
+    tariffEntries := tariffEntries ++ [(tName, Json.mkObj [
+      ("aux_cap_1p0x", jNat cap10),
+      ("aux_cap_2p7x", jNat cap27),
+      ("aux_cap_3p4x", jNat cap34),
+      ("baseline_bytes", jNat bVal),
+      ("primary_cycle_bytes", jNat cVal),
+      ("speed_512mib_scaled_1e6", jNat spd512)
+    ])]
+
+  -- 2. Extract exact prefix-comparator constants directly from `matchedCrossovers` kernel theorem type
+  let (p25Matched, p4PhysMatched) ←
+    match env.find? (mk "matchedCrossovers") with
+    | some (.thmInfo v) =>
+      let (_, body) := collectLetsAndBody (stripForalls v.type)
+      let cs := (collectConj body).toArray
+      let c0 ← getConj cs (mk "matchedCrossovers") 0
+      let c1 ← getConj cs (mk "matchedCrossovers") 1
+      if !c0.isAppOfArity ``Eq 3 || !c1.isAppOfArity ``Eq 3 then
+        throw "`matchedCrossovers` [0]/[1] not `Eq`"
+      pure (← kNat env c0.getAppArgs[2]!, ← kNat env c1.getAppArgs[2]!)
+    | _ => throw "missing `matchedCrossovers`"
+
+  -- 3. Verify ALL 95 top-level public theorems of Module #51 exist in compiled kernel environment
+  let req51 : List String := [
+    "omittedSum", "predictFactor", "mtpPredictIdentity", "mtpParamAccounting", "sigmaForm", "fisherPull",
+    "centeredSmooth", "supNormSmooth", "varianceDrift", "fisherCubic", "fisherMultiplicative", "activeShiftMin",
+    "activeMonotone", "activeFisherSharp", "rankCap", "activeFisherRank", "activeFactorEnergy", "rootEnergy",
+    "fitIdentity", "exactSolve", "multiFit", "compFitIdentity", "compressedSolve", "mtpMultiFit",
+    "mtpCompressedFit", "compressedRegret", "trueRegret", "tiltBound", "improveStep", "dampedDecrease",
+    "stationaryOptimal", "maskDiff", "swigluBound", "compileFeatureExact", "compileFeatureError",
+    "compileFeatureParams", "compileFeatureStageExact", "swigluZeroExact", "compileExpertExact", "expertBound",
+    "compileExpertError", "routedMixBound", "headSubBound", "skipBound", "gateEnvelope", "swigluDriftEnvelope",
+    "pathMatch", "pathBudgetBound", "terminalSmoothKL", "terminalSignedFisher", "slicedProb", "slicedExact",
+    "sliceOptimal", "combinedSliceAccept", "bucketKLChain", "ffnEscape", "vocabEscape", "vocabEscapeNet",
+    "projectedLaw", "stateExact", "survStep", "emissionLaw", "pinskerEmissionLaw", "refreshMono",
+    "boundedRefreshMono", "boundedRefreshCard", "refreshFree", "refreshStateExact", "detectionFailureDecay",
+    "mistakes", "amortizedRepair", "regimeOnce", "refreshTrajMono", "refreshTrajCard", "refreshExecutionLaw",
+    "traceConservation", "poolCharge", "threshold", "crossoverIff", "activeFractionThreshold",
+    "strictDominanceOfPerfectAlt", "cycleTraceLedger", "capExtraOptSpec", "tariffTraceBridge", "qwenCounts",
+    "qwenThresholds", "qwenSpeedBudgets", "matchedCrossovers", "singletonOverlap", "kernelCert",
+    "qwenValidTraces", "endToEndDecodeWitness", "mtpHalfFit", "feasibleDecodeWitness", "sevenPromptSubcircuitBridge"
+  ]
+  for shortNm in req51 do
+    match env.find? (mk shortNm) with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #51 theorem `{mk shortNm}`"
+
+  return Json.mkObj [
+    ("prompt_subcircuit_exact_constants", Json.mkObj [
+      ("all_95_theorems_verified", jBool true),
+      ("feasible_decode_witness_verified", jBool true),
+      ("matched_crossovers_verified", jBool true),
+      ("matched_p25_bytes", jNat p25Matched),
+      ("matched_p4phys_bytes", jNat p4PhysMatched),
+      ("qwen_counts_verified", jBool true),
+      ("qwen_speed_budgets_verified", jBool true),
+      ("qwen_thresholds_verified", jBool true),
+      ("qwen_valid_traces_verified", jBool true),
+      ("seven_prompt_subcircuit_bridge_verified", jBool true)
+    ]),
+    ("qwen_counts", Json.mkObj [
+      ("draft_four_hub", jNat draft4Hub),
+      ("draft_four_phys", jNat draft4Phys),
+      ("draft_seven", jNat draft7),
+      ("four_phys_verify_backbone", jNat l4Back),
+      ("four_phys_verify_input", jNat l4In),
+      ("four_phys_verify_output", jNat l4Out),
+      ("seven_verify_backbone", jNat l7Back),
+      ("seven_verify_input", jNat l7In),
+      ("seven_verify_output", jNat l7Out)
+    ]),
+    ("six_tariff_thresholds_and_speeds", Json.mkObj tariffEntries)
+  ]
+
 /-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
 
 private def isChordModule (modName : Name) : Bool :=
@@ -2768,6 +2890,7 @@ def main (args : List String) : IO UInt32 := do
     let dabJson ← IO.ofExcept (ChordExportSpecs.exportDenseAttentionBridgeLedgers env)
     let bttJson ← IO.ofExcept (ChordExportSpecs.exportBridgeTailTighteningLedgers env)
     let droJson ← IO.ofExcept (ChordExportSpecs.exportDecodeRegimeOptimizationLedgers env)
+    let psmJson ← IO.ofExcept (ChordExportSpecs.exportPromptSubcircuitAndMTPLedgers env)
     let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
       ("adaptive_retrieval_specs", adaptJson),
       ("bridge_tail_tightening_ledgers", bttJson),
@@ -2786,6 +2909,7 @@ def main (args : List String) : IO UInt32 := do
       ("minimax_vocab_ledgers", mvJson),
       ("module_count", Json.num modCount),
       ("ooc_ledgers", oocJson),
+      ("prompt_subcircuit_mtp_ledgers", psmJson),
       ("provenance_traces_verified", Json.bool true),
       ("schema_version", Json.str "chord.v8_0.lean_certified_specs.v1"),
       ("vocab_allocation_sparse_ledgers", vasJson)

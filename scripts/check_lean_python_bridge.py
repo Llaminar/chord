@@ -1415,6 +1415,59 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
         sorted(dro_dc["seven_architectures"]),
     )
 
+    # --- 2L. Module #51 Prompt-Compiled Active Sub-Networks & Zero-Backprop MTP ---
+    psm = specs["prompt_subcircuit_mtp_ledgers"]
+    psm_qc = psm["qwen_counts"]
+    psm_ts = psm["six_tariff_thresholds_and_speeds"]
+    psm_ec = psm["prompt_subcircuit_exact_constants"]
+
+    def _psm_cap_extra(b_val: int, c_val: int, a_num: int, b_den: int) -> int:
+        num = b_den * 40951 * b_val
+        den = 10000 * a_num
+        _check(den > 0 and num > den * c_val, f"psm51 capExtraOpt infeasible for ({b_val}, {c_val}, {a_num}, {b_den})")
+        return (num - 1) // den - c_val
+
+    chk("psm51.draft_seven", 1_470_578_688, psm_qc["draft_seven"])
+    chk("psm51.draft_four_phys", 1_109_384_576, psm_qc["draft_four_phys"])
+    chk("psm51.draft_four_hub", 1_030_513_024, psm_qc["draft_four_hub"])
+    chk("psm51.seven_verify_backbone", 13_051_243_520, psm_qc["seven_verify_backbone"])
+    chk("psm51.seven_verify_input", 35_840, psm_qc["seven_verify_input"])
+    chk("psm51.seven_verify_output", 1_089_994_752, psm_qc["seven_verify_output"])
+    chk("psm51.four_phys_verify_backbone", 7_140_104_192, psm_qc["four_phys_verify_backbone"])
+    chk("psm51.four_phys_verify_input", 25_600, psm_qc["four_phys_verify_input"])
+    chk("psm51.four_phys_verify_output", 1_271_398_400, psm_qc["four_phys_verify_output"])
+    expected_tariffs = {
+        "seven_dense": (16_020_350_976, 17_491_417_088, 3_638_999),
+        "seven_split": (14_160_759_200, 15_631_825_312, 3_586_543),
+        "four_phys_dense": (9_589_091_328, 10_906_376_576, 3_431_568),
+        "four_phys_split": (8_528_566_400, 9_845_851_648, 3_363_793),
+        "four_hub_dense": (11_019_547_648, 12_252_063_104, 3_528_530),
+        "four_hub_split": (8_368_230_528, 9_600_745_984, 3_380_354),
+    }
+    for tname, (eb, ec_p, espd) in expected_tariffs.items():
+        row = psm_ts[tname]
+        chk(f"psm51.{tname}.baseline_bytes", eb, row["baseline_bytes"])
+        chk(f"psm51.{tname}.primary_cycle_bytes", ec_p, row["primary_cycle_bytes"])
+        chk(f"psm51.{tname}.aux_cap_3p4x", _psm_cap_extra(eb, ec_p, 34, 10), row["aux_cap_3p4x"])
+        chk(f"psm51.{tname}.aux_cap_2p7x", _psm_cap_extra(eb, ec_p, 27, 10), row["aux_cap_2p7x"])
+        chk(f"psm51.{tname}.aux_cap_1p0x", _psm_cap_extra(eb, ec_p, 1, 1), row["aux_cap_1p0x"])
+        py_spd = (40951 * eb * 100) // (ec_p + 512 * 1024 * 1024)
+        chk(f"psm51.{tname}.speed_512mib_scaled_1e6", espd, row["speed_512mib_scaled_1e6"])
+        chk(f"psm51.{tname}.speed_512mib_formula", py_spd, row["speed_512mib_scaled_1e6"])
+    chk("psm51.matched_p25_bytes", py_full_draft, psm_ec["matched_p25_bytes"])
+    chk("psm51.matched_p4phys_bytes", 2_163_921_024, psm_ec["matched_p4phys_bytes"])
+    for bk in (
+        "all_95_theorems_verified",
+        "feasible_decode_witness_verified",
+        "matched_crossovers_verified",
+        "qwen_counts_verified",
+        "qwen_speed_budgets_verified",
+        "qwen_thresholds_verified",
+        "qwen_valid_traces_verified",
+        "seven_prompt_subcircuit_bridge_verified",
+    ):
+        chk(f"psm51.{bk}", True, psm_ec[bk])
+
     return {
         "passed": True,
         "exact_field_assertions": checks,

@@ -55,3 +55,4 @@ import Chord.DerivedLedgerAndExecutableHubV80
 import Chord.DenseAttentionBridgeV80
 import Chord.BridgeTailTighteningV80
 import Chord.DecodeRegimeOptimizationV80
+import Chord.PromptSubcircuitAndMTPV80

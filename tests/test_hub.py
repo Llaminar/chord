@@ -661,6 +661,10 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["decode_regime_optimization_ledgers"]["decode_exact_constants"].__setitem__(
             "seven_architectures", ["hubQwen2505B"]
         ),
+        lambda d: d["prompt_subcircuit_mtp_ledgers"]["six_tariff_thresholds_and_speeds"].pop("seven_dense", None),
+        lambda d: d["prompt_subcircuit_mtp_ledgers"]["prompt_subcircuit_exact_constants"].__setitem__(
+            "all_95_theorems_verified", False
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)
