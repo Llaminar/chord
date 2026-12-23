@@ -20,9 +20,14 @@ from chord_v80.dense_bridge.minimax_math import (
 )
 from chord_v80.dense_bridge_decode.config import (
     BridgeDecodeConfigV80,
+    build_rope_slow_masks_v80,
     compact_dyadic_layout_v80,
     resolve_default_cross_dtype_v80,
     validate_dtype_hierarchy_v80,
+)
+from chord_v80.dense_bridge_decode.triton_rope_append_ops import (
+    triton_append_kv_masked_v80,
+    triton_rollback_kv_tree_v80,
 )
 from chord_v80.dense_bridge_decode.triton_tree_ops import (
     triton_append_kv_step1_v80,
@@ -31,10 +36,7 @@ from chord_v80.dense_bridge_decode.triton_tree_ops import (
 )
 from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
 
-__all__ = [
-    "IncrementalDyadicBridgeCacheV80",
-    "IncrementalLayerTreeStateV80",
-]
+__all__ = ["IncrementalDyadicBridgeCacheV80", "IncrementalLayerTreeStateV80"]
 
 
 class IncrementalLayerTreeStateV80:
@@ -44,45 +46,32 @@ class IncrementalLayerTreeStateV80:
         self, *, batch_size: int, num_kv_heads: int, head_dim: int, max_seq_len: int,
         sink_len: int, page_size: int, min_cross_level: int, device: torch.device,
         kv_dtype: torch.dtype, acc_dtype: torch.dtype, cross_dtype: torch.dtype,
+        rope_theta: float = 1_000_000.0, rope_inv_freq: Tensor | tuple[float, ...] | None = None,
+        partial_rotary_factor: float = 1.0, rope_interleaved: bool = False,
     ) -> None:
-        self.batch_size = int(batch_size)
-        self.num_kv_heads = int(num_kv_heads)
-        self.head_dim = int(head_dim)
-        self.max_seq_len = int(max_seq_len)
-        self.sink_len = int(sink_len)
-        self.page_size = int(page_size)
-        self.min_cross_level = int(min_cross_level)
+        self.batch_size, self.num_kv_heads = int(batch_size), int(num_kv_heads)
+        self.head_dim, self.max_seq_len = int(head_dim), int(max_seq_len)
+        self.sink_len, self.page_size, self.min_cross_level = int(sink_len), int(page_size), int(min_cross_level)
+        self.rope_theta = float(rope_theta)
         if self.batch_size < 1 or self.num_kv_heads < 1 or self.head_dim < 1 or self.max_seq_len < 1:
             raise ValueError("batch_size, num_kv_heads, head_dim, and max_seq_len must all be >= 1")
         if self.page_size < 1 or (self.page_size & (self.page_size - 1)) != 0:
             raise ValueError(f"page_size must be a positive power of 2, got {self.page_size}")
         validate_dtype_hierarchy_v80(kv_dtype, acc_dtype)
-        self.device = device
-        self.kv_dtype = kv_dtype
-        self.acc_dtype = acc_dtype
-        self.cross_dtype = cross_dtype
+        self.device, self.kv_dtype, self.acc_dtype, self.cross_dtype = device, kv_dtype, acc_dtype, cross_dtype
         self.gamma_r = higham_gamma_v80(self.head_dim, self.acc_dtype)
-
         n_leaves_cap, level_sizes, level_offsets, n_nodes = compact_dyadic_layout_v80(
             self.max_seq_len, self.sink_len, self.page_size
         )
-        self.n_leaves_pow2 = n_leaves_cap
-        self.level_sizes: tuple[int, ...] = level_sizes
-        self.num_levels = len(level_sizes)
-        self.level_offsets: tuple[int, ...] = level_offsets
-        self.n_nodes = n_nodes
-
+        self.n_leaves_pow2, self.level_sizes, self.num_levels = n_leaves_cap, level_sizes, len(level_sizes)
+        self.level_offsets, self.n_nodes = level_offsets, n_nodes
         self.cross_start_offset = (
             self.level_offsets[self.min_cross_level] if self.min_cross_level < self.num_levels else self.n_nodes
         )
         self.n_cross_nodes = max(0, self.n_nodes - self.cross_start_offset)
-
         b, hkv, d = self.batch_size, self.num_kv_heads, self.head_dim
-        # Static contiguous per-row valid KV buffers (zero pad tokens inside valid prefix [0..row_len[b]))
         self.k_buf = torch.zeros((b, hkv, self.max_seq_len, d), device=device, dtype=kv_dtype)
         self.v_buf = torch.zeros((b, hkv, self.max_seq_len, d), device=device, dtype=kv_dtype)
-
-        # Compact tree metadata across all levels (k_min/k_max lossless in kv_dtype; k_mean/v_sum in acc_dtype)
         self.counts = torch.zeros((b, hkv, self.n_nodes), device=device, dtype=acc_dtype)
         self.k_min = torch.zeros((b, hkv, self.n_nodes, d), device=device, dtype=kv_dtype)
         self.k_max = torch.zeros((b, hkv, self.n_nodes, d), device=device, dtype=kv_dtype)
@@ -90,11 +79,7 @@ class IncrementalLayerTreeStateV80:
         self.v_sum = torch.zeros((b, hkv, self.n_nodes, d), device=device, dtype=acc_dtype)
         self.radius = torch.zeros((b, hkv, self.n_nodes), device=device, dtype=acc_dtype)
         self.is_exact_const = torch.ones((b, hkv, self.n_nodes), device=device, dtype=torch.bool)
-
-        # Centered cross-moment C_g ONLY for level >= min_cross_level!
         self.c_cent_hi = torch.zeros((b, hkv, self.n_cross_nodes, d, d), device=device, dtype=cross_dtype)
-
-        # Static topology arrays (exact compact level sizes: zero power-of-2 doubling overshoot!)
         lvl_l, st_l, left_l, right_l, leaf_l = [], [], [], [], []
         for lvl in range(self.num_levels):
             cnt = self.level_sizes[lvl]
@@ -102,27 +87,28 @@ class IncrementalLayerTreeStateV80:
             lvl_l.append(torch.full((cnt,), lvl, device=device, dtype=torch.int64))
             st_l.append(ar << lvl)
             if lvl == 0:
-                left_l.append(torch.full((cnt,), -1, device=device, dtype=torch.int64))
-                right_l.append(torch.full((cnt,), -1, device=device, dtype=torch.int64))
+                neg = torch.full((cnt,), -1, device=device, dtype=torch.int64)
+                left_l.append(neg)
+                right_l.append(neg.clone())
                 leaf_l.append(ar)
             else:
                 c_off = self.level_offsets[lvl - 1]
                 left_l.append(c_off + 2 * ar)
                 right_l.append(c_off + 2 * ar + 1)
                 leaf_l.append(torch.full((cnt,), -1, device=device, dtype=torch.int64))
-        self.node_level = torch.cat(lvl_l, dim=0)
-        self.node_start = torch.cat(st_l, dim=0)
-        self.left_child = torch.cat(left_l, dim=0)
-        self.right_child = torch.cat(right_l, dim=0)
-        self.leaf_page = torch.cat(leaf_l, dim=0)
-        lvl_sizes_t = torch.cat(
-            [torch.full((1,), sz, device=device, dtype=torch.int64) for sz in self.level_sizes]
+        self.node_level, self.node_start = torch.cat(lvl_l, dim=0), torch.cat(st_l, dim=0)
+        self.left_child, self.right_child, self.leaf_page = (
+            torch.cat(left_l, dim=0), torch.cat(right_l, dim=0), torch.cat(leaf_l, dim=0),
         )
+        lvl_sizes_t = torch.cat([torch.full((1,), sz, device=device, dtype=torch.int64) for sz in self.level_sizes])
         self.level_offsets_t = torch.cumsum(lvl_sizes_t, dim=0) - lvl_sizes_t
-
-        # Per-row logical lengths & committed leaf counts (tracked on host + mirrored on device for zero-sync decode)
-        self.host_row_lens: list[int] = [0] * b
-        self.host_row_leaves: list[int] = [0] * b
+        self.level_slow_mask_bool, self.level_slow_active_bool = build_rope_slow_masks_v80(
+            self.head_dim, self.page_size, self.num_levels, device=device, rope_theta=self.rope_theta,
+            rope_inv_freq=rope_inv_freq, partial_rotary_factor=partial_rotary_factor, rope_interleaved=rope_interleaved,
+        )
+        self.level_slow_mask_i8 = self.level_slow_mask_bool.to(torch.int8).contiguous()
+        self.level_slow_active_i8 = self.level_slow_active_bool.to(torch.int8).contiguous()
+        self.host_row_lens, self.host_row_leaves = [0] * b, [0] * b
         self.row_lens_t = torch.zeros((b,), device=device, dtype=torch.int64)
         self.row_leaves_t = torch.zeros((b,), device=device, dtype=torch.int64)
         self.dummy_cross_buf = torch.zeros((1,), device=device, dtype=self.cross_dtype)
@@ -133,24 +119,20 @@ class IncrementalLayerTreeStateV80:
             self.k_buf, self.v_buf, self.counts, self.k_min, self.k_max,
             self.k_mean, self.v_sum, self.radius, self.is_exact_const, self.c_cent_hi,
             self.node_level, self.node_start, self.left_child, self.right_child,
-            self.leaf_page, self.level_offsets_t, self.row_lens_t, self.row_leaves_t,
+            self.leaf_page, self.level_offsets_t, self.level_slow_mask_bool, self.level_slow_active_bool,
+            self.level_slow_mask_i8, self.level_slow_active_i8, self.row_lens_t, self.row_leaves_t,
             self.dummy_cross_buf,
         )
         return sum(int(t.numel()) * int(t.element_size()) for t in tensors)
 
     def reset(self) -> None:
         """Zero logical lengths & tree counters without reallocating static buffers."""
-        self.counts.zero_()
-        self.k_min.zero_()
-        self.k_max.zero_()
-        self.k_mean.zero_()
-        self.v_sum.zero_()
-        self.radius.zero_()
+        for buf in (self.counts, self.k_min, self.k_max, self.k_mean, self.v_sum, self.radius):
+            buf.zero_()
         self.is_exact_const.fill_(True)
         if self.n_cross_nodes > 0:
             self.c_cent_hi.zero_()
-        self.host_row_lens = [0] * self.batch_size
-        self.host_row_leaves = [0] * self.batch_size
+        self.host_row_lens, self.host_row_leaves = [0] * self.batch_size, [0] * self.batch_size
         self.row_lens_t.zero_()
         self.row_leaves_t.zero_()
 
@@ -327,13 +309,9 @@ class IncrementalLayerTreeStateV80:
 
     @torch.no_grad()
     def append_tokens(
-        self,
-        k_new: Tensor,
-        v_new: Tensor,
-        *,
-        valid_mask: Tensor | None = None,
-        host_valid_counts: list[int] | None = None,
-        verify_host_counts: bool = True,
+        self, k_new: Tensor, v_new: Tensor, *, valid_mask: Tensor | None = None,
+        host_valid_counts: list[int] | None = None, verify_host_counts: bool = True,
+        prewritten_kv: bool = False,
     ) -> tuple[list[int], list[int]]:
         """Append ``T_new`` tokens (prefill or 1-step decode) & transactionally update dyadic tree."""
         b_sz, hkv, t_new, d_h = (int(k_new.size(i)) for i in range(4))
@@ -383,8 +361,12 @@ class IncrementalLayerTreeStateV80:
 
         row_lens_updated = False
         try:
-            if t_new == 1 and triton_append_kv_step1_v80(self, k_kv, v_kv, valid_mask=vm):
+            if prewritten_kv:
+                pass
+            elif t_new == 1 and triton_append_kv_step1_v80(self, k_kv, v_kv, valid_mask=vm):
                 row_lens_updated = True
+            elif t_new > 1 and triton_append_kv_masked_v80(self, k_kv, v_kv, valid_mask=vm):
+                pass
             elif vm is None:
                 if len(set(old_lens)) == 1:
                     p0 = old_lens[0]
@@ -449,6 +431,41 @@ class IncrementalLayerTreeStateV80:
             raise
         return old_lens, new_lens
 
+    @torch.no_grad()
+    def rollback_tokens(
+        self, target_lens: Tensor, *, zero_kv: bool = False, sync_host_lens: list[int] | None = None
+    ) -> bool:
+        """Crop rollback: ``O(1)`` logical crop (``zero_kv=False``) or ``O(Delta_T)`` scrub (``zero_kv=True``)."""
+        if triton_rollback_kv_tree_v80(self, target_lens, zero_kv=zero_kv, sync_host_lens=sync_host_lens):
+            return True
+        z_t = torch.zeros_like(self.row_lens_t)
+        tgt = torch.minimum(torch.maximum(target_lens.to(device=self.device, dtype=torch.int64), z_t), self.row_lens_t)
+        new_lv = torch.minimum((tgt - self.sink_len).clamp_min(0) // self.page_size, self.row_leaves_t)
+        if zero_kv and (not _is_fake_mode_active()):
+            cur_l = [int(v) for v in self.row_lens_t.detach().to("cpu").tolist()]
+            tgt_l = [int(v) for v in tgt.detach().to("cpu").tolist()]
+            cur_lv = [int(v) for v in self.row_leaves_t.detach().to("cpu").tolist()]
+            new_lv_l = [int(v) for v in new_lv.detach().to("cpu").tolist()]
+            for b in range(self.batch_size):
+                if cur_l[b] > tgt_l[b]:
+                    self.k_buf[b, :, tgt_l[b] : cur_l[b], :].zero_()
+                    self.v_buf[b, :, tgt_l[b] : cur_l[b], :].zero_()
+                for lvl in range(self.num_levels):
+                    ps, pe = new_lv_l[b] >> lvl, cur_lv[b] >> lvl
+                    if pe > ps:
+                        off = self.level_offsets[lvl]
+                        self._zero_node_slice(b, off + ps, off + pe)
+        self.row_lens_t.copy_(tgt)
+        self.row_leaves_t.copy_(new_lv)
+        if sync_host_lens is not None:
+            cl = [max(0, min(int(t), ol)) for t, ol in zip(sync_host_lens, self.host_row_lens, strict=True)]
+            self.host_row_lens = cl
+            self.host_row_leaves = [max(0, c - self.sink_len) // self.page_size for c in cl]
+        elif not _is_fake_mode_active():
+            self.host_row_lens = [int(v) for v in self.row_lens_t.detach().to("cpu").tolist()]
+            self.host_row_leaves = [int(v) for v in self.row_leaves_t.detach().to("cpu").tolist()]
+        return True
+
     def as_dyadic_tree_view(self, row_idx: int | None = None) -> DyadicMomentTreeV80:
         """Build a zero-copy ``DyadicMomentTreeV80`` metadata view (for exact ``dense_bridge`` frontier reuse)."""
         sl: Any = slice(None) if row_idx is None else slice(int(row_idx), int(row_idx) + 1)
@@ -469,26 +486,19 @@ class IncrementalLayerTreeStateV80:
     def _zero_node_slice(self, row_idx: int, n0: int, n1: int) -> None:
         if n1 <= n0:
             return
-        self.counts[row_idx, :, n0:n1].zero_()
-        self.k_min[row_idx, :, n0:n1, :].zero_()
-        self.k_max[row_idx, :, n0:n1, :].zero_()
-        self.k_mean[row_idx, :, n0:n1, :].zero_()
-        self.v_sum[row_idx, :, n0:n1, :].zero_()
-        self.radius[row_idx, :, n0:n1].zero_()
+        for buf in (self.counts, self.k_min, self.k_max, self.k_mean, self.v_sum, self.radius):
+            buf[row_idx, :, n0:n1].zero_()
         self.is_exact_const[row_idx, :, n0:n1].fill_(True)
         if self.n_cross_nodes > 0:
-            c0 = max(0, n0 - self.cross_start_offset)
-            c1 = max(0, min(self.n_cross_nodes, n1 - self.cross_start_offset))
+            c0, c1 = max(0, n0 - self.cross_start_offset), max(0, min(self.n_cross_nodes, n1 - self.cross_start_offset))
             if c1 > c0:
                 self.c_cent_hi[row_idx, :, c0:c1, :, :].zero_()
 
     def snapshot_metadata(self) -> dict[str, Any]:
         """O(1) lightweight snapshot (complete dyadic nodes are immutable once written; zero node clones!)."""
         return {
-            "host_row_lens": list(self.host_row_lens),
-            "host_row_leaves": list(self.host_row_leaves),
-            "row_lens_t": self.row_lens_t.clone(),
-            "row_leaves_t": self.row_leaves_t.clone(),
+            "host_row_lens": list(self.host_row_lens), "host_row_leaves": list(self.host_row_leaves),
+            "row_lens_t": self.row_lens_t.clone(), "row_leaves_t": self.row_leaves_t.clone(),
         }
 
     def restore_metadata(self, snap: dict[str, Any], *, touched_leaves: list[int] | None = None) -> None:
@@ -496,20 +506,17 @@ class IncrementalLayerTreeStateV80:
         old_leaves: list[int] = list(snap["host_row_leaves"])
         cur_leaves: list[int] = (
             [max(a, b) for a, b in zip(self.host_row_leaves, touched_leaves, strict=True)]
-            if touched_leaves is not None
-            else list(self.host_row_leaves)
+            if touched_leaves is not None else list(self.host_row_leaves)
         )
         for b in range(self.batch_size):
             o_lv, c_lv = old_leaves[b], cur_leaves[b]
             if c_lv > o_lv:
                 for lvl in range(self.num_levels):
-                    p_start = o_lv >> lvl
-                    p_end = c_lv >> lvl
+                    p_start, p_end = o_lv >> lvl, c_lv >> lvl
                     if p_end > p_start:
                         off = self.level_offsets[lvl]
                         self._zero_node_slice(b, off + p_start, off + p_end)
-        self.host_row_lens = list(snap["host_row_lens"])
-        self.host_row_leaves = old_leaves
+        self.host_row_lens, self.host_row_leaves = list(snap["host_row_lens"]), old_leaves
         self.row_lens_t.copy_(snap["row_lens_t"])
         self.row_leaves_t.copy_(snap["row_leaves_t"])
 
@@ -518,43 +525,39 @@ class IncrementalDyadicBridgeCacheV80:
     """Multi-layer static ``O(log T)`` Minimax Dyadic Bridge cache compatible with HF ``past_key_values``."""
 
     def __init__(
-        self,
-        *,
-        n_layers: int,
-        batch_size: int,
-        num_kv_heads: int,
-        head_dim: int,
-        config: BridgeDecodeConfigV80,
-        device: torch.device,
-        kv_dtype: torch.dtype,
+        self, *, n_layers: int, batch_size: int, num_kv_heads: int, head_dim: int,
+        config: BridgeDecodeConfigV80, device: torch.device, kv_dtype: torch.dtype,
+        rope_theta: float | None = None, rope_inv_freq: Tensor | tuple[float, ...] | None = None,
+        partial_rotary_factor: float | None = None,
     ) -> None:
         config.validate()
-        self.n_layers = int(n_layers)
-        self.batch_size = int(batch_size)
-        self.num_kv_heads = int(num_kv_heads)
-        self.head_dim = int(head_dim)
-        self.config = config
-        self.device = device
+        self.n_layers, self.batch_size = int(n_layers), int(batch_size)
+        self.num_kv_heads, self.head_dim = int(num_kv_heads), int(head_dim)
+        self.config, self.device = config, device
         self.kv_dtype = config.kv_dtype if config.kv_dtype is not None else kv_dtype
         self.acc_dtype = (
-            config.acc_dtype
-            if config.acc_dtype is not None
+            config.acc_dtype if config.acc_dtype is not None
             else (torch.float64 if self.kv_dtype == torch.float64 else torch.float32)
         )
         self.cross_dtype = resolve_default_cross_dtype_v80(self.kv_dtype, config.cross_dtype)
+        eff_theta = float(config.rope_theta if config.rope_theta is not None else (rope_theta or 1_000_000.0))
+        eff_prf = float(
+            config.partial_rotary_factor if config.partial_rotary_factor is not None
+            else (partial_rotary_factor if partial_rotary_factor is not None else 1.0)
+        )
         self.layers: list[IncrementalLayerTreeStateV80] = [
             IncrementalLayerTreeStateV80(
                 batch_size=self.batch_size, num_kv_heads=self.num_kv_heads, head_dim=self.head_dim,
                 max_seq_len=config.max_seq_len, sink_len=config.sink_len, page_size=config.page_size,
-                min_cross_level=config.min_cross_level, device=device,
-                kv_dtype=self.kv_dtype, acc_dtype=self.acc_dtype, cross_dtype=self.cross_dtype,
+                min_cross_level=config.min_cross_level, device=device, kv_dtype=self.kv_dtype,
+                acc_dtype=self.acc_dtype, cross_dtype=self.cross_dtype, rope_theta=eff_theta,
+                rope_inv_freq=rope_inv_freq, partial_rotary_factor=eff_prf, rope_interleaved=config.rope_interleaved,
             )
             for _ in range(self.n_layers)
         ]
-        # Per-forward transient valid-mask & host counts set by TranspiledQwen2ChordWrapperV80
         self.active_valid_mask: Tensor | None = None
         self.active_host_valid_counts: list[int] | None = None
-        self.active_verify_host_counts: bool = True
+        self.active_verify_host_counts, self.telemetry = True, None
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         """HF ``Cache``-compatible pure-Python sequence length (ZERO GPU->CPU sync!)."""
@@ -562,27 +565,24 @@ class IncrementalDyadicBridgeCacheV80:
         return max(lens) if lens else 0
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
-        """HF Transformers 5.27+ ``Cache.get_query_offset`` compatibility."""
         return self.get_seq_length(layer_idx)
 
     def get_mask_sizes(self, q_length: int, layer_idx: int = 0) -> tuple[int, int]:
-        """HF Transformers 5.27+ ``Cache.get_mask_sizes`` compatibility."""
         return self.get_seq_length(layer_idx) + int(q_length), 0
 
     def get_max_cache_shape(self) -> int:
-        """HF ``Cache``-compatible static capacity."""
         return self.config.max_seq_len
 
     def nbytes(self) -> int:
-        """Exact total persistent GPU bytes across all layers."""
         return sum(lay.nbytes() for lay in self.layers)
 
     def reset(self) -> None:
         """Reset all layers without freeing preallocated static storage."""
         for lay in self.layers:
             lay.reset()
-        self.active_valid_mask = None
-        self.active_host_valid_counts = None
+        self.active_valid_mask, self.active_host_valid_counts = None, None
+        if self.telemetry is not None:
+            self.telemetry.reset()
 
     def snapshot(self) -> list[dict[str, Any]]:
         """Snapshot all layers for prefix-shared choice scoring."""

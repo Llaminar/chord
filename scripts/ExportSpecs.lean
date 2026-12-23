@@ -7,6 +7,7 @@ Source: https://github.com/Llaminar/chord
 
 import Lean
 import Lake
+import ExportSpecsV80Ext
 
 open Lean
 
@@ -2618,6 +2619,69 @@ private def exportPromptSubcircuitAndMTPLedgers (env : Environment) : Except Str
     ("six_tariff_thresholds_and_speeds", Json.mkObj tariffEntries)
   ]
 
+/-! ## §8i. Native MTP Kernel & Numerical Batch Invariance (`Chord.V80.NativeMTPKernel`) -/
+
+private def exportNativeMTPKernelLedgers (env : Environment) : Except String Json := do
+  let ns := `Chord.V80.NativeMTPKernel
+  let mk (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns
+  let psmMk (s : String) : Name := (s.splitOn ".").foldl Name.mkStr `Chord.V80.PromptSubcircuitAndMTP
+  let evalTriple (d : Nat) : Except String (Nat × Nat × Nat) :=
+    kPair env (kNat env) (kPair env (kNat env) (kNat env)) (mkApp (mkConst (mk "tariffs")) (litNat d))
+  let l259 ← kAppNat env (mk "leaves") #[litNat 4, litNat 16, litNat 259]
+  let l260 ← kAppNat env (mk "leaves") #[litNat 4, litNat 16, litNat 260]
+  let cBytes ← kAppNat env (mk "clearBytes")
+    #[litNat 28, litNat 4, litNat 11, litNat 4, litNat 15, litNat 16, litNat 128, litNat 2, litNat 4, litNat 2]
+  let r83 ← kAppNat env (mk "remoteN") #[litNat 4, litNat 16, litNat 64, litNat 83]
+  let r84 ← kAppNat env (mk "remoteN") #[litNat 4, litNat 16, litNat 64, litNat 84]
+  let iLit (n : Nat) : Expr := mkApp (mkConst ``Int.ofNat) (litNat n)
+  let bfAdd (a b : Expr) : Expr := mkAppN (mkConst (mk "bf16UnitAdd")) #[a, b]
+  let bfLeft ← kNat env (mkApp (mkConst ``Int.toNat) (bfAdd (bfAdd (iLit 256) (iLit 1)) (iLit 1)))
+  let bfSplit ← kNat env (mkApp (mkConst ``Int.toNat) (bfAdd (iLit 256) (bfAdd (iLit 1) (iLit 1))))
+  let (t7Naive, t7Shared, t7Native) ← evalTriple 3584
+  let (t4Naive, t4Shared, t4Native) ← evalTriple 2560
+  let l4Base := mkAppN (mkConst (psmMk "fourPhysLedger"))
+    #[mkConst ``Bool.false, litNat 0, litNat 0, litNat 0, litNat 0, litNat 0, litNat 0]
+  let l4Rep := mkAppN (mkConst (mk "reprice")) #[l4Base, litNat 2560, litNat 0]
+  let gdnRead ← kNat env (mkApp (mkConst (psmMk "CycleLedger.verifyStateRead")) l4Rep)
+  let gdnWrite ← kNat env (mkApp (mkConst (psmMk "CycleLedger.verifyStateWrite")) l4Rep)
+  let req52 : List String := [
+    "end_le", "push_ok", "crop_exact", "serial_ok", "crop_serial", "depth48", "cropValid", "nodeUnique", "cropLaw",
+    "causalCap", "rowParity", "deferredRowParity", "remoteEnd", "oldOnly", "defer", "localSpan", "pending",
+    "finiteView", "recurrentNoCrop", "clearExact", "roundBound", "oneLevel", "clearCeil", "shortClear", "priceCross",
+    "boundary", "keptNonempty", "filteredProb", "keptCardLeTopK", "filtered_stateExact", "sparseResidual",
+    "condOverlap", "optimalIff", "reconditionGain", "reconditionBound", "matchedWindow", "overlapConcave",
+    "matchedTopPCounterexample", "hardTop1Counterexample", "liveExecInvariant", "filtered_refreshExecutionLaw",
+    "realGrowth", "frozenLink", "sevenNative", "gathered", "factorMac", "compulsory", "tight", "mtpSensitiveWitness",
+    "nativeTrace", "nativeValid", "physical", "nonAssocSplitDrift", "canonicalTiles_prefix_ext",
+    "causalTiles_deferred_eq_canonical", "derivedBatchInvariance", "derivedLogits_eq_seq", "greedyArgmax_spec",
+    "greedyArgmax_unique", "slotKeyedRngDrift", "specCycleOne_ok", "philoxSpecRolloutExact",
+    "greedySpecCycles_eq_greedyRollout", "batchInvariantSpecExact", "tempSoftmaxProb", "tv_eq_one_sub_overlap",
+    "overlapDriftBound", "softmaxTVSharp", "softmaxTVAttained", "wordProb_eq_targetTail", "horizonTVBound",
+    "greedyMarginStable", "greedyMarginSharp", "hardFilterDriftCounterexample", "batchDriftSpecBound"
+  ]
+  for shortNm in req52 do
+    match env.find? (mk shortNm) with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"missing required Module #52 theorem `{mk shortNm}`"
+  return Json.mkObj [
+    ("boundary_witnesses", Json.mkObj [
+      ("bf16_left_units", jNat bfLeft), ("bf16_split_units", jNat bfSplit),
+      ("clear_bytes_15_to_16", jNat cBytes), ("leaves_259", jNat l259), ("leaves_260", jNat l260),
+      ("remote_n_83", jNat r83), ("remote_n_84", jNat r84)
+    ]),
+    ("native_mtp_exact_constants", Json.mkObj [
+      ("all_75_theorems_verified", jBool true), ("batch_drift_spec_bound_verified", jBool true),
+      ("batch_invariant_spec_exact_verified", jBool true), ("boundary_witnesses_verified", jBool true),
+      ("physical_tariffs_verified", jBool true), ("seven_native_verified", jBool true)
+    ]),
+    ("native_mtp_tariffs", Json.mkObj [
+      ("qwen25_7b_naive_bytes", jNat t7Naive), ("qwen25_7b_native_bytes", jNat t7Native),
+      ("qwen25_7b_shared_bytes", jNat t7Shared), ("qwen35_4b_gdn_state_read_bytes", jNat gdnRead),
+      ("qwen35_4b_gdn_state_write_bytes", jNat gdnWrite), ("qwen35_4b_naive_bytes", jNat t4Naive),
+      ("qwen35_4b_native_bytes", jNat t4Native), ("qwen35_4b_shared_bytes", jNat t4Shared)
+    ])
+  ]
+
 /-! ## §9. Compiled Source-to-`.olean.trace` Provenance Check (`B01`) & Catalog -/
 
 private def isChordModule (modName : Name) : Bool :=
@@ -2891,8 +2955,11 @@ def main (args : List String) : IO UInt32 := do
     let bttJson ← IO.ofExcept (ChordExportSpecs.exportBridgeTailTighteningLedgers env)
     let droJson ← IO.ofExcept (ChordExportSpecs.exportDecodeRegimeOptimizationLedgers env)
     let psmJson ← IO.ofExcept (ChordExportSpecs.exportPromptSubcircuitAndMTPLedgers env)
+    let nmkJson ← IO.ofExcept (ChordExportSpecs.exportNativeMTPKernelLedgers env)
+    let aaslJson ← IO.ofExcept (ChordExportSpecsV80Ext.exportAttentionAccuracyAndScalingLawLedgers env)
     let payload := ChordExportSpecs.canonicalizeJson <| Json.mkObj [
       ("adaptive_retrieval_specs", adaptJson),
+      ("attention_accuracy_scaling_law_ledgers", aaslJson),
       ("bridge_tail_tightening_ledgers", bttJson),
       ("chord_file_sha256", Json.mkObj hashes),
       ("chord_modules", Json.arr (modNames.map Json.str)),
@@ -2908,6 +2975,7 @@ def main (args : List String) : IO UInt32 := do
       ("lean_version", Json.str Lean.versionString),
       ("minimax_vocab_ledgers", mvJson),
       ("module_count", Json.num modCount),
+      ("native_mtp_kernel_ledgers", nmkJson),
       ("ooc_ledgers", oocJson),
       ("prompt_subcircuit_mtp_ledgers", psmJson),
       ("provenance_traces_verified", Json.bool true),

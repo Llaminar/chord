@@ -12,7 +12,7 @@ import importlib
 import json
 import math
 import struct
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -364,30 +364,75 @@ def extract_finite_timing_ms_v80(gen_out: dict[str, Any], key: str) -> float:
     return val
 
 
+_SPECIAL_EOS_TOKENS_V80: tuple[str, ...] = (
+    "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<|end_of_text|>",
+    "<|end|>", "<end_of_turn>", "<eos>", "</s>", "<｜end▁of▁sentence｜>",
+)
+
+
+def _is_nonneg_int_v80(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _append_eos_ids_v80(raw: Any, out: list[int], seen: set[int]) -> None:
+    if _is_nonneg_int_v80(raw):
+        if raw not in seen:
+            seen.add(raw)
+            out.append(int(raw))
+    elif isinstance(raw, Collection) and not isinstance(raw, (str, bytes)):
+        seq = sorted(x for x in raw if _is_nonneg_int_v80(x)) if isinstance(raw, (set, frozenset)) else raw
+        for item in seq:
+            if _is_nonneg_int_v80(item) and item not in seen:
+                seen.add(item)
+                out.append(int(item))
+
+
+def _collect_tokenizer_eos_ids_v80(tokenizer: Any) -> list[int]:
+    """Collect valid non-negative ``tokenizer.eos_token_id`` plus canonical special EOS tokens if present."""
+    out: list[int] = []
+    seen: set[int] = set()
+    _append_eos_ids_v80(getattr(tokenizer, "eos_token_id", None), out, seen)
+    explicit_eos = set(out)
+    unk_raw = getattr(tokenizer, "unk_token_id", None)
+    unk_id = int(unk_raw) if _is_nonneg_int_v80(unk_raw) else None
+    added_raw = getattr(tokenizer, "added_tokens_encoder", None)
+    added_map = added_raw if isinstance(added_raw, Mapping) else None
+    get_vocab_fn = getattr(tokenizer, "get_vocab", None)
+    vocab_raw = get_vocab_fn() if callable(get_vocab_fn) else None
+    vocab_map = vocab_raw if isinstance(vocab_raw, Mapping) else None
+    conv_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+    inv_fn = getattr(tokenizer, "convert_ids_to_tokens", None)
+
+    for tok_s in _SPECIAL_EOS_TOKENS_V80:
+        cand: Any = None
+        if added_map is not None and tok_s in added_map:
+            cand = added_map[tok_s]
+        elif vocab_map is not None and tok_s in vocab_map:
+            cand = vocab_map[tok_s]
+        elif callable(conv_fn):
+            raw_c = conv_fn(tok_s)
+            if _is_nonneg_int_v80(raw_c) and not (
+                (callable(inv_fn) and inv_fn(raw_c) != tok_s) or (not callable(inv_fn) and vocab_map is not None)
+            ):
+                cand = raw_c
+        if _is_nonneg_int_v80(cand) and not (unk_id is not None and cand == unk_id and cand not in explicit_eos):
+            _append_eos_ids_v80(cand, out, seen)
+    return out
+
+
 def resolve_eos_token_ids_v80(
     model: Any,
     tokenizer: Any,
     explicit_eos: int | Sequence[int] | None = None,
 ) -> tuple[int, ...]:
-    """Collect ALL stopping EOS IDs from explicit arg, ``model.generation_config``, ``model.config``, and tokenizer."""
-    seen: list[int] = []
-
-    def _add(raw: Any) -> None:
-        if raw is None or type(raw) is bool:
-            return
-        if isinstance(raw, int):
-            if raw not in seen:
-                seen.append(raw)
-        elif isinstance(raw, (list, tuple)):
-            for item in raw:
-                if type(item) is int and item not in seen:
-                    seen.append(item)
-
-    _add(explicit_eos)
-    _add(getattr(getattr(model, "generation_config", None), "eos_token_id", None))
-    _add(getattr(getattr(model, "config", None), "eos_token_id", None))
-    _add(getattr(tokenizer, "eos_token_id", None))
-    return tuple(seen)
+    """Collect ALL stopping EOS IDs from explicit arg, model configs, tokenizer, and special EOS tokens."""
+    out: list[int] = []
+    seen: set[int] = set()
+    _append_eos_ids_v80(explicit_eos, out, seen)
+    _append_eos_ids_v80(getattr(getattr(model, "generation_config", None), "eos_token_id", None), out, seen)
+    _append_eos_ids_v80(getattr(getattr(model, "config", None), "eos_token_id", None), out, seen)
+    _append_eos_ids_v80(_collect_tokenizer_eos_ids_v80(tokenizer), out, seen)
+    return tuple(out)
 
 
 def decode_generated_until_eos_v80(
@@ -397,11 +442,9 @@ def decode_generated_until_eos_v80(
     eos_token_ids: Sequence[int] = (),
 ) -> str:
     """Truncate generated IDs at the FIRST occurrence of ANY EOS ID BEFORE decoding (`P1.5`)."""
-    stop_set = {int(x) for x in eos_token_ids}
-    tok_eos = getattr(tokenizer, "eos_token_id", None)
-    if tok_eos is not None and type(tok_eos) is not bool:
-        stop_set.add(int(tok_eos))
-    special_ids = {int(x) for x in getattr(tokenizer, "all_special_ids", []) if x is not None}
+    stop_set = {int(x) for x in eos_token_ids if _is_nonneg_int_v80(x)}
+    stop_set.update(_collect_tokenizer_eos_ids_v80(tokenizer))
+    special_ids = {int(x) for x in getattr(tokenizer, "all_special_ids", []) if _is_nonneg_int_v80(x)}
     kept: list[int] = []
     for raw_tid in token_ids:
         tid = int(raw_tid)
@@ -444,7 +487,7 @@ class CompetencyBridgeConfigV80:
     middle_b_open: int = 32
     anchor_b_open: int = 64
     anchor_layers: tuple[int, ...] | None = None
-    beam_width: int = 2
+    beam_width: int = 4
     tau_wake: float = 0.20
     gate_by_alarm: bool | None = None
     width_escalate_thresh: float | None = 2.0

@@ -665,6 +665,11 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["prompt_subcircuit_mtp_ledgers"]["prompt_subcircuit_exact_constants"].__setitem__(
             "all_95_theorems_verified", False
         ),
+        lambda d: d["native_mtp_kernel_ledgers"]["boundary_witnesses"].pop("clear_bytes_15_to_16", None),
+        lambda d: d["native_mtp_kernel_ledgers"]["native_mtp_tariffs"].__setitem__("qwen25_7b_native_bytes", 0),
+        lambda d: d["native_mtp_kernel_ledgers"]["native_mtp_exact_constants"].__setitem__(
+            "all_75_theorems_verified", False
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)

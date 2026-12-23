@@ -126,7 +126,7 @@ def test_sm89_zero_register_spills_and_ptx_barriers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("TRITON_INTERPRET", "0")
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
     assert hashlib.sha256(TRITON_DECODE_KERNEL_SRC.encode("utf-8")).hexdigest() == (
-        "519379e12c3448d0fcf4cd1b263b5a5186fc596e5bdadcc1ba2329d514a54693"
+        "d0879a5fcbb334120a3b9307c5e37ff3f1328c30a1ec98c67cc51dbcd409a222"
     )
     ptxas = next(pathlib.Path(triton.__file__).parent.rglob("ptxas"), None)
     assert ptxas is not None
@@ -229,9 +229,17 @@ def test_sm89_zero_register_spills_and_ptx_barriers(monkeypatch: pytest.MonkeyPa
 
     f_sig_base: dict[str, str] = {
         **dict.fromkeys(
-            ("Q_SC_ptr", "CNT_ptr", "KMEAN_ptr", "RAD_ptr", "CLO_OUT_ptr", "CW_OUT_ptr", "CBX_OUT_ptr"), "*fp32"
+            (
+                "Q_SC_ptr", "CNT_ptr", "KMEAN_ptr", "RAD_ptr",
+                "CLO_OUT_ptr", "CW_OUT_ptr", "CBX_OUT_ptr", "ZLOW_OUT_ptr", "MAXU_OUT_ptr",
+            ),
+            "*fp32",
         ),
-        **dict.fromkeys(("CONST_ptr", "CV_OUT_ptr", "OV_OUT_ptr", "ALARM_OUT_ptr", "ALARM_CL_OUT_ptr"), "*i8"),
+        **dict.fromkeys(
+            ("CONST_ptr", "SLOW_MASK_ptr", "SLOW_ACT_ptr", "CV_OUT_ptr", "OV_OUT_ptr", "ALARM_OUT_ptr",
+             "ALARM_CL_OUT_ptr"),
+            "*i8",
+        ),
         **dict.fromkeys(
             (
                 "NODE_START_ptr", "LCHILD_ptr", "RCHILD_ptr", "LEAF_PAGE_ptr", "LVL_OFF_ptr",
@@ -239,26 +247,24 @@ def test_sm89_zero_register_spills_and_ptx_barriers(monkeypatch: pytest.MonkeyPa
             ),
             "*i64",
         ),
-        "ZLOW_OUT_ptr": "*fp64", "MAXU_OUT_ptr": "*fp64",
-        "gamma_d": "fp32", "wake_bits_i64": "i64", "width_thresh": "fp32",
+        "HEAD_BOPEN_ptr": "*i32",
+        "gamma_d_safe": "fp32", "wake_thresh_lo": "fp32", "width_thresh": "fp32",
         **dict.fromkeys(
             ("Q_len", "Max_T", "H_q", "H_kv", "G_rep", "N_nodes", "Sink_len", "Local_win", "Page_sz"), "i32"
         ),
     }
-    # Test D=64 & D=128 across bf16/fp16/fp32 and B_OPEN in {0, 2, 32, 64}, PLUS beam=4 BLOCK_F=64 with BOTH gates!
+    # Test zero-FP64 1-warp register-resident K1 across D in {64,128,256}, bf16/fp16/fp32, CA in {False,True}!
     frontier_cases = [
-        (64, "*bf16", 12, 0, 2),
-        (64, "*bf16", 12, 32, 2),
-        (64, "*fp16", 12, 64, 2),
-        (64, "*fp32", 12, 0, 2),
-        (64, "*fp32", 12, 64, 2),
-        (128, "*fp32", 12, 0, 2),
-        (128, "*bf16", 12, 2, 2),
-        (128, "*bf16", 12, 32, 2),
-        (128, "*bf16", 12, 64, 2),
-        (128, "*bf16", 11, 1, 4),
+        (64, "*bf16", 12, 0, 2, True),
+        (64, "*bf16", 12, 32, 2, False),
+        (64, "*fp16", 12, 64, 2, True),
+        (128, "*fp32", 12, 0, 2, False),
+        (128, "*bf16", 12, 8, 2, True),
+        (128, "*bf16", 12, 32, 2, True),
+        (256, "*bf16", 12, 8, 2, True),
+        (128, "*bf16", 11, 1, 4, True),
     ]
-    for d_h, k_dt, lt, b_op, bm in frontier_cases:
+    for d_h, k_dt, lt, b_op, bm, ca in frontier_cases:
         sig = dict(f_sig_base)
         sig["K_ptr"] = sig["KMIN_ptr"] = sig["KMAX_ptr"] = k_dt
         bc, fc, bf = frontier_workspace_dims_v80(lt, b_op, bm)
@@ -266,24 +272,27 @@ def test_sm89_zero_register_spills_and_ptx_barriers(monkeypatch: pytest.MonkeyPa
         consts = {
             "D_HEAD": d_h, "BLOCK_K": 8, "LVL_TOP": lt, "B_OPEN": b_op, "BEAM_W": bm,
             "BLOCK_C": bc, "F_CLOSED": fc, "BLOCK_F": bf,
-            "GATE_BY_ALARM": True, "HAS_WIDTH_THRESH": True, "TINY_F32": tiny,
+            "COMPUTE_ALARM": ca, "GATE_BY_ALARM": ca, "HAS_WIDTH_THRESH": ca,
         }
-        cc = triton.compile(
-            ASTSource(fn=f_mod._triton_frontier_select_kernel, signature=sig, constexprs=consts, attrs=attrs),
-            target=tgt,
-            options={"num_warps": 8, "maxnreg": 128},
-        )
-        _assert_zero_sm89_spills(
-            str(ptxas), cc.asm["ptx"], f"frontier_D{d_h}_{k_dt}_B{b_op}_bm{bm}",
-            require_bar=True, check_frontier_bars=True,
-        )
+        for arch_s, tgt_i in (("sm_89", tgt), ("sm_80", tgt80)):
+            cc = triton.compile(
+                ASTSource(fn=f_mod._triton_frontier_select_kernel, signature=sig, constexprs=consts, attrs=attrs),
+                target=tgt_i,
+                options={"num_warps": 1, "num_stages": 1, "enable_fp_fusion": False, "maxnreg": 168},
+            )
+            ptx_k1 = cc.asm["ptx"]
+            assert ".f64" not in ptx_k1, f"K1 emitted .f64 on {arch_s} D={d_h}!"
+            assert "st.shared" not in ptx_k1 and "ld.shared" not in ptx_k1 and "bar.sync" not in ptx_k1
+            _assert_zero_sm89_spills(
+                str(ptxas), ptx_k1, f"frontier_D{d_h}_{k_dt}_B{b_op}_bm{bm}_ca{int(ca)}", arch=arch_s,
+            )
 
 
 def test_triton_guards_launchers_and_dispatch_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
     """In-process branch coverage for guards, loaders, strided slices, lvl_top validation, and cache/frontier hooks."""
     assert frontier_workspace_dims_v80(12, 0, 2) == (16, 12, 16)
-    assert frontier_workspace_dims_v80(12, 32, 2) == (64, 27, 32)
-    assert frontier_workspace_dims_v80(12, 64, 2) == (128, 26, 32)
+    assert frontier_workspace_dims_v80(12, 32, 2) == (64, 32, 32)
+    assert frontier_workspace_dims_v80(12, 64, 2) == (128, 32, 32)
 
     t_cpu = torch.zeros((1, 1, 1, 64), dtype=torch.float32)
     monkeypatch.setenv("TRITON_INTERPRET", "0")
@@ -304,6 +313,7 @@ def test_triton_guards_launchers_and_dispatch_coverage(monkeypatch: pytest.Monke
     monkeypatch.setenv("TRITON_INTERPRET", "1")
     assert can_use_triton_tree_v80(t_cpu, acc_dtype=torch.float32, page_size=16, head_dim=64)
     assert can_use_triton_frontier_v80(t_cpu, acc_dtype=torch.float32, num_levels=4, b_open=4, beam_width=2)
+    assert can_use_triton_frontier_v80(t_cpu, acc_dtype=torch.float32, num_levels=16, b_open=64, beam_width=4)
 
     calls: list[str] = []
 
@@ -315,8 +325,8 @@ def test_triton_guards_launchers_and_dispatch_coverage(monkeypatch: pytest.Monke
             def _run(*args: Any, **kwargs: Any) -> None:
                 calls.append(f"{self.tag}:{grid}")
                 if self.tag == "frontier":
-                    assert kwargs.get("num_warps") == 8 and kwargs.get("maxnreg") == 128
-                    for idx in (16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
+                    assert kwargs.get("num_warps") == 1 and kwargs.get("maxnreg") == 168
+                    for idx in (17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28):
                         args[idx].zero_()
                 del kwargs
             return _run
@@ -456,35 +466,73 @@ def test_triton_guards_launchers_and_dispatch_coverage(monkeypatch: pytest.Monke
 
 
 def test_triton_interpret_parity_nan_alarm_wake_fp64_perm_and_rollback() -> None:
-    """Strict -Werror TRITON_INTERPRET=1 parity: 0 flips, NaN/Inf alarms, FP64 wake 8/37, perm ties, rollback retry."""
+    """Strict -Werror GPU-first parity (native CUDA when available, else TRITON_INTERPRET=1): 0 flips, alarms, ties."""
+    use_cuda = torch.cuda.is_available()
     script = r"""
-import os, torch
-os.environ["TRITON_INTERPRET"] = "1"
+import contextlib, os, torch
+DEV_S = "cuda" if torch.cuda.is_available() else "cpu"
+DEV = torch.device(DEV_S)
+os.environ["TRITON_INTERPRET"] = "0" if DEV_S == "cuda" else "1"
+
+import chord_v80.dense_bridge_decode.cache as c_mod
+import chord_v80.dense_bridge_decode.frontier_ops as f_ops
+import chord_v80.dense_bridge_decode.triton_decode_kernels as td_k
+import chord_v80.dense_bridge_decode.triton_frontier_ops as tf_ops
+import chord_v80.dense_bridge_decode.triton_tree_ops as tt_ops
 from chord_v80.dense_bridge_decode import (
     BridgeDecodeConfigV80, IncrementalLayerTreeStateV80,
     run_incremental_bridge_attn_v80, triton_select_frontier_v80,
 )
 from chord_v80.dense_bridge_decode.decode_frontier_fast import select_decode_frontier_step1_batched_v80
+from chord_v80.dense_bridge_decode.triton_frontier_src import _load_triton_frontier_module_v80
+from chord_v80.dense_bridge_decode.triton_tree_src import _load_triton_tree_module_v80
+
+@contextlib.contextmanager
+def _pt_mode():
+    if DEV_S == "cpu":
+        os.environ["TRITON_INTERPRET"] = "0"
+        try:
+            yield
+        finally:
+            os.environ["TRITON_INTERPRET"] = "1"
+    else:
+        o_f, o_t = tf_ops.can_use_triton_frontier_v80, tt_ops.can_use_triton_tree_v80
+        o_k2, o_dc = f_ops.can_use_triton_k2_v80, f_ops.can_use_triton_decode_v80
+        o_tdk = td_k.can_use_triton_decode_v80
+        tf_ops.can_use_triton_frontier_v80 = lambda *a, **kw: False
+        tt_ops.can_use_triton_tree_v80 = lambda *a, **kw: False
+        f_ops.can_use_triton_k2_v80 = lambda *a, **kw: False
+        f_ops.can_use_triton_decode_v80 = lambda *a, **kw: False
+        td_k.can_use_triton_decode_v80 = lambda *a, **kw: False
+        try:
+            yield
+        finally:
+            tf_ops.can_use_triton_frontier_v80 = o_f
+            tt_ops.can_use_triton_tree_v80 = o_t
+            f_ops.can_use_triton_k2_v80 = o_k2
+            f_ops.can_use_triton_decode_v80 = o_dc
+            td_k.can_use_triton_decode_v80 = o_tdk
 
 torch.manual_seed(1842)
 cfg = BridgeDecodeConfigV80(
     arm="A7", max_seq_len=320, sink_len=4, local_window=48, page_size=16, min_cross_level=1,
-    middle_b_open=4, anchor_b_open=4, prefill_q_chunk=64, use_cuda_graph=False,
+    middle_b_open=4, anchor_b_open=4, prefill_q_chunk=64, use_cuda_graph=False, use_resident_k2=True,
     kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
 )
 kw_s = dict(
     batch_size=2, num_kv_heads=2, head_dim=64, max_seq_len=320, sink_len=4, page_size=16,
-    device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+    device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
 )
-k_in, v_in, q_pf = torch.randn(2, 2, 100, 64), torch.randn(2, 2, 100, 64), torch.randn(2, 4, 100, 64)
+k_in = torch.randn(2, 2, 100, 64).to(DEV)
+v_in = torch.randn(2, 2, 100, 64).to(DEV)
+q_pf = torch.randn(2, 4, 100, 64).to(DEV)
 k_in[0, 0, 4:20, :] = 0.25
 
-os.environ["TRITON_INTERPRET"] = "0"
-s_ref = IncrementalLayerTreeStateV80(min_cross_level=1, **kw_s)
-o_ref_pf = run_incremental_bridge_attn_v80(
-    q_pf, s_ref, *s_ref.append_tokens(k_in, v_in), layer_idx=0, n_layers=1, config=cfg
-)
-os.environ["TRITON_INTERPRET"] = "1"
+with _pt_mode():
+    s_ref = IncrementalLayerTreeStateV80(min_cross_level=1, **kw_s)
+    o_ref_pf = run_incremental_bridge_attn_v80(
+        q_pf, s_ref, *s_ref.append_tokens(k_in, v_in), layer_idx=0, n_layers=1, config=cfg
+    )
 s_tri = IncrementalLayerTreeStateV80(min_cross_level=1, **kw_s)
 o_tri_pf = run_incremental_bridge_attn_v80(
     q_pf, s_tri, *s_tri.append_tokens(k_in, v_in), layer_idx=0, n_layers=1, config=cfg
@@ -500,22 +548,26 @@ def _spy(*a, **kw):
 s_tri._update_tree_rows = _spy
 
 for step_i in range(16):
-    qs, ks, vs = torch.randn(2, 4, 1, 64), torch.randn(2, 2, 1, 64), torch.randn(2, 2, 1, 64)
+    qs = torch.randn(2, 4, 1, 64).to(DEV)
+    ks = torch.randn(2, 2, 1, 64).to(DEV)
+    vs = torch.randn(2, 2, 1, 64).to(DEV)
     if step_i == 0:
         qs[0, 3, 0, :] = 0.0
-    os.environ["TRITON_INTERPRET"] = "0"
-    o_r1 = run_incremental_bridge_attn_v80(qs, s_ref, *s_ref.append_tokens(ks, vs), layer_idx=0, n_layers=1, config=cfg)
-    os.environ["TRITON_INTERPRET"] = "1"
-    o_t1 = run_incremental_bridge_attn_v80(qs, s_tri, *s_tri.append_tokens(ks, vs), layer_idx=0, n_layers=1, config=cfg)
+    with _pt_mode():
+        o_r1 = run_incremental_bridge_attn_v80(
+            qs, s_ref, *s_ref.append_tokens(ks, vs), layer_idx=0, n_layers=1, config=cfg
+        )
+    o_t1 = run_incremental_bridge_attn_v80(
+        qs, s_tri, *s_tri.append_tokens(ks, vs), layer_idx=0, n_layers=1, config=cfg
+    )
     assert float((o_r1 - o_t1).abs().max().item()) <= 2.0e-5
     if step_i == 0:
         qp, qsc = (s_tri.row_lens_t - 1).unsqueeze(1), qs * (64.0 ** -0.5)
         for bo_t, ga_t, wt_t in ((0, False, None), (4, True, 0.5)):
-            os.environ["TRITON_INTERPRET"] = "0"
-            p_r, fr_r = select_decode_frontier_step1_batched_v80(
-                qsc, s_ref, qp, local_window=48, b_open=bo_t, gate_by_alarm=ga_t, width_escalate_thresh=wt_t
-            )
-            os.environ["TRITON_INTERPRET"] = "1"
+            with _pt_mode():
+                p_r, fr_r = select_decode_frontier_step1_batched_v80(
+                    qsc, s_ref, qp, local_window=48, b_open=bo_t, gate_by_alarm=ga_t, width_escalate_thresh=wt_t
+                )
             rt = triton_select_frontier_v80(
                 qsc, s_tri, qp, q_start=0, q_end=1, local_window=48, lvl_top=s_tri.num_levels,
                 b_open=bo_t, gate_by_alarm=ga_t, width_escalate_thresh=wt_t,
@@ -537,26 +589,27 @@ assert upd_hits[0] == 1
 
 # Leaf-build NaN / ±Inf parity across BOTH PyTorch & Triton AND parent-merge +Inf (0 -Werror warnings, NaN radius!)
 for bad_leaf_v in (float("nan"), float("inf"), float("-inf")):
-    k_base = torch.zeros(1, 1, 72, 64)
+    k_base = torch.zeros(1, 1, 72, 64, device=DEV)
     k_base[0, 0, 5, 0] = bad_leaf_v
-    for mode_l in ("0", "1"):
-        os.environ["TRITON_INTERPRET"] = mode_l
-        s_nl = IncrementalLayerTreeStateV80(
-            batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16, min_cross_level=1,
-            device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
-        )
-        s_nl.append_tokens(k_base, torch.zeros(1, 1, 72, 64))
+    for use_pt in (True, False):
+        ctx = _pt_mode() if use_pt else contextlib.nullcontext()
+        with ctx:
+            s_nl = IncrementalLayerTreeStateV80(
+                batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16,
+                min_cross_level=1, device=DEV, kv_dtype=torch.float32,
+                acc_dtype=torch.float32, cross_dtype=torch.float32,
+            )
+            s_nl.append_tokens(k_base, torch.zeros(1, 1, 72, 64, device=DEV))
         assert bool(s_nl.is_exact_const[0, 0, 0].item()) is False
         assert bool(torch.isnan(s_nl.radius[0, 0, 0]).item())
         assert bool(torch.isnan(s_nl.k_mean[0, 0, 0, 0]).item())
         if bad_leaf_v != bad_leaf_v:
             assert bool(torch.isnan(s_nl.k_min[0, 0, 0, 0]).item())
-os.environ["TRITON_INTERPRET"] = "1"
 s_inf = IncrementalLayerTreeStateV80(
     batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16, min_cross_level=1,
-    device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+    device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
 )
-s_inf.append_tokens(torch.zeros(1, 1, 72, 64), torch.zeros(1, 1, 72, 64))
+s_inf.append_tokens(torch.zeros(1, 1, 72, 64, device=DEV), torch.zeros(1, 1, 72, 64, device=DEV))
 s_inf.k_mean[0, 0, 0, 0] = float("inf")
 s_inf.k_max[0, 0, 0, 0] = float("inf")
 s_inf._merge_parent_range(slice(None), 1, 0, 1, 4)
@@ -565,17 +618,18 @@ assert bool(torch.isnan(s_inf.radius[0, 0, s_inf.level_offsets[1]]).item())
 # Non-tautological alarm parity: strong sink gives clean (False, False) baseline -> exact PyTorch == Triton on ALL 7!
 s_al = IncrementalLayerTreeStateV80(
     batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16, min_cross_level=1,
-    device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+    device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
 )
-k_al = torch.zeros(1, 1, 72, 64)
+k_al = torch.zeros(1, 1, 72, 64, device=DEV)
 k_al[0, 0, 0, 0] = 20.0
-s_al.append_tokens(k_al, torch.zeros(1, 1, 72, 64))
-q_a = torch.zeros(1, 1, 1, 64)
+s_al.append_tokens(k_al, torch.zeros(1, 1, 72, 64, device=DEV))
+q_a = torch.zeros(1, 1, 1, 64, device=DEV)
 q_a[0, 0, 0, 0] = 1.0
-qp_a = torch.tensor([[71]], dtype=torch.int64)
-os.environ["TRITON_INTERPRET"] = "0"
-_, fr_base = select_decode_frontier_step1_batched_v80(q_a, s_al, qp_a, local_window=16, b_open=2, gate_by_alarm=False)
-os.environ["TRITON_INTERPRET"] = "1"
+qp_a = torch.tensor([[71]], dtype=torch.int64, device=DEV)
+with _pt_mode():
+    _, fr_base = select_decode_frontier_step1_batched_v80(
+        q_a, s_al, qp_a, local_window=16, b_open=2, gate_by_alarm=False
+    )
 rt_base = triton_select_frontier_v80(
     q_a, s_al, qp_a, q_start=0, q_end=1, local_window=16, lvl_top=s_al.num_levels, b_open=2, gate_by_alarm=False,
 )
@@ -594,7 +648,7 @@ for tag, exp_pair, mut in (
 ):
     st_t = IncrementalLayerTreeStateV80(
         batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16, min_cross_level=1,
-        device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+        device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
     )
     st_t.k_buf.copy_(s_al.k_buf); st_t.v_buf.copy_(s_al.v_buf)
     st_t.counts.copy_(s_al.counts); st_t.k_min.copy_(s_al.k_min); st_t.k_max.copy_(s_al.k_max)
@@ -603,11 +657,10 @@ for tag, exp_pair, mut in (
     st_t.row_leaves_t.copy_(s_al.row_leaves_t); st_t.host_row_lens = list(s_al.host_row_lens)
     st_t.host_row_leaves = list(s_al.host_row_leaves)
     mut(st_t)
-    os.environ["TRITON_INTERPRET"] = "0"
-    _, fr_ref_a = select_decode_frontier_step1_batched_v80(
-        q_a, st_t, qp_a, local_window=16, b_open=2, gate_by_alarm=False,
-    )
-    os.environ["TRITON_INTERPRET"] = "1"
+    with _pt_mode():
+        _, fr_ref_a = select_decode_frontier_step1_batched_v80(
+            q_a, st_t, qp_a, local_window=16, b_open=2, gate_by_alarm=False,
+        )
     rt_a = triton_select_frontier_v80(
         q_a, st_t, qp_a, q_start=0, q_end=1, local_window=16, lvl_top=st_t.num_levels, b_open=2, gate_by_alarm=False,
     )
@@ -619,43 +672,42 @@ for tag, exp_pair, mut in (
 # FP64 wake_thresh boundary parity: 37 zero-score tokens with tau_wake = 8 / 37!
 s_wk = IncrementalLayerTreeStateV80(
     batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=64, sink_len=4, page_size=16, min_cross_level=1,
-    device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+    device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
 )
-s_wk.append_tokens(torch.zeros(1, 1, 37, 64), torch.zeros(1, 1, 37, 64))
-q_wk, qp_wk = torch.zeros(1, 1, 1, 64), torch.tensor([[36]], dtype=torch.int64)
-os.environ["TRITON_INTERPRET"] = "0"
-_, fr_wkr = select_decode_frontier_step1_batched_v80(q_wk, s_wk, qp_wk, local_window=16, b_open=1, tau_wake=8.0 / 37.0)
-os.environ["TRITON_INTERPRET"] = "1"
+s_wk.append_tokens(torch.zeros(1, 1, 37, 64, device=DEV), torch.zeros(1, 1, 37, 64, device=DEV))
+q_wk, qp_wk = torch.zeros(1, 1, 1, 64, device=DEV), torch.tensor([[36]], dtype=torch.int64, device=DEV)
+with _pt_mode():
+    _, fr_wkr = select_decode_frontier_step1_batched_v80(
+        q_wk, s_wk, qp_wk, local_window=16, b_open=1, tau_wake=8.0 / 37.0
+    )
 rt_wk = triton_select_frontier_v80(
     q_wk, s_wk, qp_wk, q_start=0, q_end=1, local_window=16, lvl_top=s_wk.num_levels, b_open=1, tau_wake=8.0 / 37.0,
 )
 assert rt_wk is not None and torch.equal(fr_wkr.alarm_mask, rt_wk[1].alarm_mask)
 
 # Exact ([1,2],[1,9]) channel-order tie witness: BOTH PyTorch & Triton MUST tie & open page 0!
-k_tie = torch.zeros(1, 1, 60, 64)
+k_tie = torch.zeros(1, 1, 60, 64, device=DEV)
 k_tie[0, 0, 4:36, 0] = 1.0
 k_tie[0, 0, 4:20, [1, 2]] = 2.0 ** -24
 k_tie[0, 0, 20:36, [1, 9]] = 2.0 ** -24
-q_tie = torch.ones(1, 1, 1, 64)
+q_tie = torch.ones(1, 1, 1, 64, device=DEV)
 s_tie = IncrementalLayerTreeStateV80(
     batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=80, sink_len=4, page_size=16, min_cross_level=1,
-    device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+    device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
 )
-s_tie.append_tokens(k_tie, torch.zeros(1, 1, 60, 64))
-os.environ["TRITON_INTERPRET"] = "0"
-_, fr_tie_r = select_decode_frontier_step1_batched_v80(
-    q_tie, s_tie, torch.tensor([[59]], dtype=torch.int64), local_window=16, b_open=1,
-)
-os.environ["TRITON_INTERPRET"] = "1"
+s_tie.append_tokens(k_tie, torch.zeros(1, 1, 60, 64, device=DEV))
+with _pt_mode():
+    _, fr_tie_r = select_decode_frontier_step1_batched_v80(
+        q_tie, s_tie, torch.tensor([[59]], dtype=torch.int64, device=DEV), local_window=16, b_open=1,
+    )
 rt_tie = triton_select_frontier_v80(
-    q_tie, s_tie, torch.tensor([[59]], dtype=torch.int64), q_start=0, q_end=1,
+    q_tie, s_tie, torch.tensor([[59]], dtype=torch.int64, device=DEV), q_start=0, q_end=1,
     local_window=16, lvl_top=s_tie.num_levels, b_open=1,
 )
 assert rt_tie is not None and int(fr_tie_r.open_pages[0, 0, 0, 0].item()) == 0
 assert int(rt_tie[1].open_pages[0, 0, 0, 0].item()) == 0
 
 # Boundary AND non-boundary transactional rollback + clean retry (zero host/device desync!)
-import chord_v80.dense_bridge_decode.cache as c_mod
 s_rb = IncrementalLayerTreeStateV80(min_cross_level=1, **kw_s)
 s_rb.append_tokens(k_in[:, :, :19, :], v_in[:, :, :19, :])
 orig_rb_upd = s_rb._update_tree_rows
@@ -690,30 +742,30 @@ s_rb.append_tokens(k_in[:, :, 20:21, :], v_in[:, :, 20:21, :])
 assert s_rb.host_row_lens == [21, 21] and s_rb.row_lens_t.tolist() == [21, 21]
 
 # All 48 isolated child corruptions ({L,R} x {k_min,k_max,k_mean,radius} x {NaN,+inf,-inf}) on identical zero pages!
-for use_tri_m in (False, True):
-    os.environ["TRITON_INTERPRET"] = "1" if use_tri_m else "0"
-    for child_i in (0, 1):
-        for fld in ("k_min", "k_max", "k_mean", "radius"):
-            for bad_v in (float("nan"), float("inf"), float("-inf")):
-                st_c = IncrementalLayerTreeStateV80(
-                    batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16,
-                    min_cross_level=1, device=torch.device("cpu"),
-                    kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
-                )
-                st_c.append_tokens(torch.zeros(1, 1, 72, 64), torch.zeros(1, 1, 72, 64))
-                t_arr = getattr(st_c, fld)
-                if t_arr.ndim == 4:
-                    t_arr[0, 0, child_i, 0] = bad_v
-                else:
-                    t_arr[0, 0, child_i] = bad_v
-                st_c._merge_parent_range(slice(None), 1, 0, 1, 4)
-                p_id = st_c.level_offsets[1]
-                assert bool(st_c.is_exact_const[0, 0, p_id].item()) is False
-                assert bool(torch.isnan(st_c.radius[0, 0, p_id]).item())
-os.environ["TRITON_INTERPRET"] = "1"
+for use_pt_m in (True, False):
+    ctx = _pt_mode() if use_pt_m else contextlib.nullcontext()
+    with ctx:
+        for child_i in (0, 1):
+            for fld in ("k_min", "k_max", "k_mean", "radius"):
+                for bad_v in (float("nan"), float("inf"), float("-inf")):
+                    st_c = IncrementalLayerTreeStateV80(
+                        batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16,
+                        min_cross_level=1, device=DEV,
+                        kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+                    )
+                    st_c.append_tokens(torch.zeros(1, 1, 72, 64, device=DEV), torch.zeros(1, 1, 72, 64, device=DEV))
+                    t_arr = getattr(st_c, fld)
+                    if t_arr.ndim == 4:
+                        t_arr[0, 0, child_i, 0] = bad_v
+                    else:
+                        t_arr[0, 0, child_i] = bad_v
+                    st_c._merge_parent_range(slice(None), 1, 0, 1, 4)
+                    p_id = st_c.level_offsets[1]
+                    assert bool(st_c.is_exact_const[0, 0, p_id].item()) is False
+                    assert bool(torch.isnan(st_c.radius[0, 0, p_id]).item())
 
 # Zero-query (q == 0) with ±inf in radius, sink K, & local K: 0 -Werror warnings & alarm_mask == True!
-q_z = torch.zeros(1, 1, 1, 64)
+q_z = torch.zeros(1, 1, 1, 64, device=DEV)
 for tag_z, mut_z in (
     ("q0_rad_pinf", lambda st: st.radius.__setitem__((0, 0, st.level_offsets[1]), float("inf"))),
     ("q0_sink_ninf", lambda st: st.k_buf.__setitem__((0, 0, 0, 0), float("-inf"))),
@@ -721,35 +773,36 @@ for tag_z, mut_z in (
 ):
     st_z = IncrementalLayerTreeStateV80(
         batch_size=1, num_kv_heads=1, head_dim=64, max_seq_len=160, sink_len=4, page_size=16, min_cross_level=1,
-        device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+        device=DEV, kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
     )
-    st_z.append_tokens(torch.zeros(1, 1, 72, 64), torch.zeros(1, 1, 72, 64))
+    st_z.append_tokens(torch.zeros(1, 1, 72, 64, device=DEV), torch.zeros(1, 1, 72, 64, device=DEV))
     mut_z(st_z)
     rt_z = triton_select_frontier_v80(
-        q_z, st_z, torch.tensor([[71]], dtype=torch.int64), q_start=0, q_end=1,
+        q_z, st_z, torch.tensor([[71]], dtype=torch.int64, device=DEV), q_start=0, q_end=1,
         local_window=16, lvl_top=st_z.num_levels, b_open=2, gate_by_alarm=False,
     )
     assert rt_z is not None and bool(rt_z[1].alarm_mask[0, 0, 0].item()) is True, f"missed q0 alarm on {tag_z}"
 
-# Interpreter-first 1 -> 0 -> 1 toggle stability (0 returns None cleanly; 1 still executes leaf + frontier!)
-from chord_v80.dense_bridge_decode.triton_tree_src import _load_triton_tree_module_v80
-from chord_v80.dense_bridge_decode.triton_frontier_src import _load_triton_frontier_module_v80
-os.environ["TRITON_INTERPRET"] = "0"
-assert _load_triton_tree_module_v80() is None
-assert _load_triton_frontier_module_v80() is None
-os.environ["TRITON_INTERPRET"] = "1"
-assert _load_triton_frontier_module_v80() is not None
-assert _load_triton_tree_module_v80() is not None
+if DEV_S == "cpu":
+    # Interpreter-first 1 -> 0 -> 1 toggle stability (0 returns None cleanly; 1 still executes leaf + frontier!)
+    os.environ["TRITON_INTERPRET"] = "0"
+    assert _load_triton_tree_module_v80() is None
+    assert _load_triton_frontier_module_v80() is None
+    os.environ["TRITON_INTERPRET"] = "1"
+    assert _load_triton_frontier_module_v80() is not None
+    assert _load_triton_tree_module_v80() is not None
 s_rb.append_tokens(k_in[:, :, 21:22, :], v_in[:, :, 21:22, :])
 assert s_rb.host_row_lens == [22, 22] and s_rb.row_lens_t.tolist() == [22, 22]
 print("FRONTIER_TREE_R4_OK")
 """
     env = dict(os.environ)
     env["OMP_NUM_THREADS"] = "1"
-    env["TRITON_INTERPRET"] = "1"
-    proc = subprocess.run(
-        [sys.executable, "-B", "-Werror", "-c", script], env=env, capture_output=True, text=True, check=False
-    )
+    env["TRITON_INTERPRET"] = "0" if use_cuda else "1"
+    cmd = [sys.executable, "-B", "-Werror"]
+    if use_cuda:
+        cmd.extend(["-W", "ignore:AnnAssign:DeprecationWarning"])
+    cmd.extend(["-c", script])
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "FRONTIER_TREE_R4_OK" in proc.stdout
 

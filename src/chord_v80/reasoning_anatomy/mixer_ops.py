@@ -480,8 +480,13 @@ def step_full_attn_mixer_v80(
     cur_slot.scatter_(1, pos_safe.view(bsz, 1), cur_val)
     vis = kv_valid | cur_slot
 
-    if dyadic_attn is not None and not return_attn_weights:
-        out_h = run_dyadic_step_v80(dyadic_attn, q, k_cache, v_cache, pos_safe, t_lim=t_lim)
+    if dyadic_attn is not None:
+        if return_attn_weights:
+            out_h, attn_w_d = run_dyadic_step_v80(
+                dyadic_attn, q, k_cache, v_cache, pos_safe, t_lim=t_lim, kv_vis=vis, return_attn_weights=True
+            )
+            return mixer.o_proj((out_h * torch.sigmoid(gate)).reshape(bsz, 1, n_q * d_h)), attn_w_d
+        out_h = run_dyadic_step_v80(dyadic_attn, q, k_cache, v_cache, pos_safe, t_lim=t_lim, kv_vis=vis)
         return mixer.o_proj((out_h * torch.sigmoid(gate)).reshape(bsz, 1, n_q * d_h))
 
     rep = n_q // n_kv
@@ -499,11 +504,7 @@ def step_full_attn_mixer_v80(
         has_any = vis_4d.any(dim=-1, keepdim=True)
         scores_safe = torch.where(has_any, scores, torch.zeros_like(scores))
         attn_w = torch.where(has_any, torch.softmax(scores_safe, dim=-1), torch.zeros_like(scores_safe))
-        out_h = (
-            run_dyadic_step_v80(dyadic_attn, q, k_cache, v_cache, pos_safe, t_lim=t_lim)
-            if dyadic_attn is not None
-            else torch.matmul(attn_w, vh).to(dtype=orig_dt).permute(0, 2, 1, 3)
-        )
+        out_h = torch.matmul(attn_w, vh).to(dtype=orig_dt).permute(0, 2, 1, 3)
 
     out = mixer.o_proj((out_h * torch.sigmoid(gate)).reshape(bsz, 1, n_q * d_h))
     if return_attn_weights:

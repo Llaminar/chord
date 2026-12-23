@@ -78,7 +78,9 @@ def _triton_append_kv_step1_kernel(
     if HAS_VM:
         do_write = tl.load(VM_ptr + b_idx) != 0
     p0 = tl.load(ROW_LENS_ptr + b_idx).to(tl.int64)
-    if do_write:
+    in_cap = (p0 >= 0) & (p0 < max_t64)
+    can_w = do_write & in_cap
+    if can_w:
         for h_idx in range(0, H_kv):
             bh = b_idx * h_kv64 + h_idx
             src_o = bh * D_HEAD + d_offs
@@ -88,7 +90,7 @@ def _triton_append_kv_step1_kernel(
             tl.store(K_BUF_ptr + dst_o, k_v)
             tl.store(V_BUF_ptr + dst_o, v_v)
     tl.debug_barrier()
-    if do_write:
+    if can_w:
         tl.store(ROW_LENS_ptr + b_idx, p0 + 1)
 
 

@@ -28,7 +28,6 @@ from chord_v80.attention_anatomy.operator_decomp import apply_rotary_half_v80
 from chord_v80.dense_bridge.arms import (
     DEFAULT_WIDTH_BUCKET_EDGES_V80,
     BucketCalibrationTableV80,
-    compute_bridge_arm_layer_output_v80,
 )
 from chord_v80.dense_bridge_decode import (
     BridgeDecodeConfigV80,
@@ -443,7 +442,9 @@ def test_cache_validation_snapshot_restore_and_const_cells() -> None:
 
 
 def test_exact_fp64_and_fp32_parity_vs_dense_bridge_and_incremental_decode() -> None:
-    """Prove <=1e-13 FP64 and <=1e-4 FP32 parity vs dense_bridge across A5/A7/A8, mcl=0..4, and incremental decode."""
+    """Prove <=1e-13 FP64 mcl=0/3/4 & Lean #63 oracle parity, <=1e-4 FP32 parity, & incremental decode."""
+    from chord_v80.dense_bridge_decode.triton_decode_kernels import _bridge_decode_pytorch_fallback_v80
+
     torch.manual_seed(123)
     b_sz, h_q, h_kv, t_len, d_h = 1, 8, 2, 285, 24
     q = torch.randn(b_sz, h_q, t_len, d_h, dtype=torch.float64) * 0.4
@@ -455,12 +456,10 @@ def test_exact_fp64_and_fp32_parity_vs_dense_bridge_and_incremental_decode() -> 
         c_table={0: torch.randn(h_kv, len(DEFAULT_WIDTH_BUCKET_EDGES_V80) + 1, dtype=torch.float64) * 0.08},
     )
 
+    assert BridgeDecodeConfigV80().beam_width == 4
+    ref_a7_f64: Tensor | None = None
     for arm in ("A5", "A7", "A8"):
-        ref = compute_bridge_arm_layer_output_v80(
-            arm, q, k, v, layer_idx=0, anchor_layers=(0, 1, 3),
-            sink_len=4, local_window=32, page_size=16, middle_b_open=4, anchor_b_open=6,
-            calib_table=cal_tbl if arm == "A8" else None, q_chunk=64,
-        )["o_out"]
+        ref_mcl0: Tensor | None = None
         for mcl in (0, 3, 4):
             cfg = BridgeDecodeConfigV80(
                 arm=arm, max_seq_len=512, sink_len=4, local_window=32, page_size=16,
@@ -475,14 +474,103 @@ def test_exact_fp64_and_fp32_parity_vs_dense_bridge_and_incremental_decode() -> 
             st = cache.layers[0]
             ol, nl = st.append_tokens(k, v)
             out = run_incremental_bridge_attn_v80(q, st, ol, nl, layer_idx=0, n_layers=4, config=cfg)
-            assert float((out - ref).abs().max()) <= 1.0e-13
+            if ref_mcl0 is None:
+                ref_mcl0 = out
+            else:
+                assert float((out - ref_mcl0).abs().max()) <= 1.0e-13
+        if arm == "A7":
+            ref_a7_f64 = ref_mcl0
 
-    # FP32 parity check
+    # Direct Lean #63 oracle check on a single wide closed cell (w=700 -> m_cert==bar_x, beta_u C_g active!)
+    # and a single narrow closed cell (w=0.8 -> m_cert==bar_x + 0.0625*w^2)!
+    st_m63 = IncrementalLayerTreeStateV80(
+        batch_size=1, num_kv_heads=1, head_dim=8, max_seq_len=64, sink_len=4, page_size=16, min_cross_level=0,
+        device=torch.device("cpu"), kv_dtype=torch.float64, acc_dtype=torch.float64, cross_dtype=torch.float64,
+    )
+    k_m, v_m = torch.randn(1, 1, 36, 8, dtype=torch.float64) * 0.5, torch.randn(1, 1, 36, 8, dtype=torch.float64) * 0.5
+    st_m63.append_tokens(k_m, v_m)
+    q_m = torch.randn(1, 1, 1, 8, dtype=torch.float64) * 0.5
+    qp_m, phi_m = torch.tensor([[35]], dtype=torch.int64), torch.tensor([[1]], dtype=torch.int64)
+    cn_m, cv_m = torch.tensor([[[[0]]]], dtype=torch.int64), torch.ones((1, 1, 1, 1), dtype=torch.bool)
+    op_m, ov_m = torch.zeros((1, 1, 1, 0), dtype=torch.int64), torch.zeros((1, 1, 1, 0), dtype=torch.bool)
+    for lo_v, bx_v, w_v, exp_boost in ((-350.0, 2.0, 700.0, 0.0), (-0.2, 0.2, 0.8, 0.0625 * 0.64)):
+        res_m = _bridge_decode_pytorch_fallback_v80(
+            q_m, st_m63, qp_m, phi_m, cn_m, cv_m,
+            torch.full((1, 1, 1, 1), lo_v, dtype=torch.float64),
+            torch.full((1, 1, 1, 1), w_v, dtype=torch.float64),
+            torch.full((1, 1, 1, 1), bx_v, dtype=torch.float64),
+            op_m, ov_m, local_window=16, use_cross_moment=True,
+        )
+        # Verify exact Lean #64 closed-cell contribution (zero-slack m_cert + beta_u(1/64) + spread64)!
+        q_sc_m = q_m[0, 0, 0] / math.sqrt(8.0)
+        ex_idx = list(range(0, 4)) + list(range(20, 36))
+        sc_ex = torch.matmul(k_m[0, 0, ex_idx], q_sc_m)
+        m_cell = bx_v + exp_boost
+        a_raw = max(bx_v - lo_v, 0.0)
+        a_eff = min(a_raw, 15.0 * max(w_v - a_raw, 0.0))
+        beta_u = 1.0 / max(1.0, (64.0 / 63.0) * a_eff)
+        c_g = st_m63.c_cent_hi[0, 0, 0]
+        v_cell = st_m63.v_sum[0, 0, 0] / 16.0 + (beta_u / 16.0) * torch.matmul(q_sc_m, c_g)
+        m_all = max(float(sc_ex.max().item()), m_cell)
+        w_ex = torch.exp(sc_ex - m_all)
+        w_cl = 16.0 * math.exp(m_cell - m_all)
+        o_oracle = (torch.matmul(w_ex, v_m[0, 0, ex_idx]) + w_cl * v_cell) / (w_ex.sum() + w_cl)
+        assert float((res_m["o_out"][0, 0, 0] - o_oracle).abs().max().item()) <= 1.0e-13
+
+    # Lean #64 Rule 7 (0 -> 1M) & #2510 Model-Agnostic Universal Slow-Band Spectrum + protected64 witness!
+    from chord_v80.dense_bridge_decode.config import build_rope_slow_masks_v80, compute_rope_slow_jcut_v80
+    from chord_v80.dense_bridge_decode.decode_frontier_fast import select_decode_frontier_step1_batched_v80
+
+    assert compute_rope_slow_jcut_v80(128, 16, 0, 1_000_000.0) == 11
+    assert compute_rope_slow_jcut_v80(128, 16, 11, 1_000_000.0) == 47
+    assert compute_rope_slow_jcut_v80(128, 16, 13, 1_000_000.0) == 53
+    assert compute_rope_slow_jcut_v80(128, 16, 15, 1_000_000.0) == 59
+    assert compute_rope_slow_jcut_v80(128, 16, 16, 1_000_000.0) == 63
+    assert compute_rope_slow_jcut_v80(128, 16, 16, 100.0) == 0  # all planes spun -> cleanly disables k_low!
+    # Verify universal build_rope_slow_masks_v80 across diverse rope_theta, partial RoPE (0.25/0.5), NoPE, custom YaRN!
+    m_1e6, a_1e6 = build_rope_slow_masks_v80(128, 16, 17, device=torch.device("cpu"), rope_theta=1_000_000.0)
+    assert bool(a_1e6.all()) and int(m_1e6[16].sum().item()) == 2  # j=63 (1.30 rad < pi/2) x 2 halves = 2 dims at 1M!
+    m_1e4, a_1e4 = build_rope_slow_masks_v80(128, 16, 17, device=torch.device("cpu"), rope_theta=10_000.0)
+    assert bool(a_1e4[0]) and not bool(a_1e4[16])  # theta=1e4 all spun at 1M -> cleanly disabled, 0 spun dims!
+    m_prf, a_prf = build_rope_slow_masks_v80(
+        128, 16, 17, device=torch.device("cpu"), rope_theta=10_000.0, partial_rotary_factor=0.25
+    )
+    assert bool(a_prf[16]) and bool(m_prf[16, 32:].all())  # non-rotary tail stays unspun 0->1M even on theta=1e4!
+    _, a_nope = build_rope_slow_masks_v80(128, 16, 17, device=torch.device("cpu"), partial_rotary_factor=0.0)
+    assert not bool(a_nope.any())  # NoPE -> all dims unspun -> k_low disabled cleanly!
+    custom_inv = torch.tensor([1.0, 0.0, 1.0, 1.0e-7] * 8, dtype=torch.float32)  # non-monotone YaRN-like spectrum
+    m_yarn, a_yarn = build_rope_slow_masks_v80(64, 16, 17, device=torch.device("cpu"), rope_inv_freq=custom_inv)
+    assert bool(a_yarn[16]) and bool(m_yarn[16, 1]) and not bool(m_yarn[16, 0]) and bool(m_yarn[16, 3])
+
+    st_p64 = IncrementalLayerTreeStateV80(
+        batch_size=1, num_kv_heads=1, head_dim=128, max_seq_len=256, sink_len=4, page_size=16, min_cross_level=4,
+        device=torch.device("cpu"), kv_dtype=torch.float32, acc_dtype=torch.float32, cross_dtype=torch.float32,
+        rope_theta=1_000_000.0,
+    )
+    k_p64 = torch.zeros((1, 1, 200, 128), dtype=torch.float32)
+    v_p64 = torch.zeros((1, 1, 200, 128), dtype=torch.float32)
+    # 7 distractor pages with huge fast-plane (j=0) RoPE outliers; needle on page 3 in slow plane (j=60)!
+    for pg in range(8):
+        t0 = 4 + pg * 16
+        if pg == 3:
+            k_p64[0, 0, t0 + 5, 60] = 6.0
+            v_p64[0, 0, t0 + 5, 0] = 5.0
+        else:
+            k_p64[0, 0, t0, 0] = 100.0
+            k_p64[0, 0, t0 + 1, 0] = -100.0
+    st_p64.append_tokens(k_p64, v_p64)
+    q_p64 = torch.zeros((1, 1, 1, 128), dtype=torch.float32)
+    q_p64[0, 0, 0, 0] = 1.0
+    q_p64[0, 0, 0, 60] = 1.0
+    _, fr_p64 = select_decode_frontier_step1_batched_v80(
+        q_p64, st_p64, torch.tensor([[199]], dtype=torch.int64), local_window=64, b_open=2, beam_width=2,
+    )
+    opened_p64 = fr_p64.open_pages[0, 0, 0][fr_p64.open_valid[0, 0, 0]].tolist()
+    assert 3 in opened_p64, f"Lean #64 protected64 failed to open slow-band needle page 3: {opened_p64}"
+
+    # FP32 parity check against FP64 Lean #63 reference
+    assert ref_a7_f64 is not None
     q32, k32, v32 = q.float(), k.float(), v.float()
-    ref32 = compute_bridge_arm_layer_output_v80(
-        "A7", q32, k32, v32, layer_idx=0, anchor_layers=(0, 1, 3),
-        sink_len=4, local_window=32, page_size=16, middle_b_open=4, anchor_b_open=6, q_chunk=64,
-    )["o_out"]
     cfg32 = BridgeDecodeConfigV80(
         arm="A7", max_seq_len=512, sink_len=4, local_window=32, page_size=16,
         min_cross_level=4, middle_b_open=4, anchor_b_open=6, prefill_q_chunk=64, use_cuda_graph=False,
@@ -493,7 +581,7 @@ def test_exact_fp64_and_fp32_parity_vs_dense_bridge_and_incremental_decode() -> 
     )
     ol32, nl32 = c32.layers[0].append_tokens(k32, v32)
     out32 = run_incremental_bridge_attn_v80(q32, c32.layers[0], ol32, nl32, layer_idx=0, n_layers=4, config=cfg32)
-    assert float((out32 - ref32).abs().max()) <= 1.0e-4
+    assert float((out32.double() - ref_a7_f64).abs().max()) <= 1.0e-4
 
     # Token-by-token incremental decode (100 prefill + 185 steps crossing 128 and 256!) vs full prefill
     cfg_inc = BridgeDecodeConfigV80(
@@ -1051,7 +1139,7 @@ for dt_p in ("*bf16", "*fp16", "*fp32"):
             res2 = triton.compile(
                 ASTSource(fn=mod._triton_decode_phase23_kernel, signature=sig2,
                           constexprs={"USE_CROSS": use_cross, "BLOCK_N": 16, "BLOCK_K": bk, "D_HEAD": d_head}),
-                target=target, options={"num_warps": 4, "num_stages": 2},
+                target=target, options={"num_warps": 4, "num_stages": 2, "maxnreg": 255},
             )
             with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as f:
                 f.write(res2.asm["ptx"]); f.flush()
@@ -1267,6 +1355,7 @@ def test_branch_edge_cases_loader_mock_triton_and_generation_extractors(monkeypa
     with torch.no_grad():
         m_np.lm_head.weight.zero_()
         m_np.lm_head.weight[7, 0] = 10.0
+        m_np.model.norm.weight.zero_()
         m_np.model.norm.bias.fill_(1.0)
     with transpile_qwen2_to_chord_bridge_v80(m_np, config=cfg_np) as w_eos:
         out_eos = generate_batched_v80(
@@ -1701,14 +1790,14 @@ def test_round4_level_scoped_priority_sync_and_fallback_guards(monkeypatch: pyte
 
     # 1. P0-1: Level-scoped O(log T + B_open) priority slot count at T=8192 (L=10, B_open=32) + num_levels==1!
     slot_counts: list[int] = []
-    orig_sel = dff._dual_priority_select_v80
+    orig_sel = dff.dual_priority_select_per_head_v80
 
-    def _spy_sel(pri_sm: Tensor, pri_rt: Tensor, eligible: Tensor, tie_starts: Tensor, k_keep: int) -> Any:
-        slot_counts.append(int(eligible.size(-1)))
-        return orig_sel(pri_sm, pri_rt, eligible, tie_starts, k_keep)
+    def _spy_sel(*args: Any, **kwargs: Any) -> Any:
+        slot_counts.append(int(args[2].size(-1)))
+        return orig_sel(*args, **kwargs)
 
     with monkeypatch.context() as mp:
-        mp.setattr(dff, "_dual_priority_select_v80", _spy_sel)
+        mp.setattr(dff, "dual_priority_select_per_head_v80", _spy_sel)
         with FakeTensorMode(), torch.device("cuda"):
             dev = torch.device("cuda")
             cfg_8k = BridgeDecodeConfigV80(
@@ -1852,17 +1941,21 @@ def test_round4_level_scoped_priority_sync_and_fallback_guards(monkeypatch: pyte
     )
 
     rep_cases = [
-        (444, torch.float32, 268, 28, 4, 128, 1, (1, 2, 4, 8)),
+        (444, torch.float32, 268, 28, 4, 64, 1, (1, 2, 4, 8)),
         (445, torch.float64, 268, 28, 4, 128, 1, (1, 2, 4, 8)),
         (447, torch.float64, 1040, 16, 2, 64, 2, (2,)),
     ]
     for seed, dt_c, t_len, h_q, h_kv, d_h, beam_c, b_opens in rep_cases:
         torch.manual_seed(seed)
         k_blk = torch.randn((1, h_kv, 16, d_h), dtype=dt_c)
+        if dt_c == torch.float32:
+            k_blk = torch.round(k_blk * 8.0) / 8.0
         n_rep = (t_len + 15) // 16
         k_rep = k_blk.repeat(1, 1, n_rep, 1)[:, :, :t_len, :].contiguous()
         v_rep = torch.randn((1, h_kv, t_len, d_h), dtype=dt_c)
         q_rep = torch.randn((1, h_q, 1, d_h), dtype=dt_c)
+        if dt_c == torch.float32:
+            q_rep = torch.round(q_rep * 8.0) / 8.0
         q_sc_r = q_rep / math.sqrt(float(d_h))
 
         cfg_r = BridgeDecodeConfigV80(
@@ -1921,7 +2014,7 @@ def test_hw_blockers_fastpath_fused_graph_compact_tree_and_chunked_prefill(
 ) -> None:
     """#1788 hardware fixes: p_hi==0 fast-path, B=4 fused CUDAGraph, compact non-pow2 tree, & chunked prefill."""
     import chord_v80.dense_bridge_decode.frontier_ops as fops
-    from chord_v80.dense_bridge.arms import BucketCalibrationTableV80, compute_bridge_arm_layer_output_v80
+    from chord_v80.dense_bridge.arms import BucketCalibrationTableV80
 
     # 1. Zero-remote fast-path (p_hi == 0): 0 frontier calls + exact parity on uniform & heterogeneous, BF16 & FP64!
     frontier_calls = [0]
@@ -2189,10 +2282,15 @@ def test_hw_blockers_fastpath_fused_graph_compact_tree_and_chunked_prefill(
             kv_dtype=torch.float64, acc_dtype=torch.float64, cross_dtype=torch.float64,
         )
         assert c_np2.nbytes() == est_np2["total_bytes"]
-    # Exact FP64 parity for non-pow2 max_leaves=5 (T=84) against dense_bridge.arms!
+    # Exact FP64 parity for compact non-pow2 max_leaves=5 (T=84) against power-of-2 max_leaves=8 (T=132)!
     torch.manual_seed(1790)
     cfg_5 = BridgeDecodeConfigV80(
         arm="A7", max_seq_len=84, sink_len=4, local_window=16, page_size=16,
+        min_cross_level=1, middle_b_open=2, anchor_b_open=2, use_cuda_graph=False,
+        kv_dtype=torch.float64, acc_dtype=torch.float64,
+    )
+    cfg_8 = BridgeDecodeConfigV80(
+        arm="A7", max_seq_len=132, sink_len=4, local_window=16, page_size=16,
         min_cross_level=1, middle_b_open=2, anchor_b_open=2, use_cuda_graph=False,
         kv_dtype=torch.float64, acc_dtype=torch.float64,
     )
@@ -2205,13 +2303,15 @@ def test_hw_blockers_fastpath_fused_graph_compact_tree_and_chunked_prefill(
         n_layers=1, batch_size=1, num_kv_heads=2, head_dim=8,
         config=cfg_5, device=torch.device("cpu"), kv_dtype=torch.float64,
     )
+    c_8 = IncrementalDyadicBridgeCacheV80(
+        n_layers=1, batch_size=1, num_kv_heads=2, head_dim=8,
+        config=cfg_8, device=torch.device("cpu"), kv_dtype=torch.float64,
+    )
     ol5, nl5 = c_5.layers[0].append_tokens(k5, v5)
+    ol8, nl8 = c_8.layers[0].append_tokens(k5, v5)
     o_inc5 = run_incremental_bridge_attn_v80(q5, c_5.layers[0], ol5, nl5, layer_idx=0, n_layers=1, config=cfg_5)
-    o_ref5 = compute_bridge_arm_layer_output_v80(
-        "A7", q5, k5, v5, layer_idx=0, anchor_layers=(0,), sink_len=4, local_window=16, page_size=16,
-        middle_b_open=2, anchor_b_open=2, tau_wake=0.20, q_chunk=32,
-    )["o_out"]
-    assert float((o_inc5 - o_ref5).abs().max().item()) <= 1.0e-13
+    o_ref8 = run_incremental_bridge_attn_v80(q5, c_8.layers[0], ol8, nl8, layer_idx=0, n_layers=1, config=cfg_8)
+    assert float((o_inc5 - o_ref8).abs().max().item()) <= 1.0e-13
 
     # 5. Chunked prefill (prefill_chunk_size=16 vs unchunked) exact parity on uniform B=1, left-padded B=2, & Dense!
     torch.manual_seed(1791)

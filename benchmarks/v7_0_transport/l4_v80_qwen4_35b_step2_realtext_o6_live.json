@@ -1,0 +1,630 @@
+{
+  "calib_shape": [
+    4,
+    64
+  ],
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "eval_shape": [
+    2,
+    64
+  ],
+  "greedy_samples": [
+    {
+      "decode_ms": 26983.54,
+      "decode_tok_s": 1.19,
+      "generated_text": " using a hash function to map keys to indices in an array. This is the question: \" how to find the hash of a string? What is the answer",
+      "generated_token_ids": [
+        1608,
+        264,
+        5010,
+        709,
+        310,
+        2336,
+        6679,
+        310,
+        14505,
+        303,
+        449,
+        1287,
+        13,
+        1061,
+        369,
+        279,
+        3296,
+        25,
+        328,
+        1204,
+        310,
+        1423,
+        279,
+        5010,
+        314,
+        264,
+        886,
+        30,
+        3437,
+        369,
+        279,
+        4087
+      ],
+      "generated_tokens": 32,
+      "prefill_ms": 1317.67,
+      "prompt": "In computer science, a hash table achieves expected O(1) lookup time by",
+      "prompt_tokens": 16,
+      "stopped_on_eos": false
+    },
+    {
+      "decode_ms": 26965.92,
+      "decode_tok_s": 1.19,
+      "generated_text": "    if n < 0:\n        raise ValueError(\"f\" \" \" \" \" \" \" \" \" \" \" \" \" \" \" \" \" \" \"",
+      "generated_token_ids": [
+        262,
+        413,
+        307,
+        361,
+        220,
+        15,
+        25,
+        198,
+        285,
+        4673,
+        14953,
+        437,
+        69,
+        1,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328,
+        328
+      ],
+      "generated_tokens": 32,
+      "prefill_ms": 1387.84,
+      "prompt": "def fibonacci(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number iteratively.\"\"\"\n",
+      "prompt_tokens": 22,
+      "stopped_on_eos": false
+    }
+  ],
+  "head_budget_manifest": {
+    "budget_policy": "lean_m61_sensitivity_optimal",
+    "c_summary": {
+      "max": 14.346606254577637,
+      "mean": 8.049278994852846,
+      "min": 1.1330574750900269
+    },
+    "decay_exponent_p": 1.5,
+    "head_budget_schedule": [
+      [
+        220,
+        149,
+        306,
+        209,
+        248,
+        302,
+        356,
+        354,
+        187,
+        157,
+        461,
+        283,
+        346,
+        232,
+        230,
+        191
+      ],
+      [
+        326,
+        329,
+        292,
+        390,
+        348,
+        243,
+        305,
+        317,
+        307,
+        365,
+        408,
+        297,
+        430,
+        387,
+        278,
+        362
+      ],
+      [
+        768,
+        700,
+        656,
+        600,
+        761,
+        810,
+        627,
+        657,
+        875,
+        947,
+        895,
+        797,
+        883,
+        599,
+        1017,
+        1024
+      ],
+      [
+        483,
+        431,
+        372,
+        426,
+        519,
+        480,
+        332,
+        434,
+        591,
+        640,
+        670,
+        623,
+        561,
+        633,
+        631,
+        654
+      ],
+      [
+        339,
+        357,
+        333,
+        345,
+        335,
+        334,
+        318,
+        325,
+        520,
+        480,
+        521,
+        488,
+        477,
+        494,
+        501,
+        453
+      ],
+      [
+        569,
+        550,
+        557,
+        566,
+        582,
+        629,
+        538,
+        581,
+        776,
+        711,
+        658,
+        715,
+        675,
+        686,
+        718,
+        701
+      ],
+      [
+        334,
+        382,
+        338,
+        335,
+        385,
+        334,
+        338,
+        318,
+        325,
+        280,
+        282,
+        267,
+        299,
+        287,
+        280,
+        275
+      ],
+      [
+        369,
+        380,
+        359,
+        336,
+        342,
+        359,
+        337,
+        344,
+        483,
+        487,
+        497,
+        459,
+        542,
+        568,
+        465,
+        437
+      ],
+      [
+        308,
+        312,
+        407,
+        342,
+        327,
+        321,
+        312,
+        313,
+        275,
+        289,
+        262,
+        299,
+        400,
+        252,
+        303,
+        277
+      ],
+      [
+        493,
+        612,
+        530,
+        500,
+        603,
+        595,
+        506,
+        497,
+        551,
+        689,
+        873,
+        368,
+        840,
+        628,
+        743,
+        673
+      ],
+      [
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        928,
+        844,
+        1024,
+        1024,
+        967,
+        1024,
+        1024,
+        1024,
+        1019,
+        1024
+      ]
+    ],
+    "j_summary": {
+      "max": 40.32517623901367,
+      "mean": 1.0587014591067352,
+      "min": 0.07700292766094208
+    },
+    "min_head_budget": 1,
+    "optimal_proxy_error": 0.06221475298954672,
+    "strictly_beats_uniform": true,
+    "total_budget": 90112,
+    "uniform_proxy_error": 0.10442355027115749
+  },
+  "metadata_plan_only": false,
+  "model_id": "Qwen/Qwen4-35B-A3B",
+  "mtp_tensors_consumed": 31,
+  "mtp_tensors_supplied": 31,
+  "mtp_transpiled": true,
+  "ok": true,
+  "ozaki_env": {
+    "cublas_emulate_double_precision": "1",
+    "cublas_emulation_strategy": "performant",
+    "ozaki_configured": true
+  },
+  "peak_vram_bytes": 19827932672,
+  "ple_prefetch_cert": {
+    "cap_equivalent": true,
+    "cold_rows_bounded": true,
+    "fits": true,
+    "layer0_exec_us": 180.0,
+    "max_cold_per_token": 15,
+    "max_hidden_cold_rows": 88,
+    "num_cold_rows": 15,
+    "stall_us": 0.0,
+    "total_cold_accesses": 1819,
+    "transfer_us": 42.0
+  },
+  "post_build_greedy_agreement": 0.5703125,
+  "post_build_kl": 1.6191579103469849,
+  "real_text_eval": true,
+  "run_provenance": {
+    "argv": [
+      "run_qwen4_step2_o6_compat.py",
+      "--real-text-eval",
+      "--heal-steps",
+      "16",
+      "--heal-lr",
+      "1e-3"
+    ],
+    "created_utc": "2026-12-23T19:16:56.393980+00:00",
+    "dataset_splits": {},
+    "entrypoint": "chord_v80.qwen4_moe_transpile.cli",
+    "extra": {
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "heal_steps": 16,
+      "real_text_eval": true,
+      "synthetic_verification_only": false
+    },
+    "git": {
+      "git_available": false,
+      "git_branch": null,
+      "git_commit": null,
+      "git_commit_short": null,
+      "git_diff_bytes": 0,
+      "git_diff_sha256": null,
+      "git_dirty": null,
+      "git_status_files": []
+    },
+    "model_id": "Qwen/Qwen4-35B-A3B",
+    "model_revision": null,
+    "model_revisions": {},
+    "runtime": {
+      "cublas_emulate_double_precision": "1",
+      "cublas_emulation_strategy": "performant",
+      "cuda_available": true,
+      "cuda_version": "13.0",
+      "gpu_compute_capability": "8.9",
+      "gpu_count": 1,
+      "gpu_name": "NVIDIA L4",
+      "gpu_total_vram_bytes": 23659151360,
+      "hostname": "f7a79fcd061a",
+      "numpy_version": "2.4.6",
+      "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+      "python_version": "3.13.18",
+      "torch_version": "2.14.1+cu130",
+      "transformers_version": "5.24.1",
+      "triton_version": "3.8.0"
+    },
+    "schema_version": "chord.v8_0.run_provenance.v1",
+    "seeds": {},
+    "source_manifest": {
+      "file_count": 14,
+      "files": {
+        "src/chord_v80/qwen4_moe_transpile/__init__.py": {
+          "bytes": 7235,
+          "sha256": "b5e81c043498826c417ead478ad80265c4316b85697d22fd860ff5dbe1d326ef"
+        },
+        "src/chord_v80/qwen4_moe_transpile/cli.py": {
+          "bytes": 25291,
+          "sha256": "64c8d6a840dbb9529800079ae8c2c3dff2fa62ca2e1bbe2c3a34490ac0812c80"
+        },
+        "src/chord_v80/qwen4_moe_transpile/composed_student.py": {
+          "bytes": 25222,
+          "sha256": "4d5f09ca21501f6c05a5f2400115b9750aac21a79419b3d41423dd96ce72ef81"
+        },
+        "src/chord_v80/qwen4_moe_transpile/config_and_ledger.py": {
+          "bytes": 32729,
+          "sha256": "0c98f8da7ca6a757fb076a9c9f419abf8af777fcbfde7cf9333b332847e2dcef"
+        },
+        "src/chord_v80/qwen4_moe_transpile/gdn_and_hc.py": {
+          "bytes": 21215,
+          "sha256": "1a659721f0c44629a954a41f2072da08b23b8a0ad677d29236c0ec26ff385a18"
+        },
+        "src/chord_v80/qwen4_moe_transpile/moe_merge_and_dual.py": {
+          "bytes": 31263,
+          "sha256": "8e97726a3f6b1d803edb54cfea06dcb396ff775528bd3e77c15dfd3cc32da293"
+        },
+        "src/chord_v80/qwen4_moe_transpile/qsa_and_layers.py": {
+          "bytes": 24672,
+          "sha256": "6015de7d6d2f6212411f4403f4da322434bf4e5de0347cf51213fd334708eb8a"
+        },
+        "src/chord_v80/qwen4_moe_transpile/qsa_dyadic_box.py": {
+          "bytes": 28936,
+          "sha256": "6347854d702ee257e59ae76cc9b071d7669bdb2acd40137afdfa2bf6f05d45a4"
+        },
+        "src/chord_v80/qwen4_moe_transpile/safetensors_io.py": {
+          "bytes": 26623,
+          "sha256": "968e5efff80e9b5acb0fc9c4cc0815ebe54f18ee7d827299ca6b18349267f02f"
+        },
+        "src/chord_v80/qwen4_moe_transpile/safetensors_streaming.py": {
+          "bytes": 24993,
+          "sha256": "e60906cea7c1ea8243394594c2ac1de1bb40ecc90c30234444f5fb98f337661b"
+        },
+        "src/chord_v80/qwen4_moe_transpile/selective_o6_healing.py": {
+          "bytes": 22851,
+          "sha256": "8b85d79e4523b9910273e88f626bc9bf280e6a99a5cb6bea94766feca446737d"
+        },
+        "src/chord_v80/qwen4_moe_transpile/self_test.py": {
+          "bytes": 17881,
+          "sha256": "cc2824f7631be18e89d77b1afd33e4a7517c7ac1e9c63817b460435dade9b5ab"
+        },
+        "src/chord_v80/qwen4_moe_transpile/streaming_builder.py": {
+          "bytes": 26770,
+          "sha256": "536d07796f6e4fd8f9cd8f723f6fd9e946a4e4d79fe76af54015f72f7239be32"
+        },
+        "src/chord_v80/qwen4_moe_transpile/tiered_ple.py": {
+          "bytes": 28495,
+          "sha256": "adc729ddfe4b2c035fe11638c08815f670e967764e8beab3b0fcfec66482c7cd"
+        }
+      },
+      "manifest_sha256": "82f5cb8c849267898ca5a0eee0e4d7549114447c22b02be02912ee0be89ff8b8"
+    }
+  },
+  "selective_o6_healing": {
+    "greedy_agree_after": 0.5703125,
+    "greedy_agree_before": 0.5703125,
+    "kl_after": 1.6100407838821411,
+    "kl_before": 1.6100407838821411,
+    "kl_delta": 0.0,
+    "loss_trace": [
+      {
+        "eval_agree": 0.0234375,
+        "eval_kl": 8.376940727233887,
+        "grad_norm": 0.3875961899757385,
+        "step": 1.0,
+        "train_kl": 0.017927611246705055
+      },
+      {
+        "eval_agree": 0.046875,
+        "eval_kl": 10.484916687011719,
+        "grad_norm": 44.07130432128906,
+        "step": 2.0,
+        "train_kl": 7.487447738647461
+      },
+      {
+        "eval_agree": 0.0,
+        "eval_kl": 33.03113555908203,
+        "grad_norm": 40.98155212402344,
+        "step": 3.0,
+        "train_kl": 10.237995147705078
+      },
+      {
+        "eval_agree": 0.0,
+        "eval_kl": 11.571529388427734,
+        "grad_norm": 139.02662658691406,
+        "step": 4.0,
+        "train_kl": 31.403793334960938
+      },
+      {
+        "eval_agree": 0.0546875,
+        "eval_kl": 9.288954734802246,
+        "grad_norm": 8.043778419494629,
+        "step": 5.0,
+        "train_kl": 11.629680633544922
+      },
+      {
+        "eval_agree": 0.0,
+        "eval_kl": 12.132173538208008,
+        "grad_norm": 2.1363046169281006,
+        "step": 6.0,
+        "train_kl": 8.81917953491211
+      },
+      {
+        "eval_agree": 0.046875,
+        "eval_kl": 8.831740379333496,
+        "grad_norm": 18.469648361206055,
+        "step": 7.0,
+        "train_kl": 10.882933616638184
+      },
+      {
+        "eval_agree": 0.0,
+        "eval_kl": 10.308216094970703,
+        "grad_norm": 6.786925792694092,
+        "step": 8.0,
+        "train_kl": 8.360307693481445
+      },
+      {
+        "eval_agree": 0.015625,
+        "eval_kl": 10.796893119812012,
+        "grad_norm": 21.406232833862305,
+        "step": 9.0,
+        "train_kl": 10.209074974060059
+      },
+      {
+        "eval_agree": 0.0625,
+        "eval_kl": 8.842757225036621,
+        "grad_norm": 946.4815673828125,
+        "step": 10.0,
+        "train_kl": 10.793713569641113
+      },
+      {
+        "eval_agree": 0.0234375,
+        "eval_kl": 16.573671340942383,
+        "grad_norm": 90.77987670898438,
+        "step": 11.0,
+        "train_kl": 8.839197158813477
+      },
+      {
+        "eval_agree": 0.0234375,
+        "eval_kl": 8.262094497680664,
+        "grad_norm": 85.21678161621094,
+        "step": 12.0,
+        "train_kl": 15.543685913085938
+      },
+      {
+        "eval_agree": 0.015625,
+        "eval_kl": 8.229650497436523,
+        "grad_norm": 28.00956916809082,
+        "step": 13.0,
+        "train_kl": 7.861166954040527
+      },
+      {
+        "eval_agree": 0.0,
+        "eval_kl": 12.547507286071777,
+        "grad_norm": 3.092228889465332,
+        "step": 14.0,
+        "train_kl": 7.717701435089111
+      },
+      {
+        "eval_agree": 0.0,
+        "eval_kl": 8.43162727355957,
+        "grad_norm": 23.265960693359375,
+        "step": 15.0,
+        "train_kl": 11.149569511413574
+      },
+      {
+        "eval_agree": 0.0078125,
+        "eval_kl": 9.842840194702148,
+        "grad_norm": 3.7394914627075195,
+        "step": 16.0,
+        "train_kl": 7.725838661193848
+      }
+    ],
+    "o6_state_bytes": 2184806400,
+    "rolled_back": true,
+    "steps_executed": 16,
+    "trainable_param_count": 156057600
+  },
+  "slot_schedule": [
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    64,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    64,
+    72,
+    72,
+    64,
+    72,
+    64,
+    72,
+    64,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    72,
+    64,
+    72
+  ],
+  "synthetic_verification_only": false
+}

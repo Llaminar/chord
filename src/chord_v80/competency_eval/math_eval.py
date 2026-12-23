@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,7 @@ from chord_v80.competency_eval.math_equivalence import (
 
 __all__ = [
     "MathProblemV80",
+    "clear_pretokenized_math_cache_v80",
     "evaluate_gsm8k_v80",
     "evaluate_math500_v80",
     "extract_gsm8k_answer_v80",
@@ -44,6 +46,7 @@ __all__ = [
     "make_smoke_math_problems_v80",
     "math500_answers_equal_v80",
     "normalize_math_expr_v80",
+    "pretokenize_math_problems_v80",
     "try_eval_math_float_v80",
     "try_parse_exact_rational_v80",
 ]
@@ -169,6 +172,61 @@ def extract_math500_answer_v80(text: str) -> str | None:
     return None
 
 
+_PRETOKENIZED_MATH_CACHE_V80: dict[tuple[Any, ...], tuple[tuple[int, ...], ...]] = {}
+
+
+def _math_cache_key_v80(
+    tokenizer: Any, benchmark_name: str, problems: Sequence[MathProblemV80]
+) -> tuple[Any, ...]:
+    return (id(tokenizer), str(benchmark_name), tuple((p.problem_id, p.question) for p in problems))
+
+
+def pretokenize_math_problems_v80(
+    tokenizer: Any,
+    problems: Sequence[MathProblemV80],
+    *,
+    benchmark_name: str,
+    prompt_fn: Callable[[str], str],
+    store_cache: bool = True,
+) -> list[list[int]]:
+    """Pre-tokenize GSM8K/MATH-500 prompts once on CPU BEFORE ``GPUMonitorThreadV80`` arms."""
+    key = _math_cache_key_v80(tokenizer, benchmark_name, problems)
+    cached = _PRETOKENIZED_MATH_CACHE_V80.get(key)
+    if cached is not None:
+        return [list(seq) for seq in cached]
+    seqs = [list(tokenizer.encode(prompt_fn(p.question))) for p in problems]
+    if store_cache:
+        if len(_PRETOKENIZED_MATH_CACHE_V80) >= 8:
+            _PRETOKENIZED_MATH_CACHE_V80.clear()
+        _PRETOKENIZED_MATH_CACHE_V80[key] = tuple(tuple(s) for s in seqs)
+    return seqs
+
+
+def clear_pretokenized_math_cache_v80() -> None:
+    """Release any pre-tokenized math prompt cache populated prior to live GPU evaluation."""
+    _PRETOKENIZED_MATH_CACHE_V80.clear()
+
+
+def _plan_math_batches_v80(tok_seqs: Sequence[Sequence[int]], batch_size: int) -> list[list[int]]:
+    """Pack exact-length full batches first, then nearest-length sorted batches (descending ``len(batch)``)."""
+    bsz = max(1, int(batch_size))
+    by_len: dict[int, list[int]] = defaultdict(list)
+    for idx, seq in enumerate(tok_seqs):
+        by_len[len(seq)].append(idx)
+    batches: list[list[int]] = []
+    leftovers: list[int] = []
+    for _plen, idxs in sorted(by_len.items()):
+        n_full = (len(idxs) // bsz) * bsz
+        for start in range(0, n_full, bsz):
+            batches.append(idxs[start : start + bsz])
+        leftovers.extend(idxs[n_full:])
+    for start in range(0, len(leftovers), bsz):
+        batches.append(leftovers[start : start + bsz])
+    # Descending batch size keeps static Chord bridge cache warm (<= 1 realloc on final tail batch)
+    batches.sort(key=lambda ch: (-len(ch), max(len(tok_seqs[i]) for i in ch), ch[0]))
+    return batches
+
+
 def _evaluate_math_suite_v80(
     model: Any,
     tokenizer: Any,
@@ -199,16 +257,20 @@ def _evaluate_math_suite_v80(
     t0 = time.perf_counter()
     dev = torch.device(device)
     eos_ids = resolve_eos_token_ids_v80(model, tokenizer, eos_token_id)
-    outcomes: list[bool] = []
+    tok_seqs_all = pretokenize_math_problems_v80(
+        tokenizer, problems, benchmark_name=benchmark_name, prompt_fn=prompt_fn, store_cache=False
+    )
+    batches = _plan_math_batches_v80(tok_seqs_all, int(batch_size))
+    outcomes: list[bool] = [False] * len(problems)
     num_extracted = 0
     by_subject: dict[str, dict[str, int]] = {}
     by_level: dict[str, dict[str, int]] = {}
     total_prefill_ms = 0.0
     total_decode_ms = 0.0
 
-    for start in range(0, len(problems), int(batch_size)):
-        batch = list(problems[start : start + int(batch_size)])
-        tok_seqs = [tokenizer.encode(prompt_fn(p.question)) for p in batch]
+    for batch_idxs in batches:
+        batch = [problems[i] for i in batch_idxs]
+        tok_seqs = [tok_seqs_all[i] for i in batch_idxs]
         input_ids, attn_mask = left_pad_token_batches_v80(tok_seqs, pad_token_id=pad_token_id, device=dev)
         gen_out = generate_fn(
             model,
@@ -225,13 +287,13 @@ def _evaluate_math_suite_v80(
         gen_ids = gen_out["generated_ids"].detach().to("cpu").tolist()
         gen_lens = gen_out["gen_lengths"].detach().to("cpu").tolist()
 
-        for prob, raw_ids, g_len in zip(batch, gen_ids, gen_lens, strict=True):
+        for orig_idx, prob, raw_ids, g_len in zip(batch_idxs, batch, gen_ids, gen_lens, strict=True):
             gen_text = decode_generated_until_eos_v80(tokenizer, raw_ids[: int(g_len)], eos_token_ids=eos_ids)
             pred = extract_fn(gen_text)
             if pred is not None:
                 num_extracted += 1
             ok = bool(equal_fn(pred, prob.gold_answer))
-            outcomes.append(ok)
+            outcomes[orig_idx] = ok
             if prob.subject:
                 slot = by_subject.setdefault(prob.subject, {"correct": 0, "total": 0})
                 slot["total"] += 1

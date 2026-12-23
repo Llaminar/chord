@@ -16,6 +16,12 @@ import torch.nn as nn
 from torch import Tensor
 
 from chord_v80.numerics.triton_eigh import can_use_cuda_triton
+from chord_v80.reasoning_anatomy.gsm8k_parser import (
+    EosTokenSpecV80,
+    normalize_eos_token_ids_v80,
+    resolve_eos_token_ids_v80,  # noqa: F401
+    truncate_at_first_eos_v80,
+)
 from chord_v80.reasoning_anatomy.mixer_ops import (
     prefill_full_attn_mixer_v80,
     prefill_gdn_mixer_v80,
@@ -318,7 +324,7 @@ class StatefulHybridDecoderV80:
         p_mask: Tensor | None,
         *,
         max_new_tokens: int,
-        eos_token_id: int | None = None,
+        eos_token_id: EosTokenSpecV80 = None,
         dtype: torch.dtype,
         early_stop_check_every: int = 0,
     ) -> Tensor:
@@ -329,7 +335,8 @@ class StatefulHybridDecoderV80:
             raise ValueError(
                 f"Invalid prompt ({max_p}) + max_new_tokens ({max_new_tokens}) vs max_seq_len ({self.max_seq_len})"
             )
-        pad_id = 0 if eos_token_id is None else int(eos_token_id)
+        eos_ids = normalize_eos_token_ids_v80(eos_token_id)
+        pad_id = next((e for e in eos_ids if e < self.vocab_size), 0)
         cache = self.allocate_cache(bsz, device=dev, dtype=dtype)
         h_pref = self.prefill(p_mat, cache, attention_mask=p_mask)
         next_tok, _ = chunked_greedy_argmax_v80(
@@ -338,18 +345,21 @@ class StatefulHybridDecoderV80:
 
         gen_buf = torch.full((bsz, max_new_tokens), pad_id, device=dev, dtype=torch.int64)
         finished = torch.zeros((bsz,), device=dev, dtype=torch.bool)
-        eos_t = None if eos_token_id is None else torch.full((bsz,), int(eos_token_id), device=dev, dtype=torch.int64)
+        pad_t = torch.full((bsz,), pad_id, device=dev, dtype=torch.int64) if eos_ids else None
         steps_done = 0
         for step in range(max_new_tokens):
-            cur_tok = torch.where(finished, eos_t, next_tok) if eos_t is not None else next_tok
+            cur_tok = torch.where(finished, pad_t, next_tok) if pad_t is not None else next_tok
             gen_buf[:, step] = cur_tok
             steps_done = step + 1
-            if eos_t is not None:
-                finished = finished | (cur_tok == eos_t)
+            if eos_ids:
+                hit_eos = cur_tok == eos_ids[0]
+                for eid in eos_ids[1:]:
+                    hit_eos = hit_eos | (cur_tok == eid)
+                finished = finished | hit_eos
             if step + 1 >= max_new_tokens:
                 break
             if (
-                eos_t is not None
+                eos_ids
                 and early_stop_check_every > 0
                 and ((step + 1) % early_stop_check_every == 0)
                 and type(finished) is torch.Tensor
@@ -365,7 +375,7 @@ class StatefulHybridDecoderV80:
         prompt_seqs: Sequence[Sequence[int]],
         *,
         max_new_tokens: int,
-        eos_token_id: int | None = None,
+        eos_token_id: EosTokenSpecV80 = None,
         device: torch.device,
         dtype: torch.dtype,
         early_stop_check_every: int = 0,
@@ -384,7 +394,8 @@ class StatefulHybridDecoderV80:
                 f"Prompt ({max_p}) + max_new_tokens ({max_new_tokens}) exceeds max_seq_len ({self.max_seq_len})"
             )
 
-        pad_id = 0 if eos_token_id is None else int(eos_token_id)
+        eos_ids = normalize_eos_token_ids_v80(eos_token_id)
+        pad_id = next((e for e in eos_ids if e < self.vocab_size), 0)
         p_rows: list[list[int]] = []
         m_rows: list[list[bool]] = []
         all_equal = True
@@ -401,16 +412,9 @@ class StatefulHybridDecoderV80:
             p_mat,
             p_mask,
             max_new_tokens=max_new_tokens,
-            eos_token_id=eos_token_id,
+            eos_token_id=eos_ids if eos_ids else None,
             dtype=dtype,
             early_stop_check_every=early_stop_check_every,
         )
         rows_cpu = gen_t.detach().to("cpu").tolist()
-        out_seqs: list[list[int]] = []
-        for row in rows_cpu:
-            if eos_token_id is not None and int(eos_token_id) in row:
-                cut = row.index(int(eos_token_id)) + 1
-                out_seqs.append([int(x) for x in row[:cut]])
-            else:
-                out_seqs.append([int(x) for x in row])
-        return out_seqs
+        return [truncate_at_first_eos_v80(row, eos_ids) for row in rows_cpu]

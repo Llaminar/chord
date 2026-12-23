@@ -13,16 +13,22 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from chord_v80.reasoning_anatomy.census_recensus import summarize_arm_records_v80
 from chord_v80.reasoning_anatomy.fcd_locator import (
     first_raw_divergence_index_v80,
     locate_fcd_pivots_batched_v80,
     score_dual_prefix_v80,
 )
 from chord_v80.reasoning_anatomy.gsm8k_parser import (
+    EosTokenSpecV80,
     classify_token_roles_v80,
     extract_gsm8k_answer_v80,
+    infer_numeric_flags_from_tokens_v80,
+    normalize_eos_token_ids_v80,
+    resolve_prob_initial_think_depth_v80,
     strip_terminal_eos_ids_v80,
     summarize_role_stratified_metrics_v80,
+    truncate_at_first_eos_v80,
 )
 from chord_v80.reasoning_anatomy.stateful_decode import StatefulHybridDecoderV80
 from chord_v80.reasoning_anatomy.types import CANONICAL_TOKEN_ROLES_V80, ReasoningObservatoryConfigV80
@@ -44,7 +50,7 @@ def batched_generate_all_v80(
     prompts: Sequence[Sequence[int]],
     *,
     max_new_tokens: int,
-    eos_token_id: int | None,
+    eos_token_id: EosTokenSpecV80,
     batch_size: int,
     device: torch.device,
     dtype: torch.dtype,
@@ -65,54 +71,77 @@ def batched_generate_all_v80(
     return out
 
 
+def _validate_unique_problem_ids_v80(problems: Sequence[Mapping[str, Any]]) -> None:
+    """Reject duplicate ``problem_id`` entries upfront so metadata & recensus never conflict."""
+    seen: set[str] = set()
+    for prob in problems:
+        pid = str(prob["problem_id"])
+        if pid in seen:
+            raise ValueError(f"Duplicate problem_id in problems: {pid!r}")
+        seen.add(pid)
+
+
 def evaluate_arm_traces_v80(
     traces: Sequence[Sequence[int]],
     problems: Sequence[Mapping[str, Any]],
     tokenizer: Any,
     *,
     budget: int,
-    eos_token_id: int | None = None,
+    eos_token_id: EosTokenSpecV80 = None,
 ) -> dict[str, Any]:
-    strict_ok = 0
-    fallback_ok = 0
-    closed_cnt = 0
-    failure_census: dict[str, int] = {}
+    _validate_unique_problem_ids_v80(problems)
     records: list[dict[str, Any]] = []
+    eos_ids = normalize_eos_token_ids_v80(eos_token_id)
+    eos_set = set(eos_ids)
     for gen, prob in zip(traces, problems, strict=True):
-        parse_ids = strip_terminal_eos_ids_v80(gen, eos_token_id)
+        gen_c = truncate_at_first_eos_v80(gen, eos_ids)
+        parse_ids = strip_terminal_eos_ids_v80(gen_c, eos_ids)
         txt = str(tokenizer.decode(parse_ids))
+        tok_texts, parse_is_num = infer_numeric_flags_from_tokens_v80(tokenizer, parse_ids)
+        gen_is_num = list(parse_is_num) + [False] * (len(gen_c) - len(parse_is_num))
+        ended_with_eos = bool(eos_set and gen_c and gen_c[-1] in eos_set)
+        init_depth = resolve_prob_initial_think_depth_v80(prob)
         parsed = extract_gsm8k_answer_v80(
-            txt, gold_answer=str(prob["gold_answer"]), token_ids=gen, hit_max_tokens=len(gen) >= budget
+            txt,
+            gold_answer=str(prob["gold_answer"]),
+            token_ids=parse_ids,
+            token_is_numeric=parse_is_num,
+            token_texts=tok_texts,
+            hit_max_tokens=(len(gen_c) >= budget) and not ended_with_eos,
+            initial_think_depth=init_depth,
         )
-        strict_ok += int(parsed["correct_strict"])
-        fallback_ok += int(parsed["correct_fallback"])
-        closed_cnt += int(parsed["closed_think"])
-        fm = str(parsed["failure_mode"])
-        failure_census[fm] = failure_census.get(fm, 0) + 1
         records.append(
             {
                 "problem_id": str(prob["problem_id"]),
-                "gen_ids": [int(x) for x in gen],
-                "gen_len": len(gen),
+                "gold_answer": str(prob["gold_answer"]),
+                "gen_ids": gen_c,
+                "gen_is_numeric": gen_is_num,
+                "gen_len": len(gen_c),
+                "prompt_initial_think_depth": int(init_depth),
                 "hit_max_tokens": bool(parsed["hit_max_tokens"]),
                 "correct_strict": bool(parsed["correct_strict"]),
                 "correct_fallback": bool(parsed["correct_fallback"]),
+                "gold_in_trace": bool(parsed["gold_in_trace"]),
                 "closed_think": bool(parsed["closed_think"]),
                 "max_ngram_repeat": int(parsed["max_ngram_repeat"]),
-                "failure_mode": fm,
+                "is_repetition_loop": bool(parsed["is_repetition_loop"]),
+                "loop_trigger": str(parsed["loop_trigger"]),
+                "tail_window_len": int(parsed["tail_window_len"]),
+                "tail_repeat_coverage": float(parsed["tail_repeat_coverage"]),
+                "tail_unique_ngram_ratio": float(parsed["tail_unique_ngram_ratio"]),
+                "tail_max_ngram_repeat": int(parsed["tail_max_ngram_repeat"]),
+                "tail_nonrepeat_numeric_tokens": int(parsed["tail_nonrepeat_numeric_tokens"]),
+                "terminal_periodic_span": int(parsed["terminal_periodic_span"]),
+                "terminal_periodic_period": int(parsed["terminal_periodic_period"]),
+                "terminal_periodic_copies": int(parsed["terminal_periodic_copies"]),
+                "numeric_signal_source": str(parsed["numeric_signal_source"]),
+                "strict_outcome": str(parsed["strict_outcome"]),
+                "failure_mode": str(parsed["failure_mode"]),
                 "strict_pred": parsed["strict_pred"],
                 "fallback_pred": parsed["fallback_pred"],
             }
         )
-    n = max(1, len(problems))
-    return {
-        "n_problems": len(problems),
-        "strict_accuracy": float(strict_ok / n),
-        "fallback_accuracy": float(fallback_ok / n),
-        "thinking_closure_rate": float(closed_cnt / n),
-        "failure_mode_census": failure_census,
-        "records": records,
-    }
+    return summarize_arm_records_v80(records)
 
 
 def summarize_group_stats_v80(vals: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -172,21 +201,24 @@ def batched_score_prefixes_v80(
     *,
     batch_size: int,
     vocab_chunk_size: int,
-    eos_id: int | None,
+    eos_id: EosTokenSpecV80,
     device: torch.device,
 ) -> list[dict[str, Any] | None]:
     """Batched GPU dual-prefix scoring with deferred single-pass host readout AFTER all GPU batches complete (`B17`)."""
     n_tot = len(prompts)
     out: list[dict[str, Any] | None] = [None] * n_tot
-    valid_idxs = [i for i in range(n_tot) if len(gens[i]) > 0]
-    pad_id = 0 if eos_id is None else int(eos_id)
+    eos_ids = normalize_eos_token_ids_v80(eos_id)
+    gens_c = [truncate_at_first_eos_v80(g, eos_ids) for g in gens]
+    valid_idxs = [i for i in range(n_tot) if len(gens_c[i]) > 0]
+    v_cap = getattr(t_dec, "vocab_size", None)
+    pad_id = next((e for e in eos_ids if v_cap is None or e < int(v_cap)), 0)
     bsz_step = max(1, int(batch_size))
 
     batch_meta: list[tuple[list[int], list[int]]] = []
     seq_batches: list[tuple[Tensor, Tensor | None]] = []
     for b0 in range(0, len(valid_idxs), bsz_step):
         chunk = valid_idxs[b0 : b0 + bsz_step]
-        seqs = [list(prompts[i]) + list(gens[i]) for i in chunk]
+        seqs = [list(prompts[i]) + list(gens_c[i]) for i in chunk]
         max_l = max(len(s) for s in seqs)
         p_rows: list[list[int]] = []
         m_rows: list[list[bool]] = []
@@ -231,7 +263,7 @@ def batched_score_prefixes_v80(
         for r_i, idx in enumerate(chunk):
             pad_n = pads[r_i]
             st = pad_n + len(prompts[idx]) - 1
-            end = st + len(gens[idx])
+            end = st + len(gens_c[idx])
             out[idx] = {
                 "kl_forward": [float(x) for x in kl_f_b[r_i][st:end]],
                 "kl_reverse": [float(x) for x in kl_r_b[r_i][st:end]],
@@ -257,11 +289,12 @@ def collect_stage1_for_budget_v80(
     cfg: ReasoningObservatoryConfigV80,
     device: torch.device,
     dtype: torch.dtype,
-    eos_id: int | None,
+    eos_id: EosTokenSpecV80,
 ) -> dict[str, Any]:
     """Run Stage 1 batched generation, dual-prefix scoring, FCD localization & benign-vs-FCD comparison."""
+    _validate_unique_problem_ids_v80(problems)
     prompts = [[int(x) for x in p["prompt_ids"]] for p in problems]
-    t_gens = batched_generate_all_v80(
+    t_gens_raw = batched_generate_all_v80(
         t_dec,
         prompts,
         max_new_tokens=budget,
@@ -271,7 +304,7 @@ def collect_stage1_for_budget_v80(
         dtype=dtype,
         early_stop_check_every=cfg.early_stop_check_every,
     )
-    s_gens = batched_generate_all_v80(
+    s_gens_raw = batched_generate_all_v80(
         s_dec,
         prompts,
         max_new_tokens=budget,
@@ -281,6 +314,8 @@ def collect_stage1_for_budget_v80(
         dtype=dtype,
         early_stop_check_every=cfg.early_stop_check_every,
     )
+    t_gens = [truncate_at_first_eos_v80(g, eos_id) for g in t_gens_raw]
+    s_gens = [truncate_at_first_eos_v80(g, eos_id) for g in s_gens_raw]
     t_eval = evaluate_arm_traces_v80(t_gens, problems, tokenizer, budget=budget, eos_token_id=eos_id)
     s_eval = evaluate_arm_traces_v80(s_gens, problems, tokenizer, budget=budget, eos_token_id=eos_id)
 
@@ -375,6 +410,7 @@ def collect_stage1_for_budget_v80(
             }
         )
 
+        init_d = resolve_prob_initial_think_depth_v80(prob)
         rec = {
             "problem_id": str(prob["problem_id"]),
             "prompt_ids": p_ids,
@@ -385,6 +421,8 @@ def collect_stage1_for_budget_v80(
             "student_gen_ids": sg,
             "roles_s": roles_s,
             "gold_answer": str(prob["gold_answer"]),
+            "prompt_initial_think_depth": init_d,
+            "prompt_opens_think": init_d > 0,
             "t0_raw_divergence": t0,
             "student_correct_strict": s_strict,
             "score_s": sc_s_gpu,
@@ -417,8 +455,8 @@ def collect_stage1_for_budget_v80(
             continue
         pid = str(rec["problem_id"])
         p_obj = piv_by_id.get(pid)
-        p_tstar = None if p_obj is None else int(p_obj["t_star_fcd"])
-        p_cert = bool(p_obj["earliest_certified"]) if p_obj is not None else False
+        p_tstar = None if (p_obj is None or p_obj.get("t_star_fcd") is None) else int(p_obj["t_star_fcd"])
+        p_cert = bool(p_obj["earliest_certified"]) if p_tstar is not None and p_obj is not None else False
         s_ok = bool(rec["student_correct_strict"])
         roles_s_r = rec["roles_s"]
         for i_t in range(len(ss["kl_forward"])):
@@ -444,13 +482,16 @@ def collect_stage1_for_budget_v80(
             else:
                 nonflip_vals.append(row)
 
-    n_bver = sum(1 for x in fcd_pivots if x.get("bracket_verified", True))
-    n_ecert = sum(1 for x in fcd_pivots if x.get("earliest_certified", False))
+    valid_pivs = [x for x in fcd_pivots if x.get("t_star_fcd") is not None]
+    n_bver = sum(1 for x in valid_pivs if x.get("bracket_verified", True))
+    n_ecert = sum(1 for x in valid_pivs if x.get("earliest_certified", False))
     rescue_rate = (
-        float(sum(1 for x in fcd_pivots if x["single_token_swap_rescued"]) / len(fcd_pivots)) if fcd_pivots else None
+        float(sum(1 for x in valid_pivs if x["single_token_swap_rescued"]) / len(valid_pivs)) if valid_pivs else None
     )
     return {
         "budget": int(budget),
+        "resolved_eos_token_ids": list(normalize_eos_token_ids_v80(eos_id)),
+        "problem_gold_answers": {str(p["problem_id"]): str(p["gold_answer"]) for p in problems},
         "teacher": t_eval,
         "student": s_eval,
         "n_diverged": n_diverged_total,

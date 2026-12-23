@@ -168,6 +168,7 @@ def analyze_gdn_and_attn_at_pivots_gpu_v80(
     teacher_prefix_ids: Tensor | None = None,
     teacher_pivot_token_id: Tensor | None = None,
     operand_mask: Tensor | None = None,
+    teacher_operand_mask: Tensor | None = None,
     device: torch.device,
     dtype: torch.dtype,
     rank_metrics_fn: Any = None,
@@ -233,23 +234,29 @@ def analyze_gdn_and_attn_at_pivots_gpu_v80(
         }
 
     attn_report: dict[str, dict[str, Tensor]] = {}
-    t_max = teacher_decoder.max_seq_len
-    op_m = (
-        torch.zeros((bsz, t_max), device=device, dtype=torch.float64)
-        if operand_mask is None
-        else torch.nn.functional.pad(
-            operand_mask.to(device=device, dtype=torch.float64), (0, max(0, t_max - int(operand_mask.shape[1])))
-        )[:, :t_max]
-    )
+    t_max, s_max = int(teacher_decoder.max_seq_len), int(student_decoder.max_seq_len)
+
+    def _pad_op(mask: Tensor | None, cap: int) -> Tensor:
+        if mask is None:
+            return torch.zeros((bsz, cap), device=device, dtype=torch.float64)
+        return torch.nn.functional.pad(
+            mask.to(device=device, dtype=torch.float64), (0, max(0, cap - int(mask.shape[1])))
+        )[:, :cap]
+
+    op_m_s = _pad_op(operand_mask, s_max)
+    op_m_t = _pad_op(operand_mask if teacher_operand_mask is None else teacher_operand_mask, t_max)
     for l_idx, wt in t_attn_w.items():
         ws = s_attn_w[l_idx]
         wt64, ws64 = wt.to(dtype=torch.float64), ws.to(dtype=torch.float64)
-        op_t = (wt64 * op_m.unsqueeze(1)).sum(dim=-1).mean()
-        op_s = (ws64 * op_m.unsqueeze(1)).sum(dim=-1).mean()
-        if wt64.shape == ws64.shape:
-            tv = (0.5 * (wt64 - ws64).abs().sum(dim=-1)).mean()
+        op_t = (wt64 * op_m_t.unsqueeze(1)).sum(dim=-1).mean()
+        op_s = (ws64 * op_m_s.unsqueeze(1)).sum(dim=-1).mean()
+        c_max = max(int(wt64.shape[-1]), int(ws64.shape[-1]))
+        wt_c = torch.nn.functional.pad(wt64, (0, c_max - int(wt64.shape[-1])))
+        ws_c = torch.nn.functional.pad(ws64, (0, c_max - int(ws64.shape[-1])))
+        if wt_c.shape == ws_c.shape:
+            tv = (0.5 * (wt_c - ws_c).abs().sum(dim=-1)).mean()
         else:
-            tv = (0.5 * (wt64.mean(dim=1) - ws64.mean(dim=1)).abs().sum(dim=-1)).mean()
+            tv = (0.5 * (wt_c.mean(dim=1) - ws_c.mean(dim=1)).abs().sum(dim=-1)).mean()
         attn_report[str(l_idx)] = {
             "teacher_operand_mass": op_t,
             "student_operand_mass": op_s,
@@ -275,6 +282,7 @@ def analyze_gdn_and_attn_at_pivots_v80(
     teacher_prefix_ids: Tensor | None = None,
     teacher_pivot_token_id: Tensor | None = None,
     operand_mask: Tensor | None = None,
+    teacher_operand_mask: Tensor | None = None,
     device: torch.device,
     dtype: torch.dtype,
 ) -> dict[str, Any]:
@@ -287,6 +295,7 @@ def analyze_gdn_and_attn_at_pivots_v80(
         teacher_prefix_ids=teacher_prefix_ids,
         teacher_pivot_token_id=teacher_pivot_token_id,
         operand_mask=operand_mask,
+        teacher_operand_mask=teacher_operand_mask,
         device=device,
         dtype=dtype,
     )

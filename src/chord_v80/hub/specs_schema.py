@@ -22,6 +22,9 @@ from chord_v80.hub.json_strict import (
 )
 from chord_v80.hub.provenance import DEFAULT_REPO_ROOT, verify_lean_source_hashes
 from chord_v80.hub.specs_v80_sections import (
+    validate_attention_accuracy_scaling_law_section as _validate_attention_accuracy_scaling_law_section,
+)
+from chord_v80.hub.specs_v80_sections import (
     validate_bridge_tail_tightening_section as _validate_bridge_tail_tightening_section,
 )
 from chord_v80.hub.specs_v80_sections import (
@@ -40,6 +43,9 @@ from chord_v80.hub.specs_v80_sections import (
     validate_exact_keys_int as _validate_exact_keys_int,
 )
 from chord_v80.hub.specs_v80_sections import (
+    validate_native_mtp_kernel_section as _validate_native_mtp_kernel_section,
+)
+from chord_v80.hub.specs_v80_sections import (
     validate_prompt_subcircuit_mtp_section as _validate_prompt_subcircuit_mtp_section,
 )
 from chord_v80.hub.specs_v80_sections import (
@@ -49,6 +55,32 @@ from chord_v80.hub.specs_v80_sections import (
 SCHEMA_VERSION_V80 = "chord.v8_0.lean_certified_specs.v1"
 DEFAULT_SPECS_FILENAME = "_lean_certified_specs.json"
 DEFAULT_SPECS_PATH = DEFAULT_REPO_ROOT / "benchmarks" / "v7_0_transport" / DEFAULT_SPECS_FILENAME
+
+M64_REQUIRED_THEOREMS: tuple[str, ...] = tuple(
+    f"Chord.V80.RoPEEnvelopeAndTiltCert.{nm}"
+    for nm in (
+        "rotNormSq", "rotRelative", "rotateHalfNormSq", "rotateHalfDot", "planeBoxSharp", "planeBoxSharpWitness",
+        "coupledArcGap", "pairNormOn_nonneg", "pairNormOn_sound", "pairNormMerge", "hybrid64", "hybridPointExact",
+        "multiBandBlindnessAndRescueWitness", "slowPlanesAntitone", "slowPlanesPartialRoPE",
+        "lowSlotsMaskBudgetPartition", "rankSubset64", "protected64", "lowSlotsBudgetPartition",
+        "slowPlanesMonotoneCutoff", "leafSpinCutoffWitness", "oneMillionUnspunCutoffWitness",
+        "multiRegimeSpectrumWitnesses", "reservedSurvivalPath", "policyLedger64", "betaDeltaGreatest",
+        "betaDeltaMono", "tiltGainRecovery", "tiltKLUpperBound", "tiltNaiveKLCounterexample",
+        "policyCertCoupling64", "spread64", "tiltFloor64", "tiltConvexHullNormBound", "tiltPhase2BRadialCompat",
+        "uniformZeroTo1MTiltSafety", "tiltMoment64", "emittedMass64", "emittedNumerator64", "fold64", "driftEq64",
+        "liftWide64", "spectrumSlowBandUniversal", "sevenRoPEEnvelopeAndTiltBridge", "ropeStochasticHorizon",
+        "row64TighteningWitness", "row64Wide700Witness",
+    )
+)
+M64_CANONICAL_POLICY_INTS: dict[str, int] = {
+    "tilt_floor_num": 1,
+    "tilt_floor_den": 64,
+    "tilt_unit_slope_max_num": 63,
+    "tilt_gain_ratio_vs_m63_num": 63,
+    "tilt_gain_ratio_vs_m63_den": 32,
+    "slow_band_protected_slots": 1,
+    "wide_cell_constant_slack_cap": 0,
+}
 
 
 def validate_hub_entry_schema(entry: Any, name: str) -> None:
@@ -404,6 +436,38 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
             non_empty=True,
         )
     )
+    _validate_native_mtp_kernel_section(
+        validate_mapping(
+            data.get("native_mtp_kernel_ledgers"),
+            "native_mtp_kernel_ledgers",
+            non_empty=True,
+        )
+    )
+    aasl = validate_mapping(
+        data.get("attention_accuracy_scaling_law_ledgers"),
+        "attention_accuracy_scaling_law_ledgers",
+        non_empty=True,
+    )
+    _validate_attention_accuracy_scaling_law_section(aasl)
+    decl_thm_set = frozenset(data["declared_theorems"])
+    missing_m64 = [t for t in M64_REQUIRED_THEOREMS if t not in decl_thm_set]
+    if missing_m64:
+        raise ValueError(f"declared_theorems missing required Module #64 theorems: {missing_m64}")
+    m64_spec = aasl["rope_envelope_tilt_m64_spec"]
+    for pk, expected_val in M64_CANONICAL_POLICY_INTS.items():
+        if m64_spec[pk] != expected_val:
+            raise ValueError(f"rope_envelope_tilt_m64_spec.{pk} expected {expected_val}, got {m64_spec[pk]!r}")
+    for sec_key, thm_keys in (
+        (
+            "rule6_optimal_head_budget_spec",
+            ("optimal_head_budget_theorem", "stochastic_allocation_theorem", "power_budget_iff_theorem"),
+        ),
+        ("wide_cell_variance_cert_m63_spec", ("master_theorem", "zero_slack_theorem", "policy_coupling_theorem")),
+    ):
+        sec = aasl[sec_key]
+        for tk in thm_keys:
+            if sec[tk] not in decl_thm_set:
+                raise ValueError(f"declared_theorems missing {sec_key}.{tk}: {sec[tk]!r}")
 
 
 def load_lean_certified_specs(

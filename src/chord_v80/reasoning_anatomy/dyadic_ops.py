@@ -77,7 +77,9 @@ def run_dyadic_step_v80(
     pos_safe: Tensor,
     *,
     t_lim: int | None = None,
-) -> Tensor:
+    kv_vis: Tensor | None = None,
+    return_attn_weights: bool = False,
+) -> Tensor | tuple[Tensor, Tensor]:
     """Exact 1-token stateful ``SubquadraticDyadicGroupedPagedAttention`` decode step (``CUDAGraph`` pure!)."""
     from benchmarks.v7_0_transport import subquadratic_grouped_paged_v73 as sgp
 
@@ -102,6 +104,29 @@ def run_dyadic_step_v80(
         beta_f = dyadic_attn.dyadic_beta.to(device=dev, dtype=work_dt)
         bias_f = dyadic_attn.dyadic_bias.to(device=dev, dtype=work_dt)
 
+        pos_cl = pos_safe.clamp(0, t_len - 1).to(dtype=torch.long).view(bsz, 1)
+        j_all = torch.arange(t_len, device=dev, dtype=torch.long).view(1, 1, t_len)
+        j_2d = j_all.view(1, t_len)
+        comp_idx: Tensor | None = None
+        if kv_vis is not None:
+            vis_t = kv_vis[:, :t_len].to(device=dev, dtype=torch.bool)
+            vis_caus = vis_t & (j_2d <= pos_cl)
+            doc_len = vis_caus.sum(dim=-1, keepdim=True)
+            # Pure-tensor stable left-compaction of valid causal KV slots (0 host syncs, 0 nonzero()):
+            rank_c = torch.cumsum(vis_caus.to(dtype=torch.long), dim=-1) - 1
+            dst_c = torch.where(vis_caus, rank_c, torch.full_like(rank_c, t_len))
+            comp_to_orig = torch.zeros((bsz, t_len + 1), device=dev, dtype=torch.long)
+            comp_to_orig.scatter_(1, dst_c, j_2d.expand(bsz, t_len))
+            comp_idx = comp_to_orig[:, :t_len]  # [B, t_len]
+            g_kv = comp_idx.view(bsz, 1, t_len, 1).expand(bsz, h_kv, t_len, d_k)
+            valid_c = (j_2d < doc_len).view(bsz, 1, t_len, 1)
+            kf = torch.where(valid_c, kf.gather(2, g_kv), torch.zeros_like(kf))
+            vf = torch.where(valid_c, vf.gather(2, g_kv), torch.zeros_like(vf))
+        else:
+            doc_len = pos_cl + 1
+            valid_c = (j_2d < doc_len).view(bsz, 1, t_len, 1)
+            vf = torch.where(valid_c, vf, torch.zeros_like(vf))
+
         seg_start = torch.zeros((bsz, t_len), device=dev, dtype=torch.long)
         seg_end = torch.full((bsz, t_len), t_len, device=dev, dtype=torch.long)
         tree = sgp.build_dyadic_tree(
@@ -118,11 +143,11 @@ def run_dyadic_step_v80(
         n_levels = int(layout.n_levels)
         node_k = tree["node_k"]
         node_v = tree["node_v"]
+        node_start = tree["node_start"]
+        node_prom_pos = tree["node_prom_pos"]
         node_left = tree["node_left_child"]
         node_right = tree["node_right_child"]
 
-        pos_cl = pos_safe.clamp(0, t_len - 1).to(dtype=torch.long).view(bsz, 1)
-        doc_len = pos_cl + 1
         n_sk = (doc_len - int(cfg.window_size)).clamp(min=0, max=int(cfg.sink_tokens))
         n_pg = (doc_len - (int(cfg.window_size) + int(cfg.sink_tokens))).clamp(min=0) // int(cfg.page_size)
         rem_end = n_sk + int(cfg.page_size) * n_pg
@@ -131,9 +156,8 @@ def run_dyadic_step_v80(
         zero_f = torch.zeros((), device=dev, dtype=work_dt)
         one_f = torch.ones((), device=dev, dtype=work_dt)
 
-        # 1. Exact local window [rem_end, pos_cl]
-        j_all = torch.arange(t_len, device=dev, dtype=torch.long).view(1, 1, t_len)
-        vis_loc = ((j_all >= rem_end.unsqueeze(-1)) & (j_all <= pos_cl.unsqueeze(-1))).unsqueeze(1)
+        # 1. Exact local window [rem_end, doc_len - 1]
+        vis_loc = ((j_all >= rem_end.unsqueeze(-1)) & (j_all < doc_len.unsqueeze(-1))).unsqueeze(1)
         s_loc = sgp._gqa_qk_matmul(qf, kf)  # [B, H_q, 1, t_len]
         m_shift = torch.where(vis_loc, s_loc, neg_inf).amax(dim=-1)
 
@@ -154,6 +178,7 @@ def run_dyadic_step_v80(
             m_shift = torch.maximum(m_shift, torch.where(vis_sink, s_sink, neg_inf).amax(dim=-1))
 
         # 3. Dyadic remote nodes for the single query at pos_cl
+        lvl_idx_l: list[Tensor] = []
         lvl_vis_list: list[Tensor] = []
         lvl_scores_list: list[Tensor] = []
         lvl_v_list: list[Tensor] = []
@@ -206,6 +231,13 @@ def run_dyadic_step_v80(
         w_loc = torch.where(loc_ev, torch.exp(torch.where(loc_ev, s_loc - ms_e, zero_f)), zero_f)
         z_tot = w_loc.sum(dim=-1)
         num_tot = sgp._gqa_wv_matmul(w_loc, vf)
+        w_tok: Tensor | None = w_loc.squeeze(2).clone() if return_attn_weights else None
+        j_pos = j_all.view(1, 1, 1, t_len)
+        prom_hq = (
+            (node_prom_pos.repeat_interleave(rep_qk, dim=1) if rep_qk > 1 else node_prom_pos)
+            if (return_attn_weights and n_levels > 0 and k_tot > 0)
+            else None
+        )
 
         if int(cfg.sink_tokens) > 0 and vis_sink is not None and s_sink is not None and v_sink_g is not None:
             sk_ev = vis_sink & shift_ok.unsqueeze(-1)
@@ -213,12 +245,15 @@ def run_dyadic_step_v80(
             z_tot = z_tot + w_sk.sum(dim=-1)
             w_sk_r = w_sk.reshape(bsz, h_kv, rep_qk, 1, int(cfg.sink_tokens), 1)
             num_tot = num_tot + (w_sk_r * v_sink_g.unsqueeze(2)).sum(dim=-2).reshape(bsz, h_q, 1, d_k)
+            if w_tok is not None:
+                w_tok.scatter_add_(2, j_sk.expand(bsz, h_q, int(cfg.sink_tokens)), w_sk.squeeze(2))
 
         for lvl in range(n_levels):
             n_vis = lvl_vis_list[lvl]
             sc_l = lvl_scores_list[lvl]
             nv_l = lvl_v_list[lvl]
-            n_res_f = float(int(layout.level_widths[lvl]) - k_tot)
+            w_lvl = int(layout.level_widths[lvl])
+            n_res_f = float(w_lvl - k_tot)
             n_vis_hq5 = n_vis.unsqueeze(-1) if use_beam else n_vis.view(bsz, 1, 1, 3, 1)
             n_ev = n_vis_hq5 & shift_ok.view(bsz, h_q, 1, 1, 1)
             w_base = torch.where(
@@ -236,7 +271,34 @@ def run_dyadic_step_v80(
             else:
                 w_l_r = w_l.reshape(bsz, h_kv, rep_qk, 1, 3, g_node, 1)
                 num_tot = num_tot + (w_l_r * nv_l.unsqueeze(2)).sum(dim=(-3, -2)).reshape(bsz, h_q, 1, d_k)
+            if w_tok is not None:
+                n_idx = lvl_idx_l[lvl]
+                c_slots = int(n_idx.shape[-1])
+                n_idx_bhc = n_idx.squeeze(2) if use_beam else n_idx.expand(bsz, h_q, c_slots)
+                n_start = node_start.unsqueeze(1).expand(bsz, h_q, -1).gather(2, n_idx_bhc)
+                w_res = w_base[..., k_tot].squeeze(2)
+                in_node = (j_pos >= n_start.unsqueeze(-1)) & (j_pos < (n_start + w_lvl).unsqueeze(-1))
+                if prom_hq is not None:
+                    n_prom = prom_hq.gather(2, n_idx_bhc.unsqueeze(-1).expand(bsz, h_q, c_slots, k_tot))
+                    is_prom = (j_pos.unsqueeze(-2) == n_prom.unsqueeze(-1)).any(dim=-2)
+                    w_tok = w_tok + torch.where(in_node & (~is_prom), w_res.unsqueeze(-1), zero_f).sum(dim=2)
+                    w_tok.scatter_add_(
+                        2,
+                        n_prom.clamp(0, t_len - 1).reshape(bsz, h_q, c_slots * k_tot),
+                        w_base[..., :k_tot].squeeze(2).reshape(bsz, h_q, c_slots * k_tot),
+                    )
+                else:
+                    w_tok = w_tok + torch.where(in_node, w_res.unsqueeze(-1), zero_f).sum(dim=2)
 
         z_safe = torch.where(z_tot > 0.0, z_tot, one_f)
         out_h = torch.where((z_tot > 0.0).unsqueeze(-1), num_tot / z_safe.unsqueeze(-1), zero_f)
+        if w_tok is not None:
+            attn_w = torch.where(z_tot > 0.0, w_tok / z_safe, zero_f)
+            if comp_idx is not None:
+                attn_w_orig = torch.zeros_like(attn_w)
+                attn_w_orig.scatter_add_(2, comp_idx.unsqueeze(1).expand(bsz, h_q, t_len), attn_w)
+                attn_w = attn_w_orig
+            if t_len < t_max:
+                attn_w = torch.nn.functional.pad(attn_w, (0, t_max - t_len))
+            return out_h.to(dtype=orig_dt).permute(0, 2, 1, 3), attn_w
     return out_h.to(dtype=orig_dt).permute(0, 2, 1, 3)  # [B, 1, H_q, d_k]

@@ -47,6 +47,18 @@ def triton_append_kv_step1_v80(
     valid_mask: Tensor | None = None,
 ) -> bool:
     """Write 1-token KV across all batch rows & increment ``row_lens_t`` in ONE Triton launch."""
+    exp_kv = (state.batch_size, state.num_kv_heads, 1, state.head_dim)
+    if k_kv.ndim != 4 or v_kv.ndim != 4 or tuple(k_kv.shape) != exp_kv or tuple(v_kv.shape) != exp_kv:
+        raise ValueError(f"Step-1 K/V shape mismatch: got {tuple(k_kv.shape)}/{tuple(v_kv.shape)}, expected {exp_kv}")
+    dev = state.k_buf.device
+    if k_kv.device != dev or v_kv.device != dev:
+        raise ValueError(f"Device mismatch: state={dev}, K/V={(k_kv.device, v_kv.device)}")
+    if valid_mask is not None and tuple(valid_mask.shape) not in ((state.batch_size,), (state.batch_size, 1)):
+        raise ValueError(
+            f"Step-1 valid_mask shape {tuple(valid_mask.shape)} != ({state.batch_size},) or ({state.batch_size}, 1)"
+        )
+    if valid_mask is None and state.host_row_lens and (max(state.host_row_lens) + 1) > state.max_seq_len:
+        raise ValueError(f"Step-1 append exceeds cache max_seq_len={state.max_seq_len}")
     if not can_use_triton_tree_v80(
         state.k_buf, acc_dtype=state.acc_dtype, page_size=state.page_size, head_dim=state.head_dim
     ):
@@ -58,7 +70,7 @@ def triton_append_kv_step1_v80(
     v_c = v_kv.contiguous()
     has_vm = valid_mask is not None
     vm_i8 = (
-        valid_mask.to(device=state.device, dtype=torch.int8).reshape(state.batch_size).contiguous()
+        valid_mask.to(device=state.device, dtype=torch.bool).to(torch.int8).reshape(state.batch_size).contiguous()
         if valid_mask is not None
         else state.row_lens_t
     )
@@ -78,8 +90,12 @@ def triton_compute_leaf_range_v80(
     p1: int,
 ) -> bool:
     """Compute exact leaf metadata (and boundary ``c_cent_hi`` if ``min_cross_level == 0``) on GPU."""
-    n_p = int(p1) - int(p0)
-    if n_p <= 0:
+    p0_i, p1_i = int(p0), int(p1)
+    max_leaves = min(state.level_sizes[0], max(0, state.max_seq_len - state.sink_len) // state.page_size)
+    if p0_i < 0 or p1_i < p0_i or p1_i > max_leaves:
+        raise ValueError(f"Leaf range [{p0_i}, {p1_i}) out of [0, {max_leaves}]")
+    n_p = p1_i - p0_i
+    if n_p == 0:
         return True
     if not can_use_triton_tree_v80(
         state.k_buf, acc_dtype=state.acc_dtype, page_size=state.page_size, head_dim=state.head_dim
@@ -125,8 +141,21 @@ def triton_merge_parent_range_v80(
     n_valid_leaves: int,
 ) -> bool:
     """Merge parent range ``[par0, par1)`` at ``lvl >= 1`` (metadata + tiled ``c_cent_hi``) on GPU."""
-    n_par = int(par1) - int(par0)
-    if n_par <= 0:
+    lvl_i, par0_i, par1_i, nvl_i = int(lvl), int(par0), int(par1), int(n_valid_leaves)
+    if lvl_i < 1 or lvl_i >= state.num_levels:
+        raise ValueError(f"lvl={lvl_i} out of [1, {state.num_levels - 1}]")
+    max_par = state.level_sizes[lvl_i]
+    if par0_i < 0 or par1_i < par0_i or par1_i > max_par:
+        raise ValueError(f"Parent range [{par0_i}, {par1_i}) at lvl={lvl_i} out of [0, {max_par}]")
+    max_leaves = min(state.level_sizes[0], max(0, state.max_seq_len - state.sink_len) // state.page_size)
+    if nvl_i < 0 or nvl_i > max_leaves:
+        raise ValueError(f"n_valid_leaves={nvl_i} out of [0, {max_leaves}]")
+    n_par = par1_i - par0_i
+    if n_par > 0 and ((2 * par1_i) > state.level_sizes[lvl_i - 1] or (par1_i << lvl_i) > nvl_i):
+        raise ValueError(
+            f"Parent range [{par0_i}, {par1_i}) at lvl={lvl_i} exceeds available children (n_valid_leaves={nvl_i})"
+        )
+    if n_par == 0:
         return True
     if not can_use_triton_tree_v80(
         state.k_buf, acc_dtype=state.acc_dtype, page_size=state.page_size, head_dim=state.head_dim

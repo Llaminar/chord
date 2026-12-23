@@ -1,0 +1,27 @@
+{
+  "live_hf": {
+    "synthetic_verification_only": false,
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "device": "NVIDIA L4",
+    "prompt_tokens": 32768,
+    "max_new_tokens": 32,
+    "kv_quant": "int8",
+    "t_cross": 2048,
+    "force_sparse": false,
+    "b_open": 32,
+    "beam_width": 4,
+    "prefill_chunk": 2048,
+    "dense_prefill_ms": 13378.0,
+    "dense_decode_tok_s": 12.27,
+    "dense_peak_vram_gib": 20.303,
+    "phase2b_prefill_ms": 49723.98,
+    "phase2b_decode_tok_s": 13.65,
+    "phase2b_peak_vram_gib": 17.81,
+    "decode_speedup_vs_dense": 1.113,
+    "launches_per_layer": 2,
+    "total_graph_nodes": 56,
+    "greedy_token_agreement": "25/32",
+    "dense_text": " The exact 6-digit secret passcode for KEY-Z91 is 748291. \n\nThe text provided contains a large amount of repeated",
+    "phase2b_text": " The exact 6-digit secret passcode for KEY-Z91 is 748291. \n\nThe long context provided is a repetition of the"
+  }
+}

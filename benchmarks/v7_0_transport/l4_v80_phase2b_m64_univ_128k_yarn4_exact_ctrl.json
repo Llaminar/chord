@@ -1,0 +1,30 @@
+{
+  "live_hf": {
+    "synthetic_verification_only": false,
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "device": "NVIDIA L4",
+    "prompt_tokens": 131072,
+    "max_new_tokens": 32,
+    "kv_quant": "int8",
+    "yarn_factor": 4.0,
+    "t_cross": 2048,
+    "force_sparse": false,
+    "b_open": 32,
+    "beam_width": 4,
+    "prefill_chunk": 2048,
+    "dense_prefill_ms": null,
+    "dense_decode_tok_s": null,
+    "dense_peak_vram_gib": null,
+    "phase2b_prefill_ms": 196868.14,
+    "phase2b_decode_tok_s": 13.76,
+    "phase2b_peak_vram_gib": 21.085,
+    "decode_speedup_vs_dense": null,
+    "launches_per_layer": 2,
+    "total_graph_nodes": 56,
+    "greedy_token_agreement": null,
+    "dense_text": null,
+    "phase2b_text": " The exact 6-digit secret passcode for KEY-Z91 is 748291. The repetition of the text does not provide any additional",
+    "exact_decode_control_tok_s": 8.7,
+    "exact_decode_control_text": " The secret passcode for KEY-Z91 is 748291. The quick brown fox jumps over the lazy dog in a quiet forest."
+  }
+}

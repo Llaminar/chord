@@ -16,7 +16,6 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from chord_v80.dense_bridge.minimax_math import minimax_alpha_and_gap_v80
 from chord_v80.dense_bridge_decode.cache import IncrementalLayerTreeStateV80
 from chord_v80.dense_bridge_decode.triton_decode_src import (
     TRITON_DECODE_KERNEL_SRC,
@@ -26,10 +25,8 @@ from chord_v80.dense_bridge_decode.triton_decode_src import (
 from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
 
 __all__ = [
-    "TRITON_DECODE_KERNEL_SRC",
-    "can_use_triton_decode_v80",
-    "clear_decode_cuda_graph_cache_v80",
-    "minimax_decode_bridge_attn_v80",
+    "TRITON_DECODE_KERNEL_SRC", "can_use_triton_decode_v80",
+    "clear_decode_cuda_graph_cache_v80", "minimax_decode_bridge_attn_v80",
 ]
 
 
@@ -41,12 +38,9 @@ class _CUDAGraphDecodeCacheV80:
     """Zero-clone persistent-pointer + dynamic-copy LRU ``torch.cuda.CUDAGraph`` cache (default-stream safe)."""
 
     def __init__(self, max_entries: int = 64, max_bytes: int = 256 * 1024 * 1024) -> None:
-        self.max_entries = int(max_entries)
-        self.max_bytes = int(max_bytes)
+        self.max_entries, self.max_bytes = int(max_entries), int(max_bytes)
         self._lock = threading.Lock()
-        self._total_bytes = 0
-        self.hits = 0
-        self.misses = 0
+        self._total_bytes, self.hits, self.misses = 0, 0, 0
         self._slots: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._shared_pools: dict[tuple[int, int], Any] = {}
         self._capture_streams: dict[int, Any] = {}
@@ -64,36 +58,25 @@ class _CUDAGraphDecodeCacheV80:
             self._slots.clear()
             self._shared_pools.clear()
             self._capture_streams.clear()
-            self._total_bytes = 0
-            self.hits = 0
-            self.misses = 0
+            self._total_bytes = self.hits = self.misses = 0
 
     def run_or_capture(
-        self,
-        key: tuple[Any, ...],
-        persistent_bufs: tuple[Tensor, ...],
-        dynamic_inputs: tuple[Tensor, ...],
-        fn: Callable[..., tuple[Tensor, ...]],
-        *,
-        enable_graph: bool = True,
+        self, key: tuple[Any, ...], persistent_bufs: tuple[Tensor, ...], dynamic_inputs: tuple[Tensor, ...],
+        fn: Callable[..., tuple[Tensor, ...]], *, enable_graph: bool = True,
+        pre_warmup: Callable[[], Any] | None = None, post_warmup: Callable[[Any], None] | None = None,
+        owned_refs: tuple[Any, ...] = (),
     ) -> tuple[Tensor, ...]:
         """Capture once binding ``persistent_bufs`` by fixed GPU address (0 clone!) copying only ``dynamic_inputs``."""
         if (
-            (not enable_graph)
-            or _is_fake_mode_active()
-            or (not dynamic_inputs)
-            or (not dynamic_inputs[0].is_cuda)
-            or (not hasattr(torch.cuda, "CUDAGraph"))
-            or torch.cuda.is_current_stream_capturing()
+            (not enable_graph) or _is_fake_mode_active() or (not dynamic_inputs) or (not dynamic_inputs[0].is_cuda)
+            or (not hasattr(torch.cuda, "CUDAGraph")) or torch.cuda.is_current_stream_capturing()
         ):
             return fn(*persistent_bufs, *dynamic_inputs)
 
         base_dev = dynamic_inputs[0].device
         cur_s = torch.cuda.current_stream(device=base_dev)
         stream_id = int(getattr(cur_s, "cuda_stream", 0))
-        p_sig = tuple(
-            (int(x.data_ptr()), tuple(x.shape), tuple(x.stride()), str(x.dtype)) for x in persistent_bufs
-        )
+        p_sig = tuple((int(x.data_ptr()), tuple(x.shape), tuple(x.stride()), str(x.dtype)) for x in persistent_bufs)
         d_sig = tuple((tuple(x.shape), tuple(x.stride()), str(x.dtype), str(x.device)) for x in dynamic_inputs)
         slot_key = (key, stream_id, p_sig, d_sig)
 
@@ -108,18 +91,21 @@ class _CUDAGraphDecodeCacheV80:
                 return tuple(o.clone() for o in entry["out"])
 
             self.misses += 1
-            dyn_bytes = _tensors_nbytes(dynamic_inputs)
-            if dyn_bytes > self.max_bytes:
+            if _tensors_nbytes(dynamic_inputs) > self.max_bytes:
                 return fn(*persistent_bufs, *dynamic_inputs)
 
             static_dyn = tuple(x.detach().contiguous().clone() for x in dynamic_inputs)
-            _ = fn(*persistent_bufs, *static_dyn)
-            torch.cuda.synchronize(base_dev)
+            warm_snap = pre_warmup() if pre_warmup is not None else None
+            try:
+                _ = fn(*persistent_bufs, *static_dyn)
+                torch.cuda.synchronize(base_dev)
+            finally:
+                if post_warmup is not None:
+                    post_warmup(warm_snap)
 
             graph = torch.cuda.CUDAGraph()
             dev_idx = (
-                int(base_dev.index)
-                if base_dev.index is not None
+                int(base_dev.index) if base_dev.index is not None
                 else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
             )
             pool_key = (dev_idx, stream_id)
@@ -148,11 +134,8 @@ class _CUDAGraphDecodeCacheV80:
                     _, ev = self._slots.popitem(last=False)
                     self._total_bytes = max(0, self._total_bytes - int(ev["bytes"]))
                 self._slots[slot_key] = {
-                    "graph": graph,
-                    "pool": pool,
-                    "dyn_in": static_dyn,
-                    "out": static_out,
-                    "bytes": entry_bytes,
+                    "graph": graph, "pool": pool, "dyn_in": static_dyn, "out": static_out,
+                    "owned": owned_refs, "bytes": entry_bytes,
                 }
                 self._total_bytes += entry_bytes
             return out_clones
@@ -161,41 +144,37 @@ class _CUDAGraphDecodeCacheV80:
 _GLOBAL_DECODE_GRAPH_CACHE = _CUDAGraphDecodeCacheV80(max_entries=64, max_bytes=256 * 1024 * 1024)
 
 
-def clear_decode_cuda_graph_cache_v80() -> None:
-    """Release all cached decode CUDA Graphs and static dynamic-I/O buffers."""
+def clear_decode_cuda_graph_cache_v80(*, _clear_k2_ws: bool = True) -> None:
+    """Release all cached decode CUDA Graphs, static dynamic-I/O buffers, and coordinated K2 workspaces."""
     _GLOBAL_DECODE_GRAPH_CACHE.clear()
+    if _clear_k2_ws:
+        from chord_v80.dense_bridge_decode.triton_resident_attn_ops import clear_k2_workspace_cache_v80
+
+        clear_k2_workspace_cache_v80(_clear_graphs=False)
 
 
 @torch.no_grad()
 def _bridge_decode_pytorch_fallback_v80(
-    q_slice: Tensor,                     # [B, H_q, Q_len, D]
-    state: IncrementalLayerTreeStateV80,
-    q_pos: Tensor,                       # [B, Q_len] int64 (-1 for pad queries)
-    p_hi_q: Tensor,                      # [B, Q_len] int64
-    closed_nodes: Tensor,                # [B, H_q, Q_len, F_closed] int64
-    closed_valid: Tensor,                # [B, H_q, Q_len, F_closed] bool
-    closed_lo: Tensor,                   # [B, H_q, Q_len, F_closed]
-    closed_width: Tensor,                # [B, H_q, Q_len, F_closed]
-    closed_bar_x: Tensor,                # [B, H_q, Q_len, F_closed]
-    open_pages: Tensor,                  # [B, H_q, Q_len, B_open] int64
-    open_valid: Tensor,                  # [B, H_q, Q_len, B_open] bool
-    *,
-    local_window: int,
-    use_cross_moment: bool = True,
-    calib_log_bias: Tensor | None = None,
+    q_slice: Tensor, state: IncrementalLayerTreeStateV80, q_pos: Tensor, p_hi_q: Tensor,
+    closed_nodes: Tensor, closed_valid: Tensor, closed_lo: Tensor, closed_width: Tensor,
+    closed_bar_x: Tensor, open_pages: Tensor, open_valid: Tensor, *,
+    local_window: int, use_cross_moment: bool = True, calib_log_bias: Tensor | None = None,
+    allow_exact_fallback_sync: bool = True,
 ) -> dict[str, Tensor]:
-    """Exact pure-PyTorch level-thresholded Minimax Bridge (FP64-exact, 4-dtype FakeCUDA pure, 0 ``[B,H,T,T]``)."""
-    b_sz, h_q, q_len, d_h = (int(q_slice.size(s)) for s in range(4))
-    h_kv, max_t = state.num_kv_heads, state.max_seq_len
-    g_rep = h_q // h_kv
-    dev = q_slice.device
-    dt = state.acc_dtype
-    scale_f = 1.0 / math.sqrt(float(d_h))
-    p_sz, s_len = state.page_size, state.sink_len
+    """Eager pure-PyTorch reference Minimax Bridge (FP64-exact, 0 ``[B,H,T,T]``; hot CUDA path uses 0-sync K2).
 
-    q_sc = q_slice.to(dt) * scale_f
-    k_raw = state.k_buf
-    v_raw = state.v_buf
+    Pass ``allow_exact_fallback_sync=False`` to disable host-checked nonfinite exact remediation (0 scalar reads).
+    """
+    b_sz, h_q, q_len, d_h = (int(q_slice.size(s)) for s in range(4))
+    h_kv, max_t, g_rep = state.num_kv_heads, state.max_seq_len, h_q // state.num_kv_heads
+    dev, dt, scale_f = q_slice.device, state.acc_dtype, 1.0 / math.sqrt(float(d_h))
+    p_sz, s_len = state.page_size, state.sink_len
+    fmax_dt = float(torch.finfo(dt).max)
+    v_thr = 1.0e300 if dt == torch.float64 else 1.0e30
+    lim_h = -400.0 if dt == torch.float64 else -60.0
+    l_floor = 1.0e-300 if dt == torch.float64 else 1.0e-30
+    s_dn, s_up, f_lim = 1.0 / 65536.0, 65536.0, fmax_dt / 65536.0
+    q_sc, k_raw, v_raw = q_slice.to(dt) * scale_f, state.k_buf, state.v_buf
     row_tlen = state.row_lens_t.reshape(b_sz, 1, 1, 1, 1)
     q_pos_5d = q_pos.reshape(b_sz, 1, q_len, 1, 1)
     q_valid_3d = (q_pos >= 0) & (q_pos < state.row_lens_t.unsqueeze(1))
@@ -206,22 +185,81 @@ def _bridge_decode_pytorch_fallback_v80(
     l_acc = torch.zeros((b_sz, h_q, q_len), device=dev, dtype=dt)
     o_acc = torch.zeros((b_sz, h_q, q_len, d_h), device=dev, dtype=dt)
 
-    def _merge_exact(sc_t: Tensor, v_t: Tensor, mask_t: Tensor) -> None:
-        nonlocal has_acc, m_acc, l_acc, o_acc
-        blk_has = mask_t.any(dim=-1).squeeze(-1)
-        sc_m = torch.where(mask_t, sc_t, torch.full_like(sc_t, -float("inf")))
-        blk_m = torch.where(blk_has, sc_m.amax(dim=-1).squeeze(-1), torch.zeros_like(m_acc))
-        new_has = has_acc | blk_has
-        new_m = torch.where(has_acc & blk_has, torch.maximum(m_acc, blk_m), torch.where(blk_has, blk_m, m_acc))
-        sc_old = torch.where(has_acc, torch.exp((m_acc - new_m).clamp_max(0.0)), torch.zeros_like(m_acc))
-        p_t = torch.where(
-            mask_t, torch.exp((sc_t - new_m.unsqueeze(-1).unsqueeze(-1)).clamp_max(0.0)), torch.zeros_like(sc_t)
+    def _safe_exp_sub(a: Tensor, b: Tensor, act: Tensor) -> Tensor:
+        fin = act & torch.isfinite(a) & torch.isfinite(b)
+        af, bf = torch.where(fin, a, 0.0), torch.where(fin, b, 0.0)
+        near = fin & (af <= bf) & ((0.5 * af - 0.5 * bf) >= lim_h)
+        an, bn = torch.where(near, af, 0.0), torch.where(near, bf, 0.0)
+        return torch.where(near, torch.exp((an - bn).clamp_max(0.0)), torch.where(fin & (af > bf), 1.0, 0.0))
+
+    def _merge_convex(
+        ha: Tensor, ma: Tensor, la: Tensor, oa: Tensor, hb: Tensor, mb: Tensor, lb: Tensor, ob: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        both, only_b = ha & hb, (~ha) & hb
+        nm = torch.where(both, torch.maximum(ma, mb), torch.where(only_b, mb, ma))
+        fin_m = both & torch.isfinite(nm)
+        sa = torch.where(
+            both, torch.where(fin_m, _safe_exp_sub(ma, nm, fin_m), torch.where(ma == nm, 1.0, 0.0)),
+            torch.where(ha, 1.0, 0.0),
         )
-        l_acc = l_acc * sc_old + p_t.sum(dim=-1).squeeze(-1)
-        v_clean = torch.where(mask_t.squeeze(-2).unsqueeze(-1), v_t, torch.zeros_like(v_t))
-        o_acc = o_acc * sc_old.unsqueeze(-1) + torch.matmul(p_t, v_clean).squeeze(3)
-        m_acc = new_m
-        has_acc = new_has
+        sb = torch.where(
+            both, torch.where(fin_m, _safe_exp_sub(mb, nm, fin_m), torch.where(mb == nm, 1.0, 0.0)),
+            torch.where(only_b, 1.0, 0.0),
+        )
+        a_act, b_act = ha & (sa > 0.0), hb & (sb > 0.0)
+        wa_n, wb_n = sa * torch.where(a_act, la, 0.0), sb * torch.where(b_act, lb, 0.0)
+        z_new = wa_n + wb_n
+        z_den = z_new.clamp_min(l_floor)
+        wa = torch.where(z_new > 0.0, wa_n / z_den, 0.0)
+        wb = torch.where(z_new > 0.0, wb_n / z_den, 0.0)
+        oa_s = torch.where((a_act & (wa > 0.0)).unsqueeze(-1), oa, 0.0)
+        ob_s = torch.where((b_act & (wb > 0.0)).unsqueeze(-1), ob, 0.0)
+        oa_f, ob_f = torch.where(torch.isfinite(oa_s), oa_s, 0.0), torch.where(torch.isfinite(ob_s), ob_s, 0.0)
+        big_o = (oa_f.abs() > v_thr) | (ob_f.abs() > v_thr)
+        o_nrm = wa.unsqueeze(-1) * torch.where(big_o, 0.0, oa_f) + wb.unsqueeze(-1) * torch.where(big_o, 0.0, ob_f)
+        o_sc = wa.unsqueeze(-1) * (torch.where(big_o, oa_f, 0.0) * s_dn) + wb.unsqueeze(-1) * (
+            torch.where(big_o, ob_f, 0.0) * s_dn
+        )
+        o_new = torch.where(big_o, o_sc.clamp(-f_lim, f_lim) * s_up, o_nrm)
+        any_pi = (oa_s == float("inf")) | (ob_s == float("inf"))
+        any_ni = (oa_s == -float("inf")) | (ob_s == -float("inf"))
+        any_nan = torch.isnan(oa_s) | torch.isnan(ob_s) | (any_pi & any_ni)
+        o_new = torch.where(
+            any_nan, float("nan"), torch.where(any_pi, float("inf"), torch.where(any_ni, -float("inf"), o_new))
+        )
+        return ha | hb, nm, z_new, o_new
+
+    def _merge_exact_t(
+        ha: Tensor, ma: Tensor, la: Tensor, oa: Tensor, sc_t: Tensor, v_t: Tensor, mask_t: Tensor,
+        cal_t: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        blk_has = mask_t.any(dim=-1).squeeze(-1)
+        blk_m = torch.where(blk_has, torch.where(mask_t, sc_t, -float("inf")).amax(dim=-1).squeeze(-1), 0.0)
+        fin_m = blk_has & torch.isfinite(blk_m)
+        bm_5, fin_5 = blk_m.unsqueeze(-1).unsqueeze(-1), fin_m.unsqueeze(-1).unsqueeze(-1)
+        p_t = torch.where(
+            mask_t, torch.where(fin_5, _safe_exp_sub(sc_t, bm_5, mask_t & fin_5), torch.where(sc_t == bm_5, 1.0, 0.0)),
+            0.0,
+        )
+        zb = p_t.sum(dim=-1).squeeze(-1)
+        z_den = zb.clamp_min(l_floor).unsqueeze(-1).unsqueeze(-1)
+        p_n = torch.where(mask_t & (zb.unsqueeze(-1).unsqueeze(-1) > 0.0), p_t / z_den, 0.0)
+        v_clean = torch.where(mask_t.squeeze(-2).unsqueeze(-1), v_t, 0.0)
+        v_fin = torch.isfinite(v_clean)
+        v_f = torch.where(v_fin, v_clean, 0.0)
+        v_big = (v_f.abs() > v_thr).any(dim=-2, keepdim=True)
+        o_raw = torch.matmul(p_n, torch.where(v_big, v_f * s_dn, v_f)).squeeze(3)
+        ob = torch.where(v_big.squeeze(-2), o_raw.clamp(-f_lim, f_lim) * s_up, o_raw)
+        p_pos = (mask_t & (p_n > 0.0)).squeeze(-2).unsqueeze(-1)
+        h_pi = (p_pos & (v_clean == float("inf"))).any(dim=-2)
+        h_ni = (p_pos & (v_clean == -float("inf"))).any(dim=-2)
+        h_nan = (p_pos & torch.isnan(v_clean)).any(dim=-2) | (h_pi & h_ni)
+        ob = torch.where(h_nan, float("nan"), torch.where(h_pi, float("inf"), torch.where(h_ni, -float("inf"), ob)))
+        return _merge_convex(ha, ma, la, oa, blk_has, blk_m + cal_t if cal_t is not None else blk_m, zb, ob)
+
+    def _merge_exact(sc_t: Tensor, v_t: Tensor, mask_t: Tensor, cal_t: Tensor | None = None) -> None:
+        nonlocal has_acc, m_acc, l_acc, o_acc
+        has_acc, m_acc, l_acc, o_acc = _merge_exact_t(has_acc, m_acc, l_acc, o_acc, sc_t, v_t, mask_t, cal_t)
 
     # Phase 1A: Exact sink tokens [0, S) (mask stale K/V past row_lens_t before matmul -> 0 stale-NaN bleed!)
     if s_len > 0 and q_len > 0 and max_t > 0:
@@ -244,36 +282,27 @@ def _bridge_decode_pytorch_fallback_v80(
     if loc_span > 0 and q_len > 0 and max_t > 0:
         win_start = torch.where(p_hi_q > 0, s_len + p_hi_q * p_sz, torch.full_like(q_pos, s_len))
         offs = torch.arange(loc_span, device=dev, dtype=torch.int64)
-        q_step = 32
-        for q0 in range(0, q_len, q_step):
-            q1 = min(q_len, q0 + q_step)
+        for q0 in range(0, q_len, 32):
+            q1 = min(q_len, q0 + 32)
             ql = q1 - q0
             k_idx = win_start[:, q0:q1, None] + offs[None, None, :]
-            qp_s = q_pos[:, q0:q1, None]
-            qv_s = q_valid_3d[:, q0:q1, None]
-            rt_s = state.row_lens_t.reshape(b_sz, 1, 1)
-            k_ok = qv_s & (k_idx < rt_s) & (k_idx <= qp_s)
+            k_ok = (
+                q_valid_3d[:, q0:q1, None] & (k_idx < state.row_lens_t.reshape(b_sz, 1, 1))
+                & (k_idx <= q_pos[:, q0:q1, None])
+            )
             k_safe = k_idx.clamp(0, max_t - 1).reshape(b_sz, 1, ql * loc_span, 1).expand(b_sz, h_kv, -1, d_h)
             k_ok_5 = k_ok.reshape(b_sz, 1, ql, loc_span, 1)
-            k_g_5 = torch.gather(k_raw, 2, k_safe).to(dt).reshape(b_sz, h_kv, ql, loc_span, d_h)
-            v_g_5 = torch.gather(v_raw, 2, k_safe).to(dt).reshape(b_sz, h_kv, ql, loc_span, d_h)
-            kl_kv, vl_kv = torch.where(k_ok_5, k_g_5, 0.0), torch.where(k_ok_5, v_g_5, 0.0)
+            kg_5 = torch.gather(k_raw, 2, k_safe).to(dt).reshape(b_sz, h_kv, ql, loc_span, d_h)
+            vg_5 = torch.gather(v_raw, 2, k_safe).to(dt).reshape(b_sz, h_kv, ql, loc_span, d_h)
+            kl_kv, vl_kv = torch.where(k_ok_5, kg_5, 0.0), torch.where(k_ok_5, vg_5, 0.0)
             kl = kl_kv.repeat_interleave(g_rep, dim=1) if g_rep > 1 else kl_kv
             vl = vl_kv.repeat_interleave(g_rep, dim=1) if g_rep > 1 else vl_kv
             sc_r = torch.matmul(q_sc[:, :, q0:q1, :].unsqueeze(3), kl.transpose(-1, -2))
             m_r = k_ok.reshape(b_sz, 1, ql, 1, loc_span).expand(b_sz, h_q, ql, 1, loc_span)
-            ha_s, ma_s, la_s, oa_s = has_acc[:, :, q0:q1], m_acc[:, :, q0:q1], l_acc[:, :, q0:q1], o_acc[:, :, q0:q1, :]
-            bh_s = m_r.any(dim=-1).squeeze(-1)
-            bm_s = torch.where(
-                bh_s, torch.where(m_r, sc_r, torch.full_like(sc_r, -float("inf"))).amax(dim=-1).squeeze(-1), 0.0
+            nh_s, nm_s, nl_s, no_s = _merge_exact_t(
+                has_acc[:, :, q0:q1], m_acc[:, :, q0:q1], l_acc[:, :, q0:q1], o_acc[:, :, q0:q1, :], sc_r, vl, m_r
             )
-            nm_s = torch.where(ha_s & bh_s, torch.maximum(ma_s, bm_s), torch.where(bh_s, bm_s, ma_s))
-            so_s = torch.where(ha_s, torch.exp((ma_s - nm_s).clamp_max(0.0)), torch.zeros_like(ma_s))
-            pt_s = torch.where(m_r, torch.exp((sc_r - nm_s.unsqueeze(-1).unsqueeze(-1)).clamp_max(0.0)), 0.0)
-            l_acc[:, :, q0:q1] = la_s * so_s + pt_s.sum(dim=-1).squeeze(-1)
-            o_acc[:, :, q0:q1, :] = oa_s * so_s.unsqueeze(-1) + torch.matmul(pt_s, vl).squeeze(3)
-            m_acc[:, :, q0:q1] = nm_s
-            has_acc[:, :, q0:q1] = ha_s | bh_s
+            has_acc[:, :, q0:q1], m_acc[:, :, q0:q1], l_acc[:, :, q0:q1], o_acc[:, :, q0:q1, :] = nh_s, nm_s, nl_s, no_s
 
     # Phase 2: Opened remote pages O_t (explicit 0 <= pg < max_pages bounds guard matching Triton!)
     b_op = int(open_pages.size(-1))
@@ -304,40 +333,56 @@ def _bridge_decode_pytorch_fallback_v80(
     )
     q_cstep = max(1, min(16, q_len))
     low_lvls = [lv for lv in range(min(state.min_cross_level, state.num_levels))]
+    q_s_f = torch.where(torch.isfinite(q_sc), q_sc, 0.0)
+    q_l1 = q_s_f.abs().sum(dim=-1)
+    s_half = 2.0**-512 if dt == torch.float64 else 2.0**-64
+    s_lim = 0.25 * fmax_dt * (s_half * s_half)
     for fi in range(f_cnt):
         nid = closed_nodes[:, :, :, fi]
-        cv = closed_valid[:, :, :, fi] & q_valid_3d.unsqueeze(1) & (nid >= 0) & (nid < state.n_nodes)
-        lo_g = closed_lo[:, :, :, fi].to(torch.float64)
-        d_g = closed_width[:, :, :, fi].to(torch.float64).clamp_min(0.0)
-        bx_g = closed_bar_x[:, :, :, fi].to(torch.float64)
-        cal_g = cal_all[:, :, :, fi]
-
         nid_safe = nid.clamp(0, state.n_nodes - 1)
         idx_kv = nid_safe.reshape(b_sz, h_kv, g_rep * q_len)
         n_g = torch.gather(state.counts, 2, idx_kv).reshape(b_sz, h_q, q_len)
+        st_g = state.node_start[nid_safe]
+        lvl_g = state.node_level[nid_safe]
+        span_node = torch.full_like(lvl_g, p_sz) << lvl_g
+        node_end = s_len + st_g * p_sz + span_node
+        p_hi_3 = p_hi_q.unsqueeze(1)
+        cv = (
+            closed_valid[:, :, :, fi] & q_valid_3d.unsqueeze(1) & (nid >= 0) & (nid < state.n_nodes)
+            & (st_g >= 0) & (st_g < p_hi_3) & (n_g > 0.0)
+            & (node_end <= s_len + p_hi_3 * p_sz) & (node_end <= q_pos.unsqueeze(1) + 1)
+            & (node_end <= state.row_lens_t.reshape(b_sz, 1, 1))
+        )
+        lo_g, w_raw = closed_lo[:, :, :, fi].to(torch.float64), closed_width[:, :, :, fi].to(torch.float64)
+        bx_g, cal_g = closed_bar_x[:, :, :, fi].to(torch.float64), cal_all[:, :, :, fi]
+        in_fin = torch.isfinite(lo_g) & torch.isfinite(w_raw) & torch.isfinite(bx_g) & torch.isfinite(cal_g)
+        lo_s, d_s = torch.where(in_fin, lo_g, 0.0), torch.where(in_fin, w_raw.clamp_min(0.0), 0.0)
+        bx_s, cal_s = torch.where(in_fin, bx_g, 0.0), torch.where(in_fin, cal_g, 0.0)
         v_g = torch.gather(state.v_sum, 2, idx_kv.unsqueeze(-1).expand(-1, -1, -1, d_h)).reshape(b_sz, h_q, q_len, d_h)
 
-        alpha64, gap64 = minimax_alpha_and_gap_v80(d_g)
-        m_g = ((lo_g + d_g) - 0.5 * gap64 + cal_g).to(dt)
-        dx64 = (bx_g - lo_g).clamp_min(0.0)
-        base_w = (torch.exp(-d_g) + alpha64 * dx64).to(dt)
-        alpha_dt = alpha64.to(dt)
-        wz_g = n_g * base_w
-        wv_g = base_w.unsqueeze(-1) * v_g
+        # Lean Module #64 Zero-Slack Surrogate + Sharp Convex Tilt beta_u(1/64) + spread64 (w_i >= 1/64 > 0)
+        narrow_boost64 = torch.where(d_s <= 1.0, (d_s * d_s) * 0.0625, torch.zeros_like(d_s))
+        m_eff64 = bx_s + narrow_boost64 + cal_s
+        a_raw64 = (bx_s - lo_s).clamp_min(0.0)
+        a_dual64 = (n_g.to(torch.float64) - 1.0).clamp_min(0.0) * (d_s - a_raw64).clamp_min(0.0)
+        a_eff64 = torch.minimum(a_raw64, a_dual64)
+        beta_u64 = 1.0 / ((64.0 / 63.0) * a_eff64).clamp_min(1.0)
+        s_tot64 = beta_u64 / n_g.to(torch.float64).clamp_min(1.0)
+        v_bad = ~torch.isfinite(v_g).all(dim=-1)
+        inv_n = 1.0 / n_g.clamp_min(1.0)
+        o_cell = torch.where(v_bad.unsqueeze(-1), 0.0, v_g * inv_n.unsqueeze(-1))
+        c_bad = torch.zeros_like(cv)
 
         if use_cross_moment and q_len > 0:
             qc_out = torch.zeros((b_sz, h_q, q_len, d_h), device=dev, dtype=dt)
-            lvl_g = state.node_level[nid_safe]
             is_const_g = torch.gather(state.is_exact_const, 2, idx_kv).reshape(b_sz, h_q, q_len)
-            need_c = cv & (~is_const_g)
+            need_c = cv & in_fin & (~v_bad) & (~is_const_g) & (s_tot64 > 0.0)
 
             if state.n_cross_nodes > 0:
                 c_slot_raw = nid_safe - state.cross_start_offset
                 hi_mask = (
-                    need_c
-                    & (lvl_g >= state.min_cross_level)
-                    & (c_slot_raw >= 0)
-                    & (c_slot_raw < state.n_cross_nodes)
+                    need_c & (lvl_g >= state.min_cross_level)
+                    & (c_slot_raw >= 0) & (c_slot_raw < state.n_cross_nodes)
                 )
                 c_slot = c_slot_raw.clamp(0, state.n_cross_nodes - 1)
                 for q0 in range(0, q_len, q_cstep):
@@ -345,16 +390,21 @@ def _bridge_decode_pytorch_fallback_v80(
                     ql = q1 - q0
                     idx_c = c_slot[:, :, q0:q1].reshape(b_sz, h_kv, g_rep * ql, 1, 1).expand(-1, -1, -1, d_h, d_h)
                     c_g = torch.gather(state.c_cent_hi, 2, idx_c).reshape(b_sz, h_q, ql, d_h, d_h).to(dt)
-                    qc_hi = torch.matmul(q_sc[:, :, q0:q1, :].unsqueeze(3), c_g).squeeze(3)
+                    c_fin = torch.isfinite(c_g)
+                    c_s = torch.where(c_fin, c_g, 0.0)
+                    c_ovf = ((c_s.abs().amax(dim=(-2, -1)) * s_half) * (q_l1[:, :, q0:q1] * s_half)) > s_lim
+                    bad_hi = hi_mask[:, :, q0:q1] & ((~c_fin.all(dim=(-2, -1))) | c_ovf)
+                    c_bad[:, :, q0:q1] = c_bad[:, :, q0:q1] | bad_hi
+                    c_safe = torch.where((hi_mask[:, :, q0:q1] & (~bad_hi)).unsqueeze(-1).unsqueeze(-1), c_s, 0.0)
+                    qc_hi = torch.matmul(q_s_f[:, :, q0:q1, :].unsqueeze(3), c_safe).squeeze(3)
                     qc_out[:, :, q0:q1, :] = torch.where(
-                        hi_mask[:, :, q0:q1].unsqueeze(-1), qc_hi, qc_out[:, :, q0:q1, :]
+                        (hi_mask[:, :, q0:q1] & (~bad_hi)).unsqueeze(-1), qc_hi, qc_out[:, :, q0:q1, :]
                     )
 
             if low_lvls:
                 km_g = torch.gather(state.k_mean, 2, idx_kv.unsqueeze(-1).expand(-1, -1, -1, d_h)).reshape(
                     b_sz, h_q, q_len, d_h
                 )
-                pg_st = state.node_start[nid_safe]
                 for lv in low_lvls:
                     lv_mask = need_c & (lvl_g == lv)
                     span_tok = p_sz << lv
@@ -362,7 +412,7 @@ def _bridge_decode_pytorch_fallback_v80(
                     for q0 in range(0, q_len, q_cstep):
                         q1 = min(q_len, q0 + q_cstep)
                         ql = q1 - q0
-                        tok_i = s_len + pg_st[:, :, q0:q1, None] * p_sz + t_offs.reshape(1, 1, 1, span_tok)
+                        tok_i = s_len + st_g[:, :, q0:q1, None] * p_sz + t_offs.reshape(1, 1, 1, span_tok)
                         in_r = (
                             lv_mask[:, :, q0:q1, None]
                             & (tok_i < state.row_lens_t.reshape(b_sz, 1, 1, 1))
@@ -379,76 +429,78 @@ def _bridge_decode_pytorch_fallback_v80(
                         )
                         kd = torch.where(in_r_d, k_lv - km_g[:, :, q0:q1, None, :], 0.0)
                         qk_d = torch.where(
-                            in_r, torch.matmul(q_sc[:, :, q0:q1, :].unsqueeze(3), kd.transpose(-1, -2)).squeeze(3), 0.0
+                            in_r, torch.matmul(q_s_f[:, :, q0:q1, :].unsqueeze(3), kd.transpose(-1, -2)).squeeze(3), 0.0
                         )
                         qc_lv = torch.matmul(qk_d.unsqueeze(3), v_lv).squeeze(3)
                         qc_out[:, :, q0:q1, :] = torch.where(
                             lv_mask[:, :, q0:q1].unsqueeze(-1), qc_lv, qc_out[:, :, q0:q1, :]
                         )
-            wv_g = wv_g + alpha_dt.unsqueeze(-1) * qc_out
+            cur64 = torch.where(torch.isfinite(qc_out), qc_out, 0.0).to(torch.float64) * s_tot64.unsqueeze(-1)
+            ovf_sc = (
+                (~torch.isfinite(qc_out))
+                | (~torch.isfinite(cur64))
+                | ((0.5 * o_cell.to(torch.float64).abs() + 0.5 * cur64.abs()) > (0.5 * fmax_dt))
+            )
+            c_bad = c_bad | (need_c & ovf_sc.any(dim=-1))
+            o_cell = o_cell + torch.where((need_c & (~c_bad)).unsqueeze(-1), cur64.to(dt), 0.0)
 
-        new_has = has_acc | cv
-        new_m = torch.where(has_acc & cv, torch.maximum(m_acc, m_g), torch.where(cv, m_g, m_acc))
-        sc_old = torch.where(has_acc, torch.exp((m_acc - new_m).clamp_max(0.0)), torch.zeros_like(m_acc))
-        sc_new = torch.where(cv, torch.exp((m_g - new_m).clamp_max(0.0)), torch.zeros_like(m_acc))
-        l_acc = l_acc * sc_old + wz_g * sc_new
-        o_acc = o_acc * sc_old.unsqueeze(-1) + wv_g * sc_new.unsqueeze(-1)
-        m_acc = new_m
-        has_acc = new_has
+        use_aff = cv & in_fin & torch.isfinite(m_eff64) & (~v_bad) & (~c_bad)
+        has_acc, m_acc, l_acc, o_acc = _merge_convex(has_acc, m_acc, l_acc, o_acc, use_aff, m_eff64.to(dt), n_g, o_cell)
+        need_ex = cv & (~use_aff)
+        if allow_exact_fallback_sync and (not _is_fake_mode_active()) and bool(need_ex.any().item()):
+            cal_ex = torch.where(torch.isfinite(cal_g), cal_g, 0.0).to(dt)
+            max_cnt = int(torch.where(need_ex, span_node, 0).max().item())
+            t_blk = torch.arange(16, device=dev, dtype=torch.int64)
+            for t0 in range(0, max_cnt, 16):
+                tok_i = s_len + st_g.unsqueeze(-1) * p_sz + (t0 + t_blk).reshape(1, 1, 1, 16)
+                in_c = (
+                    need_ex.unsqueeze(-1)
+                    & ((t0 + t_blk).reshape(1, 1, 1, 16) < span_node.unsqueeze(-1))
+                    & (tok_i < state.row_lens_t.reshape(b_sz, 1, 1, 1))
+                    & (tok_i <= q_pos.reshape(b_sz, 1, q_len, 1))
+                )
+                tok_sf = tok_i.clamp(0, max(0, max_t - 1))
+                idx_t = tok_sf.reshape(b_sz, h_kv, g_rep * q_len * 16, 1).expand(-1, -1, -1, d_h)
+                in_d = in_c.unsqueeze(-1)
+                k_ex = torch.where(in_d, torch.gather(k_raw, 2, idx_t).to(dt).reshape(b_sz, h_q, q_len, 16, d_h), 0.0)
+                v_ex = torch.where(in_d, torch.gather(v_raw, 2, idx_t).to(dt).reshape(b_sz, h_q, q_len, 16, d_h), 0.0)
+                sc_ex = torch.matmul(q_sc.unsqueeze(3), k_ex.transpose(-1, -2))
+                _merge_exact(sc_ex, v_ex, in_c.unsqueeze(3), cal_ex)
 
-    l_floor = 1.0e-300 if dt == torch.float64 else 1.0e-30
     l_safe = l_acc.clamp_min(l_floor)
-    o_final = torch.where((has_acc & q_valid_3d.unsqueeze(1)).unsqueeze(-1), o_acc / l_safe.unsqueeze(-1), 0.0)
-    lse_out = torch.where(
-        has_acc & q_valid_3d.unsqueeze(1),
-        m_acc.to(torch.float64) + torch.log(l_safe.to(torch.float64)),
-        torch.full((b_sz, h_q, q_len), -float("inf"), device=dev, dtype=torch.float64),
+    valid_out = has_acc & q_valid_3d.unsqueeze(1) & (l_acc > 0.0) & torch.isfinite(l_acc) & (~torch.isnan(m_acc))
+    o_final = torch.where(valid_out.unsqueeze(-1), o_acc, 0.0)
+    m_fin = valid_out & torch.isfinite(m_acc)
+    lse_fin = torch.where(m_fin, m_acc.to(torch.float64), 0.0) + torch.log(
+        torch.where(m_fin, l_safe.to(torch.float64), 1.0)
     )
+    ninf64 = torch.full((b_sz, h_q, q_len), -float("inf"), device=dev, dtype=torch.float64)
+    lse_out = torch.where(m_fin, lse_fin, torch.where(valid_out, m_acc.to(torch.float64), ninf64))
     return {"o_out": o_final, "lse_out": lse_out, "m_out": m_acc, "l_out": l_safe}
 
 
 def _run_triton_decode_pair_v80(
-    mod: Any,
-    state: IncrementalLayerTreeStateV80,
-    q_slice: Tensor,
-    closed_nodes: Tensor,
-    closed_valid: Tensor,
-    closed_lo: Tensor,
-    closed_width: Tensor,
-    closed_bar_x: Tensor,
-    cal_t: Tensor,
-    open_pages: Tensor,
-    open_valid: Tensor,
-    p_hi_q: Tensor,
-    q_pos: Tensor,
-    *,
+    mod: Any, state: IncrementalLayerTreeStateV80, q_slice: Tensor,
+    closed_nodes: Tensor, closed_valid: Tensor, closed_lo: Tensor, closed_width: Tensor, closed_bar_x: Tensor,
+    cal_t: Tensor, open_pages: Tensor, open_valid: Tensor, p_hi_q: Tensor, q_pos: Tensor, *,
     use_cross_moment: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Launch Phase 1 TC + Phase 23 Triton decode kernels directly (safe inside an outer CUDAGraph!)."""
     b_sz, h_q, q_len, d_h = (int(q_slice.size(s)) for s in range(4))
-    h_kv = state.num_kv_heads
-    g_rep = h_q // h_kv
-    dev = q_slice.device
-    scale_f = 1.0 / math.sqrt(float(d_h))
-    f_closed = int(closed_nodes.size(-1))
-    b_open = int(open_pages.size(-1))
+    h_kv, g_rep, dev = state.num_kv_heads, h_q // state.num_kv_heads, q_slice.device
+    scale_f, f_closed, b_open = 1.0 / math.sqrt(float(d_h)), int(closed_nodes.size(-1)), int(open_pages.size(-1))
     c_hi_buf = state.c_cent_hi if state.n_cross_nodes > 0 else state.dummy_cross_buf
     n_cross_eff = max(1, state.n_cross_nodes)
-
     o_out = torch.empty((b_sz, h_q, q_len, d_h), device=dev, dtype=torch.float32)
     lse_out = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.float64)
     m_out = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.float32)
-    l_out = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.float32)
-    has_buf = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.int8)
-
-    n_mblk = (q_len + 15) // 16
-    mod._triton_decode_phase1_tc_kernel[(n_mblk, b_sz * h_q)](
+    l_out, has_buf = torch.empty_like(m_out), torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.int8)
+    mod._triton_decode_phase1_tc_kernel[((q_len + 15) // 16, b_sz * h_q)](
         q_slice.contiguous(), state.k_buf, state.v_buf, p_hi_q.to(torch.int64).contiguous(),
         q_pos.to(torch.int64).contiguous(), state.row_lens_t, o_out, m_out, l_out, has_buf,
         q_len, state.max_seq_len, h_q, h_kv, g_rep, state.sink_len, state.page_size, scale_f,
         BLOCK_M=16, BLOCK_N=16, D_HEAD=d_h, num_warps=4,
     )
-    block_k = 8 if d_h == 64 else 16
     mod._triton_decode_phase23_kernel[(q_len, b_sz * h_q)](
         q_slice.contiguous(), state.k_buf, state.v_buf, state.counts, state.v_sum, state.k_mean,
         state.is_exact_const, c_hi_buf, state.node_level, state.node_start,
@@ -456,45 +508,28 @@ def _run_triton_decode_pair_v80(
         closed_lo.to(torch.float32).contiguous(), closed_width.to(torch.float32).contiguous(),
         closed_bar_x.to(torch.float32).contiguous(), cal_t.contiguous(),
         open_pages.to(torch.int64).contiguous(), open_valid.to(torch.int8).contiguous(),
-        q_pos.to(torch.int64).contiguous(), state.row_lens_t, has_buf,
-        o_out, lse_out, m_out, l_out,
+        q_pos.to(torch.int64).contiguous(), state.row_lens_t, has_buf, o_out, lse_out, m_out, l_out,
         q_len, state.max_seq_len, h_q, h_kv, g_rep, state.n_nodes, n_cross_eff,
-        state.cross_start_offset, state.min_cross_level, f_closed, b_open,
-        state.sink_len, state.page_size, scale_f,
-        USE_CROSS=bool(use_cross_moment), BLOCK_N=16, BLOCK_K=block_k, D_HEAD=d_h, num_warps=4,
+        state.cross_start_offset, state.min_cross_level, f_closed, b_open, state.sink_len, state.page_size, scale_f,
+        USE_CROSS=bool(use_cross_moment), BLOCK_N=16, BLOCK_K=(8 if d_h == 64 else 16), D_HEAD=d_h,
+        num_warps=4, maxnreg=255,
     )
     return (o_out, lse_out, m_out, l_out)
 
 
 @torch.no_grad()
 def minimax_decode_bridge_attn_v80(
-    q_slice: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    q_pos: Tensor,
-    p_hi_q: Tensor,
-    closed_nodes: Tensor,
-    closed_valid: Tensor,
-    closed_lo: Tensor,
-    closed_width: Tensor,
-    closed_bar_x: Tensor,
-    open_pages: Tensor,
-    open_valid: Tensor,
-    *,
-    local_window: int,
-    use_cross_moment: bool = True,
-    calib_log_bias: Tensor | None = None,
-    use_cuda_graph: bool = True,
-    triton_mod: Any | None = None,
+    q_slice: Tensor, state: IncrementalLayerTreeStateV80, q_pos: Tensor, p_hi_q: Tensor,
+    closed_nodes: Tensor, closed_valid: Tensor, closed_lo: Tensor, closed_width: Tensor, closed_bar_x: Tensor,
+    open_pages: Tensor, open_valid: Tensor, *, local_window: int, use_cross_moment: bool = True,
+    calib_log_bias: Tensor | None = None, use_cuda_graph: bool = True, triton_mod: Any | None = None,
 ) -> dict[str, Tensor]:
     """Execute 2-Stage Tensor-Core Triton Minimax Bridge on static incremental cache (reusable zero-clone CUDAGraph)."""
     b_sz, h_q, q_len, d_h = (int(q_slice.size(s)) for s in range(4))
-    h_kv = state.num_kv_heads
-    g_rep = h_q // h_kv
+    h_kv, g_rep = state.num_kv_heads, h_q // state.num_kv_heads
     use_triton = (triton_mod is not None) or can_use_triton_decode_v80(q_slice, state.page_size)
     if (
-        (not use_triton)
-        or (d_h not in (64, 128))
-        or (state.page_size != 16)
+        (not use_triton) or (d_h not in (64, 128)) or (state.page_size != 16)
         or (q_slice.dtype not in (torch.bfloat16, torch.float16, torch.float32))
     ):
         return _bridge_decode_pytorch_fallback_v80(
@@ -506,15 +541,11 @@ def minimax_decode_bridge_attn_v80(
     mod = _load_triton_decode_module_v80() if triton_mod is None else triton_mod
     if mod is None:
         raise RuntimeError("Triton decode bridge module unavailable")
-
-    dev = q_slice.device
-    scale_f = 1.0 / math.sqrt(float(d_h))
-    f_closed = int(closed_nodes.size(-1))
-    b_open = int(open_pages.size(-1))
+    dev, scale_f = q_slice.device, 1.0 / math.sqrt(float(d_h))
+    f_closed, b_open = int(closed_nodes.size(-1)), int(open_pages.size(-1))
     cal_t = (
         torch.zeros_like(closed_lo, dtype=torch.float32)
-        if calib_log_bias is None
-        else calib_log_bias.to(device=dev, dtype=torch.float32)
+        if calib_log_bias is None else calib_log_bias.to(device=dev, dtype=torch.float32)
     )
     c_hi_buf = state.c_cent_hi if state.n_cross_nodes > 0 else state.dummy_cross_buf
     n_cross_eff = max(1, state.n_cross_nodes)
@@ -523,43 +554,33 @@ def minimax_decode_bridge_attn_v80(
         state.is_exact_const, c_hi_buf, state.node_level, state.node_start, state.row_lens_t,
     )
     dynamic = (
-        q_slice.contiguous(),
-        closed_nodes.to(torch.int64).contiguous(),
-        closed_valid.to(torch.int8).contiguous(),
-        closed_lo.to(torch.float32).contiguous(),
-        closed_width.to(torch.float32).contiguous(),
-        closed_bar_x.to(torch.float32).contiguous(),
-        cal_t.contiguous(),
-        open_pages.to(torch.int64).contiguous(),
-        open_valid.to(torch.int8).contiguous(),
-        p_hi_q.to(torch.int64).contiguous(),
-        q_pos.to(torch.int64).contiguous(),
+        q_slice.contiguous(), closed_nodes.to(torch.int64).contiguous(), closed_valid.to(torch.int8).contiguous(),
+        closed_lo.to(torch.float32).contiguous(), closed_width.to(torch.float32).contiguous(),
+        closed_bar_x.to(torch.float32).contiguous(), cal_t.contiguous(),
+        open_pages.to(torch.int64).contiguous(), open_valid.to(torch.int8).contiguous(),
+        p_hi_q.to(torch.int64).contiguous(), q_pos.to(torch.int64).contiguous(),
     )
 
     def _run(*args: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         _k, _v, _cnt, _vs, _km, _cst, _chi, _nlv, _nst, _rlen = args[:10]
         _q, _cn, _cv, _cl, _cw, _cb, _cca, _op, _ov, _phi, _qpos = args[10:]
-        o_out = torch.empty((b_sz, h_q, q_len, d_h), device=dev, dtype=torch.float32)
-        lse_out = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.float64)
-        m_out = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.float32)
-        l_out = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.float32)
-        has_buf = torch.empty((b_sz, h_q, q_len), device=dev, dtype=torch.int8)
-
-        n_mblk = (q_len + 15) // 16
-        mod._triton_decode_phase1_tc_kernel[(n_mblk, b_sz * h_q)](
+        shp, f32, f64 = (b_sz, h_q, q_len), torch.float32, torch.float64
+        o_out = torch.empty((*shp, d_h), device=dev, dtype=f32)
+        lse_out = torch.empty(shp, device=dev, dtype=f64)
+        m_out, l_out = torch.empty(shp, device=dev, dtype=f32), torch.empty(shp, device=dev, dtype=f32)
+        has_buf = torch.empty(shp, device=dev, dtype=torch.int8)
+        mod._triton_decode_phase1_tc_kernel[((q_len + 15) // 16, b_sz * h_q)](
             _q, _k, _v, _phi, _qpos, _rlen, o_out, m_out, l_out, has_buf,
             q_len, state.max_seq_len, h_q, h_kv, g_rep, state.sink_len, state.page_size, scale_f,
             BLOCK_M=16, BLOCK_N=16, D_HEAD=d_h, num_warps=4,
         )
-        block_k = 8 if d_h == 64 else 16
         mod._triton_decode_phase23_kernel[(q_len, b_sz * h_q)](
             _q, _k, _v, _cnt, _vs, _km, _cst, _chi, _nlv, _nst,
-            _cn, _cv, _cl, _cw, _cb, _cca, _op, _ov, _qpos, _rlen, has_buf,
-            o_out, lse_out, m_out, l_out,
+            _cn, _cv, _cl, _cw, _cb, _cca, _op, _ov, _qpos, _rlen, has_buf, o_out, lse_out, m_out, l_out,
             q_len, state.max_seq_len, h_q, h_kv, g_rep, state.n_nodes, n_cross_eff,
-            state.cross_start_offset, state.min_cross_level, f_closed, b_open,
-            state.sink_len, state.page_size, scale_f,
-            USE_CROSS=bool(use_cross_moment), BLOCK_N=16, BLOCK_K=block_k, D_HEAD=d_h, num_warps=4,
+            state.cross_start_offset, state.min_cross_level, f_closed, b_open, state.sink_len, state.page_size, scale_f,
+            USE_CROSS=bool(use_cross_moment), BLOCK_N=16, BLOCK_K=(8 if d_h == 64 else 16), D_HEAD=d_h,
+            num_warps=4, maxnreg=255,
         )
         return (o_out, lse_out, m_out, l_out)
 

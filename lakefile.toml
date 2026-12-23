@@ -70,6 +70,16 @@ warningAsError = true
 autoImplicit = false
 relaxedAutoImplicit = false
 
+[[lean_lib]]
+name = "ExportSpecsV80Ext"
+srcDir = "scripts"
+moreLeanArgs = ["--trust=0"]
+
+[lean_lib.leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
 [[lean_exe]]
 name = "chord_export_specs"
 srcDir = "scripts"

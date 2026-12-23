@@ -47,9 +47,11 @@ __all__ = [
     "build_multidoc_qa_items_v80",
     "build_niah_multikey_items_v80",
     "build_variable_tracking_items_v80",
+    "clear_prebuilt_long_context_cache_v80",
     "default_multidoc_qa_sources_v80",
     "estimate_dense_kv_state_vram_gib_v80",
     "evaluate_long_context_length_v80",
+    "prebuild_long_context_suite_v80",
     "profile_context_efficiency_v80",
     "score_long_context_prediction_v80",
 ]
@@ -250,6 +252,32 @@ def profile_context_efficiency_v80(
     }
 
 
+_PREBUILT_LONG_CONTEXT_CACHE_V80: dict[tuple[Any, ...], dict[str, tuple[LongContextItemV80, ...]]] = {}
+
+
+def _long_context_cache_key_v80(
+    tokenizer: Any,
+    context_len: int,
+    n_per_task: int,
+    multidoc_sources: Sequence[MultiDocQaSourceV80] | None,
+    seed: int,
+) -> tuple[Any, ...]:
+    src_sig = (
+        tuple(
+            (s.qa_id, s.question, s.gold_answers, s.supporting_docs, s.distractor_docs)
+            for s in multidoc_sources
+        )
+        if multidoc_sources is not None
+        else None
+    )
+    return (id(tokenizer), int(context_len), max(1, int(n_per_task)), int(seed), src_sig)
+
+
+def clear_prebuilt_long_context_cache_v80() -> None:
+    """Release any pre-assembled long-context prompt suites cached prior to GPU monitoring."""
+    _PREBUILT_LONG_CONTEXT_CACHE_V80.clear()
+
+
 def build_long_context_suite_for_length_v80(
     tokenizer: Any,
     *,
@@ -258,7 +286,11 @@ def build_long_context_suite_for_length_v80(
     multidoc_sources: Sequence[MultiDocQaSourceV80] | None = None,
     seed: int = 20260901,
 ) -> dict[str, list[LongContextItemV80]]:
-    """Build all 4 long-context task suites packed to exact ``context_len`` tokens."""
+    """Build all 4 long-context task suites packed to exact ``context_len`` tokens (reusing pre-built cache)."""
+    key = _long_context_cache_key_v80(tokenizer, context_len, n_per_task, multidoc_sources, seed)
+    cached = _PREBUILT_LONG_CONTEXT_CACHE_V80.get(key)
+    if cached is not None:
+        return {t_name: list(items) for t_name, items in cached.items()}
     sources = list(multidoc_sources) if multidoc_sources is not None else default_multidoc_qa_sources_v80()
     all_golds = [g for s in sources for g in s.gold_answers]
     pool = build_distractor_pool_v80(tokenizer, seed=seed, excluded_substrings=all_golds)
@@ -270,6 +302,27 @@ def build_long_context_suite_for_length_v80(
         "freq_aggregation": build_freq_aggregation_items_v80(tokenizer, pool, **kw),
         "multidoc_qa": build_multidoc_qa_items_v80(tokenizer, pool, sources, **kw),
     }
+
+
+def prebuild_long_context_suite_v80(
+    tokenizer: Any,
+    *,
+    context_len: int,
+    n_per_task: int = 5,
+    multidoc_sources: Sequence[MultiDocQaSourceV80] | None = None,
+    seed: int = 20260901,
+    store_cache: bool = True,
+) -> dict[str, list[LongContextItemV80]]:
+    """Assemble and cache long-context prompts on CPU BEFORE ``GPUMonitorThreadV80`` arms."""
+    suite = build_long_context_suite_for_length_v80(
+        tokenizer, context_len=context_len, n_per_task=n_per_task, multidoc_sources=multidoc_sources, seed=seed
+    )
+    if store_cache:
+        key = _long_context_cache_key_v80(tokenizer, context_len, n_per_task, multidoc_sources, seed)
+        if len(_PREBUILT_LONG_CONTEXT_CACHE_V80) >= 16:
+            _PREBUILT_LONG_CONTEXT_CACHE_V80.clear()
+        _PREBUILT_LONG_CONTEXT_CACHE_V80[key] = {k: tuple(v) for k, v in suite.items()}
+    return suite
 
 
 def evaluate_long_context_length_v80(
@@ -293,44 +346,53 @@ def evaluate_long_context_length_v80(
     t0 = time.perf_counter()
     dev = torch.device(device)
     eos_ids = resolve_eos_token_ids_v80(model, tokenizer, eos_token_id)
+    bsz = max(1, int(batch_size))
+
+    # Pool all exact-length task items into contiguous full-B chunks (<=1 tail batch; avoids B-thrash across 4 tasks!)
+    flat_entries: list[tuple[str, int, LongContextItemV80]] = [
+        (t_name, idx, it) for t_name, items in task_items.items() for idx, it in enumerate(items)
+    ]
+    task_em: dict[str, list[bool]] = {t_name: [False] * len(items) for t_name, items in task_items.items()}
+    task_f1: dict[str, list[float]] = {t_name: [0.0] * len(items) for t_name, items in task_items.items()}
+
+    for start in range(0, len(flat_entries), bsz):
+        chunk = flat_entries[start : start + bsz]
+        tok_seqs = [
+            list(it.prompt_token_ids) if it.prompt_token_ids else tokenizer.encode(it.prompt)
+            for _tn, _idx, it in chunk
+        ]
+        input_ids, attn_mask = left_pad_token_batches_v80(tok_seqs, pad_token_id=pad_token_id, device=dev)
+        gen_out = generate_fn(
+            model,
+            input_ids,
+            attn_mask,
+            max_new_tokens=int(max_new_tokens),
+            eos_token_id=eos_ids if eos_ids else None,
+            pad_token_id=int(pad_token_id),
+            vocab_chunk_size=int(vocab_chunk_size),
+        )
+        assert_generation_identity_v80(gen_out, expect_transpiled=expect_transpiled)
+        gen_ids = gen_out["generated_ids"].detach().to("cpu").tolist()
+        gen_lens = gen_out["gen_lengths"].detach().to("cpu").tolist()
+        for (t_name, item_idx, it), raw_ids, g_len in zip(chunk, gen_ids, gen_lens, strict=True):
+            pred = decode_generated_until_eos_v80(tokenizer, raw_ids[: int(g_len)], eos_token_ids=eos_ids)
+            sc = score_long_context_prediction_v80(it, pred)
+            task_em[t_name][item_idx] = bool(sc["exact_match"])
+            task_f1[t_name][item_idx] = float(sc["f1"])
+
     task_reports: dict[str, Any] = {}
     all_em_outcomes: list[bool] = []
     all_f1_scores: list[float] = []
-
     for task_name, items in task_items.items():
-        em_outcomes: list[bool] = []
-        f1_scores: list[float] = []
+        em_outcomes = task_em[task_name]
+        f1_scores = task_f1[task_name]
         by_depth: dict[str, dict[str, int]] = {}
-        for start in range(0, len(items), max(1, int(batch_size))):
-            batch = items[start : start + max(1, int(batch_size))]
-            tok_seqs = [
-                list(it.prompt_token_ids) if it.prompt_token_ids else tokenizer.encode(it.prompt)
-                for it in batch
-            ]
-            input_ids, attn_mask = left_pad_token_batches_v80(tok_seqs, pad_token_id=pad_token_id, device=dev)
-            gen_out = generate_fn(
-                model,
-                input_ids,
-                attn_mask,
-                max_new_tokens=int(max_new_tokens),
-                eos_token_id=eos_ids if eos_ids else None,
-                pad_token_id=int(pad_token_id),
-                vocab_chunk_size=int(vocab_chunk_size),
-            )
-            assert_generation_identity_v80(gen_out, expect_transpiled=expect_transpiled)
-            gen_ids = gen_out["generated_ids"].detach().to("cpu").tolist()
-            gen_lens = gen_out["gen_lengths"].detach().to("cpu").tolist()
-            for it, raw_ids, g_len in zip(batch, gen_ids, gen_lens, strict=True):
-                pred = decode_generated_until_eos_v80(tokenizer, raw_ids[: int(g_len)], eos_token_ids=eos_ids)
-                sc = score_long_context_prediction_v80(it, pred)
-                em_outcomes.append(bool(sc["exact_match"]))
-                f1_scores.append(float(sc["f1"]))
-                if it.depth is not None:
-                    d_key = f"{int(round(it.depth * 100))}%"
-                    slot = by_depth.setdefault(d_key, {"correct": 0, "total": 0})
-                    slot["total"] += 1
-                    slot["correct"] += int(sc["exact_match"])
-
+        for it, ok in zip(items, em_outcomes, strict=True):
+            if it.depth is not None:
+                d_key = f"{int(round(it.depth * 100))}%"
+                slot = by_depth.setdefault(d_key, {"correct": 0, "total": 0})
+                slot["total"] += 1
+                slot["correct"] += int(ok)
         n_t = len(em_outcomes)
         rec: dict[str, Any] = {
             "num_items": n_t,

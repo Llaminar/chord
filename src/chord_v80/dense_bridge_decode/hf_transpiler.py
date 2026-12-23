@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import gc
 import threading
@@ -21,7 +22,6 @@ from torch import Tensor
 
 from chord_v80.attention_anatomy.operator_decomp import (
     GqaAttnLayerRefV80,
-    apply_rotary_half_v80,
     discover_gqa_attention_layers_v80,
 )
 from chord_v80.dense_bridge_decode.cache import IncrementalDyadicBridgeCacheV80
@@ -32,6 +32,10 @@ from chord_v80.dense_bridge_decode.config import (
 )
 from chord_v80.dense_bridge_decode.frontier_ops import run_incremental_bridge_attn_v80
 from chord_v80.dense_bridge_decode.triton_decode_kernels import clear_decode_cuda_graph_cache_v80
+from chord_v80.dense_bridge_decode.triton_rope_append_ops import (
+    apply_rotary_half_fp32_v80,
+    triton_fused_rope_append_kv_v80,
+)
 from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
 
 __all__ = [
@@ -162,6 +166,11 @@ class TranspiledQwen2ChordWrapperV80:
         self.num_q_heads = self.layer_refs[0].num_q_heads
         self.num_kv_heads = self.layer_refs[0].num_kv_heads
         self.head_dim = self.layer_refs[0].head_dim
+        rot_emb = getattr(inner, "rotary_emb", None)
+        raw_inv = getattr(rot_emb, "inv_freq", None)
+        self.rope_inv_freq: Tensor | None = raw_inv if isinstance(raw_inv, Tensor) else None
+        raw_prf = getattr(inner_cfg, "partial_rotary_factor", None)
+        self.partial_rotary_factor: float | None = float(raw_prf) if raw_prf is not None else None
         self._orig_forwards: list[Any] = []
         self._orig_backbone_forward: Any | None = None
         self._ephemeral_valid_mask: Tensor | None = None
@@ -188,6 +197,8 @@ class TranspiledQwen2ChordWrapperV80:
         return IncrementalDyadicBridgeCacheV80(
             n_layers=self.n_layers, batch_size=int(batch_size), num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim, config=self.config, device=dev, kv_dtype=dt,
+            rope_theta=self.layer_refs[0].rope_theta, rope_inv_freq=self.rope_inv_freq,
+            partial_rotary_factor=self.partial_rotary_factor,
         )
 
     def _release_reusable_cache_unlocked(self) -> None:
@@ -379,29 +390,7 @@ class TranspiledQwen2ChordWrapperV80:
             else:
                 # Direct stateless forward without an explicit persistent cache: propagate ephemeral valid_mask!
                 eff_max = max(t_new, wrapper.config.sink_len + wrapper.config.page_size)
-                e_cfg = BridgeDecodeConfigV80(
-                    arm=wrapper.config.arm,
-                    max_seq_len=eff_max,
-                    sink_len=wrapper.config.sink_len,
-                    local_window=wrapper.config.local_window,
-                    page_size=wrapper.config.page_size,
-                    min_cross_level=wrapper.config.min_cross_level,
-                    middle_b_open=wrapper.config.middle_b_open,
-                    anchor_b_open=wrapper.config.anchor_b_open,
-                    anchor_layers=wrapper.config.anchor_layers,
-                    beam_width=wrapper.config.beam_width,
-                    tau_wake=wrapper.config.tau_wake,
-                    gate_by_alarm=wrapper.config.gate_by_alarm,
-                    width_escalate_thresh=wrapper.config.width_escalate_thresh,
-                    use_cross_moment=wrapper.config.use_cross_moment,
-                    calib_table=wrapper.config.calib_table,
-                    prefill_q_chunk=wrapper.config.prefill_q_chunk,
-                    prefill_chunk_size=wrapper.config.prefill_chunk_size,
-                    use_cuda_graph=False,
-                    kv_dtype=wrapper.config.kv_dtype,
-                    acc_dtype=wrapper.config.acc_dtype,
-                    cross_dtype=wrapper.config.cross_dtype,
-                )
+                e_cfg = dataclasses.replace(wrapper.config, max_seq_len=eff_max, use_cuda_graph=False)
                 tmp_cache = IncrementalDyadicBridgeCacheV80(
                     n_layers=1,
                     batch_size=b_sz,
@@ -442,21 +431,25 @@ class TranspiledQwen2ChordWrapperV80:
                         ).unsqueeze(0)
                 cos, sin = _rope_from_positions_v80(p_ids, ref.head_dim, rope_theta=ref.rope_theta, dtype=q.dtype)
 
-            q = apply_rotary_half_v80(q, cos, sin)
-            k = apply_rotary_half_v80(k, cos, sin)
-
-            old_lens, new_lens = layer_state.append_tokens(
-                k, v, valid_mask=valid_mask, host_valid_counts=host_counts, verify_host_counts=verify_counts
-            )
+            q_rot_fused: Tensor | None = None
+            if (max(layer_state.host_row_lens) + t_new) <= layer_state.max_seq_len:
+                q_rot_fused = triton_fused_rope_append_kv_v80(q, k, v, cos, sin, layer_state, valid_mask=valid_mask)
+            if q_rot_fused is not None:
+                q = q_rot_fused
+                old_lens, new_lens = layer_state.append_tokens(
+                    k, v, valid_mask=valid_mask, host_valid_counts=host_counts,
+                    verify_host_counts=verify_counts, prewritten_kv=True,
+                )
+            else:
+                q = apply_rotary_half_fp32_v80(q, cos, sin, out_dtype=q.dtype)
+                k = apply_rotary_half_fp32_v80(k, cos, sin, out_dtype=layer_state.kv_dtype)
+                old_lens, new_lens = layer_state.append_tokens(
+                    k, v, valid_mask=valid_mask, host_valid_counts=host_counts, verify_host_counts=verify_counts
+                )
+            tele = resolved_cache.telemetry if isinstance(resolved_cache, IncrementalDyadicBridgeCacheV80) else None
             o_heads = run_incremental_bridge_attn_v80(
-                q,
-                layer_state,
-                old_lens,
-                new_lens,
-                layer_idx=slot_idx,
-                n_layers=n_layers,
-                config=wrapper.config,
-                valid_mask=valid_mask,
+                q, layer_state, old_lens, new_lens, layer_idx=slot_idx, n_layers=n_layers,
+                config=wrapper.config, valid_mask=valid_mask, telemetry=tele,
             )
             o_flat = o_heads.transpose(1, 2).contiguous().view(b_sz, t_new, ref.num_q_heads * ref.head_dim)
             attn_out = ref.o_proj(o_flat)
@@ -519,7 +512,8 @@ class TranspiledQwen2ChordWrapperV80:
                 vm_slice = attn_mask[:, -t_new:].to(dtype=torch.bool)
                 if is_bridge:
                     pkv.active_valid_mask = vm_slice
-                    pkv.active_host_valid_counts = None
+                    if prev_hc is None or len(prev_hc) != int(vm_slice.size(0)):
+                        pkv.active_host_valid_counts = None
                     did_set_cache_mask = True
                 else:
                     wrapper._ephemeral_valid_mask = vm_slice

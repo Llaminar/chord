@@ -1,0 +1,27 @@
+{
+  "live_hf": {
+    "synthetic_verification_only": false,
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "device": "NVIDIA L4",
+    "prompt_tokens": 131072,
+    "max_new_tokens": 32,
+    "kv_quant": "int8",
+    "t_cross": 2048,
+    "force_sparse": false,
+    "b_open": 32,
+    "beam_width": 4,
+    "prefill_chunk": 2048,
+    "dense_prefill_ms": null,
+    "dense_decode_tok_s": null,
+    "dense_peak_vram_gib": null,
+    "phase2b_prefill_ms": 200124.98,
+    "phase2b_decode_tok_s": 13.76,
+    "phase2b_peak_vram_gib": 21.083,
+    "decode_speedup_vs_dense": null,
+    "launches_per_layer": 2,
+    "total_graph_nodes": 56,
+    "greedy_token_agreement": null,
+    "dense_text": null,
+    "phase2b_text": " The exact 6-digit secret passcode for KEY-Z91 is 741. \n\nThe passcode is 741. \n\nThis is"
+  }
+}

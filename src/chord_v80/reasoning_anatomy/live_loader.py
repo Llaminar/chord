@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import inspect
 import os
 import resource
 import subprocess
@@ -22,6 +23,10 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from chord_v80.reasoning_anatomy.gsm8k_parser import (
+    prompt_initial_think_depth_v80,
+    resolve_eos_token_ids_v80,
+)
 from chord_v80.reasoning_anatomy.pipeline import run_observatory_pipeline_v80
 from chord_v80.reasoning_anatomy.types import (
     ReasoningObservatoryConfigV80,
@@ -333,6 +338,97 @@ def share_unmodified_gdn_weights_v80(teacher_model: nn.Module, student_model: nn
     return shared
 
 
+def _has_valid_chat_template_v80(chat_tpl: Any) -> bool:
+    """Return True iff ``chat_tpl`` is a non-blank string or dict containing at least one non-blank string."""
+    if isinstance(chat_tpl, str):
+        return bool(chat_tpl.strip())
+    if isinstance(chat_tpl, dict):
+        return any(isinstance(v, str) and bool(v.strip()) for v in chat_tpl.values())
+    return False
+
+
+def _render_gsm8k_chat_prompt_v80(tokenizer: Any, q_txt: str, *, compute_depth: bool) -> tuple[str, str, int]:
+    """Render GSM8K prompt safely and optionally compute exact assistant-suffix ``<think>`` nesting depth."""
+    user_content = f"Solve step by step and end with #### <number>.\nQuestion: {q_txt}"
+    raw_fallback = (f"{user_content}\nSolution:", "raw_completion", 0)
+    chat_tpl = getattr(tokenizer, "chat_template", None)
+    apply_fn = getattr(tokenizer, "apply_chat_template", None)
+    if not (_has_valid_chat_template_v80(chat_tpl) and callable(apply_fn)):
+        return raw_fallback
+    messages = [{"role": "user", "content": user_content}]
+    try:
+        params = inspect.signature(apply_fn).parameters
+        accepts_thinking = "enable_thinking" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_thinking = False
+    rendered: Any = None
+    fmt = "chat_template"
+    used_thinking_kw = False
+    if accepts_thinking:
+        try:
+            rendered = apply_fn(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+            fmt = "chat_template_thinking"
+            used_thinking_kw = True
+        except MemoryError:
+            raise
+        except Exception:
+            rendered = None
+    if not (isinstance(rendered, str) and rendered.strip()):
+        try:
+            rendered = apply_fn(messages, tokenize=False, add_generation_prompt=True)
+            fmt = "chat_template"
+            used_thinking_kw = False
+        except MemoryError:
+            raise
+        except Exception:
+            return raw_fallback
+    if not (isinstance(rendered, str) and rendered.strip()):
+        return raw_fallback
+    if not compute_depth:
+        return rendered, fmt, 0
+    probe_msgs = [{"role": "user", "content": "__CHORD_PROBE__"}]
+    probe_kw: dict[str, Any] = {"tokenize": False}
+    if used_thinking_kw:
+        probe_kw["enable_thinking"] = True
+    try:
+        probe_gen = apply_fn(probe_msgs, add_generation_prompt=True, **probe_kw)
+    except MemoryError:
+        raise
+    except Exception:
+        probe_gen = None
+    if isinstance(probe_gen, str) and probe_gen.strip():
+        probe_base: Any = None
+        try:
+            probe_base = apply_fn(probe_msgs, add_generation_prompt=False, **probe_kw)
+        except MemoryError:
+            raise
+        except Exception:
+            probe_base = None
+        return (
+            rendered,
+            fmt,
+            prompt_initial_think_depth_v80(
+                probe_gen,
+                base_prompt_str=probe_base if isinstance(probe_base, str) else None,
+                user_text="__CHORD_PROBE__",
+            ),
+        )
+    return rendered, fmt, prompt_initial_think_depth_v80(rendered, user_text=user_content)
+
+
+def format_gsm8k_chat_prompt_with_depth_v80(tokenizer: Any, q_txt: str) -> tuple[str, str, int]:
+    """Return ``(prompt_str, prompt_format, initial_think_depth)`` with safe template validation & suffix diff."""
+    return _render_gsm8k_chat_prompt_v80(tokenizer, q_txt, compute_depth=True)
+
+
+def format_gsm8k_chat_prompt_v80(tokenizer: Any, q_txt: str) -> tuple[str, str]:
+    """Format a GSM8K question via ChatML thinking template (raw fallback ONLY when no valid ``chat_template``)."""
+    prompt_str, fmt, _ = _render_gsm8k_chat_prompt_v80(tokenizer, q_txt, compute_depth=False)
+    return prompt_str, fmt
+
+
 def ensure_live_cuda_device_v80(device_str: str) -> torch.device:
     """Fail-closed CUDA gate per ``AGENTS.md`` Rule 1."""
     dev = torch.device(device_str)
@@ -342,6 +438,34 @@ def ensure_live_cuda_device_v80(device_str: str) -> torch.device:
             f"(requested device={device_str!r}, cuda_available={torch.cuda.is_available()})."
         )
     return dev
+
+
+def build_live_observatory_config_v80(
+    budgets: Sequence[int],
+    *,
+    batch_size: int = 16,
+    max_seq_len: int = 2048,
+    vocab_chunk_size: int = 16384,
+    use_cuda_graph: bool = True,
+    seed: int = 20260801,
+) -> ReasoningObservatoryConfigV80:
+    """Validate and construct ``ReasoningObservatoryConfigV80`` preserving ALL supplied CLI budgets."""
+    raw_b = list(budgets)
+    if not raw_b or any(isinstance(b, bool) or not isinstance(b, int) or b < 1 for b in raw_b):
+        raise ValueError(f"budgets must contain positive integers, got {budgets!r}")
+    b_sorted = tuple(sorted(set(raw_b)))
+    cfg = ReasoningObservatoryConfigV80(
+        max_new_tokens_short=b_sorted[0],
+        max_new_tokens_long=b_sorted[-1],
+        explicit_budgets=b_sorted if len(b_sorted) > 2 else None,
+        batch_size=int(batch_size),
+        max_seq_len=int(max_seq_len),
+        vocab_chunk_size=int(vocab_chunk_size),
+        use_cuda_graph=bool(use_cuda_graph),
+        seed=int(seed),
+    )
+    cfg.validate()
+    return cfg
 
 
 def run_observatory_live_hf_v80(
@@ -385,15 +509,34 @@ def run_observatory_live_hf_v80(
     ds_gsm = load_dataset("openai/gsm8k", "main", split="test")
     problems: list[dict[str, Any]] = []
     gsm_content_records: list[dict[str, str]] = []
+    observed_formats: list[str] = []
+    resolved_eos_ids = resolve_eos_token_ids_v80(tokenizer)
     for idx in range(16, min(16 + int(n_problems), len(ds_gsm))):
         row = ds_gsm[idx]
         q_txt = str(row["question"])
         a_txt = str(row["answer"])
         gold = a_txt.split("####")[-1].strip() if "####" in a_txt else a_txt.strip()
-        prompt_str = f"Solve step by step and end with #### <number>.\nQuestion: {q_txt}\nSolution:"
-        p_ids = [int(x) for x in tokenizer.encode(prompt_str, add_special_tokens=True)]
-        problems.append({"problem_id": f"gsm8k_test_{idx}", "prompt_ids": p_ids, "gold_answer": gold})
+        prompt_str, p_fmt, init_depth = format_gsm8k_chat_prompt_with_depth_v80(tokenizer, q_txt)
+        if p_fmt not in observed_formats:
+            observed_formats.append(p_fmt)
+        is_templated = p_fmt != "raw_completion"
+        p_ids = [int(x) for x in tokenizer.encode(prompt_str, add_special_tokens=not is_templated)]
+        problems.append(
+            {
+                "problem_id": f"gsm8k_test_{idx}",
+                "prompt_ids": p_ids,
+                "gold_answer": gold,
+                "prompt_format": p_fmt,
+                "prompt_initial_think_depth": init_depth,
+                "prompt_opens_think": init_depth > 0,
+            }
+        )
         gsm_content_records.append({"id": f"gsm8k_test_{idx}", "question": q_txt, "gold": gold})
+    prompt_format = (
+        observed_formats[0]
+        if len(observed_formats) == 1
+        else ("mixed" if len(observed_formats) > 1 else "raw_completion")
+    )
 
     ds_wt2 = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
     wt2_text = "\n".join(str(x["text"]) for x in ds_wt2 if str(x["text"]).strip())
@@ -402,15 +545,13 @@ def run_observatory_live_hf_v80(
     n_wt2 = min(32, len(wt2_ids) // wt2_win_len)
     wt2_windows = [wt2_ids[i * wt2_win_len : (i + 1) * wt2_win_len] for i in range(n_wt2)]
 
-    b_sorted = sorted(int(b) for b in budgets)
-    cfg = ReasoningObservatoryConfigV80(
-        max_new_tokens_short=b_sorted[0],
-        max_new_tokens_long=b_sorted[-1],
-        batch_size=int(batch_size),
-        max_seq_len=int(max_seq_len),
-        vocab_chunk_size=int(vocab_chunk_size),
+    cfg = build_live_observatory_config_v80(
+        budgets,
+        batch_size=batch_size,
+        max_seq_len=max_seq_len,
+        vocab_chunk_size=vocab_chunk_size,
         use_cuda_graph=True,
-        seed=int(seed),
+        seed=seed,
     )
     with GPUMonitorThreadV80(
         interval_s=monitor_interval_s,
@@ -440,10 +581,14 @@ def run_observatory_live_hf_v80(
                     "shared_gdn_layers": n_shared_gdn,
                     "student_topology": topology,
                     "teacher_load_meta": load_meta,
+                    "prompt_format": prompt_format,
+                    "prompt_formats_observed": list(observed_formats),
+                    "resolved_eos_token_ids": list(resolved_eos_ids),
                 },
             },
             extra_telemetry=monitor.samples,
             monitor=monitor,
             synthetic_verification_only=False,
+            eos_token_ids=resolved_eos_ids,
         )
     return rep

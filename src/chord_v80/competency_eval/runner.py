@@ -246,7 +246,10 @@ def _compute_pillar_seq_cap_v80(
             raise ValueError(
                 f"Pillar {pillar!r} required length ({req}) exceeds max_position_embeddings={max_pos} (`P1.3`)"
             )
-        return min(req + headroom, max_pos)
+        cap = min(req + headroom, max_pos)
+        if pillar in ("mmlu", "arc_challenge") and max_pos >= 2048:
+            cap = min(max(2048, 1 << max(1, cap - 1).bit_length()), max_pos)
+        return cap
     return req + headroom
 
 

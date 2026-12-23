@@ -52,7 +52,7 @@ def build_population_sequences_v80(
     pivot_neighborhood: int = 2,
 ) -> dict[str, list[tuple[Tensor, Tensor]]]:
     """Build disjoint Teacher `{P_arith, P_think_prose, P_answer}`, Student `P_fcd +/- nbhd`, `P_wt2` (`B12`/`B17`)."""
-    piv_by_id = {str(p["problem_id"]): int(p["t_star_fcd"]) for p in fcd_pivots}
+    piv_by_id = {str(p["problem_id"]): int(p["t_star_fcd"]) for p in fcd_pivots if p.get("t_star_fcd") is not None}
     pops: dict[str, list[tuple[Tensor, Tensor]]] = {
         "P_fcd": [],
         "P_arith": [],
@@ -192,7 +192,8 @@ def run_multi_pivot_causal_suite_v80(
     dtype: torch.dtype,
 ) -> dict[str, Any]:
     """Aggregate GDN/Attn drift, FFN pivot drifts, affine v_flip, surgical patches & B=L sweep across ALL pivots."""
-    n_avail = len(fcd_pivots)
+    valid_pivots = [p for p in fcd_pivots if p.get("t_star_fcd") is not None]
+    n_avail = len(valid_pivots)
     cap = cfg.max_surgical_pivots
     if n_avail == 0:
         return {
@@ -213,7 +214,7 @@ def run_multi_pivot_causal_suite_v80(
         }
 
     by_id = {str(tr["problem_id"]): tr for tr in trace_bundle}
-    selected = list(fcd_pivots) if cap is None else list(fcd_pivots)[: max(1, int(cap))]
+    selected = list(valid_pivots) if cap is None else list(valid_pivots)[: max(1, int(cap))]
     v_bb, v_vc, v_cr, v_res = [], [], [], []
     patch_acc: dict[str, list[dict[str, float]]] = {}
     sweep_recs: list[list[float]] = []
@@ -254,7 +255,10 @@ def run_multi_pivot_causal_suite_v80(
             t1 = torch.tensor([t1_i], dtype=torch.int64).to(device=device)
             t2 = torch.tensor([0 if t1_i != 0 else 1], dtype=torch.int64).to(device=device)
 
+        t_len_t = min(t_star, len(tg))
         op_mask = build_operand_mask_v80(tr["prompt_pieces"], tr["roles_s"][:t_star], device)
+        roles_t_src = tr["roles_t"] if "roles_t" in tr else tr["roles_s"]
+        op_mask_t = build_operand_mask_v80(tr["prompt_pieces"], roles_t_src[:t_len_t], device)
         ga_aligned = analyze_gdn_and_attn_at_pivots_v80(
             t_dec, s_dec, pref_s, piv_s, operand_mask=op_mask, device=device, dtype=dtype
         )
@@ -266,6 +270,7 @@ def run_multi_pivot_causal_suite_v80(
             teacher_prefix_ids=pref_t,
             teacher_pivot_token_id=piv_t,
             operand_mask=op_mask,
+            teacher_operand_mask=op_mask_t,
             device=device,
             dtype=dtype,
         )

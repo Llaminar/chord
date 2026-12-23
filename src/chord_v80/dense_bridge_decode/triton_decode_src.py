@@ -178,26 +178,20 @@ def _triton_decode_phase23_kernel(
         if q_valid and (is_cv != 0) and (nid >= 0) and (nid < N_nodes):
             n_g = tl.load(CNT_ptr + bhkv_idx * N_nodes + nid).to(tl.float32)
             v_g = tl.load(VSUM_ptr + (bhkv_idx * N_nodes + nid) * D_HEAD + d_offs).to(tl.float32)
-            lo64 = tl.load(CLO_ptr + cl_base + fi).to(tl.float64)
-            d64 = tl.maximum(tl.load(CWIDTH_ptr + cl_base + fi).to(tl.float64), 0.0)
-            bx64 = tl.load(CBARX_ptr + cl_base + fi).to(tl.float64)
-            cal64 = tl.load(CCAL_ptr + cl_base + fi).to(tl.float64)
+            lo_f = tl.load(CLO_ptr + cl_base + fi).to(tl.float32)
+            d_f = tl.maximum(tl.load(CWIDTH_ptr + cl_base + fi).to(tl.float32), 0.0)
+            bx_f = tl.load(CBARX_ptr + cl_base + fi).to(tl.float32)
+            cal_f = tl.load(CCAL_ptr + cl_base + fi).to(tl.float32)
 
-            is_sm = d64 < 1.0e-3
-            d_sf = tl.where(is_sm, 1.0, d64)
-            exp_nd = tl.math.exp(-d_sf)
-            a_big = tl.maximum(1.0 - exp_nd, 1.0e-300) / d_sf
-            a_sm = 1.0 - d64 * (0.5 - d64 * (0.16666666666666666 - d64 * 0.041666666666666664))
-            alpha64 = tl.where(is_sm, a_sm, a_big)
-            g_big = tl.maximum(d_sf + tl.math.log(tl.maximum(a_big, 1.0e-300)) - 1.0 + exp_nd / a_big, 0.0)
-            d2 = d64 * d64
-            gap64 = tl.where(is_sm, d2 * (0.125 - d2 * 0.001736111111111111), g_big)
-
-            m_g = ((lo64 + d64) - 0.5 * gap64 + cal64).to(tl.float32)
-            base_w = (tl.math.exp(-d64) + alpha64 * tl.maximum(bx64 - lo64, 0.0)).to(tl.float32)
-            alpha_f = alpha64.to(tl.float32)
-            wz_g = n_g * base_w
-            wv_g = base_w * v_g
+            # Lean Module #64 Zero-Slack Surrogate + Sharp Convex Tilt beta_u(1/64) + spread64 (w_i >= 1/64 > 0)
+            narrow_boost = tl.where(d_f <= 1.0, (d_f * d_f) * 0.0625, 0.0)
+            m_g = bx_f + narrow_boost + cal_f
+            a_raw = tl.maximum(bx_f - lo_f, 0.0)
+            a_dual = tl.maximum(n_g - 1.0, 0.0) * tl.maximum(d_f - a_raw, 0.0)
+            a_eff = tl.minimum(a_raw, a_dual)
+            beta_f = 1.0 / tl.maximum(1.0, (64.0 / 63.0) * a_eff)
+            wz_g = n_g
+            wv_g = v_g
 
             if USE_CROSS:
                 is_const = tl.load(CONST_ptr + bhkv_idx * N_nodes + nid)
@@ -231,7 +225,7 @@ def _triton_decode_phase23_kernel(
                             v_t = tl.load(V_ptr + kv_o, mask=in_rng[:, None], other=0.0).to(tl.float32)
                             qk_d = tl.where(in_rng, tl.sum(q_vec[None, :] * (k_t - km_vec[None, :]), axis=1), 0.0)
                             qc_acc += tl.sum(qk_d[:, None] * v_t, axis=0)
-                    wv_g = wv_g + alpha_f * qc_acc
+                    wv_g = wv_g + beta_f * qc_acc
 
             new_m = tl.where(has_acc != 0, tl.maximum(m_acc, m_g), m_g)
             sc_old = tl.where(has_acc != 0, tl.exp(tl.minimum(m_acc - new_m, 0.0)), 0.0)

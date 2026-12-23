@@ -44,15 +44,21 @@ from chord_v80.reasoning_anatomy import (
     extract_gsm8k_answer_v80,
     extract_hybrid_layers_v80,
     first_raw_divergence_index_v80,
+    format_gsm8k_chat_prompt_v80,
+    format_gsm8k_chat_prompt_with_depth_v80,
     get_vocab_affine_rows_f64_v80,
     get_vocab_rows_f64_v80,
     iter_vocab_logit_chunks_v80,
     locate_fcd_pivots_batched_v80,
     main,
     max_ngram_repeat_v80,
+    normalize_eos_token_ids_v80,
     normalize_numeric_answer_v80,
     prefill_full_attn_mixer_v80,
     prefill_gdn_mixer_v80,
+    prompt_initial_think_depth_v80,
+    prompt_opens_think_v80,
+    resolve_eos_token_ids_v80,
     resolve_immutable_model_revision_v80,
     resolve_vocab_components_v80,
     run_observatory_live_hf_v80,
@@ -69,6 +75,7 @@ from chord_v80.reasoning_anatomy import (
     step_gdn_mixer_v80,
     strip_terminal_eos_ids_v80,
     summarize_role_stratified_metrics_v80,
+    truncate_at_first_eos_v80,
     unwrap_attn_mixer_v80,
     validate_student_topology_v80,
 )
@@ -78,7 +85,7 @@ from chord_v80.reasoning_anatomy.causal_analysis import (
     run_multi_pivot_causal_suite_v80,
 )
 from chord_v80.reasoning_anatomy.mixer_ops import _apply_partial_rope_seq, _apply_partial_rope_step
-from chord_v80.reasoning_anatomy.stage1_eval import batched_score_prefixes_v80
+from chord_v80.reasoning_anatomy.stage1_eval import batched_score_prefixes_v80, evaluate_arm_traces_v80
 
 
 class _StratifiedStubHead(nn.Module):
@@ -882,6 +889,7 @@ def test_pipeline_causal_analysis_monitor_and_live_hf(tmp_path: Path, monkeypatc
     )
     monkeypatch.setattr(torch, "load", lambda *_a, **_kw: s_bf)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
 
     live_json = tmp_path / "live_4b.json"
     rc = main(
@@ -1776,7 +1784,8 @@ def test_stage2_speedup_dedup_batched_grassmann_multistream_and_checkpoint(
         dec, pop_seqs, grassmann_ks=(2, 4), device=torch.device("cpu"), dtype=torch.float64,
         site_batch_size=12, prefill_batch_size=4, n_eigh_streams=2, monitor=_MonSpy(),
     )
-    assert ev_log["cleared"] == 2 and ev_log["emptied"] >= 5 and len(ev_log["steps"]) >= 3
+    assert ev_log["cleared"] == len(ev_log["steps"]) + 1 and ev_log["cleared"] >= 4
+    assert ev_log["emptied"] >= len(ev_log["steps"]) + 2 and len(ev_log["steps"]) >= 3
     assert "worker" in ev_log["rec_streams"] and "main" in ev_log["rec_streams"]
     assert int(geom_ms["rank_profiles"]["P_arith"]["h_post"]["positive_rank"].item()) == (
         geom_fast["rank_profiles"]["P_arith"]["h_post"]["positive_rank"]
@@ -1993,3 +2002,996 @@ def test_gdn_block_recursive_wy_inversion_high_cosine_t400() -> None:
     cs_bf = torch.zeros((1, mx_bf.qkv_dim, mx_bf.conv_kernel_size), dtype=torch.bfloat16)
     out_bf = prefill_gdn_mixer_v80(mx_bf, xn_bf, gs_bf, cs_bf, None)
     assert bool(torch.isfinite(out_bf).all().item()) and bool(torch.isfinite(gs_bf).all().item())
+
+
+def test_1834_chatml_thinking_prompt_multi_eos_and_per_cluster_eigh_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for #1834: ChatML thinking prompts, multi-EOS stopping, & per-cluster eigh pool flush."""
+    from chord_v80.reasoning_anatomy.subspace_geometry import (
+        _flush_eigh_cuda_pools_v80,
+        collect_layer_geometry_gpu_v80,
+    )
+
+    # 1. format_gsm8k_chat_prompt_v80: explicit enable_thinking, **kwargs (HF style), TypeError fallback, no-thinking,
+    #    uninspectable signature fallback, and raw fallback ONLY when chat_template is missing/blank!
+    q = "What is 6 * 7?"
+    expected_user = f"Solve step by step and end with #### <number>.\nQuestion: {q}"
+
+    class _ExplicitThinkingTok:
+        chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = True,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            self.calls.append(
+                {
+                    "messages": messages,
+                    "tokenize": tokenize,
+                    "add_generation_prompt": add_generation_prompt,
+                    "enable_thinking": enable_thinking,
+                }
+            )
+            return f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+    t_exp = _ExplicitThinkingTok()
+    p_exp, fmt_exp = format_gsm8k_chat_prompt_v80(t_exp, q)
+    assert fmt_exp == "chat_template_thinking"
+    assert t_exp.calls == [
+        {
+            "messages": [{"role": "user", "content": expected_user}],
+            "tokenize": False,
+            "add_generation_prompt": True,
+            "enable_thinking": True,
+        }
+    ]
+    assert prompt_opens_think_v80(p_exp, q) is True
+
+    class _HfKwargsTok:
+        chat_template = "jinja-qwen35"
+
+        def __init__(self, *, reject_thinking: bool = False) -> None:
+            self.reject_thinking = reject_thinking
+            self.seen_kw: list[dict[str, Any]] = []
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = True,
+            add_generation_prompt: bool = False,
+            **kwargs: Any,
+        ) -> str:
+            self.seen_kw.append({"tokenize": tokenize, "add_generation_prompt": add_generation_prompt, **kwargs})
+            if self.reject_thinking and "enable_thinking" in kwargs:
+                raise TypeError("unexpected enable_thinking")
+            suf = "<think>\n" if kwargs.get("enable_thinking") else ""
+            return f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n<|im_start|>assistant\n{suf}"
+
+    t_hf = _HfKwargsTok(reject_thinking=False)
+    p_hf, fmt_hf = format_gsm8k_chat_prompt_v80(t_hf, q)
+    assert fmt_hf == "chat_template_thinking" and t_hf.seen_kw[-1]["enable_thinking"] is True
+    assert prompt_opens_think_v80(p_hf, q) is True
+
+    t_hf_fb = _HfKwargsTok(reject_thinking=True)
+    p_hf_fb, fmt_hf_fb = format_gsm8k_chat_prompt_v80(t_hf_fb, q)
+    assert fmt_hf_fb == "chat_template" and len(t_hf_fb.seen_kw) == 2 and "enable_thinking" not in t_hf_fb.seen_kw[-1]
+    assert prompt_opens_think_v80(p_hf_fb, q) is False
+
+    class _NoThinkingParamTok:
+        chat_template = "plain-chat"
+
+        def apply_chat_template(
+            self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False
+        ) -> str:
+            return f"[USER]{messages[0]['content']}[/USER][ASST]"
+
+    p_no_th, fmt_no_th = format_gsm8k_chat_prompt_v80(_NoThinkingParamTok(), q)
+    assert fmt_no_th == "chat_template" and p_no_th.endswith("[ASST]")
+
+    class _BadSigCallable:
+        def __call__(
+            self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False
+        ) -> str:
+            return f"<msg>{messages[0]['content']}</msg>"
+
+    class _BadSigTok:
+        chat_template = "custom"
+        apply_chat_template = _BadSigCallable()
+
+    with monkeypatch.context() as mp_sig:
+        mp_sig.setattr(
+            "chord_v80.reasoning_anatomy.live_loader.inspect.signature",
+            lambda _f: (_ for _ in ()).throw(ValueError("no sig")),
+        )
+        p_bs, fmt_bs = format_gsm8k_chat_prompt_v80(_BadSigTok(), q)
+        assert fmt_bs == "chat_template" and p_bs.startswith("<msg>")
+
+    class _NoTemplateTok:
+        chat_template = None
+
+    class _BlankTemplateTok:
+        chat_template = "   "
+
+    for raw_tok in (_NoTemplateTok(), _BlankTemplateTok(), object()):
+        p_raw, fmt_raw = format_gsm8k_chat_prompt_v80(raw_tok, q)
+        assert fmt_raw == "raw_completion" and p_raw == f"{expected_user}\nSolution:"
+        assert prompt_opens_think_v80(p_raw, q) is False
+
+    assert prompt_opens_think_v80("<|im_start|>assistant\n<think>\n") is True
+    assert prompt_opens_think_v80("<think>\n") is False  # unmarked text must NEVER scan user content!
+    assert prompt_opens_think_v80("Question: <think> foo?\nAssistant: ok", "Question: <think> foo?") is False
+    assert prompt_opens_think_v80("<think>a</think>done", "not_found") is False
+    # B01 R3: empty base_prompt_str=="" or equal base_prompt_str==prompt_str NEVER scan user <think>!
+    usr_th = "<|im_start|>user\nQuestion: Is <think> a word?<|im_end|>\n"
+    assert prompt_initial_think_depth_v80(f"{usr_th}<|im_start|>assistant\n", base_prompt_str="") == 0
+    assert prompt_initial_think_depth_v80(f"{usr_th}<|im_start|>assistant\n<think>\n", base_prompt_str="") == 1
+    assert prompt_initial_think_depth_v80(usr_th, base_prompt_str="") == 0
+    assert prompt_initial_think_depth_v80(usr_th, base_prompt_str=usr_th) == 0
+    assert prompt_initial_think_depth_v80("User: <think>?", base_prompt_str="User: <think>?") == 0
+    # B01 R4/R6: BOS-only "<s>" base render (+ system <think>) & user-quoted "[ASST] <think>" NEVER leak!
+    class _BosOnlyBaseTok:
+        chat_template = "bos-only-base"
+
+        def __init__(self, asst_suf: str, sys_pre: str = "") -> None:
+            self.asst_suf, self.sys_pre = asst_suf, sys_pre
+
+        def apply_chat_template(
+            self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False, **kw: Any
+        ) -> str:
+            if not add_generation_prompt:
+                return "<s>"
+            return f"<s>{self.sys_pre}[USER]{messages[0]['content'].strip()}[/USER]{self.asst_suf}"
+
+    _, _, d_bos0 = format_gsm8k_chat_prompt_with_depth_v80(
+        _BosOnlyBaseTok("<|im_start|>assistant\n"), "Is <think> a word?  "
+    )
+    _, _, d_bos2 = format_gsm8k_chat_prompt_with_depth_v80(
+        _BosOnlyBaseTok("<|im_start|>assistant\n<think><think>\n"), "Is <think> a word?  "
+    )
+    _, _, d_qasst = format_gsm8k_chat_prompt_with_depth_v80(_BosOnlyBaseTok(""), "Quote [ASST] <think> here?")
+    _, _, d_sys0 = format_gsm8k_chat_prompt_with_depth_v80(
+        _BosOnlyBaseTok("<|im_start|>assistant\n", "[SYS]Use <think>[/SYS]"), "Is <think> a word?  "
+    )
+    _, _, d_sys2 = format_gsm8k_chat_prompt_with_depth_v80(
+        _BosOnlyBaseTok("<|im_start|>assistant\n<think><think>\n", "[SYS]Use <think>[/SYS]"), "Is <think> a word?  "
+    )
+    assert d_bos0 == 0 and d_bos2 == 2 and d_qasst == 0 and d_sys0 == 0 and d_sys2 == 2
+
+    # B01 R5/R6: newline-normalizing + user-repeating + sentinel-rejecting newline-norm templates NEVER leak!
+    class _WeirdUserEchoTok:
+        chat_template = "weird-echo"
+
+        def __init__(self, mode: str, suf: str = "") -> None:
+            self._mode, self._suf = mode, suf
+
+        def apply_chat_template(
+            self, msgs: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False, **kw: Any
+        ) -> str:
+            c = msgs[0]["content"]
+            if self._mode == "norm":
+                return c.replace("\n", " ") + ("<|end|>" if add_generation_prompt else "")
+            if self._mode == "repeat":
+                return f"[U]{c}[/U]" + (f"[R]{c}[/R]" if add_generation_prompt else "")
+            if c == "__CHORD_PROBE__":
+                raise ValueError("reject probe")
+            if self._mode == "probe_norm":
+                return f"[U]{c.replace(chr(10), ' ')}[/U]{self._suf}"
+            if self._mode == "probe_lit_norm":
+                return f"[U]{c}[/U][R]{c.replace(chr(10), ' ')}[/R]{self._suf}"
+            return f"<|im_start|>user\n{c}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+    _, _, d_norm = format_gsm8k_chat_prompt_with_depth_v80(_WeirdUserEchoTok("norm"), "Quote [ASST] <think>?")
+    _, _, d_rep = format_gsm8k_chat_prompt_with_depth_v80(_WeirdUserEchoTok("repeat"), "Is <think> a word?")
+    _, _, d_pfb = format_gsm8k_chat_prompt_with_depth_v80(_WeirdUserEchoTok("probe_err"), "2+2?")
+    _, _, d_pn0 = format_gsm8k_chat_prompt_with_depth_v80(_WeirdUserEchoTok("probe_norm"), "Quote [ASST] <think>?")
+    _, _, d_pn1 = format_gsm8k_chat_prompt_with_depth_v80(
+        _WeirdUserEchoTok("probe_norm", "<|im_start|>assistant\n<think>\n"), "Quote [ASST] <think>?"
+    )
+    _, _, d_ln0 = format_gsm8k_chat_prompt_with_depth_v80(_WeirdUserEchoTok("probe_lit_norm"), "Quote [ASST] <think>?")
+    _, _, d_ln1 = format_gsm8k_chat_prompt_with_depth_v80(
+        _WeirdUserEchoTok("probe_lit_norm", "<|im_start|>assistant\n<think>\n"), "Quote [ASST] <think>?"
+    )
+    assert d_norm == 0 and d_rep == 0 and d_pfb == 1 and d_pn0 == 0 and d_pn1 == 1 and d_ln0 == 0 and d_ln1 == 1
+    assert prompt_initial_think_depth_v80("[U]a b[/U][BOT]<think>", base_prompt_str="[U]a b[/U]", user_text="a\nb") == 1
+    assert prompt_initial_think_depth_v80("<s>[ASST]<think>", base_prompt_str="<s>", user_text="x y") == 1
+
+    # B01 regression witnesses: Jinja-trimmed <think> in user question, q_txt="think"/"<think>", nested depth=2!
+    class _TrimmedChatTok:
+        chat_template = "trimmed-jinja"
+
+        def __init__(self, asst_suf: str) -> None:
+            self.asst_suf = asst_suf
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            **kwargs: Any,
+        ) -> str:
+            base = f"<|im_start|>user\n{messages[0]['content'].strip()}<|im_end|>\n"
+            return f"{base}<|im_start|>assistant\n{self.asst_suf}" if add_generation_prompt else base
+
+    p_trim, f_trim, d_trim = format_gsm8k_chat_prompt_with_depth_v80(_TrimmedChatTok(""), "Is <think> a word?  ")
+    assert f_trim == "chat_template_thinking" and d_trim == 0 and prompt_initial_think_depth_v80(p_trim) == 0
+    for q_edge in ("think", "<think>"):
+        p_e, f_e, d_e = format_gsm8k_chat_prompt_with_depth_v80(_TrimmedChatTok("<think>\n"), q_edge)
+        assert f_e == "chat_template_thinking" and d_e == 1 and prompt_initial_think_depth_v80(p_e) == 1
+    p_d2, f_d2, d_d2 = format_gsm8k_chat_prompt_with_depth_v80(_TrimmedChatTok("<think><think>\n"), "2+2?")
+    assert f_d2 == "chat_template_thinking" and d_d2 == 2 and prompt_initial_think_depth_v80(p_d2) == 2
+
+    # B05 malformed chat_template, non-ValueError Jinja exceptions, & blank/non-string renders fall back cleanly!
+    class _FakeJinjaTemplateError(Exception):
+        pass
+
+    class _MalformedTplTok:
+        def __init__(self, tpl: Any, ret: Any = "ok", boom_exc: Exception | None = None) -> None:
+            self.chat_template = tpl
+            self._ret = ret
+            self._boom_exc = boom_exc
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            **kw: Any,
+        ) -> Any:
+            if self._boom_exc is not None:
+                raise self._boom_exc
+            return self._ret
+
+    for mal_tok in (
+        _MalformedTplTok({"default": ""}),
+        _MalformedTplTok({"default": "   "}),
+        _MalformedTplTok(True),
+        _MalformedTplTok(["x"]),
+        _MalformedTplTok("valid", ret="   "),
+        _MalformedTplTok("valid", ret=[1, 2, 3]),
+        _MalformedTplTok("valid", boom_exc=ValueError("malformed jinja")),
+        _MalformedTplTok("valid", boom_exc=_FakeJinjaTemplateError("TemplateSyntaxError: {% if %}")),
+    ):
+        p_m, f_m, d_m = format_gsm8k_chat_prompt_with_depth_v80(mal_tok, q)
+        assert f_m == "raw_completion" and d_m == 0 and p_m == f"{expected_user}\nSolution:"
+
+    # Dict chat_template with valid value works cleanly; base_prompt Jinja exception falls back to marker scan!
+    class _DictTplBaseBoomTok:
+        chat_template = {"default": "valid-jinja"}
+
+        def apply_chat_template(
+            self, messages: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = False
+        ) -> str:
+            if not add_generation_prompt:
+                raise _FakeJinjaTemplateError("UndefinedError in base render")
+            return f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+    _, f_db, d_db = format_gsm8k_chat_prompt_with_depth_v80(_DictTplBaseBoomTok(), q)
+    assert f_db == "chat_template" and d_db == 1
+    class _MemBoomTok:
+        chat_template = "mem"
+
+        def __init__(self, st_i: int) -> None:
+            self._st_i = st_i
+
+        def apply_chat_template(
+            self, msgs: Any, tokenize: bool = False, add_generation_prompt: bool = False, **kw: Any
+        ) -> str:
+            is_pr = msgs[0]["content"] == "__CHORD_PROBE__"
+            if self._st_i == 0 and kw.get("enable_thinking"):
+                raise MemoryError("oom0")
+            if self._st_i == 1 and not kw.get("enable_thinking") and add_generation_prompt:
+                raise MemoryError("oom1")
+            if self._st_i == 2 and is_pr and not add_generation_prompt:
+                raise MemoryError("oom2")
+            if self._st_i == 3 and is_pr and add_generation_prompt:
+                raise MemoryError("oom3")
+            return "" if (self._st_i == 1 and kw.get("enable_thinking")) else "<|im_start|>assistant\n"
+
+    for stage_i in (0, 1, 2, 3):
+        with pytest.raises(MemoryError):
+            format_gsm8k_chat_prompt_with_depth_v80(_MemBoomTok(stage_i), q)
+
+    # 2. normalize_eos_token_ids_v80, resolve_eos_token_ids_v80 & strip_terminal_eos_ids_v80
+    assert normalize_eos_token_ids_v80(None) == ()
+    assert normalize_eos_token_ids_v80(0) == (0,)
+    assert normalize_eos_token_ids_v80(-1) == ()
+    assert normalize_eos_token_ids_v80([7, 3, 7, -2]) == (7, 3)
+    assert normalize_eos_token_ids_v80({9, 4}) == (4, 9)
+    for bad_eos in (True, "0", b"0", [True], ["x"]):
+        with pytest.raises(ValueError):
+            normalize_eos_token_ids_v80(bad_eos)  # type: ignore[arg-type]
+
+    class _Qwen35MockTok:
+        eos_token_id = 248044
+        unk_token_id = 0
+        unk_token = "<unk>"
+        added_tokens_encoder = {"<|im_end|>": 248046}
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<unk>": 0, "<|endoftext|>": 248044, "<|im_end|>": 248046}
+
+    assert resolve_eos_token_ids_v80(_Qwen35MockTok()) == (248044, 248046)
+
+    class _SetEosTok:
+        eos_token_id = {9, 2}
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|im_end|>": 15, "<|endoftext|>": 2}
+
+    assert resolve_eos_token_ids_v80(_SetEosTok()) == (2, 9, 15)
+
+    class _ConvOnlyTok:
+        eos_token_id = [5, -1, True]
+        unk_token_id = 0
+        unk_token = "<unk>"
+
+        def convert_tokens_to_ids(self, tok_s: str) -> Any:
+            return {"<|im_end|>": 11, "<|endoftext|>": 0}.get(tok_s, -1)
+
+        def convert_ids_to_tokens(self, tid: int) -> str:
+            return "<|im_end|>" if tid == 11 else "<unk>"
+
+    assert resolve_eos_token_ids_v80(_ConvOnlyTok()) == (5, 11)
+
+    class _ConvMismatchTok:
+        eos_token_id = None
+        unk_token_id = None
+
+        def convert_tokens_to_ids(self, tok_s: str) -> Any:
+            return 7 if tok_s == "<|im_end|>" else None
+
+        def convert_ids_to_tokens(self, _tid: int) -> str:
+            return "not_im_end"
+
+    assert resolve_eos_token_ids_v80(_ConvMismatchTok()) == ()
+
+    class _VocabNoInvTok:
+        eos_token_id = 1
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"a": 0, "b": 1}
+
+        def convert_tokens_to_ids(self, _tok_s: str) -> int:
+            return 0  # must be rejected because not in vocab and no convert_ids_to_tokens!
+
+    assert resolve_eos_token_ids_v80(_VocabNoInvTok()) == (1,)
+    assert strip_terminal_eos_ids_v80([5, 6, 248046, 248044], (248044, 248046)) == [5, 6]
+    assert strip_terminal_eos_ids_v80([5, 6], ()) == [5, 6]
+    assert truncate_at_first_eos_v80([5, 61, 0, 9], (0, 61)) == [5, 61]
+    assert truncate_at_first_eos_v80([5, 6], None) == [5, 6]
+
+    # B02 centralized unk_token_id exclusion across added_tokens_encoder, get_vocab(), & convert_tokens_to_ids!
+    class _UnkAsEndoftextTok:
+        eos_token_id = 1
+        unk_token_id = 0
+        unk_token = "<|endoftext|>"
+        added_tokens_encoder = {"<|endoftext|>": 0, "<|im_end|>": 5}
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|endoftext|>": 0, "<|im_end|>": 5}
+
+    assert resolve_eos_token_ids_v80(_UnkAsEndoftextTok()) == (1, 5)
+
+    class _UnkAsEndoftextVocabOnlyTok:
+        eos_token_id = 1
+        unk_token_id = 0
+        unk_token = "<|endoftext|>"
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|endoftext|>": 0}
+
+    assert resolve_eos_token_ids_v80(_UnkAsEndoftextVocabOnlyTok()) == (1,)
+
+    class _ExplicitEosEqualsUnkTok:
+        eos_token_id = 0
+        unk_token_id = 0
+        unk_token = "<|endoftext|>"
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|endoftext|>": 0, "<|im_end|>": 5}
+
+    assert resolve_eos_token_ids_v80(_ExplicitEosEqualsUnkTok()) == (0, 5)
+
+    # 3. Multi-EOS stopping in StatefulHybridDecoderV80 (generate_batched_gpu + generate_batched),
+    #    evaluate_arm_traces_v80, batched_score_prefixes_v80 & locate_fcd_pivots_batched_v80!
+    t_mod, s_mod = build_synthetic_teacher_student_pair_v80(vocab_size=64, hidden_size=16, n_macro_blocks=1)
+    tok = TinyObservatoryTokenizerV80(vocab_size=64)
+    eos_id = tok.eos_token_id  # 0
+    im_end_id = 61  # dedicated <|im_end|> ID in vocab
+    ans_id = tok.encode_words(["42"])[0]
+    hash_id = tok.encode_words(["####"])[0]
+    close_think_id = tok.encode_words(["</think>"])[0]
+    t_dec = StatefulHybridDecoderV80(t_mod, max_seq_len=32, vocab_chunk_size=16, use_cuda_graph=False)
+    s_dec = StatefulHybridDecoderV80(s_mod, max_seq_len=32, vocab_chunk_size=16, use_cuda_graph=False)
+
+    # Deterministic step-scripted argmax: row 0 emits [ans_id, im_end_id] (stops at step 1 < max_new_tokens=8!),
+    # row 1 emits [hash_id, ans_id, eos_id] (stops at step 2 < max_new_tokens=8!).
+    script = [[ans_id, im_end_id, 5, 6, 7, 8, 9, 10], [hash_id, ans_id, eos_id, 5, 6, 7, 8, 9]]
+    step_ctr = {"k": 0}
+
+    def _scripted_argmax(_head: Any, h_flat: torch.Tensor, **_kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        k = step_ctr["k"]
+        step_ctr["k"] += 1
+        bsz_cur = int(h_flat.shape[0])
+        ids = [script[r][min(k, len(script[r]) - 1)] for r in range(bsz_cur)]
+        return (
+            torch.tensor(ids, device=h_flat.device, dtype=torch.int64),
+            torch.zeros((bsz_cur,), device=h_flat.device, dtype=torch.float64),
+        )
+
+    with monkeypatch.context() as mp_gen:
+        mp_gen.setattr("chord_v80.reasoning_anatomy.stateful_decode.chunked_greedy_argmax_v80", _scripted_argmax)
+        step_ctr["k"] = 0
+        gen_multi_t = t_dec.generate_batched_gpu(
+            torch.tensor([[1, 2], [3, 4]], dtype=torch.int64),
+            None,
+            max_new_tokens=8,
+            eos_token_id=(eos_id, im_end_id),
+            dtype=torch.float64,
+            early_stop_check_every=1,
+        )
+        # Stopped early at step 3 (NOT 8!) because row 0 hit im_end_id at step 1 and row 1 hit eos_id at step 2!
+        assert tuple(gen_multi_t.shape) == (2, 3)
+        assert gen_multi_t[0].tolist() == [ans_id, im_end_id, eos_id]
+        assert gen_multi_t[1].tolist() == [hash_id, ans_id, eos_id]
+
+        step_ctr["k"] = 0
+        seqs_multi = t_dec.generate_batched(
+            [[1, 2], [3, 4, 5]],
+            max_new_tokens=8,
+            eos_token_id=(eos_id, im_end_id),
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+            early_stop_check_every=1,
+        )
+        assert seqs_multi == [[ans_id, im_end_id], [hash_id, ans_id, eos_id]]
+
+        # Backwards compatibility: single int eos_id does NOT stop row 0 on im_end_id!
+        step_ctr["k"] = 0
+        seqs_single = t_dec.generate_batched(
+            [[1, 2], [3, 4]],
+            max_new_tokens=8,
+            eos_token_id=eos_id,
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+            early_stop_check_every=1,
+        )
+        assert len(seqs_single[0]) == 8 and seqs_single[1] == [hash_id, ans_id, eos_id]
+
+    # evaluate_arm_traces_v80 with multi-EOS + B01 depth 0/1/2 + B03 first-stop truncation!
+    ev_multi = evaluate_arm_traces_v80(
+        [
+            [close_think_id, hash_id, ans_id, im_end_id, 9, 10],
+            [hash_id, ans_id, im_end_id],
+            [close_think_id, hash_id, ans_id, im_end_id],
+            [close_think_id, close_think_id, hash_id, ans_id, im_end_id],
+        ],
+        [
+            {"problem_id": "ok_think_padded", "gold_answer": "42", "prompt_initial_think_depth": 1},
+            {"problem_id": "unclosed_d1", "gold_answer": "42", "prompt_opens_think": True},
+            {"problem_id": "unclosed_d2", "gold_answer": "42", "prompt_initial_think_depth": 2},
+            {"problem_id": "closed_d2", "gold_answer": "42", "prompt_initial_think_depth": 2},
+        ],
+        tok,
+        budget=4,
+        eos_token_id=(eos_id, im_end_id),
+    )
+    assert ev_multi["records"][0]["correct_strict"] is True and ev_multi["records"][0]["gen_len"] == 4
+    assert ev_multi["records"][0]["closed_think"] is True and ev_multi["records"][0]["hit_max_tokens"] is False
+    assert ev_multi["records"][1]["closed_think"] is False and ev_multi["records"][1]["strict_pred"] is None
+    assert ev_multi["records"][2]["closed_think"] is False and ev_multi["records"][2]["correct_strict"] is False
+    assert ev_multi["records"][3]["closed_think"] is True and ev_multi["records"][3]["correct_strict"] is True
+
+    # batched_score_prefixes_v80: exact per-position parity + first-stop truncation + non-symmetric ordering!
+    sc_multi = batched_score_prefixes_v80(
+        t_dec, s_dec, [[1, 2], [3, 4, 5]], [[hash_id, im_end_id, eos_id, 9], [ans_id, hash_id]],
+        batch_size=2, vocab_chunk_size=16, eos_id=(eos_id, im_end_id), device=torch.device("cpu"),
+    )
+    ref_0 = score_dual_prefix_v80(
+        t_dec, s_dec, torch.tensor([[1, 2, hash_id, im_end_id]], dtype=torch.int64), vocab_chunk_size=16
+    )
+    ref_1 = score_dual_prefix_v80(
+        t_dec, s_dec, torch.tensor([[3, 4, 5, ans_id, hash_id]], dtype=torch.int64), vocab_chunk_size=16
+    )
+    assert sc_multi[0] is not None and sc_multi[1] is not None
+    assert len(sc_multi[0]["kl_forward"]) == 2 and len(sc_multi[1]["kl_forward"]) == 2
+    assert sc_multi[0]["kl_forward"][0] != sc_multi[0]["kl_forward"][1]
+    assert sc_multi[0]["kl_reverse"][0] != sc_multi[0]["kl_reverse"][1]
+    for pos in range(2):
+        assert abs(sc_multi[0]["kl_forward"][pos] - float(ref_0["kl_forward"][0, 1 + pos].item())) < 1e-12
+        assert abs(sc_multi[0]["kl_reverse"][pos] - float(ref_0["kl_reverse"][0, 1 + pos].item())) < 1e-12
+        assert abs(sc_multi[0]["gamma_teacher"][pos] - float(ref_0["gamma_teacher"][0, 1 + pos].item())) < 1e-12
+        assert abs(sc_multi[1]["kl_forward"][pos] - float(ref_1["kl_forward"][0, 2 + pos].item())) < 1e-12
+        assert abs(sc_multi[1]["kl_reverse"][pos] - float(ref_1["kl_reverse"][0, 2 + pos].item())) < 1e-12
+
+    # locate_fcd_pivots_batched_v80: B01 depth=1 vs 2 + B03 padded/identical/empty + ALL 4 mutation killers!
+    wrong_ans_id = tok.encode_words(["10"])[0]
+
+    class _ImEndTeacherDec(StatefulHybridDecoderV80):
+        def generate_batched(
+            self, prompt_seqs: Any, *, max_new_tokens: int, eos_token_id: Any = None, **_kw: Any
+        ) -> list[list[int]]:
+            if max_new_tokens == 1:
+                return [[im_end_id] for _ in prompt_seqs]
+            # Append trailing [hash_id, wrong_ans_id] AFTER im_end_id to kill removing counterfactual truncation!
+            return [
+                [close_think_id, hash_id, ans_id, im_end_id, hash_id, wrong_ans_id]
+                if len(p) <= 5
+                else [hash_id, im_end_id, hash_id, wrong_ans_id]
+                for p in prompt_seqs
+            ]
+
+    td_im = _ImEndTeacherDec(t_mod, max_seq_len=32, vocab_chunk_size=16, use_cuda_graph=False)
+    t_d1 = [close_think_id, hash_id, ans_id, im_end_id]
+    t_d2 = [close_think_id, close_think_id, hash_id, ans_id, im_end_id]
+    fcd_im_probs = [
+        {"problem_id": "im_d1", "prompt_ids": [1, 2], "teacher_gen_ids": t_d1,
+         "student_gen_ids": [close_think_id, hash_id, ans_id, 9], "gold_answer": "42", "prompt_initial_think_depth": 1},
+        {"problem_id": "im_d2_unclosed", "prompt_ids": [1, 2], "teacher_gen_ids": t_d1,
+         "student_gen_ids": [close_think_id, hash_id, ans_id, 9], "gold_answer": "42", "prompt_initial_think_depth": 2},
+        {"problem_id": "im_d2_closed", "prompt_ids": [1, 2], "teacher_gen_ids": t_d2,
+         "student_gen_ids": [close_think_id, close_think_id, hash_id, ans_id, 9], "gold_answer": "42",
+         "prompt_initial_think_depth": 2},
+        {"problem_id": "b03_padded_trace", "prompt_ids": [1, 2], "teacher_gen_ids": t_d1,
+         "student_gen_ids": [im_end_id, eos_id, eos_id, eos_id], "gold_answer": "42", "prompt_initial_think_depth": 1},
+        {"problem_id": "b03_identical_canonical", "prompt_ids": [1, 2],
+         "teacher_gen_ids": [close_think_id, hash_id, im_end_id, eos_id],
+         "student_gen_ids": [close_think_id, hash_id, im_end_id, im_end_id], "gold_answer": "42",
+         "prompt_initial_think_depth": 1},
+        {"problem_id": "b03_empty_student", "prompt_ids": [1, 2], "teacher_gen_ids": t_d1,
+         "student_gen_ids": [], "gold_answer": "42", "prompt_initial_think_depth": 1},
+        {"problem_id": "b03_diff_eos_both_correct", "prompt_ids": [1, 2], "teacher_gen_ids": t_d1,
+         "student_gen_ids": [close_think_id, hash_id, ans_id, eos_id], "gold_answer": "42",
+         "prompt_initial_think_depth": 1},
+        {"problem_id": "b03_strict_prefix_student", "prompt_ids": [1, 2],
+         "teacher_gen_ids": [hash_id, ans_id, im_end_id], "student_gen_ids": [hash_id], "gold_answer": "42",
+         "prompt_initial_think_depth": 0},
+        {"problem_id": "b03_short_divergent_recoverable", "prompt_ids": [1, 2], "teacher_gen_ids": t_d1,
+         "student_gen_ids": [9, 5], "gold_answer": "42", "prompt_initial_think_depth": 1},
+    ]
+    fcd_im = locate_fcd_pivots_batched_v80(
+        td_im, s_dec, fcd_im_probs, decode_tokens_fn=tok.decode, max_new_tokens=10,
+        eos_token_id=(eos_id, im_end_id), device=torch.device("cpu"), dtype=torch.float64, batch_size=9,
+    )
+    assert fcd_im[0]["teacher_token_at_t_star"] == im_end_id and fcd_im[0]["single_token_swap_rescued"] is True
+    assert fcd_im[1]["single_token_swap_rescued"] is False
+    assert fcd_im[2]["single_token_swap_rescued"] is True
+    assert fcd_im[3]["t_star_fcd"] == 0 and fcd_im[3]["student_token_at_t_star"] == im_end_id
+    assert fcd_im[3]["bracket_verified"] is True and fcd_im[3]["earliest_certified"] is True
+    assert fcd_im[3]["single_token_swap_rescued"] is False  # no-op im_end_id -> im_end_id swap never rescues!
+    # B03 R3-R5: identical, empty, diff-EOS-correct, strict-prefix, & short recoverable NEVER certify or rescue!
+    for inelig_rec in (fcd_im[4], fcd_im[5], fcd_im[6], fcd_im[7], fcd_im[8]):
+        assert inelig_rec["t_star_fcd"] is None
+        assert inelig_rec["bracket_verified"] is False and inelig_rec["earliest_certified"] is False
+        assert inelig_rec["student_token_at_t_star"] is None and inelig_rec["teacher_token_at_t_star"] is None
+        assert inelig_rec["single_token_swap_rescued"] is False
+    # B03b R4: [null, valid] vs [valid, null] with max_surgical_pivots=1 are permutation-invariant!
+    perm_tr = [
+        {
+            "problem_id": "b03_identical_canonical", "prompt_ids": [1, 2], "prompt_pieces": ["6", "+"],
+            "student_gen_ids": [9], "teacher_gen_ids": [9], "roles_s": ["prose_other"], "score_s": None,
+        },
+        {
+            "problem_id": "im_d1", "prompt_ids": [1, 2], "prompt_pieces": ["6", "+"],
+            "student_gen_ids": [close_think_id, hash_id, ans_id, 9],
+            "teacher_gen_ids": [close_think_id, hash_id, ans_id, im_end_id],
+            "roles_s": ["think_delimiter_format", "think_delimiter_format", "digit_number", "prose_other"],
+            "score_s": None,
+        },
+    ]
+    cfg_cap1 = ReasoningObservatoryConfigV80(
+        max_new_tokens_short=4, max_new_tokens_long=4, max_seq_len=32, max_surgical_pivots=1
+    )
+    s_nv = run_multi_pivot_causal_suite_v80(
+        t_mod, s_mod, t_dec, s_dec, perm_tr, [fcd_im[4], fcd_im[0]], cfg_cap1,
+        device=torch.device("cpu"), dtype=torch.float64,
+    )
+    s_vn = run_multi_pivot_causal_suite_v80(
+        t_mod, s_mod, t_dec, s_dec, perm_tr, [fcd_im[0], fcd_im[4]], cfg_cap1,
+        device=torch.device("cpu"), dtype=torch.float64,
+    )
+    assert s_nv["n_pivots_available"] == 1 and s_nv["n_pivots"] == 1
+    assert s_vn["n_pivots_available"] == 1 and s_vn["n_pivots"] == 1
+    # Downstream causal_analysis must cleanly skip t_star_fcd=None without crashing!
+    pops_inelig = build_population_sequences_v80(
+        [
+            {
+                "problem_id": "b03_identical_canonical",
+                "prompt_ids": [1, 2],
+                "student_gen_ids": [close_think_id, hash_id, im_end_id],
+                "teacher_gen_ids": [close_think_id, hash_id, im_end_id],
+                "roles_t": ["think_delimiter_format", "think_delimiter_format", "prose_other"],
+                "teacher_pieces": ["</think>", "####", "<|im_end|>"],
+            }
+        ],
+        [fcd_im[4], fcd_im[5]],
+        [[1, 2]],
+        torch.device("cpu"),
+    )
+    assert pops_inelig["P_fcd"] == []
+    inelig_tr = [
+        {"problem_id": "b03_identical_canonical", "prompt_ids": [1, 2], "student_gen_ids": [9], "teacher_gen_ids": [9]}
+    ]
+    suite_inelig = run_multi_pivot_causal_suite_v80(
+        t_mod, s_mod, t_dec, s_dec, inelig_tr,
+        [fcd_im[4]],
+        ReasoningObservatoryConfigV80(max_new_tokens_short=4, max_new_tokens_long=4, max_seq_len=32),
+        device=torch.device("cpu"),
+        dtype=torch.float64,
+    )
+    assert suite_inelig["n_pivots"] == 0
+
+    # Kill dropping prompt_initial_think_depths at ALL 4 fcd_locator.py call sites (coarse, bsearch, verify, rescue)!
+    class _Depth2KillerDec:
+        max_seq_len = 128
+
+        def __init__(self, *, is_student: bool = False) -> None:
+            self.is_student = is_student
+
+        def generate_batched(
+            self, prompt_seqs: Any, *, max_new_tokens: int, eos_token_id: Any = None, **_kw: Any
+        ) -> list[list[int]]:
+            if max_new_tokens == 1:
+                return [[close_think_id] for _ in prompt_seqs]
+            out_r: list[list[int]] = []
+            for p in prompt_seqs:
+                g = len(p) - 2
+                if self.is_student:
+                    # Teacher supplied 1st </think>; student emits #### 42 (only 1 </think> total -> False at depth 2!)
+                    out_r.append([hash_id, ans_id, im_end_id, hash_id, wrong_ans_id])
+                elif g <= 21:
+                    out_r.append([close_think_id, close_think_id, hash_id, ans_id, im_end_id, hash_id, wrong_ans_id])
+                elif g <= 29:
+                    # Only 1 </think>: FALSE at depth=2, TRUE if depth dropped to 0!
+                    out_r.append([close_think_id, hash_id, ans_id, im_end_id, hash_id, wrong_ans_id])
+                else:
+                    out_r.append([9, im_end_id])
+            return out_r
+
+    prob_d2_32 = {
+        "problem_id": "d2_32",
+        "prompt_ids": [1, 2],
+        "teacher_gen_ids": [close_think_id] + [5] * 31,
+        "student_gen_ids": [7] * 32,
+        "gold_answer": "42",
+        "prompt_initial_think_depth": 2,
+    }
+    fcd_d2 = locate_fcd_pivots_batched_v80(
+        _Depth2KillerDec(is_student=False),  # type: ignore[arg-type]
+        _Depth2KillerDec(is_student=True),  # type: ignore[arg-type]
+        [prob_d2_32],
+        decode_tokens_fn=tok.decode,
+        max_new_tokens=40,
+        eos_token_id=(eos_id, im_end_id),
+        device=torch.device("cpu"),
+        dtype=torch.float64,
+        batch_size=8,
+    )
+    assert fcd_d2[0]["t_star_fcd"] == 21
+    assert fcd_d2[0]["bracket_verified"] is True and fcd_d2[0]["single_token_swap_rescued"] is False
+
+    # Force endpoint verification path (ver_items) to also kill dropping prompt_initial_think_depths at verify call!
+    class _Depth2VerifyDec(_Depth2KillerDec):
+        def generate_batched(
+            self, prompt_seqs: Any, *, max_new_tokens: int, eos_token_id: Any = None, **_kw: Any
+        ) -> list[list[int]]:
+            if max_new_tokens == 1:
+                return [[close_think_id] for _ in prompt_seqs]
+            out_r: list[list[int]] = []
+            for p in prompt_seqs:
+                g = len(p) - 2
+                if g <= 24:
+                    out_r.append([close_think_id, close_think_id, hash_id, ans_id, im_end_id])
+                elif g <= 29:
+                    out_r.append([close_think_id, hash_id, ans_id, im_end_id])
+                else:
+                    out_r.append([9, im_end_id])
+            return out_r
+
+    with monkeypatch.context() as mp_ver:
+        mp_ver.setattr("chord_v80.reasoning_anatomy.fcd_locator.math.ceil", lambda _x: 1)
+        fcd_ver = locate_fcd_pivots_batched_v80(
+            _Depth2VerifyDec(),  # type: ignore[arg-type]
+            _Depth2KillerDec(is_student=True),  # type: ignore[arg-type]
+            [prob_d2_32],
+            decode_tokens_fn=tok.decode,
+            max_new_tokens=40,
+            eos_token_id=(eos_id, im_end_id),
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+            batch_size=8,
+            coarse_grid_points=2,
+        )
+        assert fcd_ver[0]["t_star_fcd"] == 24 and fcd_ver[0]["bracket_verified"] is True
+
+    # Native GPU _eval_counterfactual_batch path: assert exact t_star_fcd, bracket/earliest certs & rescue!
+    nat_script = [hash_id, ans_id, im_end_id, 9, 9, 9]
+    nat_step = {"k": 0}
+
+    def _nat_argmax(_head: Any, h_flat: torch.Tensor, **_kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        k = nat_step["k"]
+        nat_step["k"] += 1
+        bsz_cur = int(h_flat.shape[0])
+        tok_id = nat_script[min(k, len(nat_script) - 1)]
+        return (
+            torch.full((bsz_cur,), tok_id, device=h_flat.device, dtype=torch.int64),
+            torch.zeros((bsz_cur,), device=h_flat.device, dtype=torch.float64),
+        )
+
+    orig_gen_gpu = StatefulHybridDecoderV80.generate_batched_gpu
+
+    def _reset_gen_gpu(self: Any, p_mat: torch.Tensor, p_mask: torch.Tensor | None, **kw: Any) -> torch.Tensor:
+        nat_step["k"] = 1 if self is s_dec else 0
+        out = orig_gen_gpu(self, p_mat, p_mask, **kw)
+        if self is t_dec:
+            bsz_cur = int(p_mat.shape[0])
+            row_lens = (
+                [int(p_mat.shape[1])] * bsz_cur
+                if p_mask is None
+                else [int(p_mask[r].sum().item()) for r in range(bsz_cur)]
+            )
+            for r, rl in enumerate(row_lens):
+                if rl >= 3:
+                    out[r].fill_(9)
+        return out
+
+    with monkeypatch.context() as mp_nat:
+        mp_nat.setattr("chord_v80.reasoning_anatomy.stateful_decode.chunked_greedy_argmax_v80", _nat_argmax)
+        mp_nat.setattr(StatefulHybridDecoderV80, "generate_batched_gpu", _reset_gen_gpu)
+        fcd_nat = locate_fcd_pivots_batched_v80(
+            t_dec,
+            s_dec,
+            [
+                {
+                    "problem_id": "nat0",
+                    "prompt_ids": [1, 2],
+                    "teacher_gen_ids": [hash_id, ans_id, im_end_id],
+                    "student_gen_ids": [9, 10, im_end_id, eos_id],
+                    "gold_answer": "42",
+                    "prompt_initial_think_depth": 0,
+                }
+            ],
+            decode_tokens_fn=tok.decode,
+            max_new_tokens=6,
+            eos_token_id=(eos_id, im_end_id),
+            device=torch.device("cpu"),
+            dtype=torch.float64,
+            batch_size=2,
+        )
+        assert len(fcd_nat) == 1
+        assert fcd_nat[0]["t_star_fcd"] == 0
+        assert fcd_nat[0]["bracket_verified"] is True and fcd_nat[0]["earliest_certified"] is True
+        assert fcd_nat[0]["student_token_at_t_star"] == 9 and fcd_nat[0]["teacher_token_at_t_star"] == hash_id
+        assert fcd_nat[0]["single_token_swap_rescued"] is True
+
+    # 4. Live HF end-to-end: ChatML + add_special_tokens=False + B05 single authoritative EOS & mixed formats!
+    t_bf, s_bf = build_synthetic_teacher_student_pair_v80(
+        vocab_size=64, hidden_size=16, n_macro_blocks=1, dtype=torch.bfloat16
+    )
+    ckpt = tmp_path / "student_chatml.pt"
+    ckpt.write_bytes(b"iter5-chatml-student")
+    encode_calls: list[tuple[str, bool]] = []
+    vocab_calls = {"n": 0}
+    seen_arm_eos: list[Any] = []
+
+    class _LiveChatMLTok:
+        eos_token_id = eos_id
+        chat_template = "qwen35-thinking-chatml"
+
+        def get_vocab(self) -> dict[str, int]:
+            vocab_calls["n"] += 1
+            return {"<|endoftext|>": eos_id, "<|im_end|>": im_end_id if vocab_calls["n"] == 1 else 62}
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            **kwargs: Any,
+        ) -> str:
+            assert kwargs.get("enable_thinking") is True
+            base = f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n"
+            return f"{base}<|im_start|>assistant\n<think>\n" if add_generation_prompt else base
+
+        def encode(self, txt: str, add_special_tokens: bool = True) -> list[int]:
+            encode_calls.append((txt, bool(add_special_tokens)))
+            return tok.encode(txt)
+
+        def decode(self, ids: list[int], **_kw: Any) -> str:
+            return tok.decode(ids)
+
+    fake_pilot = pytypes.ModuleType("benchmarks.v7_0_transport.pilot_qwen35_4b_thinking_v73")
+    fake_pilot.load_hf_qwen35_teacher_streaming = lambda *_a, **_kw: (  # type: ignore[attr-defined]
+        t_bf, _LiveChatMLTok(), {"hf_commit_hash": "1" * 40, "verified": True},
+    )
+    fake_ds = pytypes.ModuleType("datasets")
+    fake_ds.load_dataset = lambda name, *_a, **_kw: (  # type: ignore[attr-defined]
+        [{"question": f"Compute 2 + {i}?", "answer": f"#### {2 + i}"} for i in range(20)]
+        if "gsm8k" in name
+        else [{"text": " ".join(["hello", "world", "42"] * 200)}]
+    )
+    orig_batched_gen_all = __import__(
+        "chord_v80.reasoning_anatomy.stage1_eval", fromlist=["batched_generate_all_v80"]
+    ).batched_generate_all_v80
+
+    def _spy_gen_all(*a: Any, **kw: Any) -> list[list[int]]:
+        seen_arm_eos.append(kw.get("eos_token_id"))
+        return orig_batched_gen_all(*a, **kw)
+
+    live_chat_json = tmp_path / "live_chatml.json"
+    with monkeypatch.context() as mp_live:
+        mp_live.setattr(torch.cuda, "is_available", lambda: True)
+        mp_live.setattr(torch.cuda, "device_count", lambda: 0)
+        mp_live.setattr(torch.cuda, "empty_cache", lambda: None)
+        mp_live.setattr("chord_v80.reasoning_anatomy.stage1_eval.batched_generate_all_v80", _spy_gen_all)
+        mp_live.setattr("chord_v80.reasoning_anatomy.pipeline.batched_generate_all_v80", _spy_gen_all)
+        mp_live.setitem(sys.modules, "benchmarks.v7_0_transport.pilot_qwen35_4b_thinking_v73", fake_pilot)
+        mp_live.setitem(sys.modules, "datasets", fake_ds)
+        mp_live.setattr(
+            "chord_v80.reasoning_anatomy.live_loader.ensure_live_cuda_device_v80", lambda _s: torch.device("cpu")
+        )
+        mp_live.setattr(torch, "load", lambda *_a, **_kw: s_bf)
+        rep_live = run_observatory_live_hf_v80(
+            student_checkpoint=str(ckpt),
+            device="cuda",
+            n_problems=2,
+            budgets=(4,),
+            batch_size=2,
+            max_seq_len=64,
+            vocab_chunk_size=16,
+            output_json=str(live_chat_json),
+        )
+    assert vocab_calls["n"] == 1
+    assert rep_live["run_provenance"]["extra"]["prompt_format"] == "chat_template_thinking"
+    assert rep_live["run_provenance"]["extra"]["prompt_formats_observed"] == ["chat_template_thinking"]
+    assert rep_live["run_provenance"]["extra"]["resolved_eos_token_ids"] == [eos_id, im_end_id]
+    assert seen_arm_eos and all(e == (eos_id, im_end_id) for e in seen_arm_eos)
+    gsm_enc = [(txt, add_sp) for txt, add_sp in encode_calls if "<|im_start|>assistant\n<think>" in txt]
+    assert len(gsm_enc) == 2 and all(add_sp is False for _, add_sp in gsm_enc)
+
+    # B05 mixed prompt formats across questions recorded as "mixed" with full observed list!
+    class _MixedFmtTok(_LiveChatMLTok):
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            **kw: Any,
+        ) -> str:
+            if "2 + 17" in messages[0]["content"]:
+                return ""
+            return super().apply_chat_template(
+                messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt, **kw
+            )
+
+    fake_pilot_mix = pytypes.ModuleType("benchmarks.v7_0_transport.pilot_qwen35_4b_thinking_v73")
+    fake_pilot_mix.load_hf_qwen35_teacher_streaming = lambda *_a, **_kw: (  # type: ignore[attr-defined]
+        t_bf, _MixedFmtTok(), {"hf_commit_hash": "2" * 40, "verified": True},
+    )
+    with monkeypatch.context() as mp_mix:
+        mp_mix.setattr(torch.cuda, "is_available", lambda: True)
+        mp_mix.setattr(torch.cuda, "device_count", lambda: 0)
+        mp_mix.setattr(torch.cuda, "empty_cache", lambda: None)
+        mp_mix.setitem(sys.modules, "benchmarks.v7_0_transport.pilot_qwen35_4b_thinking_v73", fake_pilot_mix)
+        mp_mix.setitem(sys.modules, "datasets", fake_ds)
+        mp_mix.setattr(
+            "chord_v80.reasoning_anatomy.live_loader.ensure_live_cuda_device_v80", lambda _s: torch.device("cpu")
+        )
+        mp_mix.setattr(torch, "load", lambda *_a, **_kw: s_bf)
+        rep_mix = run_observatory_live_hf_v80(
+            student_checkpoint=str(ckpt),
+            device="cuda",
+            n_problems=2,
+            budgets=(4,),
+            batch_size=2,
+            max_seq_len=64,
+            vocab_chunk_size=16,
+            output_json=str(tmp_path / "live_mixed.json"),
+        )
+    assert rep_mix["run_provenance"]["extra"]["prompt_format"] == "mixed"
+    assert rep_mix["run_provenance"]["extra"]["prompt_formats_observed"] == [
+        "chat_template_thinking",
+        "raw_completion",
+    ]
+
+    # 5. Per-cluster & per-site-pass clear_eigh_graph_cache() + synchronize + empty_cache ordering!
+    events: list[str] = []
+    orig_prefill = t_dec.prefill
+
+    def _spy_prefill(*a: Any, **kw: Any) -> torch.Tensor:
+        events.append("prefill")
+        return orig_prefill(*a, **kw)
+
+    orig_solve = __import__(
+        "chord_v80.reasoning_anatomy.subspace_geometry", fromlist=["_solve_grams_concurrent_f64"]
+    )._solve_grams_concurrent_f64
+
+    def _spy_solve(*a: Any, **kw: Any) -> Any:
+        if a and a[0]:
+            events.append("solve")
+        return orig_solve(*a, **kw)
+
+    s_a = torch.tensor([[1, 2, 3, 4]], dtype=torch.int64)
+    s_b = torch.tensor([[5, 6, 7, 8]], dtype=torch.int64)
+    m_1 = torch.ones((1, 4), dtype=torch.bool)
+    pops_2c = {"P_arith": [(s_a, m_1)], "P_think_prose": [(s_a, m_1)], "P_wt2": [(s_b, m_1)]}
+    with monkeypatch.context() as mp_fl:
+        mp_fl.setattr(t_dec, "prefill", _spy_prefill)
+        mp_fl.setattr("chord_v80.reasoning_anatomy.subspace_geometry._solve_grams_concurrent_f64", _spy_solve)
+        mp_fl.setattr("chord_v80.reasoning_anatomy.subspace_geometry.can_use_cuda_triton", lambda _t: True)
+        mp_fl.setattr(
+            "chord_v80.reasoning_anatomy.subspace_geometry.clear_eigh_graph_cache", lambda: events.append("clear")
+        )
+        mp_fl.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+        _ = collect_layer_geometry_gpu_v80(
+            t_dec, pops_2c, grassmann_ks=(2,), device=torch.device("cpu"), dtype=torch.float64,
+            site_batch_size=6, prefill_batch_size=2, n_eigh_streams=1,
+        )
+    # Invariant: NO prefill EVER executes while a prior solve's eigh graph cache is dirty!
+    dirty = False
+    n_clears_between = 0
+    for ev in events:
+        if ev == "prefill":
+            assert not dirty, f"Prefill executed with dirty triton_eigh CUDA graph cache! events={events}"
+        elif ev == "solve":
+            dirty = True
+        elif ev == "clear":
+            if dirty:
+                n_clears_between += 1
+            dirty = False
+    assert n_clears_between >= 5 and events[-2:] == ["clear", "empty_cache"]
+
+    # B04: Direct self-guarded CUDA sync + gc.collect ordering, sync-exception cleanup, & CPU/FakeCUDA no-op!
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    flush_order: list[str] = []
+    with monkeypatch.context() as mp_sync:
+        mp_sync.setattr(torch.cuda, "is_available", lambda: True)
+        mp_sync.setattr(torch.cuda, "synchronize", lambda _d=None: flush_order.append("sync"))
+        mp_sync.setattr(
+            "chord_v80.reasoning_anatomy.subspace_geometry.clear_eigh_graph_cache",
+            lambda: flush_order.append("clear"),
+        )
+        mp_sync.setattr(
+            "chord_v80.reasoning_anatomy.subspace_geometry.gc.collect",
+            lambda: (flush_order.append("gc"), 0)[1],
+        )
+        mp_sync.setattr(torch.cuda, "empty_cache", lambda: flush_order.append("empty_cache"))
+        _flush_eigh_cuda_pools_v80(torch.device("cuda"))
+        assert flush_order == ["sync", "clear", "gc", "empty_cache"]
+
+        # Direct CPU & FakeCUDA calls MUST be complete no-ops!
+        flush_order.clear()
+        _flush_eigh_cuda_pools_v80(torch.device("cpu"))
+        with FakeTensorMode():
+            _flush_eigh_cuda_pools_v80(torch.device("cuda"))
+        assert flush_order == []
+
+        # Sync exception MUST still run clear_eigh_graph_cache(), gc.collect(), & empty_cache()!
+        def _boom_sync(_d: Any = None) -> None:
+            flush_order.append("sync_boom")
+            raise RuntimeError("injected cuda sync failure")
+
+        mp_sync.setattr(torch.cuda, "synchronize", _boom_sync)
+        with pytest.raises(RuntimeError, match="injected cuda sync failure"):
+            _flush_eigh_cuda_pools_v80(torch.device("cuda"))
+        assert flush_order == ["sync_boom", "clear", "gc", "empty_cache"]
+
+        # Nested finally: clear_eigh_graph_cache exception MUST still run gc.collect() & empty_cache()!
+        flush_order.clear()
+        mp_sync.setattr(torch.cuda, "synchronize", lambda _d=None: flush_order.append("sync"))
+        mp_sync.setattr(
+            "chord_v80.reasoning_anatomy.subspace_geometry.clear_eigh_graph_cache",
+            lambda: (_ for _ in ()).throw(RuntimeError("clear boom")),
+        )
+        with pytest.raises(RuntimeError, match="clear boom"):
+            _flush_eigh_cuda_pools_v80(torch.device("cuda"))
+        assert flush_order == ["sync", "gc", "empty_cache"]

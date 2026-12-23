@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import time
 from collections.abc import Mapping, Sequence
@@ -15,6 +16,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torch._guards import detect_fake_mode
 
 from chord_v80.numerics.jacobi import jacobi_eigh_f64
 from chord_v80.numerics.triton_eigh import can_use_cuda_triton, clear_eigh_graph_cache
@@ -34,6 +36,31 @@ from chord_v80.reasoning_anatomy.subspace_batch import (
 from chord_v80.reasoning_anatomy.types import CANONICAL_POPULATIONS_V80, get_vocab_affine_rows_f64_v80
 
 
+def _is_fake_mode_active() -> bool:
+    """Return True iff a PyTorch ``FakeTensorMode`` is currently active on the dispatch stack."""
+    return detect_fake_mode() is not None
+
+
+def _flush_eigh_cuda_pools_v80(device: torch.device) -> None:
+    """Self-guarded real-CUDA flush: sync -> clear ``triton_eigh`` graph pools -> GC -> ``empty_cache``."""
+    if _is_fake_mode_active():
+        return
+    is_cuda_live = device.type == "cuda" and torch.cuda.is_available()
+    if not is_cuda_live and (device.type != "cpu" or not can_use_cuda_triton(torch.empty((0,), device=device))):
+        return
+    try:
+        if is_cuda_live:
+            torch.cuda.synchronize(device)
+    finally:
+        try:
+            clear_eigh_graph_cache()
+        finally:
+            try:
+                gc.collect()
+            finally:
+                torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 def accumulate_masked_gram_gpu_v80(act: Tensor, mask: Tensor, gram: Tensor) -> Tensor:
     """Pure-GPU zero-``nonzero`` exact FP64 weighted Gram accumulation ``G += sum_i w_i x_i x_i^T`` (Ozaki-II)."""
@@ -45,74 +72,108 @@ def accumulate_masked_gram_gpu_v80(act: Tensor, mask: Tensor, gram: Tensor) -> T
     return gram
 
 
+def _two_sum_f64_v80(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
+    s = a + b
+    v = s - a
+    return s, (a - (s - v)) + (b - v)
+
+
+def _two_prod_int_f64_v80(a: Tensor, k: float) -> tuple[Tensor, Tensor]:
+    p = a * k
+    ca = 134217729.0 * a
+    ah = ca - (ca - a)
+    return p, (ah * k - p) + (a - ah) * k
+
+
 @torch.no_grad()
 def compute_gram_rank_metrics_f64(
-    gram: Tensor,
-    *,
-    residual_tol: float = 1e-6,
-    orth_tol: float = 1e-6,
+    gram: Tensor, *, residual_tol: float = 1e-6, orth_tol: float = 1e-6
 ) -> dict[str, Tensor]:
     """Pure-GPU FP64 effective rank, positive rank, leading singular decay & orthonormal eigenbasis."""
     if gram.ndim != 2 or int(gram.shape[0]) != int(gram.shape[1]):
         raise ValueError(f"Expected square 2D Gram [d, d], got {tuple(gram.shape)}")
     g64 = gram.detach().to(dtype=torch.float64)
-    g_sym = 0.5 * (g64 + g64.transpose(0, 1))
-    d = int(g_sym.shape[0])
-    evals, evecs, ok, eig_res, orth_err = jacobi_eigh_f64(g_sym, residual_tol=residual_tol, orth_tol=orth_tol)
-    pos_ev = evals.clamp_min(0.0)
-    tot = pos_ev.sum()
-    has_e = tot > 0.0
-    probs = torch.where(has_e, pos_ev / tot.clamp_min(1e-300), torch.zeros_like(pos_ev))
-    cumsum = torch.cumsum(probs, dim=0)
-
-    def _rank_at(thresh: float) -> Tensor:
-        return torch.where(
-            has_e, (cumsum < float(thresh)).to(dtype=torch.int64).sum() + 1, torch.zeros_like(tot, dtype=torch.int64)
-        ).clamp(0, d)
-
-    lam_max = pos_ev[0] if d > 0 else torch.zeros((), device=g64.device, dtype=torch.float64)
-    pos_rank = torch.where(
-        has_e,
-        (pos_ev > (1e-12 * lam_max)).to(dtype=torch.int64).sum(),
-        torch.zeros((), device=g64.device, dtype=torch.int64),
+    d = int(g64.shape[0])
+    one64 = torch.ones((), device=g64.device, dtype=torch.float64)
+    z64 = torch.zeros((), device=g64.device, dtype=torch.float64)
+    g_t = g64.transpose(0, 1)
+    big_ab = (g64.abs() >= 1e300) | (g_t.abs() >= 1e300)
+    same_sgn = (g64 >= 0.0) == (g_t >= 0.0)
+    g_sym0 = torch.where(big_ab & same_sgn, 0.5 * g64 + 0.5 * g_t, 0.5 * (g64 + g_t))
+    g_max = g_sym0.abs().amax() if d > 0 else z64
+    need_sc = (g_max > 1e100) | ((g_max > 0.0) & (g_max < 1e-100))
+    _, g_exp_raw = torch.frexp(torch.where(need_sc, g_max, one64))
+    g_exp = torch.where(need_sc, g_exp_raw, torch.zeros_like(g_exp_raw))
+    g_sc = torch.where(need_sc, torch.ldexp(g_sym0, -g_exp), g_sym0)
+    ev_sc, evecs, ok, eig_res, orth_err = jacobi_eigh_f64(g_sc, residual_tol=residual_tol, orth_tol=orth_tol)
+    evals, pos_sc = torch.where(need_sc, torch.ldexp(ev_sc, g_exp), ev_sc), ev_sc.clamp_min(0.0)
+    lam_sc = pos_sc[0] if d > 0 else z64
+    has_e = lam_sc > 0.0
+    off_m = ~torch.eye(d, device=g64.device, dtype=torch.bool)
+    is_nondiag = (
+        torch.where(off_m, g_sc.abs(), z64).amax() > 0.0
+        if d > 1
+        else torch.zeros((), device=g64.device, dtype=torch.bool)
     )
-    ent = -(probs * torch.log(probs.clamp_min(1e-300))).sum()
+    l_hi = torch.cumsum(pos_sc, dim=0)
+    prev_l = torch.cat([z64.unsqueeze(0), l_hi[:-1]]) if d > 0 else pos_sc
+    v_l = l_hi - prev_l
+    l_lo = torch.cumsum((prev_l - (l_hi - v_l)) + (pos_sc - v_l), dim=0)
+    rev_p = pos_sc.flip(0)
+    rh_rev = torch.cumsum(rev_p, dim=0)
+    prev_r = torch.cat([z64.unsqueeze(0), rh_rev[:-1]]) if d > 0 else rev_p
+    v_r = rh_rev - prev_r
+    rl_rev = torch.cumsum((prev_r - (rh_rev - v_r)) + (rev_p - v_r), dim=0)
+    r_hi = torch.cat([rh_rev[:-1].flip(0), z64.unsqueeze(0)]) if d > 0 else pos_sc
+    r_lo = torch.cat([rl_rev[:-1].flip(0), z64.unsqueeze(0)]) if d > 0 else pos_sc
+    l_hi, l_lo = _two_sum_f64_v80(l_hi, l_lo)
+    r_hi, r_lo = _two_sum_f64_v80(r_hi, r_lo)
+    tot_sc = l_hi[-1] if d > 0 else z64
+    probs = torch.where(has_e, pos_sc / torch.where(has_e, tot_sc, one64), torch.zeros_like(pos_sc))
+    ev_rel = torch.where(has_e, pos_sc / torch.where(has_e, lam_sc, one64), torch.zeros_like(pos_sc))
+
+    vp = evecs * (ev_sc > 0.0).to(dtype=torch.float64).unsqueeze(0)
+    pos_tr_gap = (tot_sc - (vp * (g_sc @ vp)).sum()).abs()
+    rk_tol = 100.0 * (pos_tr_gap + tot_sc * 2.220446049250313e-16)
+
+    def _rank_at(pct: int) -> Tensor:
+        a_k, b_k = float(100 - pct), float(pct)
+        lh, le = _two_prod_int_f64_v80(l_hi, a_k)
+        rh, re = _two_prod_int_f64_v80(r_hi, b_k)
+        l1, l2 = _two_sum_f64_v80(lh, le + a_k * l_lo)
+        r1, r2 = _two_sum_f64_v80(rh, re + b_k * r_lo)
+        lt = torch.where(is_nondiag, (r1 - l1) + (r2 - l2) > rk_tol, (l1 < r1) | ((l1 == r1) & (l2 < r2)))
+        z_i = torch.zeros_like(tot_sc, dtype=torch.int64)
+        return torch.where(has_e, lt.to(dtype=torch.int64).sum() + 1, z_i).clamp(0, d)
+
+    pos_rank = torch.where(
+        has_e, (ev_rel > 1e-12).to(dtype=torch.int64).sum(), torch.zeros((), device=g64.device, dtype=torch.int64)
+    )
+    ent = -torch.where(
+        probs > 0.0, probs * torch.log(torch.where(probs > 0.0, probs, one64)), torch.zeros_like(probs)
+    ).sum()
     eff_rank = torch.where(has_e, torch.exp(ent), torch.zeros_like(ent))
     k16 = min(16, d)
-    lead_sv = torch.sqrt(
-        torch.where(lam_max > 0.0, pos_ev[:k16] / lam_max.clamp_min(1e-300), torch.zeros_like(pos_ev[:k16]))
-    )
+    lead_sv = torch.where(
+        has_e, torch.sqrt(pos_sc[:k16]) / torch.sqrt(torch.where(has_e, lam_sc, one64)), torch.zeros_like(pos_sc[:k16])
+    ).clamp(0.0, 1.0)
     return {
-        "evals": evals,
-        "evecs": evecs,
-        "positive_rank": pos_rank,
-        "rank90": _rank_at(0.90),
-        "rank95": _rank_at(0.95),
-        "rank99": _rank_at(0.99),
+        "evals": evals, "evecs": evecs, "positive_rank": pos_rank,
+        "rank90": _rank_at(90), "rank95": _rank_at(95), "rank99": _rank_at(99),
         "spectral_entropy_rank": eff_rank,
-        "top1_energy_frac": probs[0] if d > 0 else torch.zeros((), device=g64.device, dtype=torch.float64),
-        "top16_energy_frac": probs[:k16].sum() if d > 0 else torch.zeros((), device=g64.device, dtype=torch.float64),
-        "leading_singular_decay": lead_sv,
-        "ok": ok,
-        "eig_residual": eig_res,
-        "orth_error": orth_err,
+        "top1_energy_frac": probs[0] if d > 0 else z64,
+        "top16_energy_frac": probs[:k16].sum() if d > 0 else z64,
+        "leading_singular_decay": lead_sv, "ok": ok, "eig_residual": eig_res, "orth_error": orth_err,
     }
 
 
 @torch.no_grad()
 def compute_grassmann_angles_f64(
-    u_a: Tensor,
-    u_b: Tensor,
-    k: int,
-    *,
-    rank_a: int | Tensor | None = None,
-    rank_b: int | Tensor | None = None,
-    residual_tol: float = 1e-6,
-    orth_tol: float = 1e-6,
+    u_a: Tensor, u_b: Tensor, k: int, *, rank_a: int | Tensor | None = None,
+    rank_b: int | Tensor | None = None, residual_tol: float = 1e-6, orth_tol: float = 1e-6,
 ) -> dict[str, Any]:
     """Pure-GPU FP64 rank-safe Grassmannian principal angles ``theta_1..theta_k`` (int or GPU-tensor ranks)."""
-    d_a, c_a = int(u_a.shape[0]), int(u_a.shape[1])
-    d_b, c_b = int(u_b.shape[0]), int(u_b.shape[1])
+    d_a, c_a, d_b, c_b = int(u_a.shape[0]), int(u_a.shape[1]), int(u_b.shape[0]), int(u_b.shape[1])
     if d_a != d_b:
         raise ValueError(f"Subspace ambient dim mismatch: {d_a} != {d_b}")
     if int(k) < 1:
@@ -121,6 +182,15 @@ def compute_grassmann_angles_f64(
 
     if isinstance(rank_a, Tensor) or isinstance(rank_b, Tensor):
         k_cap = min(int(k), c_a, c_b)
+        if k_cap == 0:
+            z0 = torch.zeros((), device=dev, dtype=torch.float64)
+            empty = torch.empty((0,), device=dev, dtype=torch.float64)
+            return {
+                "k": torch.zeros((), device=dev, dtype=torch.int64), "cos_sq": empty, "angles_rad": empty,
+                "angles_deg": empty, "mean_cos_sq_overlap": z0, "min_angle_deg": z0, "median_angle_deg": z0,
+                "max_angle_deg": z0, "ok": torch.ones((), device=dev, dtype=torch.bool),
+                "eig_residual": z0, "orth_error": z0,
+            }
         ra_t = (
             torch.full((), c_a, device=dev, dtype=torch.int64)
             if rank_a is None
@@ -395,13 +465,9 @@ def collect_layer_geometry_gpu_v80(
                     }
                 del pop_grams, key_items, other_items, solved
                 if real_cuda:
-                    torch.cuda.empty_cache()
+                    _flush_eigh_cuda_pools_v80(device)
                 if monitor is not None and hasattr(monitor, "record_step"):
                     monitor.record_step(f"stage2_geom_c{c_idx}_s{s0}", time.perf_counter() - t_pass)
-
-        # Free [d, d] QR tapes before allocating small [k, k] Grassmann graphs
-        if real_cuda:
-            clear_eigh_graph_cache()
 
         # Pure-GPU batched cross-Grams + multi-stream CUDA-Graph Grassmann angles across ALL (site, pa, pb) pairs
         grassmann_sites = ["h_post"] + [f"h_in_{li}" for li in range(n_layers)]
@@ -439,8 +505,7 @@ def collect_layer_geometry_gpu_v80(
                     grassmann_pairs[site][f"{pa}__vs__{pb}"][k_lbl] = {fld: val[p_idx] for fld, val in b_res.items()}
     finally:
         if real_cuda:
-            clear_eigh_graph_cache()
-            torch.cuda.empty_cache()
+            _flush_eigh_cuda_pools_v80(device)
 
     ffn_delta_gpu: dict[str, dict[str, Any]] = {}
     if teacher_student_pair is not None:

@@ -2400,3 +2400,551 @@ def test_genuine_transformers_qwen2_p02_integration_under_werror_v80(tmp_path: P
         q64, torch.tensor([[2, 3]], dtype=torch.int64), max_new_tokens=1, vocab_chunk_size=16
     )
     assert int(gen64["generated_ids"][0, 0].item()) == 1
+
+
+def test_mc_uniform_length_batching_and_canonical_cap_v80() -> None:
+    """Verify #2396 MMLU/ARC Rule 3 unblocker: exact-length uniform Chord batching & canonical 2^k cap."""
+    tok = SyntheticByteTokenizerV80()
+    # Mix of 4 identical-len prompts, 3 identical-len prompts, 2 identical-len prompts, and 1 singleton
+    items = [
+        format_mmlu_item_v80("m0", "Q" * 12, ("a", "b", "c", "d"), 0, subject="astronomy"),
+        format_mmlu_item_v80("m1", "Q" * 40, ("a", "b", "c", "d"), 1, subject="astronomy"),
+        format_mmlu_item_v80("m2", "Q" * 12, ("a", "b", "c", "d"), 2, subject="astronomy"),
+        format_mmlu_item_v80("m3", "Q" * 25, ("a", "b", "c", "d"), 3, subject="astronomy"),
+        format_mmlu_item_v80("m4", "Q" * 12, ("a", "b", "c", "d"), 1, subject="astronomy"),
+        format_mmlu_item_v80("m5", "Q" * 25, ("a", "b", "c", "d"), 2, subject="astronomy"),
+        format_mmlu_item_v80("m6", "Q" * 12, ("a", "b", "c", "d"), 0, subject="astronomy"),
+        format_mmlu_item_v80("m7", "Q" * 25, ("a", "b", "c", "d"), 1, subject="astronomy"),
+        format_mmlu_item_v80("m8", "Q" * 60, ("a", "b", "c", "d"), 2, subject="astronomy"),
+        format_mmlu_item_v80("m9", "Q" * 60, ("a", "b", "c", "d"), 3, subject="astronomy"),
+    ]
+    lm = MiniPureLinearLmV80(vocab_size=tok.vocab_size, d_model=16).eval()
+
+    # 1. Dense path: length-sorted full-batch_size scoring matches item-by-item scoring exactly!
+    dense_batch_sizes: list[int] = []
+
+    def _spy_dense(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+        dense_batch_sizes.append(int(pids.size(0)))
+        return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+    res_d = evaluate_multiple_choice_v80(
+        lm, tok, items, benchmark_name="mmlu", score_choices_fn=_spy_dense, batch_size=4
+    )
+    res_ref = evaluate_multiple_choice_v80(
+        lm, tok, items, benchmark_name="mmlu", score_choices_fn=score_choices_fallback_v80, batch_size=1
+    )
+    assert res_d["outcomes"] == res_ref["outcomes"]
+    assert dense_batch_sizes == [4, 4, 2]
+
+    # 2. Transpiled Chord path: 100% zero-pad exact-length uniform batches, descending B (4->3->2->1)!
+    chord_batch_sizes: list[int] = []
+    chord_all_unpadded: list[bool] = []
+
+    def _spy_chord(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+        chord_batch_sizes.append(int(pids.size(0)))
+        am = kw["attention_mask"]
+        chord_all_unpadded.append(bool((am == 1).all().item()))
+        return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+    lm._chord_bridge_wrapper = object()  # type: ignore[attr-defined]
+    try:
+        res_c = evaluate_multiple_choice_v80(
+            lm, tok, items, benchmark_name="mmlu", score_choices_fn=_spy_chord, batch_size=4
+        )
+        # 2b. ARC-style short distinct-length singletons (<= 84 tokens): packed into full B=4 batches (0 B=1 tail!)
+        short_arc = [
+            format_arc_item_v80(f"arc_s{i}", "Q" * (10 + 3 * i), ("A", "B", "C", "D"), ("aa", "bb", "cc", "dd"), "A")
+            for i in range(8)
+        ]
+        arc_sizes: list[int] = []
+
+        def _spy_arc(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+            arc_sizes.append(int(pids.size(0)))
+            return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+        res_arc = evaluate_multiple_choice_v80(
+            lm, tok, short_arc, benchmark_name="arc_challenge", score_choices_fn=_spy_arc, batch_size=4
+        )
+        res_arc_ref = evaluate_multiple_choice_v80(
+            lm, tok, short_arc, benchmark_name="arc_challenge", score_choices_fn=score_choices_fallback_v80,
+            batch_size=1,
+        )
+        assert res_arc["outcomes"] == res_arc_ref["outcomes"]
+        assert arc_sizes == [4, 4]
+
+        # 2c. MMLU-style long distinct-length singletons (> 84 tokens): packed into [4, 1] instead of 5 B=1s!
+        long_singles = [
+            format_mmlu_item_v80(f"ls{i}", "Q" * (20 + 5 * i), ("a", "b", "c", "d"), i % 4, subject="astronomy")
+            for i in range(5)
+        ]
+        ls_sizes: list[int] = []
+
+        def _spy_ls(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+            ls_sizes.append(int(pids.size(0)))
+            return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+        res_ls = evaluate_multiple_choice_v80(
+            lm, tok, long_singles, benchmark_name="mmlu", score_choices_fn=_spy_ls, batch_size=4
+        )
+        res_ls_ref = evaluate_multiple_choice_v80(
+            lm, tok, long_singles, benchmark_name="mmlu", score_choices_fn=score_choices_fallback_v80, batch_size=1
+        )
+        assert res_ls["outcomes"] == res_ls_ref["outcomes"]
+        assert ls_sizes == [4, 1]
+    finally:
+        delattr(lm, "_chord_bridge_wrapper")
+    assert res_c["outcomes"] == res_ref["outcomes"]
+    assert chord_batch_sizes == [4, 3, 2, 1]
+    assert all(chord_all_unpadded)
+
+    # 3. Canonical power-of-2 cap on large-context models (e.g. Qwen2.5-7B max_pos=32768 -> 2048/4096)
+    lm.config = types.SimpleNamespace(max_position_embeddings=32768)  # type: ignore[attr-defined]
+    try:
+        cap_mmlu = _compute_pillar_seq_cap_v80(
+            "mmlu", tok, CompetencyDatasetsV80(mmlu=items), CompetencySuiteConfigV80(), model=lm
+        )
+        assert cap_mmlu == 2048
+        long_mmlu = [format_mmlu_item_v80("long0", "x " * 1200, ("a", "b", "c", "d"), 0)]
+        cap_4k = _compute_pillar_seq_cap_v80(
+            "mmlu", tok, CompetencyDatasetsV80(mmlu=long_mmlu), CompetencySuiteConfigV80(), model=lm
+        )
+        assert cap_4k == 4096
+        lm.config = types.SimpleNamespace(max_position_embeddings=512)  # type: ignore[attr-defined]
+        cap_small = _compute_pillar_seq_cap_v80(
+            "mmlu", tok, CompetencyDatasetsV80(mmlu=items), CompetencySuiteConfigV80(), model=lm
+        )
+        assert cap_small < 512
+    finally:
+        delattr(lm, "config")
+
+
+def test_multi_eos_qwen25_endoftext_stop_and_decode_v80() -> None:
+    """Verify #2424/#2425 fix: collect <|endoftext|>/<|im_end|> EOS IDs and stop/truncate before 'Human:' glue."""
+    from chord_v80.competency_eval.backend import decode_generated_until_eos_v80, resolve_eos_token_ids_v80
+    from chord_v80.competency_eval.long_context_eval import LongContextItemV80, evaluate_long_context_length_v80
+
+    class _QwenLikeTokenizer:
+        eos_token_id = 151645
+        unk_token_id = 999
+        all_special_ids = [151643, 151644, 151645]
+        added_tokens_encoder = {"<|endoftext|>": 151643, "<|im_start|>": 151644, "<|im_end|>": 151645}
+        _id_to_txt = {10: " 969338", 11: "Human:", 12: " next", 151643: "<|endoftext|>", 151645: "<|im_end|>"}
+
+        def encode(self, text: str) -> list[int]:
+            return [10] * max(1, len(text.split()))
+
+        def decode(self, ids: Any, skip_special_tokens: bool = True) -> str:
+            out: list[str] = []
+            for tid in ids:
+                if skip_special_tokens and int(tid) in self.all_special_ids:
+                    continue
+                out.append(self._id_to_txt.get(int(tid), ""))
+            return "".join(out)
+
+    tok = _QwenLikeTokenizer()
+    # Even when model.generation_config only has 151645 (or is absent), <|endoftext|> (151643) MUST be collected!
+    m_single = types.SimpleNamespace(
+        generation_config=types.SimpleNamespace(eos_token_id=151645),
+        config=types.SimpleNamespace(eos_token_id=151645),
+    )
+    assert resolve_eos_token_ids_v80(m_single, tok) == (151645, 151643)
+
+    # Also verify get_vocab() and convert_tokens_to_ids() fallbacks + unk_token_id protection
+    tok_vocab = types.SimpleNamespace(
+        eos_token_id=151645, unk_token_id=0, get_vocab=lambda: {"<|endoftext|>": 151643, "<|eot_id|>": 0}
+    )
+    assert resolve_eos_token_ids_v80(None, tok_vocab) == (151645, 151643)
+
+    tok_conv = types.SimpleNamespace(
+        eos_token_id=151645,
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda s: 151643 if s == "<|endoftext|>" else 0,
+        convert_ids_to_tokens=lambda i: "<|endoftext|>" if i == 151643 else "<unk>",
+    )
+    assert resolve_eos_token_ids_v80(None, tok_conv) == (151645, 151643)
+
+    # Reproducer of #2424: raw IDs emit ' 969338', then <|endoftext|> (151643), then 'Human: next'
+    raw_ids = [10, 151643, 11, 12]
+    # Even if caller passes only (151645,), decode_generated_until_eos_v80 MUST truncate at 151643!
+    assert decode_generated_until_eos_v80(tok, raw_ids, eos_token_ids=(151645,)) == " 969338"
+
+    # End-to-end NIAH evaluation for BOTH Dense (expect_transpiled=False) and Chord (expect_transpiled=True)
+    niah_item = LongContextItemV80(
+        item_id="niah_eos_0",
+        task="niah_multikey",
+        context_len=8,
+        prompt="Find passcode:",
+        expected_answer="969338",
+        gold_answers=("969338",),
+        decoy_answers=("111111",),
+        prompt_token_ids=(10, 10, 10, 10, 10, 10, 10, 10),
+    )
+    for is_chord in (False, True):
+        seen_eos: list[Any] = []
+
+        def _fake_gen(
+            _m: Any,
+            inp: torch.Tensor,
+            _am: torch.Tensor,
+            *,
+            eos_token_id: Any = None,
+            max_new_tokens: int = 8,
+            _seen: list[Any] = seen_eos,
+            _chord: bool = is_chord,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            del max_new_tokens
+            if eos_token_id is not None:
+                _seen.append(tuple(eos_token_id) if not isinstance(eos_token_id, int) else (eos_token_id,))
+            bsz = int(inp.size(0))
+            gen_ids = torch.tensor([[10, 151643, 11, 12]] * bsz, dtype=torch.int64)
+            return {
+                "generated_ids": gen_ids,
+                "gen_lengths": torch.full((bsz,), 4, dtype=torch.int64),
+                "prefill_ms": 1.0,
+                "decode_ms": 1.0,
+                "decode_tok_per_s": 100.0,
+                "peak_vram_gib": 0.1,
+                "state_vram_gib": 0.05,
+                "is_transpiled_chord": _chord,
+            }
+
+        rep = evaluate_long_context_length_v80(
+            m_single,
+            tok,
+            {"niah_multikey": [niah_item]},
+            context_len=8,
+            generate_fn=_fake_gen,
+            batch_size=1,
+            max_new_tokens=4,
+            profile_decode_tokens=2,
+            expect_transpiled=is_chord,
+        )
+        assert seen_eos == [(151645, 151643)]
+        assert rep["tasks"]["niah_multikey"]["exact_match"] == 1.0
+
+
+def test_mc_pretokenize_cache_and_premonitor_warmup_v80() -> None:
+    """Verify #2488/#2489 fix: upfront MC pre-tokenization cache hit (0 mid-eval encodes) + Triton warmup."""
+    from chord_v80.competency_eval.live_runner import _warmup_mc_triton_kernels_v80
+    from chord_v80.competency_eval.mc_eval import clear_pretokenized_mc_cache_v80, pretokenize_mc_items_v80
+
+    class _CountingTok(SyntheticByteTokenizerV80):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encode_calls = 0
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            self.encode_calls += 1
+            return super().encode(text, add_special_tokens=add_special_tokens)
+
+    tok = _CountingTok()
+    items = [
+        format_mmlu_item_v80(f"pm{i}", "Q" * (30 + 2 * i), ("a", "b", "c", "d"), i % 4, subject="astronomy")
+        for i in range(4)
+    ]
+    lm = MiniPureLinearLmV80(vocab_size=tok.vocab_size, d_model=16).eval()
+
+    try:
+        pre = pretokenize_mc_items_v80(tok, items, store_cache=True)
+        assert tok.encode_calls > 0
+        tok.encode_calls = 0
+        # BOTH Dense and Chord scoring reuse cached pre-tokenization with ZERO tokenizer.encode calls!
+        res_dense = evaluate_multiple_choice_v80(
+            lm, tok, items, benchmark_name="mmlu", score_choices_fn=score_choices_fallback_v80, batch_size=2
+        )
+        lm._chord_bridge_wrapper = object()  # type: ignore[attr-defined]
+        try:
+            res_chord = evaluate_multiple_choice_v80(
+                lm, tok, items, benchmark_name="mmlu", score_choices_fn=score_choices_fallback_v80, batch_size=2
+            )
+        finally:
+            delattr(lm, "_chord_bridge_wrapper")
+        assert tok.encode_calls == 0
+        assert res_dense["outcomes"] == res_chord["outcomes"]
+
+        # Verify _warmup_mc_triton_kernels_v80 executes 1 warmup pass with warm_len % 32 == 7 & restores model!
+        warm_shapes: list[tuple[int, int]] = []
+
+        def _spy_score(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+            warm_shapes.append((int(pids.size(0)), int(pids.size(1))))
+            return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+        be_live = DecodeBackendV80(
+            name="live_mock",
+            is_live_bridge_decode=True,
+            config_cls=CompetencyBridgeConfigV80,
+            transpile_fn=transpile_synthetic_fallback_v80,
+            generate_fn=generate_batched_fallback_v80,
+            score_choices_fn=_spy_score,
+        )
+        suite_cfg = CompetencySuiteConfigV80(pillars=("mmlu",), arms=("A7",), batch_size=4)
+        n_warm = _warmup_mc_triton_kernels_v80(
+            lm, tok, CompetencyDatasetsV80(mmlu=items), suite_cfg, be_live, torch.device("cpu"), {"mmlu": pre}
+        )
+        assert n_warm == len(warm_shapes) and n_warm >= 2
+        assert any(bs >= 1 and sl > 84 for bs, sl in warm_shapes)
+        assert any(bs == 3 and sl >= 87 for bs, sl in warm_shapes)
+        assert getattr(lm, "_chord_bridge_wrapper", None) is None
+
+        # Verify #2549 ARC multi-token choice warmup includes c_len=2 (t_new==1) & c_len=4 (t_new==3) continuations!
+        arc_cross_items = [
+            format_arc_item_v80(
+                f"ac{i}", "Q" * 62, ("A", "B", "C", "D"), ("short", "longer choice text here", "aa", "bb"), "A"
+            )
+            for i in range(4)
+        ]
+        arc_pre = pretokenize_mc_items_v80(tok, arc_cross_items, store_cache=False)
+        arc_warm_ch_lens: list[list[int]] = []
+
+        def _spy_arc_warm(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+            arc_warm_ch_lens.append([len(c) for c in c_rows[0]])
+            return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+        be_arc = DecodeBackendV80(
+            name="live_arc_mock",
+            is_live_bridge_decode=True,
+            config_cls=CompetencyBridgeConfigV80,
+            transpile_fn=transpile_synthetic_fallback_v80,
+            generate_fn=generate_batched_fallback_v80,
+            score_choices_fn=_spy_arc_warm,
+        )
+        n_arc_w = _warmup_mc_triton_kernels_v80(
+            lm, tok, CompetencyDatasetsV80(arc_challenge=arc_cross_items),
+            CompetencySuiteConfigV80(pillars=("arc_challenge",), arms=("A7",), batch_size=4),
+            be_arc, torch.device("cpu"), {"arc_challenge": arc_pre},
+        )
+        assert n_arc_w >= 2 and all(2 in cl and 3 in cl and 5 in cl for cl in arc_warm_ch_lens)
+
+        # Verify exact-length B=2/B=3 short prompts (<= 84) stay uniform=True (not forced into het B=4!)
+        arc_pair = [
+            format_arc_item_v80("ap0", "Short Q0?", ("A", "B", "C", "D"), ("a", "b", "c", "d"), "A"),
+            format_arc_item_v80("ap1", "Short Q1?", ("A", "B", "C", "D"), ("a", "b", "c", "d"), "B"),
+            format_arc_item_v80("ap2", "Longer short Q2?", ("A", "B", "C", "D"), ("a", "b", "c", "d"), "C"),
+        ]
+        pair_unpadded: list[bool] = []
+
+        def _spy_pair(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+            pair_unpadded.append(bool((kw["attention_mask"] == 1).all().item()))
+            return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+        lm._chord_bridge_wrapper = object()  # type: ignore[attr-defined]
+        try:
+            _ = evaluate_multiple_choice_v80(
+                lm, tok, arc_pair, benchmark_name="arc_challenge", score_choices_fn=_spy_pair, batch_size=4
+            )
+        finally:
+            delattr(lm, "_chord_bridge_wrapper")
+        assert pair_unpadded == [True, True]
+
+        # Verify #2498/#2499 ARC choice-length permutation aligns scrambled multi-token choices cleanly & caps het<=4!
+        arc_scrambled = [
+            format_arc_item_v80(
+                "sc0", "Same len Q0?", ("A", "B", "C", "D"), ("longest answer text", "a", "mid ans", "bb"), "A"
+            ),
+            format_arc_item_v80(
+                "sc1", "Same len Q1?", ("A", "B", "C", "D"), ("a", "mid ans", "bb", "longest answer text"), "D"
+            ),
+            format_arc_item_v80(
+                "sc2", "Same len Q2?", ("A", "B", "C", "D"), ("bb", "longest answer text", "a", "mid ans"), "B"
+            ),
+            format_arc_item_v80(
+                "sc3", "Same len Q3?", ("A", "B", "C", "D"), ("mid ans", "bb", "longest answer text", "a"), "C"
+            ),
+        ]
+        all_choice_slots_uniform: list[bool] = []
+
+        def _spy_scram(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+            k_cnt = len(c_rows[0])
+            for k_i in range(k_cnt):
+                all_choice_slots_uniform.append(len({len(row[k_i]) for row in c_rows}) == 1)
+            return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+        res_scram_ref = evaluate_multiple_choice_v80(
+            lm, tok, arc_scrambled, benchmark_name="arc_challenge", score_choices_fn=score_choices_fallback_v80,
+            batch_size=1, length_normalize=True,
+        )
+        lm._chord_bridge_wrapper = object()  # type: ignore[attr-defined]
+        try:
+            res_scram_chord = evaluate_multiple_choice_v80(
+                lm, tok, arc_scrambled, benchmark_name="arc_challenge", score_choices_fn=_spy_scram,
+                batch_size=4, length_normalize=True,
+            )
+            # Also verify het singletons pack at full batch_size=16 now that Fast-path 1 & 2 vectorize ALL het batches!
+            arc_10_singles = [
+                format_arc_item_v80(f"hs{i}", "Q" * (8 + 2 * i), ("A", "B", "C", "D"), ("aa", "bbb", "cc", "dd"), "A")
+                for i in range(10)
+            ]
+            het_sizes: list[int] = []
+
+            def _spy_het(m: Any, pids: torch.Tensor, c_rows: Any, **kw: Any) -> torch.Tensor:
+                het_sizes.append(int(pids.size(0)))
+                return score_choices_fallback_v80(m, pids, c_rows, **kw)
+
+            _ = evaluate_multiple_choice_v80(
+                lm, tok, arc_10_singles, benchmark_name="arc_challenge", score_choices_fn=_spy_het, batch_size=16
+            )
+        finally:
+            delattr(lm, "_chord_bridge_wrapper")
+        assert res_scram_chord["outcomes"] == res_scram_ref["outcomes"]
+        assert all_choice_slots_uniform == [True, True, True, True]
+        assert het_sizes == [10]
+    finally:
+        clear_pretokenized_mc_cache_v80()
+
+
+def test_frontier_ops_vectorized_het_local_fastpath_parity_and_fakecuda_v80() -> None:
+    """Verify #2526/#2527 vectorized p_hi==0 het prefill matches B=1 exactly across dtypes & 0 FakeCUDA traps."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from chord_v80.dense_bridge_decode.cache import IncrementalDyadicBridgeCacheV80
+    from chord_v80.dense_bridge_decode.config import BridgeDecodeConfigV80
+    from chord_v80.dense_bridge_decode.frontier_ops import run_incremental_bridge_attn_v80
+    from chord_v80.numerics.purity_spy import FOUR_DTYPES_V80, HardenedFakeCudaSpyV80
+
+    cfg = BridgeDecodeConfigV80(arm="A7", max_seq_len=128, sink_len=4, local_window=64, page_size=16)
+    g = torch.Generator().manual_seed(2026)
+    b_sz, h_q, h_kv, d_h = 4, 4, 2, 16
+
+    # 1. Exact parity vs B=1 across FP64 and FP32 (including NaN-poisoned unused KV slots and 0-valid rows!)
+    for dt, tol in ((torch.float64, 1.0e-12), (torch.float32, 1.0e-5)):
+        q_p = torch.randn((b_sz, h_q, 10, d_h), generator=g, dtype=dt)
+        k_p = torch.randn((b_sz, h_kv, 10, d_h), generator=g, dtype=dt)
+        v_p = torch.randn((b_sz, h_kv, 10, d_h), generator=g, dtype=dt)
+        vm_p = torch.tensor(
+            [
+                [False, False, False, True, True, True, True, True, True, True],
+                [False, True, True, True, True, True, True, True, True, True],
+                [True, True, True, True, True, True, True, True, True, True],
+                [False, False, False, False, False, True, True, True, True, True],
+            ],
+            dtype=torch.bool,
+        )
+        q_c = torch.randn((b_sz, h_q, 5, d_h), generator=g, dtype=dt)
+        k_c = torch.randn((b_sz, h_kv, 5, d_h), generator=g, dtype=dt)
+        v_c = torch.randn((b_sz, h_kv, 5, d_h), generator=g, dtype=dt)
+        vm_c = torch.tensor(
+            [
+                [True, True, True, True, True],
+                [True, True, False, False, False],
+                [False, False, False, False, False],  # 0 valid tokens!
+                [True, True, True, False, False],
+            ],
+            dtype=torch.bool,
+        )
+
+        st_b = IncrementalDyadicBridgeCacheV80(
+            n_layers=1, batch_size=b_sz, num_kv_heads=h_kv, head_dim=d_h, config=cfg, device="cpu", kv_dtype=dt
+        ).layers[0]
+        # Poison unused buffer slots with NaN before reset to guarantee zero NaN bleed in SDPA fast-path!
+        st_b.k_buf.fill_(float("nan"))
+        st_b.v_buf.fill_(float("nan"))
+        st_b.reset()
+        old_p, new_p = st_b.append_tokens(k_p, v_p, valid_mask=vm_p)
+        out_p = run_incremental_bridge_attn_v80(
+            q_p, st_b, old_p, new_p, layer_idx=0, n_layers=2, config=cfg, valid_mask=vm_p
+        )
+        old_c, new_c = st_b.append_tokens(k_c, v_c, valid_mask=vm_c)
+        out_c = run_incremental_bridge_attn_v80(
+            q_c, st_b, old_c, new_c, layer_idx=0, n_layers=2, config=cfg, valid_mask=vm_c
+        )
+        assert bool(torch.isfinite(out_p).all()) and bool(torch.isfinite(out_c).all())
+
+        for b in range(b_sz):
+            st_1 = IncrementalDyadicBridgeCacheV80(
+                n_layers=1, batch_size=1, num_kv_heads=h_kv, head_dim=d_h, config=cfg, device="cpu", kv_dtype=dt
+            ).layers[0]
+            idx_p = [j for j in range(10) if bool(vm_p[b, j])]
+            op1, np1 = st_1.append_tokens(k_p[b : b + 1, :, idx_p, :], v_p[b : b + 1, :, idx_p, :])
+            ref_p = run_incremental_bridge_attn_v80(
+                q_p[b : b + 1, :, idx_p, :], st_1, op1, np1, layer_idx=0, n_layers=2, config=cfg
+            )
+            assert float((out_p[b : b + 1, :, idx_p, :] - ref_p).abs().max().item()) <= tol
+            pad_p = [j for j in range(10) if not bool(vm_p[b, j])]
+            if pad_p:
+                assert float(out_p[b, :, pad_p, :].abs().max().item()) == 0.0
+
+            idx_c = [j for j in range(5) if bool(vm_c[b, j])]
+            if idx_c:
+                oc1, nc1 = st_1.append_tokens(k_c[b : b + 1, :, idx_c, :], v_c[b : b + 1, :, idx_c, :])
+                ref_c = run_incremental_bridge_attn_v80(
+                    q_c[b : b + 1, :, idx_c, :], st_1, oc1, nc1, layer_idx=0, n_layers=2, config=cfg
+                )
+                assert float((out_c[b : b + 1, :, idx_c, :] - ref_c).abs().max().item()) <= tol
+            pad_c = [j for j in range(5) if not bool(vm_c[b, j])]
+            if pad_c:
+                assert float(out_c[b, :, pad_c, :].abs().max().item()) == 0.0
+
+    # 2. 4-dtype (BF16/FP16/FP32/FP64) FakeTensorMode(device='cuda') purity audit: ZERO traps / ZERO lift_fresh!
+    for _dt_name, dt in FOUR_DTYPES_V80:
+        with FakeTensorMode(allow_non_fake_inputs=True) as fm, fm:
+            dev_f = torch.device("cuda:0")
+            st_f = IncrementalDyadicBridgeCacheV80(
+                n_layers=1, batch_size=b_sz, num_kv_heads=h_kv, head_dim=d_h, config=cfg, device=dev_f, kv_dtype=dt
+            ).layers[0]
+            qf = torch.zeros((b_sz, h_q, 6, d_h), device=dev_f, dtype=dt)
+            kf = torch.zeros((b_sz, h_kv, 6, d_h), device=dev_f, dtype=dt)
+            vf = torch.zeros((b_sz, h_kv, 6, d_h), device=dev_f, dtype=dt)
+            vmf = torch.arange(6, device=dev_f).unsqueeze(0) >= torch.arange(b_sz, device=dev_f).unsqueeze(1)
+            with HardenedFakeCudaSpyV80() as spy:
+                of_old, of_new = st_f.append_tokens(kf, vf, valid_mask=vmf, host_valid_counts=[6, 5, 4, 3])
+                _ = run_incremental_bridge_attn_v80(
+                    qf, st_f, of_old, of_new, layer_idx=0, n_layers=2, config=cfg, valid_mask=vmf
+                )
+            assert spy.op_count > 0
+            assert spy.violations == [], f"FakeCUDA violations for {dt}: {spy.violations}"
+
+
+def test_frontier_ops_vectorized_het_k1k2_fastpath_v80(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify #2559 vectorized B-batched Triton K1+K2 het fast-path uses row_idx=None & masks invalid q_pos=-1."""
+    from chord_v80.dense_bridge_decode.cache import IncrementalDyadicBridgeCacheV80
+    from chord_v80.dense_bridge_decode.config import BridgeDecodeConfigV80
+    from chord_v80.dense_bridge_decode.frontier_ops import run_incremental_bridge_attn_v80
+
+    cfg = BridgeDecodeConfigV80(arm="A7", max_seq_len=128, sink_len=4, local_window=16, page_size=16)
+    st = IncrementalDyadicBridgeCacheV80(
+        n_layers=1, batch_size=3, num_kv_heads=2, head_dim=64, config=cfg, device="cpu", kv_dtype=torch.float32
+    ).layers[0]
+    k_pre = torch.randn((3, 2, 40, 64), dtype=torch.float32)
+    v_pre = torch.randn((3, 2, 40, 64), dtype=torch.float32)
+    st.append_tokens(k_pre, v_pre)
+
+    q_ch = torch.randn((3, 4, 4, 64), dtype=torch.float32)
+    k_ch = torch.randn((3, 2, 4, 64), dtype=torch.float32)
+    v_ch = torch.randn((3, 2, 4, 64), dtype=torch.float32)
+    vm_ch = torch.tensor(
+        [[True, True, True, True], [True, True, False, False], [False, False, False, False]], dtype=torch.bool
+    )
+    old_l, new_l = st.append_tokens(k_ch, v_ch, valid_mask=vm_ch)
+
+    calls: list[dict[str, Any]] = []
+
+    def _fake_k1(q_sc: torch.Tensor, _st: Any, q_pos: torch.Tensor, **kw: Any) -> tuple[torch.Tensor, Any]:
+        calls.append({"fn": "k1", "b": int(q_sc.size(0)), "row_idx": kw.get("row_idx"), "q_pos": q_pos.tolist()})
+        fr = types.SimpleNamespace(closed_width=torch.zeros((3, 4, int(q_sc.size(2)), 1)))
+        return torch.ones_like(q_pos), fr
+
+    def _fake_k2(q_sc: torch.Tensor, _st: Any, q_pos: torch.Tensor, *_a: Any, **kw: Any) -> torch.Tensor:
+        calls.append({"fn": "k2", "b": int(q_sc.size(0)), "row_idx": kw.get("row_idx")})
+        return torch.ones_like(q_sc) * 7.0
+
+    monkeypatch.setattr("chord_v80.dense_bridge_decode.frontier_ops.can_use_triton_k2_v80", lambda *_a, **_kw: True)
+    monkeypatch.setattr("chord_v80.dense_bridge_decode.frontier_ops.triton_select_frontier_v80", _fake_k1)
+    monkeypatch.setattr("chord_v80.dense_bridge_decode.frontier_ops.triton_k2_resident_attn_v80", _fake_k2)
+
+    out = run_incremental_bridge_attn_v80(q_ch, st, old_l, new_l, layer_idx=0, n_layers=2, config=cfg, valid_mask=vm_ch)
+    assert len(calls) == 2 and calls[0]["fn"] == "k1" and calls[1]["fn"] == "k2"
+    assert calls[0]["b"] == 3 and calls[0]["row_idx"] is None and calls[1]["row_idx"] is None
+    assert calls[0]["q_pos"] == [[40, 41, 42, 43], [40, 41, -1, -1], [-1, -1, -1, -1]]
+    assert float(out[0].min().item()) == 7.0 and float(out[1, :, :2].min().item()) == 7.0
+    assert float(out[1, :, 2:].abs().max().item()) == 0.0 and float(out[2].abs().max().item()) == 0.0
+
+    # Also verify fallback cleanly triggers if K1 returns None (e.g., non-Triton path) with exact B=1 parity!
+    monkeypatch.setattr(
+        "chord_v80.dense_bridge_decode.frontier_ops.triton_select_frontier_v80", lambda *_a, **_kw: None
+    )
+    out_fb = run_incremental_bridge_attn_v80(
+        q_ch, st, old_l, new_l, layer_idx=0, n_layers=2, config=cfg, valid_mask=vm_ch
+    )
+    assert bool(torch.isfinite(out_fb).all())
+    assert float(out_fb[1, :, 2:].abs().max().item()) == 0.0 and float(out_fb[2].abs().max().item()) == 0.0

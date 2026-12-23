@@ -1,0 +1,24 @@
+{
+  "live_hf": {
+    "synthetic_verification_only": false,
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "device": "NVIDIA L4",
+    "prompt_tokens": 2048,
+    "max_new_tokens": 32,
+    "kv_quant": "bf16",
+    "t_cross": 4096,
+    "force_sparse": true,
+    "dense_prefill_ms": 841.01,
+    "dense_decode_tok_s": 16.34,
+    "dense_peak_vram_gib": 14.896,
+    "phase2b_prefill_ms": 2706.37,
+    "phase2b_decode_tok_s": 12.42,
+    "phase2b_peak_vram_gib": 15.648,
+    "decode_speedup_vs_dense": 0.76,
+    "launches_per_layer": 2,
+    "total_graph_nodes": 56,
+    "greedy_token_agreement": "0/32",
+    "dense_text": " 748291. The passcode is correctly identified despite the repetition of the sentence. The exact 6-digit secret passcode for KEY-Z",
+    "phase2b_text": " The exact 6-digit secret passcode for KEY-Z91 is 748291. The repetition of the sentence about the fox does not"
+  }
+}

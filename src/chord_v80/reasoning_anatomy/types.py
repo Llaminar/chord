@@ -53,6 +53,7 @@ class ReasoningObservatoryConfigV80:
     early_stop_check_every: int = 0
     pivot_neighborhood: int = 2
     max_surgical_pivots: int | None = None
+    explicit_budgets: tuple[int, ...] | None = None
 
     def validate(self) -> None:
         if self.max_new_tokens_short < 1 or self.max_new_tokens_long < self.max_new_tokens_short:
@@ -60,6 +61,11 @@ class ReasoningObservatoryConfigV80:
                 f"Require 1 <= max_new_tokens_short ({self.max_new_tokens_short}) "
                 f"<= max_new_tokens_long ({self.max_new_tokens_long})"
             )
+        if self.explicit_budgets is not None and (
+            not self.explicit_budgets
+            or any(isinstance(b, bool) or not isinstance(b, int) or b < 1 for b in self.explicit_budgets)
+        ):
+            raise ValueError(f"explicit_budgets must contain positive ints, got {self.explicit_budgets!r}")
         if self.batch_size < 1 or self.max_seq_len < 2 or self.vocab_chunk_size < 1:
             raise ValueError("batch_size >= 1, max_seq_len >= 2, and vocab_chunk_size >= 1 required")
         if self.early_stop_check_every < 0 or self.pivot_neighborhood < 0:
@@ -71,12 +77,14 @@ class ReasoningObservatoryConfigV80:
 
     @property
     def budgets(self) -> tuple[int, ...]:
+        if self.explicit_budgets is not None:
+            return tuple(sorted({int(b) for b in self.explicit_budgets}))
         if self.max_new_tokens_long == self.max_new_tokens_short:
             return (int(self.max_new_tokens_short),)
         return (int(self.max_new_tokens_short), int(self.max_new_tokens_long))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "max_new_tokens_short": int(self.max_new_tokens_short),
             "max_new_tokens_long": int(self.max_new_tokens_long),
             "batch_size": int(self.batch_size),
@@ -89,6 +97,9 @@ class ReasoningObservatoryConfigV80:
             "pivot_neighborhood": int(self.pivot_neighborhood),
             "max_surgical_pivots": None if self.max_surgical_pivots is None else int(self.max_surgical_pivots),
         }
+        if self.explicit_budgets is not None:
+            out["explicit_budgets"] = list(self.budgets)
+        return out
 
 
 @dataclass(frozen=True)

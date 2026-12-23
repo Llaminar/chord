@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -32,6 +33,8 @@ from chord_v80.dense_bridge_decode.triton_decode_src import (
     can_use_triton_decode_v80,
 )
 from chord_v80.dense_bridge_decode.triton_frontier_ops import triton_select_frontier_v80
+from chord_v80.dense_bridge_decode.triton_resident_attn_ops import triton_k2_resident_attn_v80
+from chord_v80.dense_bridge_decode.triton_resident_attn_src import can_use_triton_k2_v80
 
 __all__ = [
     "run_incremental_bridge_attn_v80",
@@ -124,21 +127,34 @@ def _exact_local_causal_attn_v80(
     if q_len == 0 or k_len == 0:
         return torch.zeros_like(q_blk)
 
-    # Fast single-kernel Flash SDPA for uniform non-FP64 decode (q_len==1) or prefix (q_start==0, q_len==k_len)
-    if (
-        row_lens_t is None
-        and q_pos is None
-        and acc_dtype != torch.float64
-        and q_blk.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    ):
-        if q_len == 1 and int(q_start) == k_len - 1:
-            return F.scaled_dot_product_attention(
-                q_blk, k_ctx.to(q_blk.dtype), v_ctx.to(q_blk.dtype), is_causal=False, enable_gqa=(g_rep > 1)
+    # Fast single-kernel Flash SDPA for non-FP64 uniform OR heterogeneous local-only batches (ZERO B-loop!)
+    if acc_dtype != torch.float64 and q_blk.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        if row_lens_t is None and q_pos is None:
+            if q_len == 1 and int(q_start) == k_len - 1:
+                return F.scaled_dot_product_attention(
+                    q_blk, k_ctx.to(q_blk.dtype), v_ctx.to(q_blk.dtype), is_causal=False, enable_gqa=(g_rep > 1)
+                )
+            if int(q_start) == 0 and q_len == k_len:
+                return F.scaled_dot_product_attention(
+                    q_blk, k_ctx.to(q_blk.dtype), v_ctx.to(q_blk.dtype), is_causal=True, enable_gqa=(g_rep > 1)
+                )
+        elif row_lens_t is not None and q_pos is not None:
+            k_pos_f = torch.arange(k_len, device=q_blk.device, dtype=torch.int64)
+            kv_in_f = k_pos_f.reshape(1, 1, k_len, 1) < row_lens_t.reshape(b_sz, 1, 1, 1)
+            k_s = torch.where(kv_in_f, k_ctx.to(q_blk.dtype), torch.zeros_like(k_ctx, dtype=q_blk.dtype))
+            v_s = torch.where(kv_in_f, v_ctx.to(q_blk.dtype), torch.zeros_like(v_ctx, dtype=q_blk.dtype))
+            qv_f = (q_pos >= 0) & (q_pos < row_lens_t.unsqueeze(1))
+            m_c_f = (
+                qv_f.unsqueeze(-1)
+                & (k_pos_f.reshape(1, 1, k_len) < row_lens_t.reshape(b_sz, 1, 1))
+                & (k_pos_f.reshape(1, 1, k_len) <= q_pos.unsqueeze(-1))
             )
-        if int(q_start) == 0 and q_len == k_len:
-            return F.scaled_dot_product_attention(
-                q_blk, k_ctx.to(q_blk.dtype), v_ctx.to(q_blk.dtype), is_causal=True, enable_gqa=(g_rep > 1)
+            has_f = m_c_f.any(dim=-1)
+            m_safe = (m_c_f | ((~has_f).unsqueeze(-1) & (k_pos_f.reshape(1, 1, k_len) == 0))).unsqueeze(1)
+            o_sdpa = F.scaled_dot_product_attention(
+                q_blk, k_s, v_s, attn_mask=m_safe, is_causal=False, enable_gqa=(g_rep > 1),
             )
+            return torch.where(has_f.reshape(b_sz, 1, q_len, 1), o_sdpa, torch.zeros_like(o_sdpa))
 
     dev = q_blk.device
     scale_f = 1.0 / math.sqrt(float(d_h))
@@ -203,15 +219,9 @@ def _resolve_step1_q_pos_v80(
 
 @torch.no_grad()
 def _run_step1_fused_v80(
-    q_step: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    old_lens: list[int],
-    new_lens: list[int],
-    *,
-    layer_idx: int,
-    n_layers: int,
-    config: BridgeDecodeConfigV80,
-    valid_mask: Tensor | None = None,
+    q_step: Tensor, state: IncrementalLayerTreeStateV80, old_lens: list[int], new_lens: list[int], *,
+    layer_idx: int, n_layers: int, config: BridgeDecodeConfigV80, valid_mask: Tensor | None = None,
+    telemetry: Any = None,
 ) -> Tensor:
     """Unified single-step ``O(log T)`` decode (0-remote fast-path OR 1 single CUDAGraph for cover+frontier+attn!)."""
     b_sz, h_q, _, d_h = (int(q_step.size(s)) for s in range(4))
@@ -229,32 +239,30 @@ def _run_step1_fused_v80(
         uniform_all = len(set(old_lens)) == 1 and len(set(new_lens)) == 1 and (new_lens[0] == old_lens[0] + 1)
         if uniform_all:
             return _exact_local_causal_attn_v80(
-                q_step,
-                state.k_buf[:, :, :max_n, :],
-                state.v_buf[:, :, :max_n, :],
-                q_start=old_lens[0],
-                acc_dtype=state.acc_dtype,
+                q_step, state.k_buf[:, :, :max_n, :], state.v_buf[:, :, :max_n, :],
+                q_start=old_lens[0], acc_dtype=state.acc_dtype,
             )
         q_pos = _resolve_step1_q_pos_v80(state, old_lens, new_lens, valid_mask)
         return _exact_local_causal_attn_v80(
-            q_step,
-            state.k_buf[:, :, :max_n, :],
-            state.v_buf[:, :, :max_n, :],
-            q_start=0,
-            acc_dtype=state.acc_dtype,
-            row_lens_t=state.row_lens_t,
-            q_pos=q_pos,
+            q_step, state.k_buf[:, :, :max_n, :], state.v_buf[:, :, :max_n, :],
+            q_start=0, acc_dtype=state.acc_dtype, row_lens_t=state.row_lens_t, q_pos=q_pos,
         )
 
     q_pos = _resolve_step1_q_pos_v80(state, old_lens, new_lens, valid_mask)
     scale_f = 1.0 / math.sqrt(float(d_h))
-    b_open = config.layer_b_open(layer_idx, n_layers)
+    b_open, head_b_open = config.layer_head_b_open(layer_idx, n_layers, h_q, device=dev)
     gate_by_alarm, width_thresh = config.effective_arm_flags(layer_idx, n_layers)
     c_layer, edges = _layer_calib_for_config_v80(config, layer_idx)
     c_layer_dev = None if c_layer is None else c_layer.to(device=dev, dtype=state.acc_dtype).contiguous()
 
+    use_k2 = (
+        bool(config.use_resident_k2)
+        and bool(config.use_cross_moment)
+        and can_use_triton_k2_v80(q_step, acc_dtype=state.acc_dtype, head_dim=d_h, page_size=state.page_size)
+    )
     use_triton = (
-        can_use_triton_decode_v80(q_step, state.page_size)
+        (not use_k2)
+        and can_use_triton_decode_v80(q_step, state.page_size)
         and (d_h in (64, 128))
         and (q_step.dtype in (torch.bfloat16, torch.float16, torch.float32))
     )
@@ -262,34 +270,39 @@ def _run_step1_fused_v80(
     use_triton_eff = bool(use_triton and (mod is not None))
 
     c_hi_buf = state.c_cent_hi if state.n_cross_nodes > 0 else state.dummy_cross_buf
+    tele_bufs: tuple[Tensor, ...] = telemetry.tensors_tuple() if telemetry is not None else ()
     persistent: tuple[Tensor, ...] = (
         state.k_buf, state.v_buf, state.counts, state.k_min, state.k_max,
         state.k_mean, state.v_sum, state.radius, state.is_exact_const, c_hi_buf,
         state.node_level, state.node_start, state.left_child, state.right_child, state.leaf_page,
-        state.level_offsets_t, state.row_lens_t, state.row_leaves_t,
+        state.level_offsets_t, state.level_slow_mask_i8, state.level_slow_active_i8,
+        state.row_lens_t, state.row_leaves_t,
+        *tele_bufs,
     )
     has_cal = c_layer_dev is not None
     n_p = len(persistent)
-    dynamic: tuple[Tensor, ...] = (q_step.contiguous(), q_pos.to(torch.int64).contiguous())
+    dynamic: tuple[Tensor, ...] = (q_step.contiguous(), q_pos.to(torch.int64).contiguous(), head_b_open)
     if c_layer_dev is not None:
         dynamic = (*dynamic, c_layer_dev)
 
     def _fused_step1_body(*args: Tensor) -> tuple[Tensor]:
-        _q_in, _qpos_in = args[n_p], args[n_p + 1]
-        _cal_tbl = args[n_p + 2] if has_cal else None
+        _q_in, _qpos_in, _hb_in = args[n_p], args[n_p + 1], args[n_p + 2]
+        _cal_tbl = args[n_p + 3] if has_cal else None
         q_sc = _q_in.to(state.acc_dtype) * scale_f
         p_hi_q, fr = select_decode_frontier_step1_batched_v80(
-            q_sc,
-            state,
-            _qpos_in,
-            local_window=config.local_window,
-            b_open=b_open,
-            beam_width=config.beam_width,
-            tau_wake=config.tau_wake,
-            gate_by_alarm=gate_by_alarm,
-            width_escalate_thresh=width_thresh,
+            q_sc, state, _qpos_in, local_window=config.local_window, b_open=b_open,
+            head_b_open=_hb_in, beam_width=config.beam_width, tau_wake=config.tau_wake,
+            compute_alarm=gate_by_alarm, gate_by_alarm=gate_by_alarm, width_escalate_thresh=width_thresh,
         )
+        if telemetry is not None:
+            telemetry.record_frontier(layer_idx, fr)
         cal_bias = _lookup_calib_bias_v80(fr.closed_width, _cal_tbl, edges)
+        if use_k2:
+            o_k2 = triton_k2_resident_attn_v80(
+                q_sc, state, _qpos_in, p_hi_q, fr, head_b_open=_hb_in, calib_offset=cal_bias
+            )
+            if o_k2 is not None and isinstance(o_k2, Tensor):
+                return (o_k2.to(_q_in.dtype),)
         if use_triton_eff and mod is not None:
             cal_t = (
                 torch.zeros_like(fr.closed_lo, dtype=torch.float32)
@@ -302,11 +315,12 @@ def _run_step1_fused_v80(
                 p_hi_q, _qpos_in, use_cross_moment=config.use_cross_moment,
             )
             return (o_f32.to(_q_in.dtype),)
+        in_cap = _q_in.is_cuda and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         res = _bridge_decode_pytorch_fallback_v80(
             _q_in, state, _qpos_in, p_hi_q, fr.closed_nodes, fr.closed_valid,
             fr.closed_lo, fr.closed_width, fr.closed_bar_x, fr.open_pages, fr.open_valid,
             local_window=config.local_window, use_cross_moment=config.use_cross_moment,
-            calib_log_bias=cal_bias,
+            calib_log_bias=cal_bias, allow_exact_fallback_sync=not in_cap,
         )
         return (res["o_out"].to(_q_in.dtype),)
 
@@ -316,53 +330,49 @@ def _run_step1_fused_v80(
         state.num_levels, state.n_nodes, state.n_cross_nodes, state.cross_start_offset, state.min_cross_level,
         int(config.local_window), int(b_open), int(config.beam_width), float(config.tau_wake),
         bool(gate_by_alarm), None if width_thresh is None else float(width_thresh),
-        bool(config.use_cross_moment), use_triton_eff, edges,
+        bool(config.use_cross_moment), use_k2, use_triton_eff, edges, str(config.budget_policy),
+        telemetry is not None,
     )
-    (o_out,) = _GLOBAL_DECODE_GRAPH_CACHE.run_or_capture(
-        g_key, persistent, dynamic, _fused_step1_body, enable_graph=config.use_cuda_graph
-    )
+    if telemetry is not None:
+        (o_out,) = _GLOBAL_DECODE_GRAPH_CACHE.run_or_capture(
+            g_key, persistent, dynamic, _fused_step1_body, enable_graph=config.use_cuda_graph,
+            pre_warmup=telemetry.snapshot_device, post_warmup=telemetry.restore_device, owned_refs=(telemetry,),
+        )
+    else:
+        (o_out,) = _GLOBAL_DECODE_GRAPH_CACHE.run_or_capture(
+            g_key, persistent, dynamic, _fused_step1_body, enable_graph=config.use_cuda_graph
+        )
     return o_out
 
 
 @torch.no_grad()
 def _run_prefill_chunk_v80(
-    q_blk: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    attn_state: IncrementalLayerTreeStateV80,
-    *,
-    q_start: int,
-    q_end: int,
-    cur_tlen: int,
-    n_leaves_valid: int,
-    layer_idx: int,
-    n_layers: int,
-    config: BridgeDecodeConfigV80,
-    row_idx: int | None = None,
+    q_blk: Tensor, state: IncrementalLayerTreeStateV80, attn_state: IncrementalLayerTreeStateV80, *,
+    q_start: int, q_end: int, cur_tlen: int, n_leaves_valid: int, layer_idx: int, n_layers: int,
+    config: BridgeDecodeConfigV80, row_idx: int | None = None, telemetry: Any = None,
 ) -> Tensor:
-    """Fast chunked prefill block: 0-remote fast-path OR active-level ``O(log T)`` frontier + Triton (0 tree cast!)."""
-    b_sz, _, ql, d_h = (int(q_blk.size(s)) for s in range(4))
+    """Fast chunked prefill block: 0-remote fast-path OR active-level ``O(log T)`` frontier + K2/Triton."""
+    b_sz, h_q, ql, d_h = (int(q_blk.size(s)) for s in range(4))
     dev = q_blk.device
     chunk_p_hi = _max_p_hi_for_range_v80(
         q_end - 1, n_leaves_valid, sink_len=state.sink_len, local_window=config.local_window, page_size=state.page_size
     )
     if chunk_p_hi == 0:
         return _exact_local_causal_attn_v80(
-            q_blk,
-            attn_state.k_buf[:, :, :q_end, :],
-            attn_state.v_buf[:, :, :q_end, :],
-            q_start=q_start,
-            acc_dtype=state.acc_dtype,
+            q_blk, attn_state.k_buf[:, :, :q_end, :], attn_state.v_buf[:, :, :q_end, :],
+            q_start=q_start, acc_dtype=state.acc_dtype,
         )
 
     q_sc = q_blk.to(state.acc_dtype) * (1.0 / math.sqrt(float(d_h)))
-    b_open = config.layer_b_open(layer_idx, n_layers)
+    b_open, head_b_open = config.layer_head_b_open(layer_idx, n_layers, h_q, device=dev)
     gate_by_alarm, width_thresh = config.effective_arm_flags(layer_idx, n_layers)
     q_pos = torch.arange(q_start, q_end, device=dev, dtype=torch.int64).unsqueeze(0).expand(b_sz, ql).contiguous()
     act_lvls = state.num_levels if ql == 1 else max(1, int(chunk_p_hi).bit_length())
     tri_pf = triton_select_frontier_v80(
         q_sc, state, q_pos, q_start=q_start, q_end=q_end, local_window=config.local_window,
-        lvl_top=act_lvls, b_open=b_open, beam_width=config.beam_width, tau_wake=config.tau_wake,
-        gate_by_alarm=gate_by_alarm, width_escalate_thresh=width_thresh, row_idx=row_idx,
+        lvl_top=act_lvls, b_open=b_open, head_b_open=head_b_open, beam_width=config.beam_width,
+        tau_wake=config.tau_wake, compute_alarm=gate_by_alarm, gate_by_alarm=gate_by_alarm,
+        width_escalate_thresh=width_thresh, row_idx=row_idx,
     )
     if tri_pf is not None:
         p_hi_q, fr = tri_pf
@@ -372,29 +382,29 @@ def _run_prefill_chunk_v80(
             n_leaves_valid=n_leaves_valid, device=dev,
         )
         fr = select_decode_frontier_ologt_v80(
-            q_sc, state, cover, cur_tlen=cur_tlen, b_open=b_open, beam_width=config.beam_width,
-            tau_wake=config.tau_wake, gate_by_alarm=gate_by_alarm, width_escalate_thresh=width_thresh,
-            row_idx=row_idx, active_levels=act_lvls,
+            q_sc, state, cover, cur_tlen=cur_tlen, b_open=b_open, head_b_open=head_b_open,
+            beam_width=config.beam_width, tau_wake=config.tau_wake, gate_by_alarm=gate_by_alarm,
+            width_escalate_thresh=width_thresh, row_idx=row_idx, active_levels=act_lvls,
         )
         p_hi_q = cover.p_hi_q.unsqueeze(0).expand(b_sz, ql).contiguous()
+    if telemetry is not None:
+        telemetry.record_frontier(layer_idx, fr)
     c_layer, edges = _layer_calib_for_config_v80(config, layer_idx)
     cal_bias = _lookup_calib_bias_v80(fr.closed_width, c_layer, edges)
+    if (
+        bool(config.use_resident_k2)
+        and bool(config.use_cross_moment)
+        and can_use_triton_k2_v80(q_blk, acc_dtype=state.acc_dtype, head_dim=d_h, page_size=state.page_size)
+    ):
+        o_k2 = triton_k2_resident_attn_v80(
+            q_sc, state, q_pos, p_hi_q, fr, head_b_open=head_b_open, calib_offset=cal_bias, row_idx=row_idx,
+        )
+        if o_k2 is not None and isinstance(o_k2, Tensor):
+            return o_k2.to(q_blk.dtype)
     res = minimax_decode_bridge_attn_v80(
-        q_blk,
-        attn_state,
-        q_pos,
-        p_hi_q,
-        fr.closed_nodes,
-        fr.closed_valid,
-        fr.closed_lo,
-        fr.closed_width,
-        fr.closed_bar_x,
-        fr.open_pages,
-        fr.open_valid,
-        local_window=config.local_window,
-        use_cross_moment=config.use_cross_moment,
-        calib_log_bias=cal_bias,
-        use_cuda_graph=False,
+        q_blk, attn_state, q_pos, p_hi_q, fr.closed_nodes, fr.closed_valid, fr.closed_lo, fr.closed_width,
+        fr.closed_bar_x, fr.open_pages, fr.open_valid, local_window=config.local_window,
+        use_cross_moment=config.use_cross_moment, calib_log_bias=cal_bias, use_cuda_graph=False,
     )
     return res["o_out"].to(q_blk.dtype)
 
@@ -404,38 +414,21 @@ class _SingleRowStateProxyV80:
 
     def __init__(self, state: IncrementalLayerTreeStateV80, row_idx: int) -> None:
         sl = slice(int(row_idx), int(row_idx) + 1)
-        self.batch_size = 1
-        self.num_kv_heads = state.num_kv_heads
-        self.head_dim = state.head_dim
-        self.max_seq_len = state.max_seq_len
-        self.sink_len = state.sink_len
-        self.page_size = state.page_size
-        self.min_cross_level = state.min_cross_level
-        self.num_levels = state.num_levels
-        self.level_sizes = state.level_sizes
-        self.level_offsets = state.level_offsets
-        self.n_nodes = state.n_nodes
-        self.n_cross_nodes = state.n_cross_nodes
-        self.cross_start_offset = state.cross_start_offset
-        self.acc_dtype = state.acc_dtype
-        self.cross_dtype = state.cross_dtype
-        self.k_buf = state.k_buf[sl]
-        self.v_buf = state.v_buf[sl]
-        self.counts = state.counts[sl]
-        self.k_min = state.k_min[sl]
-        self.k_max = state.k_max[sl]
-        self.k_mean = state.k_mean[sl]
-        self.v_sum = state.v_sum[sl]
-        self.radius = state.radius[sl]
-        self.is_exact_const = state.is_exact_const[sl]
-        self.c_cent_hi = state.c_cent_hi[sl]
-        self.node_level = state.node_level
-        self.node_start = state.node_start
-        self.left_child = state.left_child
-        self.right_child = state.right_child
-        self.leaf_page = state.leaf_page
-        self.row_lens_t = state.row_lens_t[sl]
-        self.row_leaves_t = state.row_leaves_t[sl]
+        self.batch_size, self.num_kv_heads, self.head_dim = 1, state.num_kv_heads, state.head_dim
+        self.max_seq_len, self.sink_len, self.page_size = state.max_seq_len, state.sink_len, state.page_size
+        self.min_cross_level, self.num_levels = state.min_cross_level, state.num_levels
+        self.level_sizes, self.level_offsets = state.level_sizes, state.level_offsets
+        self.n_nodes, self.n_cross_nodes = state.n_nodes, state.n_cross_nodes
+        self.cross_start_offset, self.acc_dtype, self.cross_dtype = (
+            state.cross_start_offset, state.acc_dtype, state.cross_dtype,
+        )
+        self.k_buf, self.v_buf, self.counts = state.k_buf[sl], state.v_buf[sl], state.counts[sl]
+        self.k_min, self.k_max, self.k_mean = state.k_min[sl], state.k_max[sl], state.k_mean[sl]
+        self.v_sum, self.radius = state.v_sum[sl], state.radius[sl]
+        self.is_exact_const, self.c_cent_hi = state.is_exact_const[sl], state.c_cent_hi[sl]
+        self.node_level, self.node_start = state.node_level, state.node_start
+        self.left_child, self.right_child, self.leaf_page = state.left_child, state.right_child, state.leaf_page
+        self.row_lens_t, self.row_leaves_t = state.row_lens_t[sl], state.row_leaves_t[sl]
         self.dummy_cross_buf = state.dummy_cross_buf
 
 
@@ -445,15 +438,9 @@ def _single_row_state_view_v80(state: IncrementalLayerTreeStateV80, row_idx: int
 
 @torch.no_grad()
 def _run_heterogeneous_prefill_v80(
-    q_new: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    old_lens: list[int],
-    new_lens: list[int],
-    valid_mask: Tensor | None,
-    *,
-    layer_idx: int,
-    n_layers: int,
-    config: BridgeDecodeConfigV80,
+    q_new: Tensor, state: IncrementalLayerTreeStateV80, old_lens: list[int], new_lens: list[int],
+    valid_mask: Tensor | None, *, layer_idx: int, n_layers: int, config: BridgeDecodeConfigV80,
+    telemetry: Any = None,
 ) -> Tensor:
     """Chunked prefill for left-padded / unequal-length batches (ZERO ``aten.nonzero``, exact per-row parity!)."""
     b_sz, h_q, t_new, d_h = (int(q_new.size(s)) for s in range(4))
@@ -464,6 +451,59 @@ def _run_heterogeneous_prefill_v80(
         if valid_mask is not None
         else torch.ones((b_sz, t_new), device=dev, dtype=torch.bool)
     )
+    max_n = max(new_lens) if new_lens else 0
+    if max_n == 0:
+        return out
+    max_lv = max(state.host_row_leaves) if state.host_row_leaves else 0
+    vm_i64 = vm_bool.to(torch.int64)
+    old_lens_t = state.row_lens_t.unsqueeze(1) - vm_i64.sum(dim=1, keepdim=True)
+    q_pos_full = torch.where(vm_bool, old_lens_t + vm_i64.cumsum(dim=1) - 1, torch.full_like(vm_i64, -1))
+    # Fast-path 1: vectorized 1-kernel local SDPA when EVERY row has p_hi == 0 (ZERO B-loop!)
+    if _max_p_hi_for_range_v80(
+        max_n - 1, max_lv, sink_len=state.sink_len, local_window=config.local_window, page_size=state.page_size
+    ) == 0:
+        return _exact_local_causal_attn_v80(
+            q_new, state.k_buf[:, :, :max_n, :], state.v_buf[:, :, :max_n, :],
+            q_start=0, acc_dtype=state.acc_dtype, row_lens_t=state.row_lens_t, q_pos=q_pos_full,
+        )
+    # Fast-path 2: vectorized B-batched Triton K1+K2 with per-row q_pos (-1 masked) & row_idx=None (ZERO B-loop!)
+    if (
+        telemetry is None
+        and bool(config.use_resident_k2)
+        and bool(config.use_cross_moment)
+        and can_use_triton_k2_v80(q_new, acc_dtype=state.acc_dtype, head_dim=d_h, page_size=state.page_size)
+    ):
+        b_op, hb_op = config.layer_head_b_open(layer_idx, n_layers, h_q, device=dev)
+        g_al, w_th = config.effective_arm_flags(layer_idx, n_layers)
+        c_lay, edges = _layer_calib_for_config_v80(config, layer_idx)
+        qc_v = max(1, min(int(config.prefill_q_chunk), max(16, 128 // max(1, b_sz))))
+        q_sc_all = q_new.to(state.acc_dtype) * (1.0 / math.sqrt(float(d_h)))
+        ok_vec = True
+        for q0 in range(0, t_new, qc_v):
+            q1 = min(t_new, q0 + qc_v)
+            qp_c = q_pos_full[:, q0:q1].contiguous()
+            q_s = max(0, max_n - (q1 - q0))
+            tri = triton_select_frontier_v80(
+                q_sc_all[:, :, q0:q1, :], state, qp_c, q_start=q_s, q_end=q_s + (q1 - q0),
+                local_window=config.local_window, lvl_top=state.num_levels, b_open=b_op, head_b_open=hb_op,
+                beam_width=config.beam_width, tau_wake=config.tau_wake, compute_alarm=g_al,
+                gate_by_alarm=g_al, width_escalate_thresh=w_th, row_idx=None,
+            )
+            if tri is None:
+                ok_vec = False
+                break
+            cal_b = _lookup_calib_bias_v80(tri[1].closed_width, c_lay, edges)
+            o_k2 = triton_k2_resident_attn_v80(
+                q_sc_all[:, :, q0:q1, :], state, qp_c, tri[0], tri[1],
+                head_b_open=hb_op, calib_offset=cal_b, row_idx=None,
+            )
+            if not isinstance(o_k2, Tensor):
+                ok_vec = False
+                break
+            o_dt = o_k2.to(q_new.dtype)
+            out[:, :, q0:q1, :] = torch.where(vm_bool[:, None, q0:q1, None], o_dt, torch.zeros_like(o_dt))
+        if ok_vec:
+            return out
     q_chunk = max(1, int(config.prefill_q_chunk))
 
     for b in range(b_sz):
@@ -485,28 +525,17 @@ def _run_heterogeneous_prefill_v80(
             n_len - 1, n_lv_b, sink_len=state.sink_len, local_window=config.local_window, page_size=state.page_size
         ) == 0:
             o_compact = _exact_local_causal_attn_v80(
-                q_compact,
-                state_b.k_buf[:, :, :n_len, :],
-                state_b.v_buf[:, :, :n_len, :],
-                q_start=o_len,
-                acc_dtype=state.acc_dtype,
+                q_compact, state_b.k_buf[:, :, :n_len, :], state_b.v_buf[:, :, :n_len, :],
+                q_start=o_len, acc_dtype=state.acc_dtype,
             )
         else:
             o_compact = torch.empty((1, h_q, n_val, d_h), device=dev, dtype=q_new.dtype)
             for q0 in range(0, n_val, q_chunk):
                 q1 = min(n_val, q0 + q_chunk)
                 o_compact[:, :, q0:q1, :] = _run_prefill_chunk_v80(
-                    q_compact[:, :, q0:q1, :],
-                    state,
-                    state_b,
-                    q_start=o_len + q0,
-                    q_end=o_len + q1,
-                    cur_tlen=n_len,
-                    n_leaves_valid=n_lv_b,
-                    layer_idx=layer_idx,
-                    n_layers=n_layers,
-                    config=config,
-                    row_idx=b,
+                    q_compact[:, :, q0:q1, :], state, state_b, q_start=o_len + q0, q_end=o_len + q1,
+                    cur_tlen=n_len, n_leaves_valid=n_lv_b, layer_idx=layer_idx, n_layers=n_layers,
+                    config=config, row_idx=b, telemetry=telemetry,
                 )
 
         g_idx = rel_pos.clamp(0, n_val - 1).view(1, 1, t_new, 1).expand(1, h_q, t_new, d_h)
@@ -517,15 +546,9 @@ def _run_heterogeneous_prefill_v80(
 
 @torch.no_grad()
 def run_incremental_bridge_attn_v80(
-    q_new: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    old_lens: list[int],
-    new_lens: list[int],
-    *,
-    layer_idx: int,
-    n_layers: int,
-    config: BridgeDecodeConfigV80,
-    valid_mask: Tensor | None = None,
+    q_new: Tensor, state: IncrementalLayerTreeStateV80, old_lens: list[int], new_lens: list[int], *,
+    layer_idx: int, n_layers: int, config: BridgeDecodeConfigV80, valid_mask: Tensor | None = None,
+    telemetry: Any = None,
 ) -> Tensor:
     """Run fast chunked prefill or unified single-CUDAGraph ``O(log T)`` decode on an updated layer state."""
     t_new = int(q_new.size(2))
@@ -536,7 +559,7 @@ def run_incremental_bridge_attn_v80(
     if t_new == 1:
         return _run_step1_fused_v80(
             q_new, state, old_lens, new_lens, layer_idx=layer_idx, n_layers=n_layers,
-            config=config, valid_mask=valid_mask,
+            config=config, valid_mask=valid_mask, telemetry=telemetry,
         )
 
     uniform = (
@@ -560,20 +583,13 @@ def run_incremental_bridge_attn_v80(
         for q0 in range(0, t_new, q_chunk):
             q1 = min(t_new, q0 + q_chunk)
             out[:, :, q0:q1, :] = _run_prefill_chunk_v80(
-                q_new[:, :, q0:q1, :],
-                state,
-                state,
-                q_start=o0 + q0,
-                q_end=o0 + q1,
-                cur_tlen=n0,
-                n_leaves_valid=n_lv,
-                layer_idx=layer_idx,
-                n_layers=n_layers,
-                config=config,
-                row_idx=None,
+                q_new[:, :, q0:q1, :], state, state, q_start=o0 + q0, q_end=o0 + q1, cur_tlen=n0,
+                n_leaves_valid=n_lv, layer_idx=layer_idx, n_layers=n_layers, config=config,
+                row_idx=None, telemetry=telemetry,
             )
         return out
 
     return _run_heterogeneous_prefill_v80(
-        q_new, state, old_lens, new_lens, valid_mask, layer_idx=layer_idx, n_layers=n_layers, config=config
+        q_new, state, old_lens, new_lens, valid_mask, layer_idx=layer_idx, n_layers=n_layers,
+        config=config, telemetry=telemetry,
     )

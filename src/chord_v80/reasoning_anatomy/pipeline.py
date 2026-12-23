@@ -26,7 +26,13 @@ from chord_v80.reasoning_anatomy.causal_patching import (
     build_pointer_shared_swap_models_v80,
     compute_macro_swap_interaction_v80,
 )
+from chord_v80.reasoning_anatomy.gsm8k_parser import (
+    EosTokenSpecV80,
+    normalize_eos_token_ids_v80,
+    resolve_eos_token_ids_v80,
+)
 from chord_v80.reasoning_anatomy.stage1_eval import (
+    _validate_unique_problem_ids_v80,
     batched_generate_all_v80,
     collect_stage1_for_budget_v80,
     evaluate_arm_traces_v80,
@@ -37,6 +43,8 @@ from chord_v80.reasoning_anatomy.types import (
     REASONING_ANATOMY_SCHEMA_V80,
     ReasoningObservatoryConfigV80,
 )
+
+_UNSET_EOS: Any = object()
 
 
 @torch.no_grad()
@@ -55,11 +63,18 @@ def run_observatory_pipeline_v80(
     extra_telemetry: Sequence[dict[str, Any]] = (),
     monitor: Any = None,
     synthetic_verification_only: bool = False,
+    eos_token_ids: EosTokenSpecV80 = _UNSET_EOS,
 ) -> dict[str, Any]:
     """Execute full Stages 1–3 Observatory across ALL budgets (``B11``–``B18``) and emit strict RFC-8259 JSON."""
     cfg.validate()
+    _validate_unique_problem_ids_v80(problems)
     t_start = time.perf_counter()
-    eos_id = getattr(tokenizer, "eos_token_id", None)
+    eos_ids = (
+        resolve_eos_token_ids_v80(tokenizer)
+        if eos_token_ids is _UNSET_EOS
+        else normalize_eos_token_ids_v80(eos_token_ids)
+    )
+    eos_id: tuple[int, ...] | None = eos_ids if eos_ids else None
     t_dec = StatefulHybridDecoderV80(
         teacher_model,
         max_seq_len=cfg.max_seq_len,
@@ -161,6 +176,13 @@ def run_observatory_pipeline_v80(
                 "fallback_accuracy": arm_eval["fallback_accuracy"],
                 "thinking_closure_rate": arm_eval["thinking_closure_rate"],
                 "failure_mode_census": arm_eval["failure_mode_census"],
+                "strict_outcome_counts": arm_eval["strict_outcome_counts"],
+                "strict_truncated_rate": arm_eval["strict_truncated_rate"],
+                "strict_wrong_rate": arm_eval["strict_wrong_rate"],
+                "strict_accuracy_excluding_truncated": arm_eval["strict_accuracy_excluding_truncated"],
+                "unclosed_think_count": arm_eval["unclosed_think_count"],
+                "unclosed_think_rate": arm_eval["unclosed_think_rate"],
+                "unclosed_think_fallback_correct_count": arm_eval["unclosed_think_fallback_correct_count"],
             }
             arm_accs[arm_nm] = float(arm_eval["strict_accuracy"])
         t_s3 = time.perf_counter() - t3_0
@@ -184,6 +206,7 @@ def run_observatory_pipeline_v80(
                 "schema_version": REASONING_ANATOMY_SCHEMA_V80,
                 "partial_checkpoint": True,
                 "completed_budgets": list(stage1_by_budget.keys()),
+                "resolved_eos_token_ids": list(eos_ids),
                 "synthetic_verification_only": bool(synthetic_verification_only),
                 "elapsed_seconds": float(time.perf_counter() - t_start),
                 "step_timings_seconds": dict(step_timings),
@@ -212,6 +235,7 @@ def run_observatory_pipeline_v80(
     report: dict[str, Any] = {
         "schema_version": REASONING_ANATOMY_SCHEMA_V80,
         "synthetic_verification_only": bool(synthetic_verification_only),
+        "resolved_eos_token_ids": list(eos_ids),
         "device": str(device),
         "dtype": str(dtype),
         "elapsed_seconds": float(time.perf_counter() - t_start),

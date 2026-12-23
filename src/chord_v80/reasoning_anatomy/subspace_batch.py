@@ -98,6 +98,22 @@ def compute_batched_grassmann_angles_f64(
     c_b = int(u_b_batch.shape[2])
     dev = u_a_batch.device
     k_cap = min(int(k), int(c_a), c_b)
+    if k_cap == 0:
+        z_b = torch.zeros((bsz,), device=dev, dtype=torch.float64)
+        empty_b = torch.empty((bsz, 0), device=dev, dtype=torch.float64)
+        return {
+            "k": torch.zeros((bsz,), device=dev, dtype=torch.int64),
+            "cos_sq": empty_b,
+            "angles_rad": empty_b,
+            "angles_deg": empty_b,
+            "mean_cos_sq_overlap": z_b,
+            "min_angle_deg": z_b,
+            "median_angle_deg": z_b,
+            "max_angle_deg": z_b,
+            "ok": torch.ones((bsz,), device=dev, dtype=torch.bool),
+            "eig_residual": z_b,
+            "orth_error": z_b,
+        }
     ra_t = rank_a_batch.to(device=dev, dtype=torch.int64)
     rb_t = rank_b_batch.to(device=dev, dtype=torch.int64)
     k_eff_t = torch.minimum(torch.minimum(ra_t, rb_t), torch.full_like(ra_t, k_cap)).clamp_min(0)
@@ -202,7 +218,7 @@ def _pack_dedup_prefill_clusters(
                 pad = l_max - li
                 b_ids[bi, pad:] = s_row.to(device=device, dtype=torch.int64)
                 if b_attn is not None:
-                    b_attn[bi, pad:] = True
+                    b_attn[bi, pad:].fill_(True)
                 for p in active_pops:
                     w_r = pm_map.get(p)
                     if w_r is not None:

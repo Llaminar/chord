@@ -26,6 +26,7 @@ from chord_v80.reasoning_anatomy.causal_patching import (
     run_surgical_causal_patches_gpu_v80,
     run_surgical_causal_patches_v80,
 )
+from chord_v80.reasoning_anatomy.census_recensus import recensus_report_file_v80
 from chord_v80.reasoning_anatomy.fcd_locator import (
     extract_gsm8k_answer_v80,
     generate_counterfactual_batch_gpu_v80,
@@ -125,10 +126,10 @@ def _audit_fakecuda_4dtype_v80() -> dict[str, Any]:
                     h_st = t_dec.step_hidden(tok, cache, active_mask=act)
                     _ = chunked_greedy_argmax_v80(t_dec.lm_head, h_st, vocab_size=v_sz, vocab_chunk_size=v_sz)
                     _ = t_dec.generate_batched_gpu(
-                        inp, None, max_new_tokens=3, eos_token_id=0, dtype=dt, early_stop_check_every=0
+                        inp, None, max_new_tokens=3, eos_token_id=(0, 1), dtype=dt, early_stop_check_every=0
                     )
                     _ = generate_counterfactual_batch_gpu_v80(
-                        t_dec, inp, m2, max_new_tokens=2, eos_token_id=0, dtype=dt
+                        t_dec, inp, m2, max_new_tokens=2, eos_token_id=(0, 1), dtype=dt
                     )
                     sc = batched_score_prefixes_gpu_v80(t_dec, s_dec, [(inp, m2)], vocab_chunk_size=16)[0]
                     _ = accumulate_masked_gram_gpu_v80(h_pre, m2, g_acc)
@@ -224,6 +225,9 @@ def run_observatory_self_test_v80(*, device: str = "cpu", seed: int = 20260801) 
         and extract_gsm8k_answer_v80("#### .5", gold_answer="1/2")["correct_strict"]
         and extract_gsm8k_answer_v80("#### 42 <|im_end|>", gold_answer="42")["correct_strict"]
         and extract_gsm8k_answer_v80("<think>ok</think><think>#### 42", gold_answer="42")["strict_pred"] is None
+        and extract_gsm8k_answer_v80("<think>still working", gold_answer="42")["strict_outcome"] == "truncated"
+        and extract_gsm8k_answer_v80("loop", gold_answer="9", token_ids=[1, 2, 3, 4] * 6)["failure_mode"]
+        == "repetition_loop"
     )
     piv_pref, piv_in = seq[0:1, 2:5], seq[0:1, 5]
     t1, t2 = sc["teacher_top1_id"][0:1, -1], sc["teacher_runnerup_id"][0:1, -1]
@@ -314,6 +318,11 @@ def build_arg_parser_v80() -> argparse.ArgumentParser:
     mode.add_argument("--self-test", action="store_true", help="Run mathematical, parity & 4-dtype FakeCUDA self-test")
     mode.add_argument("--smoke", action="store_true", help="Run full 2-budget Stages 1–3 synthetic hybrid smoke test")
     mode.add_argument("--live-hf", action="store_true", help="Run live CUDA Qwen/Qwen3.5-4B observatory (fail-closed)")
+    mode.add_argument(
+        "--recensus-json",
+        default=None,
+        help="Offline post-hoc re-census of a saved observatory JSON/partial JSON without regenerating traces",
+    )
     p.add_argument("--device", default="cpu", help="Target torch device (cpu for synthetic; cuda required for live-hf)")
     p.add_argument("--model-id", default="Qwen/Qwen3.5-4B", help="HuggingFace teacher model ID")
     p.add_argument("--student-checkpoint", default=None, help="Path to compiled Iter-5 student checkpoint")
@@ -338,6 +347,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.smoke:
         res = run_observatory_smoke_v80(device=args.device, seed=args.seed, output_json=args.output_json)
         print(dumps_strict_rfc8259({"schema_version": res["schema_version"], "ok": True}, indent=2))
+        return 0
+    if args.recensus_json:
+        try:
+            res = recensus_report_file_v80(args.recensus_json, output_json=args.output_json)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(dumps_strict_rfc8259({"ok": True, "posthoc_recensus": res["posthoc_recensus"]}, indent=2))
         return 0
     try:
         res = run_observatory_live_hf_v80(

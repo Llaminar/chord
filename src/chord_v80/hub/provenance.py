@@ -354,6 +354,8 @@ def verify_lean_build_provenance(
         if not sf.is_file():
             raise ValueError(f"Missing Lean bridge script {sf}")
         mod_records.append((script_mod, sf, Path(script_mod)))
+    for ext_sf in sorted((root / "scripts").glob("ExportSpecs?*.lean")):
+        mod_records.append((ext_sf.stem, ext_sf, Path(ext_sf.stem)))
 
     mod_import_art_hashes: dict[str, str] = {}
     mod_c_hashes: dict[str, str] = {}

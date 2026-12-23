@@ -246,9 +246,16 @@ def _encode_prompt_and_choice_v80(
     prompt: str,
     prompt_ids: Sequence[int],
     choice_text: str,
+    *,
+    choice_cache: dict[str, list[int]] | None = None,
 ) -> list[int]:
     """Encode choice tokens & validate zero BPE token-merge mismatch across prompt+choice (`P2.2`)."""
-    c_ids = _encode_choice_tokens_v80(tokenizer, choice_text)
+    if choice_cache is not None and choice_text in choice_cache:
+        c_ids = choice_cache[choice_text]
+    else:
+        c_ids = _encode_choice_tokens_v80(tokenizer, choice_text)
+        if choice_cache is not None:
+            choice_cache[choice_text] = c_ids
     joint_ids = [int(t) for t in tokenizer.encode(prompt + choice_text)]
     p_list = [int(t) for t in prompt_ids]
     if joint_ids == p_list + c_ids:
@@ -259,6 +266,103 @@ def _encode_prompt_and_choice_v80(
         f"BPE boundary mismatch: encode(prompt + choice)={joint_ids!r} does not preserve "
         f"prompt prefix {p_list!r} for choice {choice_text!r} (`P2.2`)"
     )
+
+
+_PRETOKENIZED_MC_CACHE_V80: dict[
+    tuple[Any, ...], tuple[list[list[int]], list[list[list[int]]]]
+] = {}
+
+
+def _mc_cache_key_v80(tokenizer: Any, items: Sequence[MultipleChoiceItemV80]) -> tuple[Any, ...]:
+    return (id(tokenizer), tuple((it.item_id, it.prompt, it.choice_texts) for it in items))
+
+
+def pretokenize_mc_items_v80(
+    tokenizer: Any,
+    items: Sequence[MultipleChoiceItemV80],
+    *,
+    store_cache: bool = True,
+) -> tuple[list[list[int]], list[list[list[int]]]]:
+    """Pre-tokenize all MC prompts & choice continuations ONCE (optionally cached before GPU monitor arms)."""
+    choice_cache: dict[str, list[int]] = {}
+    prompt_seqs_all = [list(tokenizer.encode(it.prompt)) for it in items]
+    choice_rows_all = [
+        [
+            _encode_prompt_and_choice_v80(tokenizer, it.prompt, p_seq, ch_txt, choice_cache=choice_cache)
+            for ch_txt in it.choice_texts
+        ]
+        for it, p_seq in zip(items, prompt_seqs_all, strict=True)
+    ]
+    if store_cache:
+        if len(_PRETOKENIZED_MC_CACHE_V80) >= 8:
+            _PRETOKENIZED_MC_CACHE_V80.clear()
+        _PRETOKENIZED_MC_CACHE_V80[_mc_cache_key_v80(tokenizer, items)] = (prompt_seqs_all, choice_rows_all)
+    return prompt_seqs_all, choice_rows_all
+
+
+def clear_pretokenized_mc_cache_v80() -> None:
+    """Release any pre-tokenized MC cache populated prior to live GPU evaluation."""
+    _PRETOKENIZED_MC_CACHE_V80.clear()
+
+
+def _plan_mc_batches_v80(
+    items: Sequence[MultipleChoiceItemV80],
+    prompt_seqs: Sequence[Sequence[int]],
+    choice_rows: Sequence[Sequence[Sequence[int]]],
+    *,
+    batch_size: int,
+    exact_length_uniform: bool,
+    exact_local_cap: int = 84,
+) -> list[list[int]]:
+    """Plan rectangular ``[B, K]`` batches: exact-length uniform first, then tail-packed to avoid ``B=1`` storms."""
+    bsz = int(batch_size)
+    if exact_length_uniform:
+        groups: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for idx, (item, p_seq) in enumerate(zip(items, prompt_seqs, strict=True)):
+            groups[(len(item.choice_texts), len(p_seq))].append(idx)
+        tagged: list[tuple[int, list[int]]] = []
+        short_leftovers: dict[int, list[int]] = defaultdict(list)
+        long_singletons: dict[int, list[int]] = defaultdict(list)
+        cap = max(0, int(exact_local_cap))
+        for (k_ch, p_len), idxs in sorted(groups.items()):
+            idxs.sort(key=lambda i: (tuple(sorted(len(c) for c in choice_rows[i])), i))
+            n_full = (len(idxs) // bsz) * bsz
+            for start in range(0, n_full, bsz):
+                tagged.append((0, idxs[start : start + bsz]))
+            rem = idxs[n_full:]
+            if not rem:
+                continue
+            if len(rem) >= 2:
+                tagged.append((0, rem))
+            elif p_len <= cap:
+                short_leftovers[k_ch].extend(rem)
+            else:
+                long_singletons[k_ch].extend(rem)
+        # Frontier Fast-path 1 & 2 vectorize ALL het batches (p_hi==0 SDPA & p_hi>0 K1+K2) at full batch_size!
+        for tier, pool in ((1, short_leftovers), (2, long_singletons)):
+            for _k_ch, idxs in sorted(pool.items()):
+                idxs.sort(key=lambda i: (len(prompt_seqs[i]), tuple(sorted(len(c) for c in choice_rows[i])), i))
+                for start in range(0, len(idxs), bsz):
+                    tagged.append((tier, idxs[start : start + bsz]))
+        # Descending batch size keeps reusable bridge cache warm (<= batch_size-1 reallocs total)
+        tagged.sort(
+            key=lambda item: (
+                -len(item[1]),
+                item[0],
+                max(len(prompt_seqs[i]) for i in item[1]),
+                item[1][0],
+            )
+        )
+        return [ch for _tier, ch in tagged]
+    buckets: dict[int, list[int]] = defaultdict(list)
+    for idx, item in enumerate(items):
+        buckets[len(item.choice_texts)].append(idx)
+    dense_batches: list[list[int]] = []
+    for _k_ch, idxs in sorted(buckets.items()):
+        idxs.sort(key=lambda i: (len(prompt_seqs[i]), i))
+        for start in range(0, len(idxs), bsz):
+            dense_batches.append(idxs[start : start + bsz])
+    return dense_batches
 
 
 @torch.no_grad()
@@ -275,7 +379,7 @@ def evaluate_multiple_choice_v80(
     pad_token_id: int = 0,
     vocab_chunk_size: int = 4096,
 ) -> dict[str, Any]:
-    """Run 100% GPU-batched multiple-choice scoring grouped by equal choice count ``K``."""
+    """Run 100% GPU-batched multiple-choice scoring with pre-tokenization & length-uniform batching."""
     if not items:
         raise ValueError(f"{benchmark_name} items must be non-empty")
     if int(batch_size) < 1:
@@ -290,39 +394,66 @@ def evaluate_multiple_choice_v80(
     outcomes: list[bool] = [False] * n_items
     by_category: dict[str, dict[str, int]] = {}
 
-    # Group indices by number of choices K so every call to score_choices_fn is rectangular [B, K]
-    buckets: dict[int, list[int]] = defaultdict(list)
-    for idx, item in enumerate(items):
-        buckets[len(item.choice_texts)].append(idx)
+    # Reuse upfront pre-tokenized prompts/choices when prepared before GPUMonitorThreadV80 armed
+    cached_tok = _PRETOKENIZED_MC_CACHE_V80.get(_mc_cache_key_v80(tokenizer, items))
+    if cached_tok is not None:
+        prompt_seqs_all, choice_rows_all = cached_tok
+    else:
+        prompt_seqs_all, choice_rows_all = pretokenize_mc_items_v80(tokenizer, items, store_cache=False)
 
-    for _k_choices, idxs in sorted(buckets.items()):
-        for start in range(0, len(idxs), int(batch_size)):
-            batch_idxs = idxs[start : start + int(batch_size)]
-            batch_items = [items[i] for i in batch_idxs]
-            prompt_seqs = [tokenizer.encode(it.prompt) for it in batch_items]
-            prompt_ids, attn_mask = left_pad_token_batches_v80(prompt_seqs, pad_token_id=pad_token_id, device=dev)
-            choice_id_rows = [
-                [_encode_prompt_and_choice_v80(tokenizer, it.prompt, p_seq, ch_txt) for ch_txt in it.choice_texts]
-                for it, p_seq in zip(batch_items, prompt_seqs, strict=True)
+    wrapper = getattr(model, "_chord_bridge_wrapper", None)
+    is_chord = wrapper is not None
+    w_cfg = getattr(wrapper, "config", None) if is_chord else None
+    exact_local_cap = (
+        int(getattr(w_cfg, "sink_len", 4))
+        + int(getattr(w_cfg, "local_window", 64))
+        + int(getattr(w_cfg, "page_size", 16))
+    )
+    batches = _plan_mc_batches_v80(
+        items,
+        prompt_seqs_all,
+        choice_rows_all,
+        batch_size=int(batch_size),
+        exact_length_uniform=is_chord,
+        exact_local_cap=exact_local_cap,
+    )
+
+    for batch_idxs in batches:
+        batch_items = [items[i] for i in batch_idxs]
+        prompt_seqs = [prompt_seqs_all[i] for i in batch_idxs]
+        choice_id_rows = [choice_rows_all[i] for i in batch_idxs]
+        prompt_ids, attn_mask = left_pad_token_batches_v80(prompt_seqs, pad_token_id=pad_token_id, device=dev)
+        # On Chord multi-token choices (ARC), align choice slots by length so uniform=True avoids het loops!
+        choice_perms: list[list[int]] | None = None
+        scored_choices = choice_id_rows
+        if is_chord and any(len(c) > 1 for row in choice_id_rows for c in row):
+            choice_perms = [
+                sorted(range(len(row)), key=lambda k: (len(row[k]), k)) for row in choice_id_rows
             ]
-            scores = score_choices_fn(
-                model,
-                prompt_ids,
-                choice_id_rows,
-                attention_mask=attn_mask,
-                pad_token_id=int(pad_token_id),
-                vocab_chunk_size=int(vocab_chunk_size),
-                length_normalize=bool(length_normalize),
-            )
-            if not bool(torch.isfinite(scores).all().item()):
-                raise ValueError(f"{benchmark_name} encountered non-finite choice scores")
-            preds = scores.argmax(dim=-1).detach().to("cpu").tolist()
-            for orig_idx, item, pred_i in zip(batch_idxs, batch_items, preds, strict=True):
-                ok = int(pred_i) == int(item.gold_index)
-                outcomes[orig_idx] = ok
-                cat_slot = by_category.setdefault(item.category, {"correct": 0, "total": 0})
-                cat_slot["total"] += 1
-                cat_slot["correct"] += int(ok)
+            scored_choices = [[row[k] for k in perm] for row, perm in zip(choice_id_rows, choice_perms, strict=True)]
+        scores = score_choices_fn(
+            model,
+            prompt_ids,
+            scored_choices,
+            attention_mask=attn_mask,
+            pad_token_id=int(pad_token_id),
+            vocab_chunk_size=int(vocab_chunk_size),
+            length_normalize=bool(length_normalize),
+        )
+        if not bool(torch.isfinite(scores).all().item()):
+            raise ValueError(f"{benchmark_name} encountered non-finite choice scores")
+        if choice_perms is not None:
+            perm_t = torch.tensor(choice_perms, dtype=torch.int64, device=scores.device)
+            unpermed = torch.empty_like(scores)
+            unpermed.scatter_(1, perm_t, scores)
+            scores = unpermed
+        preds = scores.argmax(dim=-1).detach().to("cpu").tolist()
+        for orig_idx, item, pred_i in zip(batch_idxs, batch_items, preds, strict=True):
+            ok = int(pred_i) == int(item.gold_index)
+            outcomes[orig_idx] = ok
+            cat_slot = by_category.setdefault(item.category, {"correct": 0, "total": 0})
+            cat_slot["total"] += 1
+            cat_slot["correct"] += int(ok)
 
     num_correct = sum(outcomes)
     return {

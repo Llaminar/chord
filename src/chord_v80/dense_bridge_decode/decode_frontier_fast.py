@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from chord_v80.dense_bridge.adaptive_frontier import AdaptiveFrontierV80, _dual_priority_select_v80
+from chord_v80.dense_bridge.adaptive_frontier import AdaptiveFrontierV80
 from chord_v80.dense_bridge.minimax_math import (
     PerQueryCoverV80,
     _safe_l2_norm_v80,
@@ -23,7 +23,9 @@ from chord_v80.dense_bridge.minimax_math import (
     minimax_alpha_and_gap_v80,
 )
 from chord_v80.dense_bridge_decode.cache import IncrementalLayerTreeStateV80
+from chord_v80.dense_bridge_decode.phase2a_telemetry_v80 import dual_priority_select_per_head_v80
 from chord_v80.dense_bridge_decode.triton_frontier_ops import triton_select_frontier_v80
+from chord_v80.dense_bridge_decode.triton_frontier_src import tau_wake_to_thresh_lo_f32_v80
 
 __all__ = [
     "compute_cell_enclosures_sparse_v80",
@@ -56,10 +58,7 @@ def _masked_lse_pair_v80(
 
 @torch.no_grad()
 def compute_exact_prefix_bounds_local_v80(
-    q_sc: Tensor,
-    k_buf: Tensor,
-    cover: PerQueryCoverV80,
-    cur_tlen: int,
+    q_sc: Tensor, k_buf: Tensor, cover: PerQueryCoverV80, cur_tlen: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Exact ``(lse_ex, lse_ex_low, rem_max_hi)`` reading ONLY ``<= S + Q_len + W + P`` keys (ZERO ``O(T)`` cast!)."""
     b_sz, h_q, q_len, d_h = (int(q_sc.size(s)) for s in range(4))
@@ -138,15 +137,8 @@ def compute_exact_prefix_bounds_local_v80(
 
 @torch.no_grad()
 def compute_exact_prefix_bounds_batched_step1_v80(
-    q_sc: Tensor,          # [B, H_q, 1, D]
-    k_buf: Tensor,         # [B, H_kv, max_seq_len, D]
-    q_pos_safe: Tensor,    # [B, 1] int64 (>= 0)
-    p_hi_q: Tensor,        # [B, 1] int64
-    row_lens_t: Tensor,    # [B] int64
-    *,
-    sink_len: int,
-    local_window: int,
-    page_size: int,
+    q_sc: Tensor, k_buf: Tensor, q_pos_safe: Tensor, p_hi_q: Tensor, row_lens_t: Tensor,
+    *, sink_len: int, local_window: int, page_size: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Static-shape batched single-step prefix bounds (ZERO ``for b`` loop, 100% CUDAGraph-capturable!)."""
     b_sz, h_q, _, d_h = (int(q_sc.size(s)) for s in range(4))
@@ -213,13 +205,9 @@ def compute_exact_prefix_bounds_batched_step1_v80(
 
 @torch.no_grad()
 def _compute_cell_enclosures_with_const_v80(
-    q_sc: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    node_ids: Tensor,
-    *,
-    row_slice: slice = slice(None),
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Higham-sound ``Box ∩ Ball`` enclosures returning ``(lo, hi, width, bar_x, bx_err, const_on_q)``."""
+    q_sc: Tensor, state: IncrementalLayerTreeStateV80, node_ids: Tensor, *, row_slice: slice = slice(None),
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Higham-sound ``Box ∩ Ball`` + Lean #64 slow-band ``u_low`` enclosures."""
     b_sz, h_q, q_len, d_h = (int(q_sc.size(s)) for s in range(4))
     h_kv, f_cnt, dt = state.num_kv_heads, int(node_ids.size(-1)), state.acc_dtype
     g_rep, gamma_d = h_q // h_kv, higham_gamma_v80(d_h, dt)
@@ -239,7 +227,8 @@ def _compute_cell_enclosures_with_const_v80(
     idx_kv_d = idx_kv.unsqueeze(-1).expand(-1, -1, -1, d_h)
     kmin_g = torch.gather(k_min_s, 2, idx_kv_d).to(dt).reshape(b_sz, h_q, q_len, f_cnt, d_h)
     kmax_g = torch.gather(k_max_s, 2, idx_kv_d).to(dt).reshape(b_sz, h_q, q_len, f_cnt, d_h)
-    u_box = (q_pos.unsqueeze(3) * kmax_g + q_neg.unsqueeze(3) * kmin_g).to(torch.float64).sum(dim=-1).to(dt)
+    u_coords = q_pos.unsqueeze(3) * kmax_g + q_neg.unsqueeze(3) * kmin_g
+    u_box = u_coords.to(torch.float64).sum(dim=-1).to(dt)
     l_box = (q_pos.unsqueeze(3) * kmin_g + q_neg.unsqueeze(3) * kmax_g).to(torch.float64).sum(dim=-1).to(dt)
     k_abs_max = torch.maximum(kmin_g.abs(), kmax_g.abs())
     nnz_any = ((q_w.unsqueeze(3) != 0.0) & (k_abs_max != 0.0)).sum(dim=-1)
@@ -247,6 +236,14 @@ def _compute_cell_enclosures_with_const_v80(
     tiny_f = float(torch.finfo(dt).tiny)
     err_floor = torch.where(nnz_any > 0, torch.full_like(u_box, tiny_f), torch.zeros_like(u_box))
     box_err = (gamma_d * (q_abs.unsqueeze(3) * k_abs_max).to(torch.float64).sum(dim=-1)).to(dt) + err_floor
+    nlvl_n = state.node_level[node_ids.clamp(0, state.n_nodes - 1)]
+    slow_m = state.level_slow_mask_bool[nlvl_n]
+    has_slow_n = state.level_slow_active_bool[nlvl_n]
+    u_slow_box = torch.where(slow_m, u_coords, torch.zeros_like(u_coords)).to(torch.float64).sum(dim=-1).to(dt)
+    slow_err = (
+        gamma_d * torch.where(slow_m, q_abs.unsqueeze(3) * k_abs_max, torch.zeros_like(k_abs_max))
+        .to(torch.float64).sum(dim=-1)
+    ).to(dt) + err_floor
 
     kmean_g = torch.gather(k_mean_s, 2, idx_kv_d).reshape(b_sz, h_q, q_len, f_cnt, d_h)
     bar_x = (q_w.unsqueeze(3) * kmean_g).to(torch.float64).sum(dim=-1).to(dt)
@@ -262,19 +259,28 @@ def _compute_cell_enclosures_with_const_v80(
     const_on_q = const_on_q & (~node_bad)
     const_g = (torch.gather(const_s, 2, idx_kv).reshape(b_sz, h_q, q_len, f_cnt) | const_on_q) & (~node_bad)
 
-    ball_half = q_norm * rad_g * (1.0 + gamma_d) + bx_err
+    q_n_fin = torch.isfinite(q_norm)
+    q_ns = torch.where(q_n_fin, q_norm, torch.zeros_like(q_norm))
+    ball_half = q_ns * rad_g * (1.0 + gamma_d) + bx_err
+    ball_ok = q_n_fin & torch.isfinite(ball_half)
+    lo_b, hi_b = l_box - box_err, u_box + box_err
     exact_zero = (is_zero_q | (nnz_any == 0)) & (~node_bad)
-    lo_gen = torch.minimum(torch.maximum(l_box - box_err, bar_x - ball_half), bar_x)
-    hi_gen = torch.maximum(torch.minimum(u_box + box_err, bar_x + ball_half), bar_x)
+    lo_gen = torch.minimum(torch.where(ball_ok, torch.maximum(lo_b, bar_x - ball_half), lo_b), bar_x)
+    hi_gen = torch.maximum(torch.where(ball_ok, torch.minimum(hi_b, bar_x + ball_half), hi_b), bar_x)
     nan_t = torch.full_like(bar_x, float("nan"))
     lo_out = torch.where(node_bad, nan_t, torch.where(exact_zero, bar_x, torch.where(const_g, bar_x - bx_err, lo_gen)))
     hi_out = torch.where(node_bad, nan_t, torch.where(exact_zero, bar_x, torch.where(const_g, bar_x + bx_err, hi_gen)))
-    w_out = torch.where(
-        node_bad, nan_t, torch.where(exact_zero, torch.zeros_like(lo_out), (hi_out - lo_out).clamp_min(0.0))
+    w_raw = (hi_out - lo_out).clamp_min(0.0)
+    # Outward-rounded positive width matching K1 so lo + width >= hi ALWAYS holds (P1-4).
+    w_up = torch.where(
+        torch.isfinite(w_raw) & (w_raw > 0.0), torch.nextafter(w_raw, torch.full_like(w_raw, float("inf"))), w_raw
     )
+    w_out = torch.where(node_bad, nan_t, torch.where(exact_zero, torch.zeros_like(lo_out), w_up))
     bar_x_out = torch.where(node_bad, nan_t, bar_x)
     bx_err_out = torch.where(node_bad, nan_t, torch.where(exact_zero, torch.zeros_like(bx_err), bx_err))
-    return lo_out, hi_out, w_out, bar_x_out, bx_err_out, const_on_q
+    u_low_raw = torch.where(has_slow_n, u_slow_box + slow_err, hi_out)
+    u_low_out = torch.where(node_bad, nan_t, torch.where(exact_zero, bar_x, u_low_raw))
+    return lo_out, hi_out, w_out, bar_x_out, bx_err_out, u_low_out, const_on_q
 
 
 @torch.no_grad()
@@ -286,7 +292,7 @@ def compute_cell_enclosures_sparse_v80(
     row_slice: slice = slice(None),
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Higham-sound ``Box ∩ Ball`` enclosures casting ONLY the gathered ``O(log T)`` ``k_min/k_max`` nodes!"""
-    lo, hi, w, bx, bx_err, _ = _compute_cell_enclosures_with_const_v80(q_sc, state, node_ids, row_slice=row_slice)
+    lo, hi, w, bx, bx_err, _, _ = _compute_cell_enclosures_with_const_v80(q_sc, state, node_ids, row_slice=row_slice)
     return lo, hi, w, bx, bx_err
 
 
@@ -327,22 +333,10 @@ def _canonicalize_sparse_frontier_v80(
 
 @torch.no_grad()
 def _select_frontier_core_v80(
-    q_sc: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    sl: Any,
-    cur_nodes: Tensor,
-    cur_valid: Tensor,
-    lse_ex_low: Tensor,
-    rem_ex_max_hi: Tensor,
-    *,
-    q_start: int,
-    q_end: int,
-    lvl_top: int,
-    b_open: int,
-    beam_width: int,
-    tau_wake: float,
-    gate_by_alarm: bool,
-    width_escalate_thresh: float | None,
+    q_sc: Tensor, state: IncrementalLayerTreeStateV80, sl: Any, cur_nodes: Tensor, cur_valid: Tensor,
+    lse_ex_low: Tensor, rem_ex_max_hi: Tensor, *, q_start: int, q_end: int, lvl_top: int, b_open: int,
+    beam_width: int, tau_wake: float, gate_by_alarm: bool, width_escalate_thresh: float | None,
+    head_b_open: Tensor | None = None,
 ) -> AdaptiveFrontierV80:
     """Shared level-scoped ``O(log T + B_open)`` refinement engine (100% static shape for CUDAGraph!)."""
     b_sz, h_q, q_len, _ = (int(q_sc.size(s)) for s in range(4))
@@ -351,7 +345,9 @@ def _select_frontier_core_v80(
     counts_s = state.counts[sl]
     f_init = int(cur_nodes.size(-1))
 
-    lo0, hi0, w0, bar_x0, bx_err0, cst0 = _compute_cell_enclosures_with_const_v80(q_sc, state, cur_nodes, row_slice=sl)
+    lo0, hi0, w0, bar_x0, bx_err0, ulow0, cst0 = _compute_cell_enclosures_with_const_v80(
+        q_sc, state, cur_nodes, row_slice=sl
+    )
     idx0_kv = cur_nodes.clamp(0, state.n_nodes - 1).reshape(b_sz, h_kv, g_rep * q_len * f_init)
     cnt0 = torch.gather(counts_s, 2, idx0_kv).reshape(b_sz, h_q, q_len, f_init).to(torch.float64)
     has_c0 = cur_valid.any(dim=-1)
@@ -368,15 +364,26 @@ def _select_frontier_core_v80(
 
     hi0_m = torch.where(cur_valid, hi0.to(torch.float64), torch.full_like(hi0, -float("inf"), dtype=torch.float64))
     max_init_u = torch.where(has_c0, hi0_m.amax(dim=-1), torch.full_like(mx_j, -float("inf")))
-    wake_thresh = math.log(max(float(tau_wake), 1.0e-12)) - math.log(8.0) - 1.0e-12
+    # Unclamped downward wake threshold matching K1 (drops stale 1e-12 floor, P1-5).
+    wake_thresh = (
+        tau_wake_to_thresh_lo_f32_v80(tau_wake)
+        if dt != torch.float64
+        else math.nextafter(math.log(float(tau_wake)) - math.log(8.0), -float("inf"))
+    )
     nonfinite_c0 = (cur_valid & (~(torch.isfinite(lo0) & torch.isfinite(hi0) & torch.isfinite(bar_x0)))).any(dim=-1)
-    alarm_closed = (has_c0 & (max_init_u >= wake_thresh + z_low_log)) | nonfinite_c0
+    thr_tot = torch.full_like(z_low_log, -float("inf")) if math.isinf(wake_thresh) else (wake_thresh + z_low_log)
+    alarm_closed = (has_c0 & (max_init_u >= thr_tot)) | nonfinite_c0
     has_rem_ex = ~torch.isneginf(rem_ex_max_hi)
     rem_ex_nonfin = has_rem_ex & (~torch.isfinite(rem_ex_max_hi))
     z_nonfin = (has_c0 | has_rem_ex) & (~torch.isfinite(z_low_log))
-    alarm_mask = alarm_closed | rem_ex_nonfin | z_nonfin | (has_rem_ex & (rem_ex_max_hi >= wake_thresh + z_low_log))
+    alarm_mask = alarm_closed | rem_ex_nonfin | z_nonfin | (has_rem_ex & (rem_ex_max_hi >= thr_tot))
 
     b_op = max(0, int(b_open))
+    hb_i64: Tensor | None = None
+    if head_b_open is not None:
+        if head_b_open.ndim != 1 or int(head_b_open.size(0)) != h_q:
+            raise ValueError(f"head_b_open must be 1D [H_q={h_q}], got {tuple(head_b_open.shape)}")
+        hb_i64 = head_b_open.to(device=dev, dtype=torch.int64).clamp(0, b_op)
     if b_op == 0:
         empty_p = torch.zeros((b_sz, h_q, q_len, 0), device=dev, dtype=torch.int64)
         empty_v = torch.zeros((b_sz, h_q, q_len, 0), device=dev, dtype=torch.bool)
@@ -408,18 +415,19 @@ def _select_frontier_core_v80(
     closed_w_l: list[Tensor] = []
     closed_bx_l: list[Tensor] = []
     closed_cst_l: list[Tensor] = []
-    carry: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None = None
+    carry: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None = None
     desc_nonfin = torch.zeros_like(alarm_closed)
 
     for lvl in range(lvl_top - 1, 0, -1):
         in_t = (
             cur_nodes[..., lvl : lvl + 1], cur_valid[..., lvl : lvl + 1], lo0[..., lvl : lvl + 1],
-            hi0[..., lvl : lvl + 1], w0[..., lvl : lvl + 1], bar_x0[..., lvl : lvl + 1], cst0[..., lvl : lvl + 1],
+            hi0[..., lvl : lvl + 1], w0[..., lvl : lvl + 1], bar_x0[..., lvl : lvl + 1],
+            ulow0[..., lvl : lvl + 1], cst0[..., lvl : lvl + 1],
         )
         if carry is None:
-            cand_n, cand_v, cand_lo, cand_hi, cand_w, cand_bx, cand_cst = in_t
+            cand_n, cand_v, cand_lo, cand_hi, cand_w, cand_bx, cand_ulow, cand_cst = in_t
         else:
-            cand_n, cand_v, cand_lo, cand_hi, cand_w, cand_bx, cand_cst = (
+            cand_n, cand_v, cand_lo, cand_hi, cand_w, cand_bx, cand_ulow, cand_cst = (
                 torch.cat((a, b), dim=-1) for a, b in zip(in_t, carry, strict=True)
             )
 
@@ -434,7 +442,15 @@ def _select_frontier_core_v80(
 
         k_split = min(b_beam + ((b_op - 1) >> lvl), c_cnt)
         c_starts = state.node_start[cand_n.clamp(0, state.n_nodes - 1)]
-        split_mask, sp_idx, sp_ok = _dual_priority_select_v80(pri_sm, pri_rt, lvl_mask, c_starts, k_split)
+        k_split_h = (
+            torch.where(hb_i64 > 0, b_beam + ((hb_i64 - 1).clamp_min(0) >> lvl), torch.zeros_like(hb_i64))
+            if hb_i64 is not None
+            else torch.full((h_q,), k_split, device=dev, dtype=torch.int64)
+        )
+        split_mask, sp_idx, sp_ok = dual_priority_select_per_head_v80(
+            pri_sm, pri_rt, lvl_mask, c_starts, k_split, k_split_h,
+            pri_slow=cand_ulow.to(torch.float64), slow_active=state.level_slow_active_bool[lvl],
+        )
 
         closed_nodes_l.append(cand_n)
         closed_valid_l.append(cand_v & (~split_mask))
@@ -447,20 +463,22 @@ def _select_frontier_core_v80(
         kids_both = torch.cat(
             (state.left_child[sp_parents].clamp_min(0), state.right_child[sp_parents].clamp_min(0)), dim=-1
         )
-        k_lo, k_hi, k_w, k_bx, _, k_cst = _compute_cell_enclosures_with_const_v80(q_sc, state, kids_both, row_slice=sl)
+        k_lo, k_hi, k_w, k_bx, _, k_ulow, k_cst = _compute_cell_enclosures_with_const_v80(
+            q_sc, state, kids_both, row_slice=sl
+        )
         k_act = torch.cat((sp_ok, sp_ok), dim=-1)
         k_fin = torch.isfinite(k_lo) & torch.isfinite(k_hi) & torch.isfinite(k_bx)
         desc_nonfin = desc_nonfin | (k_act & (~k_fin)).any(dim=-1)
-        carry = (kids_both, k_act, k_lo, k_hi, k_w, k_bx, k_cst)
+        carry = (kids_both, k_act, k_lo, k_hi, k_w, k_bx, k_ulow, k_cst)
 
     in0_t = (
         cur_nodes[..., 0:1], cur_valid[..., 0:1], lo0[..., 0:1], hi0[..., 0:1],
-        w0[..., 0:1], bar_x0[..., 0:1], cst0[..., 0:1],
+        w0[..., 0:1], bar_x0[..., 0:1], ulow0[..., 0:1], cst0[..., 0:1],
     )
     if carry is None:
-        leaf_n, leaf_v, leaf_lo, leaf_hi, leaf_w, leaf_bx, leaf_cst = in0_t
+        leaf_n, leaf_v, leaf_lo, leaf_hi, leaf_w, leaf_bx, leaf_ulow, leaf_cst = in0_t
     else:
-        leaf_n, leaf_v, leaf_lo, leaf_hi, leaf_w, leaf_bx, leaf_cst = (
+        leaf_n, leaf_v, leaf_lo, leaf_hi, leaf_w, leaf_bx, leaf_ulow, leaf_cst = (
             torch.cat((a, b), dim=-1) for a, b in zip(in0_t, carry, strict=True)
         )
 
@@ -475,14 +493,17 @@ def _select_frontier_core_v80(
     is_leaf = leaf_v & (state.node_level[leaf_n] == 0) & refine_q
     k_open = min(b_op, c_leaf)
     f_starts = state.node_start[leaf_n.clamp(0, state.n_nodes - 1)]
-    open_mask, op_slots, open_valid = _dual_priority_select_v80(pri_sm_f, pri_rt_f, is_leaf, f_starts, k_open)
+    k_open_h = hb_i64 if hb_i64 is not None else torch.full((h_q,), k_open, device=dev, dtype=torch.int64)
+    open_mask, op_slots, open_valid = dual_priority_select_per_head_v80(
+        pri_sm_f, pri_rt_f, is_leaf, f_starts, k_open, k_open_h,
+        pri_slow=leaf_ulow.to(torch.float64), slow_active=state.level_slow_active_bool[0],
+    )
     open_node_ids = torch.gather(leaf_n, -1, op_slots)
     open_pages = state.leaf_page[open_node_ids].clamp_min(0)
     if k_open < b_op:
         op_full = torch.zeros((b_sz, h_q, q_len, b_op), device=dev, dtype=torch.int64)
         ov_full = torch.zeros((b_sz, h_q, q_len, b_op), device=dev, dtype=torch.bool)
-        op_full[:, :, :, :k_open] = open_pages
-        ov_full[:, :, :, :k_open] = open_valid
+        op_full[:, :, :, :k_open], ov_full[:, :, :, :k_open] = open_pages, open_valid
         open_pages, open_valid = op_full, ov_full
 
     closed_nodes_l.append(leaf_n)
@@ -491,18 +512,12 @@ def _select_frontier_core_v80(
     closed_w_l.append(leaf_w)
     closed_bx_l.append(leaf_bx)
     closed_cst_l.append(leaf_cst)
-
-    all_cn = torch.cat(closed_nodes_l, dim=-1)
-    all_cv = torch.cat(closed_valid_l, dim=-1)
-    all_cl = torch.cat(closed_lo_l, dim=-1).to(dt)
-    all_cw = torch.cat(closed_w_l, dim=-1).to(dt)
-    all_cb = torch.cat(closed_bx_l, dim=-1).to(dt)
-    all_cc = torch.cat(closed_cst_l, dim=-1)
     cn, cv, cl, cw, cb, op, ov = _canonicalize_sparse_frontier_v80(
-        state, all_cn, all_cv, all_cl, all_cw, all_cb, all_cc, open_pages, open_valid
+        state, torch.cat(closed_nodes_l, dim=-1), torch.cat(closed_valid_l, dim=-1),
+        torch.cat(closed_lo_l, dim=-1).to(dt), torch.cat(closed_w_l, dim=-1).to(dt),
+        torch.cat(closed_bx_l, dim=-1).to(dt), torch.cat(closed_cst_l, dim=-1), open_pages, open_valid,
     )
-    alarm_closed = alarm_closed | desc_nonfin
-    alarm_mask = alarm_mask | desc_nonfin
+    alarm_closed, alarm_mask = alarm_closed | desc_nonfin, alarm_mask | desc_nonfin
     return AdaptiveFrontierV80(
         q_start=q_start, q_end=q_end,
         closed_nodes=cn, closed_valid=cv, closed_lo=cl, closed_width=cw, closed_bar_x=cb,
@@ -513,18 +528,11 @@ def _select_frontier_core_v80(
 
 @torch.no_grad()
 def select_decode_frontier_ologt_v80(
-    q_sc: Tensor,
-    state: IncrementalLayerTreeStateV80,
-    cover: PerQueryCoverV80,
-    *,
-    cur_tlen: int,
-    b_open: int,
-    beam_width: int = 2,
-    tau_wake: float = 0.20,
-    gate_by_alarm: bool = False,
-    width_escalate_thresh: float | None = None,
-    row_idx: int | None = None,
-    active_levels: int | None = None,
+    q_sc: Tensor, state: IncrementalLayerTreeStateV80, cover: PerQueryCoverV80, *,
+    cur_tlen: int, b_open: int, beam_width: int = 4, tau_wake: float = 0.20,
+    gate_by_alarm: bool = False, width_escalate_thresh: float | None = None,
+    row_idx: int | None = None, active_levels: int | None = None,
+    head_b_open: Tensor | None = None,
 ) -> AdaptiveFrontierV80:
     """Strictly ``O(log T + W + B_open)`` frontier matching ``select_adaptive_frontier_v80`` bit-for-bit!"""
     sl: Any = slice(None) if row_idx is None else slice(int(row_idx), int(row_idx) + 1)
@@ -537,28 +545,23 @@ def select_decode_frontier_ologt_v80(
         q_sc, state, sl, cur_nodes, cur_valid, lse_ex_low, rem_ex_max_hi,
         q_start=cover.q_start, q_end=cover.q_end, lvl_top=lvl_top, b_open=b_open,
         beam_width=beam_width, tau_wake=tau_wake, gate_by_alarm=gate_by_alarm,
-        width_escalate_thresh=width_escalate_thresh,
+        width_escalate_thresh=width_escalate_thresh, head_b_open=head_b_open,
     )
 
 
 @torch.no_grad()
 def select_decode_frontier_step1_batched_v80(
-    q_sc: Tensor,                  # [B, H_q, 1, D]
-    state: IncrementalLayerTreeStateV80,
-    q_pos: Tensor,                 # [B, 1] int64 (-1 for masked/inactive rows)
-    *,
-    local_window: int,
-    b_open: int,
-    beam_width: int = 2,
-    tau_wake: float = 0.20,
-    gate_by_alarm: bool = False,
-    width_escalate_thresh: float | None = None,
+    q_sc: Tensor, state: IncrementalLayerTreeStateV80, q_pos: Tensor, *,
+    local_window: int, b_open: int, beam_width: int = 4, tau_wake: float = 0.20,
+    gate_by_alarm: bool = False, width_escalate_thresh: float | None = None,
+    head_b_open: Tensor | None = None, compute_alarm: bool | None = None,
 ) -> tuple[Tensor, AdaptiveFrontierV80]:
     """Batched static-shape single-step cover + ``O(log T)`` frontier (ZERO ``for b`` loop, CUDAGraph-safe!)."""
     tri_res = triton_select_frontier_v80(
         q_sc, state, q_pos, q_start=0, q_end=1, local_window=local_window,
-        lvl_top=state.num_levels, b_open=b_open, beam_width=beam_width,
-        tau_wake=tau_wake, gate_by_alarm=gate_by_alarm, width_escalate_thresh=width_escalate_thresh,
+        lvl_top=state.num_levels, b_open=b_open, head_b_open=head_b_open, beam_width=beam_width,
+        tau_wake=tau_wake, compute_alarm=gate_by_alarm if compute_alarm is None else compute_alarm,
+        gate_by_alarm=gate_by_alarm, width_escalate_thresh=width_escalate_thresh,
     )
     if tri_res is not None:
         return tri_res
@@ -591,6 +594,6 @@ def select_decode_frontier_step1_batched_v80(
         q_sc, state, slice(None), cur_nodes, cur_valid, lse_ex_low, rem_ex_max_hi,
         q_start=0, q_end=1, lvl_top=state.num_levels, b_open=b_open,
         beam_width=beam_width, tau_wake=tau_wake, gate_by_alarm=gate_by_alarm,
-        width_escalate_thresh=width_escalate_thresh,
+        width_escalate_thresh=width_escalate_thresh, head_b_open=head_b_open,
     )
     return p_hi_q, fr

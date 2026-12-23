@@ -56,3 +56,16 @@ import Chord.DenseAttentionBridgeV80
 import Chord.BridgeTailTighteningV80
 import Chord.DecodeRegimeOptimizationV80
 import Chord.PromptSubcircuitAndMTPV80
+import Chord.NativeMTPKernelV80
+import Chord.HadamardQuantAndResidentMegakernelV80
+import Chord.NeuralUpscalingBoundsV80
+import Chord.BlackBoxSkillRecreationBoundsV80
+import Chord.LoopedUniversalHubV80
+import Chord.KolmogorovUniversalHubBridgeV80
+import Chord.DLSSDistillationSpeedupV80
+import Chord.NGramMoEResidentMegakernelV80
+import Chord.Qwen4MoE35BTo12BTransportV80
+import Chord.AttentionAccuracyAndScalingLawV80
+import Chord.Clos3BlackBoxDistillationV80
+import Chord.WideCellMinimaxBreakdownAndVarianceCertV80
+import Chord.RoPEEnvelopeAndTiltGainCertV80
