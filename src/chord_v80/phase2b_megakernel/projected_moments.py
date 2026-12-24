@@ -248,9 +248,8 @@ class ProjectedDyadicStateV80:
         config: Phase2BMegakernelConfigV80,
         device: torch.device | str = "cpu",
         kv_dtype: torch.dtype = torch.bfloat16,
-        u_basis: Tensor | None = None,
-        w_k_basis: Tensor | None = None,
-        k_anchor: Tensor | None = None,
+        u_basis: Tensor | None = None, w_k_basis: Tensor | None = None, k_anchor: Tensor | None = None,
+        k_kv_anchor: Tensor | None = None, v_kv_anchor: Tensor | None = None,
         rope_inv_freq: Tensor | tuple[float, ...] | None = None,
     ) -> None:
         config.validate()
@@ -343,12 +342,19 @@ class ProjectedDyadicStateV80:
             if float((gram - eye).abs().max().item()) > 1.0e-3:
                 raise ValueError("w_k_basis columns must be orthonormal (max |W^T W - I| > 1e-3)")
         self.k_anchor = (
-            torch.zeros((hkv, d), device=self.device, dtype=self.acc_dtype)
-            if k_anchor is None
+            torch.zeros((hkv, d), device=self.device, dtype=self.acc_dtype) if k_anchor is None
             else k_anchor.to(device=self.device, dtype=self.acc_dtype).contiguous()
         )
-        if tuple(self.k_anchor.shape) != (hkv, d):
-            raise ValueError(f"k_anchor shape {tuple(self.k_anchor.shape)} != {(hkv, d)}")
+        self.k_kv_anchor = (
+            torch.zeros((hkv, d), device=self.device, dtype=self.acc_dtype) if k_kv_anchor is None
+            else k_kv_anchor.to(device=self.device, dtype=self.acc_dtype).contiguous()
+        )
+        self.v_kv_anchor = (
+            torch.zeros((hkv, d), device=self.device, dtype=self.acc_dtype) if v_kv_anchor is None
+            else v_kv_anchor.to(device=self.device, dtype=self.acc_dtype).contiguous()
+        )
+        if any(tuple(t.shape) != (hkv, d) for t in (self.k_anchor, self.k_kv_anchor, self.v_kv_anchor)):
+            raise ValueError(f"k_anchor shape {tuple(self.k_anchor.shape)} / kv_anchor != {(hkv, d)}")
 
         z_acc = (b, hkv, n_nodes)
         self.counts = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
@@ -414,18 +420,17 @@ class ProjectedDyadicStateV80:
         if t_new == 0:
             return old_len, new_len
 
-        k_dev = k_new.to(device=self.device)
-        v_dev = v_new.to(device=self.device)
+        k_dev, v_dev = k_new.to(device=self.device), v_new.to(device=self.device)
+        ka_v = self.k_kv_anchor.to(device=self.device, dtype=torch.float32).view(1, hkv, 1, d_h)
+        va_v = self.v_kv_anchor.to(device=self.device, dtype=torch.float32).view(1, hkv, 1, d_h)
         if self.kv_quant == "int8":
-            kq, ks = quantize_kv_int8_v80(k_dev)
-            vq, vs = quantize_kv_int8_v80(v_dev)
-            self.k_buf[:, :, old_len:new_len, :] = kq
-            self.k_scale[:, :, old_len:new_len] = ks
-            self.v_buf[:, :, old_len:new_len, :] = vq
-            self.v_scale[:, :, old_len:new_len] = vs
+            kq, ks = quantize_kv_int8_v80(k_dev.to(torch.float32) - ka_v)
+            vq, vs = quantize_kv_int8_v80(v_dev.to(torch.float32) - va_v)
+            self.k_buf[:, :, old_len:new_len, :], self.k_scale[:, :, old_len:new_len] = kq, ks
+            self.v_buf[:, :, old_len:new_len, :], self.v_scale[:, :, old_len:new_len] = vq, vs
         else:
-            self.k_buf[:, :, old_len:new_len, :] = k_dev.to(self.kv_dtype)
-            self.v_buf[:, :, old_len:new_len, :] = v_dev.to(self.kv_dtype)
+            self.k_buf[:, :, old_len:new_len, :] = (k_dev - ka_v.to(k_dev.dtype)).to(self.kv_dtype)
+            self.v_buf[:, :, old_len:new_len, :] = (v_dev - va_v.to(v_dev.dtype)).to(self.kv_dtype)
 
         old_lv = self.host_row_leaves[0]
         new_lv = max(0, new_len - self.sink_len) // self.page_size
@@ -586,9 +591,9 @@ class ProjectedDyadicStateV80:
         """Exact resident GPU tensor byte footprint of this layer state."""
         tensors = (
             self.k_buf, self.v_buf, self.k_scale, self.v_scale, self.u_basis, self.w_k_basis, self.k_anchor,
-            self.counts, self.k_min, self.k_max, self.k_mean, self.v_sum, self.radius, self.rho_perp,
-            self.v_norm_max, self.kp_min, self.kp_max, self.r_par, self.r_perp, self.r_full,
-            self.pair_r, self.pair_rho, self.cov_proj, self.var_perp,
-            self.r_proj_hi, self.row_lens_t, self.row_leaves_t,
+            self.k_kv_anchor, self.v_kv_anchor, self.counts, self.k_min, self.k_max, self.k_mean, self.v_sum,
+            self.radius, self.rho_perp, self.v_norm_max, self.kp_min, self.kp_max, self.r_par, self.r_perp,
+            self.r_full, self.pair_r, self.pair_rho, self.cov_proj, self.var_perp, self.r_proj_hi, self.row_lens_t,
+            self.row_leaves_t,
         )
         return sum(int(t.numel()) * int(t.element_size()) for t in tensors)

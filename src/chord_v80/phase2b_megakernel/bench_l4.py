@@ -22,6 +22,7 @@ from chord_v80.phase2b_megakernel.config import (
     estimate_phase2b_memory_and_roofline_v80,
 )
 from chord_v80.phase2b_megakernel.cuda_megakernel_src import load_cuda_megakernel_ext_v80
+from chord_v80.phase2b_megakernel.fast_prefill import update_dyadic_tree_only_v80
 from chord_v80.phase2b_megakernel.megakernel_ops import (
     Phase2BGraphRunnerV80,
     Phase2BLayerWeightsV80,
@@ -114,30 +115,36 @@ def run_phase2b_selftest_v80(device: str = "cuda", *, max_regs: int = 80) -> dic
     )
     results: dict[str, Any] = {"device": torch.cuda.get_device_name(dev), "max_regs": max_regs, "checks": {}}
 
-    for mode_name, kv_q, force_sp, b_op, hbo_init, hbo_swap in (
-        ("bf16_exact_fastpath", "bf16", False, 32, None, None),
-        ("bf16_force_sparse_m63", "bf16", True, 2, None, None),
-        ("bf16_force_sparse_rule6_per_head", "bf16", True, 2, [0, 1, 2, 4, 2, 1, 0, 3], [3, 2, 1, 0, 4, 2, 1, 0]),
-        ("int8_kv_exact", "int8", False, 32, None, None),
+    for mode_name, kv_q, force_sp, b_op, hbo_init, hbo_swap, env_m, hyb, use_anc in (
+        ("bf16_exact_fastpath", "bf16", False, 32, None, None, "m66", False, False),
+        ("bf16_force_sparse_m63", "bf16", True, 2, None, None, "m66", False, False),
+        ("bf16_force_sparse_rule6_per_head", "bf16", True, 2,
+         [0, 1, 2, 4, 2, 1, 0, 3], [3, 2, 1, 0, 4, 2, 1, 0], "m66", False, False),
+        ("int8_kv_exact", "int8", False, 32, None, None, "m66", False, False),
+        ("bf16_force_sparse_m67_m68", "bf16", True, 4, None, None, "m67_m68", False, False),
+        ("int8_force_sparse_m67_m68", "int8", True, 4, None, None, "m67_m68", True, True),
     ):
         cfg_cu = Phase2BMegakernelConfigV80(
             max_seq_len=256, sink_len=4, local_window=32, page_size=16, min_cross_level=0,
             b_open=b_op, beam_width=4, rank_r=8, t_cross=2048, force_sparse=force_sp, kv_quant=kv_q,
-            max_regs=max_regs, use_cuda_megakernel=True, use_cuda_graph=True,
+            envelope_mode=env_m, m67_hybrid_routing=hyb, max_regs=max_regs,
+            use_cuda_megakernel=True, use_cuda_graph=True,
         )
         cfg_rf = Phase2BMegakernelConfigV80(
             max_seq_len=256, sink_len=4, local_window=32, page_size=16, min_cross_level=0,
             b_open=b_op, beam_width=4, rank_r=8, t_cross=2048, force_sparse=force_sp, kv_quant=kv_q,
-            max_regs=max_regs, use_cuda_megakernel=False, use_cuda_graph=False,
+            envelope_mode=env_m, m67_hybrid_routing=hyb, max_regs=max_regs,
+            use_cuda_megakernel=False, use_cuda_graph=False,
         )
-        st_cu = ProjectedDyadicStateV80(
-            batch_size=1, num_kv_heads=2, head_dim=64, config=cfg_cu, device=dev, kv_dtype=torch.bfloat16
-        )
-        st_rf = ProjectedDyadicStateV80(
-            batch_size=1, num_kv_heads=2, head_dim=64, config=cfg_rf, device=dev, kv_dtype=torch.bfloat16
-        )
-        hbo_t = None if hbo_init is None else torch.tensor(hbo_init, device=dev, dtype=torch.int32)
         g = torch.Generator().manual_seed(101)
+        ka_t = (torch.randn((2, 64), generator=g).to(device=dev, dtype=torch.float32) * 2.5) if use_anc else None
+        va_t = (torch.randn((2, 64), generator=g).to(device=dev, dtype=torch.float32) * 1.5) if use_anc else None
+        st_kw = dict(
+            batch_size=1, num_kv_heads=2, head_dim=64, device=dev, kv_dtype=torch.bfloat16,
+            k_kv_anchor=ka_t, v_kv_anchor=va_t,
+        )
+        st_cu, st_rf = ProjectedDyadicStateV80(config=cfg_cu, **st_kw), ProjectedDyadicStateV80(config=cfg_rf, **st_kw)
+        hbo_t = None if hbo_init is None else torch.tensor(hbo_init, device=dev, dtype=torch.int32)
         # Prefill 132 tokens (>= 128!) so Stage A1c builds leaves+ancestors+R_g+v_norm_max AND decode exercises
         # BOTH Flash-Decoding Split-K (S=48) AND in-kernel beam>=4 + Rule 6 per-head + Lean #63 closed-cell attn!
         x_pf = torch.randn((1, 132, 512), generator=g).to(device=dev, dtype=torch.bfloat16)
@@ -164,20 +171,29 @@ def run_phase2b_selftest_v80(device: str = "cuda", *, max_regs: int = 80) -> dic
             yd_cu = runner.step(xd, cd, sd)
             yd_rf = run_phase2b_layer_pytorch_ref_v80(xd, w, st_rf, cd, sd, cfg_rf, head_b_open=hbo_t)
             max_dec_diff = max(max_dec_diff, float((yd_cu.float() - yd_rf.float()).abs().max().item()))
+        tree_only_diff = 0.0
+        if mode_name == "int8_force_sparse_m67_m68":
+            st_to_cu = ProjectedDyadicStateV80(config=cfg_cu, **st_kw)
+            st_to_rf = ProjectedDyadicStateV80(config=cfg_rf, **st_kw)
+            for dst_s, src_s in ((st_to_cu, st_cu), (st_to_rf, st_rf)):
+                for attr in ("k_buf", "v_buf", "k_scale", "v_scale"):
+                    getattr(dst_s, attr)[:, :, :132].copy_(getattr(src_s, attr)[:, :, :132])
+            kw_to = dict(max_regs=max_regs, envelope_mode=env_m)
+            update_dyadic_tree_only_v80(st_to_cu, 0, 132, use_cuda_megakernel=True, **kw_to)
+            update_dyadic_tree_only_v80(st_to_rf, 0, 132, use_cuda_megakernel=False, **kw_to)
+            tree_only_diff = max(
+                float((getattr(st_to_cu, a)[:, :, :8].float() - getattr(st_to_rf, a)[:, :, :8].float())
+                      .abs().max().item())
+                for a in ("k_mean", "v_sum", "r_proj_hi", "pair_r", "cov_proj")
+            )
         results["checks"][mode_name] = {
-            "prefill_max_abs_diff": pf_diff,
-            "tree_kmean_max_abs_diff": tree_km_diff,
-            "tree_rproj_max_abs_diff": tree_r_diff,
-            "tree_vnorm_max_abs_diff": tree_vn_diff,
-            "decode_graph_max_abs_diff": max_dec_diff,
-            "prefill_launches_per_layer": 2,
-            "decode_launches_per_layer": runner.launches_per_layer,
+            "prefill_max_abs_diff": pf_diff, "tree_kmean_max_abs_diff": tree_km_diff,
+            "tree_rproj_max_abs_diff": tree_r_diff, "tree_vnorm_max_abs_diff": tree_vn_diff,
+            "tree_only_kernel_max_abs_diff": tree_only_diff, "decode_graph_max_abs_diff": max_dec_diff,
+            "prefill_launches_per_layer": 2, "decode_launches_per_layer": runner.launches_per_layer,
             "pass": bool(
-                pf_diff < 0.05
-                and tree_km_diff < 0.02
-                and tree_r_diff < 0.1
-                and tree_vn_diff < 0.05
-                and max_dec_diff < 0.05
+                pf_diff < 0.05 and tree_km_diff < 0.02 and tree_r_diff < 0.1
+                and tree_vn_diff < 0.05 and tree_only_diff < 0.1 and max_dec_diff < 0.05
             ),
         }
         if not results["checks"][mode_name]["pass"]:
@@ -545,35 +561,18 @@ def main(argv: list[str] | None = None) -> int:
         out["self_test"] = run_phase2b_selftest_v80("cuda", max_regs=args.max_regs)
     if args.bench:
         out["bench"] = run_phase2b_cuda_benchmark_v80(
-            context_len=args.context_len,
-            n_layers=args.n_layers,
-            decode_steps=args.decode_steps,
-            kv_quant=args.kv_quant,
-            force_sparse=args.force_sparse,
-            max_regs=args.max_regs,
-            prefill_len=args.prefill_len,
-            b_open=args.b_open,
-            beam_width=args.beam_width,
+            context_len=args.context_len, n_layers=args.n_layers, decode_steps=args.decode_steps,
+            kv_quant=args.kv_quant, force_sparse=args.force_sparse, max_regs=args.max_regs,
+            prefill_len=args.prefill_len, b_open=args.b_open, beam_width=args.beam_width,
         )
     if args.live_hf:
         out["live_hf"] = run_phase2b_live_hf_v80(
-            model_id=args.model_id,
-            prompt_tokens=args.context_len,
-            max_new_tokens=args.decode_steps,
-            kv_quant=args.kv_quant,
-            force_sparse=args.force_sparse,
-            max_regs=args.max_regs,
-            t_cross=args.t_cross,
-            b_open=args.b_open,
-            beam_width=args.beam_width,
-            min_cross_level=args.min_cross_level,
-            prefill_chunk=args.prefill_chunk,
-            skip_dense=args.skip_dense,
-            head_b_open=hbo_parsed,
-            decode_exact_control=args.decode_exact_control,
-            yarn_factor=args.yarn_factor,
-            needle_depth=args.needle_depth,
-            needle_depths=nd_parsed,
+            model_id=args.model_id, prompt_tokens=args.context_len, max_new_tokens=args.decode_steps,
+            kv_quant=args.kv_quant, force_sparse=args.force_sparse, max_regs=args.max_regs, t_cross=args.t_cross,
+            b_open=args.b_open, beam_width=args.beam_width, min_cross_level=args.min_cross_level,
+            prefill_chunk=args.prefill_chunk, skip_dense=args.skip_dense, head_b_open=hbo_parsed,
+            decode_exact_control=args.decode_exact_control, yarn_factor=args.yarn_factor,
+            needle_depth=args.needle_depth, needle_depths=nd_parsed,
         )
     if not out:
         rep_32k = estimate_phase2b_memory_and_roofline_v80(

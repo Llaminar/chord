@@ -7,26 +7,22 @@
 
 from __future__ import annotations
 
-__all__ = [
-    "CUDA_M67_M68_SRC",
-]
+__all__ = ["CUDA_M67_M68_SRC"]
 
 CUDA_M67_M68_SRC: str = r'''
-// =================================================================================================
 // Lean Modules #67 + #68 Device Helpers (__grid_constant__ Phase2BM67ArgsV80, 0 local-mem spills!)
-// =================================================================================================
 struct Phase2BM67ArgsV80 {
     __nv_bfloat16 *pair_r, *pair_rho;
     float *cov_proj, *var_perp;
     const int8_t *band_tbl, *band_has_slow;
     float tail_eps;
-    int use_bennett;
+    int use_bennett, use_hybrid;
 };
 
 __device__ __forceinline__ float phi68_f32(float t) {
-    const float tc = fminf(40.0f, fmaxf(-40.0f, t));
-    if (fabsf(tc) < 1.0e-3f) return fmaxf(1.0e-30f, 0.5f + tc * ((1.0f / 6.0f) + tc * (1.0f / 24.0f)));
-    return fmaxf(1.0e-30f, (expm1f(tc) - tc) / (tc * tc));
+    if (t > 80.0f) return INFINITY;
+    if (fabsf(t) < 1.0e-3f) return fmaxf(1.0e-30f, 0.5f + t * ((1.0f / 6.0f) + t * (1.0f / 24.0f)));
+    return fmaxf(1.0e-30f, (expm1f(t) - t) / (t * t));
 }
 
 __device__ __forceinline__ void update_leaves_and_ancestors_m67_f32(
@@ -41,7 +37,6 @@ __device__ __forceinline__ void update_leaves_and_ancestors_m67_f32(
     const int n_nodes = ta->n_nodes, use_int8 = ta->use_int8, rk = ta->key_rank_r;
     const int rc = (rk < 4) ? rk : 4;
     const int64_t n_p = p1 - p0, tot_l = (int64_t)B * H_kv * n_p;
-
     for (int64_t idx = g_warp; idx < tot_l; idx += total_warps) {
         const int64_t pg = p0 + (idx % n_p), tmp = idx / n_p;
         const int hkv = (int)(tmp % H_kv), b = (int)(tmp / H_kv);
@@ -50,7 +45,6 @@ __device__ __forceinline__ void update_leaves_and_ancestors_m67_f32(
         const int64_t v_off = (n_base + pg) * D_head, p_off = (n_base + pg) * m_h;
         const int64_t w_base = (int64_t)hkv * D_head * rk;
         const int64_t t0 = (int64_t)sink_len + pg * page_sz;
-
         for (int j = lane; j < m_h; j += 32) {
             const float kmx = ta->k_mean[v_off + j], kmy = ta->k_mean[v_off + m_h + j];
             float pr_m = 0.0f, rho_m = 0.0f;
@@ -132,12 +126,10 @@ __device__ __forceinline__ void update_leaves_and_ancestors_m67_f32(
                 const float drx = ta->k_mean[vr_off + j] - ta->k_mean[vp_off + j];
                 const float dry = ta->k_mean[vr_off + m_h + j] - ta->k_mean[vp_off + m_h + j];
                 m67->pair_r[pp_off + j] = __float2bfloat16_ru(fmaxf(
-                    __bfloat162float(m67->pair_r[pl_off + j]), __bfloat162float(m67->pair_r[pr_off + j])
-                ));
+                    __bfloat162float(m67->pair_r[pl_off + j]), __bfloat162float(m67->pair_r[pr_off + j])));
                 m67->pair_rho[pp_off + j] = __float2bfloat16_ru(fmaxf(
                     __bfloat162float(m67->pair_rho[pl_off + j]) + hypotf(dlx, dly),
-                    __bfloat162float(m67->pair_rho[pr_off + j]) + hypotf(drx, dry)
-                ));
+                    __bfloat162float(m67->pair_rho[pr_off + j]) + hypotf(drx, dry)));
             }
             float l0 = 0.f, l1 = 0.f, l2 = 0.f, l3 = 0.f, r0 = 0.f, r1 = 0.f, r2 = 0.f, r3 = 0.f;
             if (ta->w_k_basis != nullptr) {
@@ -171,19 +163,13 @@ __device__ __forceinline__ void update_leaves_and_ancestors_m67_f32(
                 const float* cl = m67->cov_proj + (n_base + id_l) * 10LL;
                 const float* cr = m67->cov_proj + (n_base + id_r) * 10LL;
                 float* cp = m67->cov_proj + (n_base + id_p) * 10LL;
-                cp[0] = fmaf(wl, cl[0] + l0*l0, wr * (cr[0] + r0*r0));
-                cp[1] = fmaf(wl, cl[1] + l0*l1, wr * (cr[1] + r0*r1));
-                cp[2] = fmaf(wl, cl[2] + l0*l2, wr * (cr[2] + r0*r2));
-                cp[3] = fmaf(wl, cl[3] + l0*l3, wr * (cr[3] + r0*r3));
-                cp[4] = fmaf(wl, cl[4] + l1*l1, wr * (cr[4] + r1*r1));
-                cp[5] = fmaf(wl, cl[5] + l1*l2, wr * (cr[5] + r1*r2));
-                cp[6] = fmaf(wl, cl[6] + l1*l3, wr * (cr[6] + r1*r3));
-                cp[7] = fmaf(wl, cl[7] + l2*l2, wr * (cr[7] + r2*r2));
-                cp[8] = fmaf(wl, cl[8] + l2*l3, wr * (cr[8] + r2*r3));
-                cp[9] = fmaf(wl, cl[9] + l3*l3, wr * (cr[9] + r3*r3));
-                m67->var_perp[n_base + id_p] = fmaxf(
-                    0.0f, fmaf(wl, m67->var_perp[n_base + id_l] + del_sq, wr * (m67->var_perp[n_base + id_r] + der_sq))
-                );
+                cp[0] = fmaf(wl, cl[0]+l0*l0, wr*(cr[0]+r0*r0)); cp[1] = fmaf(wl, cl[1]+l0*l1, wr*(cr[1]+r0*r1));
+                cp[2] = fmaf(wl, cl[2]+l0*l2, wr*(cr[2]+r0*r2)); cp[3] = fmaf(wl, cl[3]+l0*l3, wr*(cr[3]+r0*r3));
+                cp[4] = fmaf(wl, cl[4]+l1*l1, wr*(cr[4]+r1*r1)); cp[5] = fmaf(wl, cl[5]+l1*l2, wr*(cr[5]+r1*r2));
+                cp[6] = fmaf(wl, cl[6]+l1*l3, wr*(cr[6]+r1*r3)); cp[7] = fmaf(wl, cl[7]+l2*l2, wr*(cr[7]+r2*r2));
+                cp[8] = fmaf(wl, cl[8]+l2*l3, wr*(cr[8]+r2*r3)); cp[9] = fmaf(wl, cl[9]+l3*l3, wr*(cr[9]+r3*r3));
+                m67->var_perp[n_base + id_p] = fmaxf(0.0f, fmaf(
+                    wl, m67->var_perp[n_base + id_l] + del_sq, wr * (m67->var_perp[n_base + id_r] + der_sq)));
             }
         }
         grid.sync();
@@ -231,9 +217,7 @@ __device__ __forceinline__ float3 score_node_u67_f32(
 
 __device__ __forceinline__ int node_level_from_id_f32(const int64_t* lvl_offsets, int num_levels, int64_t nid) {
     int lv = 0;
-    for (int l = 1; l < num_levels; ++l) {
-        if (nid >= lvl_offsets[l]) lv = l;
-    }
+    for (int l = 1; l < num_levels; ++l) if (nid >= lvl_offsets[l]) lv = l;
     return lv;
 }
 
@@ -310,8 +294,13 @@ __device__ __forceinline__ void eval_m67_m68_closed_node_f32(
         const float d_lo = fmaxf(0.0f, sig_x - sig_y);
         const float vlo = fminf(ab, d_lo * d_lo), vhi = fminf(ab, (sig_x + sig_y) * (sig_x + sig_y));
         const float log_lo = bar_x + log1pf(fmaxf(0.0f, phi68_f32(-a) * vlo));
-        const float log_hi = bar_x + fminf(log1pf(fmaxf(0.0f, phi68_f32(b) * vhi)), b);
-        m_cert = 0.5f * (fminf(log_lo, log_hi) + log_hi);
+        float ben_hi = (b <= 40.0f) ? log1pf(fmaxf(0.0f, phi68_f32(b) * vhi)) : 0.0f;
+        if (b > 40.0f && vhi > 0.0f) {
+            const float lh = b + logf(vhi) - 2.f * logf(b); ben_hi = fmaxf(lh, 0.f) + log1pf(expf(-fabsf(lh)));
+        }
+        const float log_hi = bar_x + fminf(ben_hi, b);
+        const float lo_c = fminf(log_lo, log_hi);
+        m_cert = ((a + b) <= 1.0f) ? (0.5f * (lo_c + log_hi)) : lo_c;
     }
 
     const float a_raw = fmaxf(bar_x - lo_x, 0.0f), h_raw = fmaxf(w_g - a_raw, 0.0f);
@@ -378,32 +367,29 @@ __device__ __forceinline__ void select_m67_m68_frontier_lists_f32(
     float q0, float q1, float q2, float q3
 ) {
     const int64_t n_base = bhkv_idx * ta->n_nodes, kv_base = bhkv_idx * ta->Max_T;
-    const int num_levels = ta->num_levels, b_cap = min(max(b_open, 0), 127);
-    const int k_beam = min(max(ta->beam_width, 1), 32);
+    const int num_levels = ta->num_levels, b_cap = min(max(b_open, 0), 256);
+    const int k_beam = min(max(ta->beam_width, 1), 64), hyb = m67->use_hybrid;
     const float q_norm = sqrtf(fmaxf(warp_sum_f32(fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)))), 0.0f));
-
+    float qp_l = 0.0f, q_anc = 0.0f, a_norm = 0.0f, b_norm = q_norm;
+    if (hyb) precompute_query_proj_m66_f32(ta, (int)(bhkv_idx % ta->H_kv), lane, q0, q1, q2, q3, q_norm,
+        qp_l, q_anc, a_norm, b_norm);
     const int64_t loc_start = (int64_t)ta->sink_len + n_rem_pages * ta->page_sz;
     float m_open_lo = -INFINITY, z_open_lo = 0.0f, dm0 = 0.f, dm1 = 0.f, dm2 = 0.f, dm3 = 0.f;
-    accum_exact_range_vec4_f32(0, (int64_t)ta->sink_len, kv_base, ta->D_head, lane, ta->use_int8,
-        ta->k_bf16, ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc,
-        q0, q1, q2, q3, m_open_lo, z_open_lo, dm0, dm1, dm2, dm3);
-    accum_exact_range_vec4_f32(loc_start, new_len0, kv_base, ta->D_head, lane, ta->use_int8,
-        ta->k_bf16, ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc,
-        q0, q1, q2, q3, m_open_lo, z_open_lo, dm0, dm1, dm2, dm3);
-
-    int32_t* cur_id = fr_idx_sc + (int64_t)hq * 144LL;
-    int32_t* nxt_id = fr_idx_sc + (int64_t)(2048 + hq) * 144LL;
-    int32_t* op_out = fr_idx_sc + (int64_t)(4096 + hq) * 144LL;
-    int32_t* cl_out = fr_idx_sc + (int64_t)(6144 + hq) * 144LL;
-    float *cur_u = fr_ub_sc + (int64_t)hq * 144LL, *cur_s = fr_ub_sc + (int64_t)(2048 + hq) * 144LL;
-    float *cl_u = fr_ub_sc + (int64_t)(4096 + hq) * 144LL, *cl_bx = fr_ub_sc + (int64_t)(6144 + hq) * 144LL;
+    accum_exact_range_vec4_f32(0, (int64_t)ta->sink_len, kv_base, ta->D_head, lane, ta->use_int8, ta->k_bf16,
+        ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc, q0, q1, q2, q3, m_open_lo, z_open_lo, dm0, dm1, dm2, dm3);
+    accum_exact_range_vec4_f32(loc_start, new_len0, kv_base, ta->D_head, lane, ta->use_int8, ta->k_bf16,
+        ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc, q0, q1, q2, q3, m_open_lo, z_open_lo, dm0, dm1, dm2, dm3);
+    int32_t *cur_id = fr_idx_sc + (int64_t)hq * 1056LL, *nxt_id = fr_idx_sc + (int64_t)(2048 + hq) * 1056LL;
+    int32_t *op_out = fr_idx_sc + (int64_t)(4096 + hq) * 1056LL, *cl_out = fr_idx_sc + (int64_t)(6144 + hq) * 1056LL;
+    float *cur_u = fr_ub_sc + (int64_t)hq * 1056LL, *cur_s = fr_ub_sc + (int64_t)(2048 + hq) * 1056LL;
+    float *cl_u = fr_ub_sc + (int64_t)(4096 + hq) * 1056LL, *cl_bx = fr_ub_sc + (int64_t)(6144 + hq) * 1056LL;
     int top_lv = 0, cur_n = 0, cl_n = 0, op_n = 0;
     while ((top_lv + 1) < num_levels && ((int64_t)1 << (top_lv + 1)) <= n_rem_pages) ++top_lv;
     int64_t rem_pos = 0;
     for (int lv = top_lv; lv > 0; --lv) {
         const int64_t sp = (int64_t)1 << lv;
         while (rem_pos + sp <= n_rem_pages) {
-            if (cur_n < 128) {
+            if (cur_n < 544) {
                 if (lane == 0) cur_id[cur_n] = (int32_t)(ta->lvl_offsets[lv] + (rem_pos >> lv));
                 ++cur_n;
             }
@@ -411,95 +397,114 @@ __device__ __forceinline__ void select_m67_m68_frontier_lists_f32(
         }
         __syncwarp();
         for (int i = 0; i < cur_n; ++i) {
-            const float3 sc = score_node_u67_f32(ta, m67, n_base, (int64_t)cur_id[i], lv, lane, qp, attn_scale, q_norm);
-            if (lane == 0) { cur_u[i] = sc.x; cur_s[i] = sc.y; }
+            const int64_t nid = (int64_t)cur_id[i];
+            const float3 sc = score_node_u67_f32(ta, m67, n_base, nid, lv, lane, qp, attn_scale, q_norm);
+            float ut = sc.x;
+            if (hyb) ut = tighten_u66_f32(ta, nid, n_base, lane, sc.x, q_norm, qp_l, q_anc, a_norm, b_norm);
+            if (lane == 0) { cur_u[i] = sc.z; cur_s[i] = sc.y; cl_u[i] = ut; }
         }
         __syncwarp();
-        const int k_sl = (lv >= 1 && k_beam >= 2 && m67->band_has_slow[lv] > 0) ? 1 : 0, k_dir = max(1, k_beam - k_sl);
-        int nxt_n = 0, kept_cnt = 0;
+        const int k_lv = (lv == 1) ? max((b_cap + 1) >> 1, k_beam)
+                       : ((lv == 2) ? max((b_cap + 3) >> 2, k_beam) : k_beam);
+        const int max_k_s = max(0, min(270, 1024 - cl_n - cur_n - lv));
+        const int k_dir = min(min(max(1, k_lv), 128), max_k_s), k_bx = hyb ? max(1, k_dir >> 1) : k_dir;
+        const int k_sl = (lv >= 1 && k_dir >= 2 && k_dir < 128 && (k_dir + 1) <= max_k_s
+                          && m67->band_has_slow[lv] > 0) ? 1 : 0;
+        int nxt_n = 0;
         const int64_t c_off = ta->lvl_offsets[lv - 1], p_off = ta->lvl_offsets[lv];
-        for (int pass = 0; pass < k_dir + k_sl && kept_cnt < cur_n; ++pass) {
-            const bool use_sl = (pass >= k_dir);
-            int bi_best = -1; float bv = -INFINITY;
-            for (int i = 0; i < cur_n; ++i) {
-                const float v = use_sl ? cur_s[i] : cur_u[i];
-                if (v > bv) { bv = v; bi_best = i; }
-            }
-            if (bi_best < 0) break;
-            const int64_t loc = (int64_t)cur_id[bi_best] - p_off;
-            if (lane == 0) {
-                cur_u[bi_best] = -INFINITY; cur_s[bi_best] = -INFINITY;
-                if (nxt_n + 2 <= 128) {
-                    nxt_id[nxt_n] = (int32_t)(c_off + (loc << 1));
-                    nxt_id[nxt_n + 1] = (int32_t)(c_off + (loc << 1) + 1);
+        if (lane == 0) {
+            int kept_cnt = 0;
+            for (int pass = 0; pass < k_dir + k_sl && kept_cnt < cur_n; ++pass) {
+                int bi_best = -1; float bv = -INFINITY;
+                for (int i = 0; i < cur_n; ++i) {
+                    const float v = (pass < k_bx) ? cur_u[i] : ((pass < k_dir) ? cl_u[i] : cur_s[i]);
+                    if (v > bv) { bv = v; bi_best = i; }
                 }
+                if (bi_best < 0 || nxt_n + 2 > 540) break;
+                const int64_t loc = (int64_t)cur_id[bi_best] - p_off;
+                cur_u[bi_best] = -INFINITY; cur_s[bi_best] = -INFINITY; cl_u[bi_best] = -INFINITY;
+                const int32_t ch = (int32_t)(c_off + (loc << 1));
+                nxt_id[nxt_n] = ch; nxt_id[nxt_n + 1] = ch + 1; nxt_n += 2;
+                ++kept_cnt;
             }
-            if (nxt_n + 2 <= 128) nxt_n += 2;
-            ++kept_cnt;
+            for (int i = 0; i < cur_n; ++i) if (isfinite(cur_u[i]) && cl_n < 1024) cl_out[1 + (cl_n++)] = cur_id[i];
         }
-        __syncwarp();
-        for (int i = 0; i < cur_n; ++i) {
-            if (isfinite(cur_u[i]) && cl_n < 127) { if (lane == 0) cl_out[1 + cl_n] = cur_id[i]; ++cl_n; }
-        }
+        nxt_n = __shfl_sync(0xffffffffu, nxt_n, 0); cl_n = __shfl_sync(0xffffffffu, cl_n, 0);
         int32_t* tmp_p = cur_id; cur_id = nxt_id; nxt_id = tmp_p; cur_n = nxt_n;
         __syncwarp();
     }
-    while (rem_pos < n_rem_pages && cur_n < 128) {
+    while (rem_pos < n_rem_pages && cur_n < 544) {
         if (lane == 0) cur_id[cur_n] = (int32_t)(ta->lvl_offsets[0] + rem_pos); ++cur_n; ++rem_pos;
     }
     __syncwarp();
     for (int i = 0; i < cur_n; ++i) {
-        const float3 sc = score_node_u67_f32(ta, m67, n_base, (int64_t)cur_id[i], 0, lane, qp, attn_scale, q_norm);
-        if (lane == 0) { cur_u[i] = sc.x; cur_s[i] = sc.z; }
+        const int64_t nid = (int64_t)cur_id[i];
+        const float3 sc = score_node_u67_f32(ta, m67, n_base, nid, 0, lane, qp, attn_scale, q_norm);
+        const float ut = hyb ? tighten_u66_f32(ta, nid, n_base, lane, sc.x, q_norm, qp_l, q_anc, a_norm, b_norm) : sc.x;
+        if (lane == 0) { cur_u[i] = sc.z; cur_s[i] = sc.z; cl_u[i] = ut; }
     }
     __syncwarp();
-    for (int k = 0; k < b_cap && k < cur_n; ++k) {
-        int bi_best = -1; float bv = -INFINITY;
-        for (int i = 0; i < cur_n; ++i) { if (cur_u[i] > bv) { bv = cur_u[i]; bi_best = i; } }
-        if (bi_best < 0) break;
-        const float bx_k = cur_s[bi_best], mn = fmaxf(m_open_lo, bx_k);
-        const float ao = isfinite(m_open_lo) ? __expf(m_open_lo - mn) : 0.0f;
-        z_open_lo = fmaf(z_open_lo, ao, (float)ta->page_sz * __expf(bx_k - mn));
-        m_open_lo = mn;
-        if (lane == 0) { op_out[1 + op_n] = cur_id[bi_best]; cur_u[bi_best] = -INFINITY; }
-        ++op_n; __syncwarp();
+    if (lane == 0) {
+        const int k_bx0 = hyb ? (b_cap >> 1) : b_cap;
+        for (int k = 0; k < b_cap && k < cur_n; ++k) {
+            int bi_best = -1; float bv = -INFINITY;
+            for (int i = 0; i < cur_n; ++i) {
+                const float v = (k < k_bx0) ? cur_u[i] : cl_u[i];
+                if (v > bv) { bv = v; bi_best = i; }
+            }
+            if (bi_best < 0) break;
+            const float bx_k = cur_s[bi_best], mn = fmaxf(m_open_lo, bx_k);
+            const float ao = isfinite(m_open_lo) ? __expf(m_open_lo - mn) : 0.0f;
+            z_open_lo = fmaf(z_open_lo, ao, (float)ta->page_sz * __expf(bx_k - mn));
+            m_open_lo = mn;
+            op_out[1 + (op_n++)] = cur_id[bi_best]; cur_u[bi_best] = -INFINITY; cl_u[bi_best] = -INFINITY;
+        }
+        for (int i = 0; i < cur_n; ++i) if (isfinite(cur_u[i]) && cl_n < 1024) cl_out[1 + (cl_n++)] = cur_id[i];
     }
-    for (int i = 0; i < cur_n; ++i) {
-        if (isfinite(cur_u[i]) && cl_n < 127) { if (lane == 0) cl_out[1 + cl_n] = cur_id[i]; ++cl_n; }
-    }
+    op_n = __shfl_sync(0xffffffffu, op_n, 0); cl_n = __shfl_sync(0xffffffffu, cl_n, 0);
+    m_open_lo = __shfl_sync(0xffffffffu, m_open_lo, 0); z_open_lo = __shfl_sync(0xffffffffu, z_open_lo, 0);
     __syncwarp();
     for (int i = 0; i < cl_n; ++i) {
         const int64_t nid = (int64_t)cl_out[1 + i];
         const int lv = node_level_from_id_f32(ta->lvl_offsets, num_levels, nid);
         const float3 sc = score_node_u67_f32(ta, m67, n_base, nid, lv, lane, qp, attn_scale, q_norm);
-        if (lane == 0) { cl_u[i] = sc.x; cl_bx[i] = sc.z; }
+        const float ut = hyb ? tighten_u66_f32(ta, nid, n_base, lane, sc.x, q_norm, qp_l, q_anc, a_norm, b_norm) : sc.x;
+        if (lane == 0) { cl_u[i] = ut; cl_bx[i] = sc.z; }
     }
     __syncwarp();
-    for (int step = 0, n_s2 = min(16, max(0, ta->max_splits)); step < n_s2 && op_n < b_cap && cl_n > 0; ++step) {
-        float m_cl = -INFINITY;
-        for (int i = 0; i < cl_n; ++i) m_cl = fmaxf(m_cl, cl_u[i]);
-        const float m_ref = fmaxf(m_open_lo, m_cl);
-        if (!isfinite(m_ref)) break;
-        float u_cl_hi = 0.0f;
-        for (int i = 0; i < cl_n; ++i)
-            u_cl_hi = fmaf(ta->counts[n_base + (int64_t)cl_out[1 + i]], __expf(fminf(0.0f, cl_u[i] - m_ref)), u_cl_hi);
-        const float l_op_sc = isfinite(m_open_lo) ? (z_open_lo * __expf(fminf(0.0f, m_open_lo - m_ref))) : 0.0f;
-        if (u_cl_hi <= m67->tail_eps * l_op_sc) break;
-        int best_i = -1; float bv = -INFINITY;
-        for (int i = 0; i < cl_n; ++i) {
-            const int lv = node_level_from_id_f32(ta->lvl_offsets, num_levels, (int64_t)cl_out[1 + i]);
-            if ((lv == 0 || cl_n < 127) && cl_u[i] > bv) { bv = cl_u[i]; best_i = i; }
+    for (int step = 0, n_s2 = min(64, max(0, ta->max_splits)); step < n_s2 && op_n < b_cap && cl_n > 0; ++step) {
+        int best_i = -1;
+        if (lane == 0) {
+            float m_cl = -INFINITY;
+            for (int i = 0; i < cl_n; ++i) m_cl = fmaxf(m_cl, cl_u[i]);
+            const float m_ref = fmaxf(m_open_lo, m_cl);
+            if (isfinite(m_ref)) {
+                float u_cl_hi = 0.0f;
+                for (int i = 0; i < cl_n; ++i) {
+                    const float cnt = ta->counts[n_base + (int64_t)cl_out[1 + i]];
+                    u_cl_hi = fmaf(cnt, __expf(fminf(0.0f, cl_u[i] - m_ref)), u_cl_hi);
+                }
+                const float l_op_sc = isfinite(m_open_lo) ? (z_open_lo * __expf(fminf(0.0f, m_open_lo - m_ref))) : 0.0f;
+                if (u_cl_hi > m67->tail_eps * l_op_sc) {
+                    float bv = -INFINITY;
+                    for (int i = 0; i < cl_n; ++i) {
+                        const int lv = node_level_from_id_f32(ta->lvl_offsets, num_levels, (int64_t)cl_out[1 + i]);
+                        const float v = hyb ? cl_u[i] : cl_bx[i];
+                        if ((lv == 0 || cl_n < 1024) && v > bv) { bv = v; best_i = i; }
+                    }
+                }
+            }
         }
+        best_i = __shfl_sync(0xffffffffu, best_i, 0);
         if (best_i < 0) break;
         const int64_t nid = (int64_t)cl_out[1 + best_i];
         const int lv = node_level_from_id_f32(ta->lvl_offsets, num_levels, nid);
         if (lv == 0) {
-            const float bx_k = cl_bx[best_i], mn = fmaxf(m_open_lo, bx_k);
-            const float ao = isfinite(m_open_lo) ? __expf(m_open_lo - mn) : 0.0f;
-            z_open_lo = fmaf(z_open_lo, ao, (float)ta->page_sz * __expf(bx_k - mn));
-            m_open_lo = mn;
             if (lane == 0) {
-                op_out[1 + op_n] = (int32_t)nid;
+                const float bx_k = cl_bx[best_i], mn = fmaxf(m_open_lo, bx_k);
+                const float ao = isfinite(m_open_lo) ? __expf(m_open_lo - mn) : 0.0f;
+                z_open_lo = fmaf(z_open_lo, ao, (float)ta->page_sz * __expf(bx_k - mn));
+                m_open_lo = mn; op_out[1 + op_n] = (int32_t)nid;
                 cl_out[1 + best_i] = cl_out[cl_n]; cl_u[best_i] = cl_u[cl_n - 1]; cl_bx[best_i] = cl_bx[cl_n - 1];
             }
             ++op_n; --cl_n; __syncwarp();
@@ -507,9 +512,14 @@ __device__ __forceinline__ void select_m67_m68_frontier_lists_f32(
             const int64_t ch_l = ta->lvl_offsets[lv - 1] + ((nid - ta->lvl_offsets[lv]) << 1), ch_r = ch_l + 1;
             const float3 scl = score_node_u67_f32(ta, m67, n_base, ch_l, lv - 1, lane, qp, attn_scale, q_norm);
             const float3 scr = score_node_u67_f32(ta, m67, n_base, ch_r, lv - 1, lane, qp, attn_scale, q_norm);
+            float utl = scl.x, utr = scr.x;
+            if (hyb) {
+                utl = tighten_u66_f32(ta, ch_l, n_base, lane, scl.x, q_norm, qp_l, q_anc, a_norm, b_norm);
+                utr = tighten_u66_f32(ta, ch_r, n_base, lane, scr.x, q_norm, qp_l, q_anc, a_norm, b_norm);
+            }
             if (lane == 0) {
-                cl_out[1 + best_i] = (int32_t)ch_l; cl_u[best_i] = scl.x; cl_bx[best_i] = scl.z;
-                cl_out[1 + cl_n] = (int32_t)ch_r; cl_u[cl_n] = scr.x; cl_bx[cl_n] = scr.z;
+                cl_out[1 + best_i] = (int32_t)ch_l; cl_u[best_i] = utl; cl_bx[best_i] = scl.z;
+                cl_out[1 + cl_n] = (int32_t)ch_r; cl_u[cl_n] = utr; cl_bx[cl_n] = scr.z;
             }
             ++cl_n; __syncwarp();
         }
@@ -534,10 +544,8 @@ __device__ __forceinline__ void accum_m67_m68_closed_slice_f32(
     for (int ci = sp_off; ci < n_cl; ci += sp_step) {
         const int64_t nid = (int64_t)cl_lst[1 + ci];
         const int lv = node_level_from_id_f32(ta->lvl_offsets, ta->num_levels, nid);
-        eval_m67_m68_closed_node_f32(
-            ta, m67, nid, lv, (int64_t)hkv, n_base, u_base, hkv, lane, s_rk, qp, attn_scale, q_norm,
-            q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3
-        );
+        eval_m67_m68_closed_node_f32(ta, m67, nid, lv, (int64_t)hkv, n_base, u_base, hkv, lane, s_rk,
+            qp, attn_scale, q_norm, q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
     }
     if (lane == 0) { dst[0] = m_acc; dst[1] = z_acc; }
     if (v4) { dst[2 + d4] = o0; dst[2 + d4 + 1] = o1; dst[2 + d4 + 2] = o2; dst[2 + d4 + 3] = o3; }
@@ -558,36 +566,33 @@ __device__ __forceinline__ void run_m67_m68_sparse_frontier_f32(
     const int64_t n_base = bhkv_idx * ta->n_nodes, u_base = (int64_t)hkv * D_head * ta->rank_r;
     const float q_norm = sqrtf(fmaxf(warp_sum_f32(fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)))), 0.0f));
     const int slot = hq & 2047;
-    select_m67_m68_frontier_lists_f32(
-        ta, m67, n_rem_pages, new_len0, bhkv_idx, slot, b_open, lane,
-        fr_idx_sc, fr_ub_sc, qp, attn_scale, q0, q1, q2, q3
-    );
+    select_m67_m68_frontier_lists_f32(ta, m67, n_rem_pages, new_len0, bhkv_idx, slot, b_open, lane,
+        fr_idx_sc, fr_ub_sc, qp, attn_scale, q0, q1, q2, q3);
     float m_acc = -INFINITY, z_acc = 0.0f, o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
-    accum_exact_range_vec4_f32(0, (int64_t)sink_len, kv_base, D_head, lane, ta->use_int8,
-        ta->k_bf16, ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc,
-        q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
-    accum_exact_range_vec4_f32(loc_start, new_len0, kv_base, D_head, lane, ta->use_int8,
-        ta->k_bf16, ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc,
-        q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
-    const int32_t* op_lst = fr_idx_sc + (int64_t)(4096 + slot) * 144LL;
+    accum_exact_range_vec4_f32(0, (int64_t)sink_len, kv_base, D_head, lane, ta->use_int8, ta->k_bf16,
+        ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc, q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
+    accum_exact_range_vec4_f32(loc_start, new_len0, kv_base, D_head, lane, ta->use_int8, ta->k_bf16,
+        ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc, q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
+    const int32_t* op_lst = fr_idx_sc + (int64_t)(4096 + slot) * 1056LL;
     for (int oi = 0; oi < op_lst[0]; ++oi) {
         const int64_t t0 = (int64_t)sink_len + (int64_t)op_lst[1 + oi] * page_sz;
-        accum_exact_range_vec4_f32(t0, t0 + page_sz, kv_base, D_head, lane, ta->use_int8,
-            ta->k_bf16, ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc,
-            q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
+        accum_exact_range_vec4_f32(t0, t0 + page_sz, kv_base, D_head, lane, ta->use_int8, ta->k_bf16,
+            ta->v_bf16, ta->k_i8, ta->v_i8, ta->k_sc, ta->v_sc, q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3);
     }
-    const int32_t* cl_lst = fr_idx_sc + (int64_t)(6144 + slot) * 144LL;
+    const int32_t* cl_lst = fr_idx_sc + (int64_t)(6144 + slot) * 1056LL;
     for (int ci = 0; ci < cl_lst[0]; ++ci) {
         const int64_t nid = (int64_t)cl_lst[1 + ci];
-        eval_m67_m68_closed_node_f32(
-            ta, m67, nid, node_level_from_id_f32(ta->lvl_offsets, ta->num_levels, nid), bhkv_idx, n_base, u_base,
-            hkv, lane, s_rk, qp, attn_scale, q_norm, q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3
-        );
+        eval_m67_m68_closed_node_f32(ta, m67, nid, node_level_from_id_f32(ta->lvl_offsets, ta->num_levels, nid),
+            bhkv_idx, n_base, u_base, hkv, lane, s_rk, qp, attn_scale, q_norm, q0, q1, q2, q3,
+            m_acc, z_acc, o0, o1, o2, o3);
     }
     const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
+    const float* va = (ta->v_kv_anchor != nullptr) ? (ta->v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
     if (v4) {
-        op[d4] = __float2bfloat16_rn(o0 * inv_z); op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
-        op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z); op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+        const float a0 = va ? va[d4] : 0.f, a1 = va ? va[d4 + 1] : 0.f;
+        const float a2 = va ? va[d4 + 2] : 0.f, a3 = va ? va[d4 + 3] : 0.f;
+        op[d4] = __float2bfloat16_rn(o0 * inv_z + a0); op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z + a1);
+        op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z + a2); op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z + a3);
     }
 }
 '''

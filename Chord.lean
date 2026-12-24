@@ -74,3 +74,6 @@ import Chord.HorizonParityAndEnvelopeCertV80
 import Chord.RoPEPhaseInvariantRetrievalV80
 import Chord.RetrievalBudgetAndTailCertV80
 import Chord.UniversalHubCalibrationV80
+import Chord.AutoregressiveTerminationStabilityV80
+import Chord.AnisotropicOutlierEnvelopeV80
+import Chord.LayerSensitivityProtectionV80

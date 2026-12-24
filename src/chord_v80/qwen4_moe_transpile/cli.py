@@ -276,6 +276,10 @@ def run_safetensors_dir_transpile_v80(
     heal_eval_interval: int = 1,
     cascade_pass4: bool = True,
     absorb_shared_residual: bool = True,
+    use_margin_weighted_gram: bool = False,
+    use_margin_weighted_kl: bool = False,
+    margin_gamma_floor: float = 0.5,
+    margin_hinge_alpha: float = 0.25,
     use_fast_decode: bool = True,
     bench_decode: bool = False,
     save_student_pt: str | Path | None = None,
@@ -331,6 +335,10 @@ def run_safetensors_dir_transpile_v80(
         heal_eval_interval=int(heal_eval_interval),
         cascade_pass4=bool(cascade_pass4),
         absorb_shared_residual=bool(absorb_shared_residual),
+        use_margin_weighted_gram=bool(use_margin_weighted_gram),
+        use_margin_weighted_kl=bool(use_margin_weighted_kl),
+        margin_gamma_floor=float(margin_gamma_floor),
+        margin_hinge_alpha=float(margin_hinge_alpha),
     )
     greedy_samples: list[dict[str, Any]] | None = None
     if real_text_eval and tok_obj is not None:
@@ -394,6 +402,8 @@ def run_safetensors_dir_transpile_v80(
         "ozaki_env": ozaki,
         "slot_schedule": res["slot_allocation"]["slot_allocation"],
         **{k: res[k] for k in res_keys},
+        "use_margin_weighted_gram": bool(res.get("use_margin_weighted_gram", use_margin_weighted_gram)),
+        "use_margin_weighted_kl": bool(res.get("use_margin_weighted_kl", use_margin_weighted_kl)),
         "selective_o6_healing": o6_summary,
         "saved_student_pt": None,
         "greedy_samples": greedy_samples,
@@ -481,7 +491,12 @@ def build_qwen4_arg_parser_v80() -> argparse.ArgumentParser:
         parser.add_argument(flag, type=int, default=dflt)
     parser.add_argument("--heal-lr", type=float, default=3.0e-5)
     parser.add_argument("--ridge-lambda", type=float, default=None)
-    for flag in ("--real-text-eval", "--no-cascade-pass4", "--no-absorb-shared", "--no-fast-decode", "--bench-decode"):
+    parser.add_argument("--margin-gamma-floor", type=float, default=0.5)
+    parser.add_argument("--margin-hinge-alpha", type=float, default=0.25)
+    for flag in (
+        "--real-text-eval", "--no-cascade-pass4", "--no-absorb-shared", "--no-fast-decode",
+        "--bench-decode", "--use-margin-weighted-gram", "--use-margin-weighted-kl",
+    ):
         parser.add_argument(flag, action="store_true")
     return parser
 
@@ -558,6 +573,10 @@ def main_qwen4_moe_transpile_v80(argv: Sequence[str] | None = None) -> int:
             "heal_eval_interval": int(args.heal_eval_interval),
             "cascade_pass4": not bool(args.no_cascade_pass4),
             "absorb_shared_residual": not bool(args.no_absorb_shared),
+            "use_margin_weighted_gram": bool(args.use_margin_weighted_gram),
+            "use_margin_weighted_kl": bool(args.use_margin_weighted_kl),
+            "margin_gamma_floor": float(args.margin_gamma_floor),
+            "margin_hinge_alpha": float(args.margin_hinge_alpha),
             "use_fast_decode": not bool(args.no_fast_decode),
             "bench_decode": bool(args.bench_decode),
         }

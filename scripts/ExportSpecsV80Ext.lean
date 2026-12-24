@@ -24,11 +24,17 @@ policy ledgers, Module `#67` (`RoPEPhaseInvariantRetrievalV80.lean`) frequency-d
 phase-invariant RoPE retrieval envelope policy ledgers, Module `#68`
 (`RetrievalBudgetAndTailCertV80.lean`) sensitivity-optimal per-head `b_open` reallocation,
 certified closed-mass tail stopping, and clipped second-order moment / selective key-precision
-policy ledgers, and Module `#69` (`UniversalHubCalibrationV80.lean`) universal per-head sensitivity
+policy ledgers, Module `#69` (`UniversalHubCalibrationV80.lean`) universal per-head sensitivity
 calibration, finite-sample Hoeffding concentration, calibrated integer KKT / UCB / top-`k`
-mixed-precision stability, and 8-architecture executable `HubModel` / `evalLogits` policy ledgers
-directly from the `trustLevel = 0` compiled `Chord` kernel environment, and verifies master theorem
-presence across all V80 fleet modules `#53`–`#69`.
+mixed-precision stability, and 8-architecture executable `HubModel` / `evalLogits` policy ledgers,
+and Module `#70` (`AutoregressiveTerminationStabilityV80.lean`) autoregressive termination-delimiter
+margin survival, shared periodic copy-induction attractor lock-in, single-token swap obstruction,
+`KL × Horizon` phase transition, and role-weighted vs uniform KLD iso-budget dominance policy
+ledgers, and Module `#71` (`AnisotropicOutlierEnvelopeV80.lean`) anisotropic outlier-channel
+centering, `√p` cross-plane `U67` inflation, `1/|u|` mean-dilution vs calibrated rescue threshold,
+and Hoeffding vs finite-law Bernstein / Davis–Kahan calibration sample-complexity split policy
+ledgers directly from the `trustLevel = 0` compiled `Chord` kernel environment, and verifies
+master theorem presence across all V80 fleet modules `#53`–`#71`.
 -/
 
 namespace ChordExportSpecsV80Ext
@@ -436,6 +442,82 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
   if (u0, u1, u2, u3, u4, u5, u6, u7) != pol69RhsVal then
     throw "Module #69 `policyLedger69` kernel LHS/RHS mismatch"
 
+  -- 12. Verify ALL 39 public named theorems of Module #70 (`AutoregressiveTerminationStabilityV80.lean`)
+  --     and mechanically extract `policyLedger70` via `Kernel.whnf`.
+  let ns70 := `Chord.V80.AutoregressiveTerminationStability
+  let mk70 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns70
+  let req70 : List String := [
+    "marginSurvival70", "linfSurvival70", "pathOsc70", "stepOsc70", "delimiter70",
+    "erosionCutoff70", "attainedCutoff70", "causalLogits70", "prefix70", "cycleLock70",
+    "cycleLinf70", "uniformStop70", "stopLinf70", "swapObstruction70", "strictKernel70",
+    "trajectory70", "pinskerTighter70", "safeIff70", "phaseTransition70", "pathKL70",
+    "horizon70", "roleEffort70", "headEffort70", "twoRole70", "roleWitness70",
+    "biasPath70", "fixedLogits70", "sharpFlip70", "uniformUnsafe70", "split70",
+    "canonicalSpike70", "loopWitness70", "swapLaw70", "universalTerminationBridge70",
+    "eightTerminationStabilityBridge", "eightOperationalTerminationWitness70",
+    "qwen4PairTerminationBridge70", "policyLedger70", "policyCertCoupling70"
+  ]
+  for shortNm in req70 do
+    requireTheorem env (mk70 shortNm)
+
+  let (pol70Lhs, pol70Rhs) ← thmEqSides env (mk70 "policyLedger70")
+  let (t70_0, t70_1, t70_2, t70_3, t70_4, t70_5, t70_6, t70_7) ← kTuple8Nat env pol70Lhs
+  let pol70RhsVal ← kTuple8Nat env pol70Rhs
+  if (t70_0, t70_1, t70_2, t70_3, t70_4, t70_5, t70_6, t70_7) != pol70RhsVal then
+    throw "Module #70 `policyLedger70` kernel LHS/RHS mismatch"
+
+  -- 13. Verify ALL 50 public named theorems of Module #71 (`AnisotropicOutlierEnvelopeV80.lean`)
+  --     and mechanically extract `policyLedger71` via `Kernel.whnf`.
+  let ns71 := `Chord.V80.AnisotropicOutlierEnvelope
+  let mk71 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns71
+  let req71 : List String := [
+    "alignedCollapse71", "anchorElim71", "anchorInversionWitness71", "anchorRms71",
+    "anchorVarianceBound71", "barXFailureNecessity71", "bernsteinMGF71", "bernsteinSampleRatio71",
+    "bernsteinSampling71", "bernsteinSpeedup71", "bernsteinTail71", "boolBernstein71",
+    "calibratedRescueThreshold71", "calibrationRegimeSplit71", "cellTail71", "closedMeet71",
+    "constantAnchor71", "coupledTighten71", "decoupledBarXSufficiency71",
+    "eightAnisotropicOutlierBridge", "envSound71", "feeMono71", "feeTighten71", "meanDilution71",
+    "meanKey71", "multiHeadBernstein71", "operationalWitness71", "perturbation71", "phi68_zero",
+    "plane64Witness71", "planeAxes71", "planeCell71", "planeInflation71", "planeInflationSharp71",
+    "planeL171", "planeWin71", "policyCertCoupling71", "policyLedger71", "projectedError71",
+    "residualGap71", "sharedAnchorLog71", "sharpU67Cell71", "spectralGapBound71",
+    "tailSpectralBound71", "ucbFlatnessWitness71", "ucbSampleIff71", "unalignedBlowup71",
+    "unanchoredInflation71", "universalAnisotropicBridge71", "zeroCenter71"
+  ]
+  for shortNm in req71 do
+    requireTheorem env (mk71 shortNm)
+
+  let (pol71Lhs, pol71Rhs) ← thmEqSides env (mk71 "policyLedger71")
+  let (a71_0, a71_1, a71_2, a71_3, a71_4, a71_5, a71_6, a71_7) ← kTuple8Nat env pol71Lhs
+  let pol71RhsVal ← kTuple8Nat env pol71Rhs
+  if (a71_0, a71_1, a71_2, a71_3, a71_4, a71_5, a71_6, a71_7) != pol71RhsVal then
+    throw "Module #71 `policyLedger71` kernel LHS/RHS mismatch"
+
+  -- 14. Verify ALL 35 public named theorems of Module #72 (`LayerSensitivityProtectionV80.lean`)
+  --     and mechanically extract `policyLedger72` via `Kernel.whnf`.
+  let ns72 := `Chord.V80.LayerSensitivityProtection
+  let mk72 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns72
+  let req72 : List String := [
+    "bitPlaneDominatesPruning72", "bitPlaneOrthogonalInvariance72", "cauchySchwarzGain72",
+    "clampedReLUSq16_le_sq72", "clampedReLUSq16_lipschitz72", "denseDepth32Hub_ready",
+    "diverseDepthShiftedBridge72", "eightLayerProtectionBridge72", "eightRealFeatureWitness72",
+    "expertErrorL1_72", "fixedBandBlindness72", "fixedBandVsKKT72", "kktLayerAllocation72",
+    "orthogonalPruningLowerBound72", "pathIncrement72", "payloadLaw72", "permEquivariant72",
+    "planeBoundL1_le_L2_72", "planeError72", "planeErrorL1_72", "policyCertCoupling72",
+    "policyLedger72", "quantMem72", "quantTag72", "realFeatureSeparation72", "routeGate72",
+    "rowL172", "splitIncrement72", "stageError72", "stageFeaturePropagation72", "stageTag72",
+    "swigluPruningBlindness72", "unitActBounds72", "universalHubLayerProtectionBridge72",
+    "weight72"
+  ]
+  for shortNm in req72 do
+    requireTheorem env (mk72 shortNm)
+
+  let (pol72Lhs, pol72Rhs) ← thmEqSides env (mk72 "policyLedger72")
+  let (l72_0, l72_1, l72_2, l72_3, l72_4, l72_5, l72_6, l72_7) ← kTuple8Nat env pol72Lhs
+  let pol72RhsVal ← kTuple8Nat env pol72Rhs
+  if (l72_0, l72_1, l72_2, l72_3, l72_4, l72_5, l72_6, l72_7) != pol72RhsVal then
+    throw "Module #72 `policyLedger72` kernel LHS/RHS mismatch"
+
   let k1Json : List Json := k1RhsRows.map fun (lvls, closedMax, candMax) =>
     Json.mkObj [
       ("k1_cand_max_b4_b64", jNat candMax),
@@ -445,6 +527,52 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
 
   return Json.mkObj [
     ("adaptive_work_ledger", jArr ledgerJson),
+    ("anisotropic_outlier_envelope_m71_spec", Json.mkObj [
+      ("aligned_collapse_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.alignedCollapse71"),
+      ("all_m71_core_theorems_verified", jBool true),
+      ("anchor_elim_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.anchorElim71"),
+      ("anchor_inversion_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.anchorInversionWitness71"),
+      ("barx_failure_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.barXFailureNecessity71"),
+      ("bernstein_lin_den", jNat a71_6),
+      ("bernstein_sampling_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.bernsteinSampling71"),
+      ("bernstein_var_scale", jNat a71_5),
+      ("calibrated_rescue_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.calibratedRescueThreshold71"),
+      ("calibration_split_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.calibrationRegimeSplit71"),
+      ("certified_family_count", jNat a71_0),
+      ("master_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.eightAnisotropicOutlierBridge"),
+      ("operational_witness_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.operationalWitness71"),
+      ("policy_coupling_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.policyCertCoupling71"),
+      ("ref_planes", jNat a71_1),
+      ("rescue_divisor", jNat a71_3),
+      ("sharp_u67_cell_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.sharpU67Cell71"),
+      ("sqrt_64_inflation", jNat a71_2),
+      ("ucb_factor", jNat a71_4),
+      ("universal_bridge_theorem", jStr "Chord.V80.AnisotropicOutlierEnvelope.universalAnisotropicBridge71"),
+      ("wide_cell_constant_slack_cap", jNat a71_7)
+    ]),
+    ("autoregressive_termination_m70_spec", Json.mkObj [
+      ("all_m70_core_theorems_verified", jBool true),
+      ("bulk_margin_ref", jNat t70_6),
+      ("causal_logits_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.causalLogits70"),
+      ("certified_family_count", jNat t70_0),
+      ("crit_margin_ref", jNat t70_5),
+      ("crit_role_inv_frac", jNat t70_4),
+      ("cycle_linf_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.cycleLinf70"),
+      ("cycle_lock_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.cycleLock70"),
+      ("delimiter_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.delimiter70"),
+      ("head_effort_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.headEffort70"),
+      ("horizon_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.horizon70"),
+      ("linf_margin_factor", jNat t70_1),
+      ("master_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.eightTerminationStabilityBridge"),
+      ("operational_witness_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.eightOperationalTerminationWitness70"),
+      ("pinsker_den", jNat t70_2),
+      ("policy_coupling_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.policyCertCoupling70"),
+      ("qwen4_pair_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.qwen4PairTerminationBridge70"),
+      ("split_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.split70"),
+      ("swap_law_theorem", jStr "Chord.V80.AutoregressiveTerminationStability.swapLaw70"),
+      ("swap_obstruction_min_flips", jNat t70_3),
+      ("wide_cell_constant_slack_cap", jNat t70_7)
+    ]),
     ("rule6_optimal_head_budget_spec", Json.mkObj [
       ("all_m61_core_theorems_verified", jBool true),
       ("allocation_law", jStr "B_i = (B_total / sum_j (J_j * C_j)^(1/(p+1))) * (J_i * C_i)^(1/(p+1))"),
@@ -468,6 +596,9 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
       ("fleet_53_to_67_master_theorems_verified", jBool true),
       ("fleet_53_to_68_master_theorems_verified", jBool true),
       ("fleet_53_to_69_master_theorems_verified", jBool true),
+      ("fleet_53_to_70_master_theorems_verified", jBool true),
+      ("fleet_53_to_71_master_theorems_verified", jBool true),
+      ("fleet_53_to_72_master_theorems_verified", jBool true),
       ("max_open_cap", jNat 16),
       ("min_open_floor", jNat 1),
       ("optimal_head_budget_theorem", jStr "Chord.V80.AttentionAccuracyAndScalingLaw.optimalHeadBudget"),
@@ -557,6 +688,33 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
       ("tilt_floor_den", jNat h4),
       ("wide_cell_constant_slack_cap", jNat h5),
       ("witness_ledger_theorem", jStr "Chord.V80.HorizonParity.witnessLedger66")
+    ]),
+    ("layer_sensitivity_protection_m72_spec", Json.mkObj [
+      ("all_m72_core_theorems_verified", jBool true),
+      ("bitplane_dominates_pruning_theorem", jStr "Chord.V80.LayerSensitivityProtection.bitPlaneDominatesPruning72"),
+      ("bitplane_orthogonal_invariance_theorem", jStr "Chord.V80.LayerSensitivityProtection.bitPlaneOrthogonalInvariance72"),
+      ("bitplane_radix", jNat l72_1),
+      ("cauchy_schwarz_gain_theorem", jStr "Chord.V80.LayerSensitivityProtection.cauchySchwarzGain72"),
+      ("certified_family_count", jNat l72_0),
+      ("diverse_depth_bridge_theorem", jStr "Chord.V80.LayerSensitivityProtection.diverseDepthShiftedBridge72"),
+      ("eight_real_feature_witness_theorem", jStr "Chord.V80.LayerSensitivityProtection.eightRealFeatureWitness72"),
+      ("fixed_band_blindness_theorem", jStr "Chord.V80.LayerSensitivityProtection.fixedBandBlindness72"),
+      ("fixed_band_vs_kkt_theorem", jStr "Chord.V80.LayerSensitivityProtection.fixedBandVsKKT72"),
+      ("kkt_layer_allocation_theorem", jStr "Chord.V80.LayerSensitivityProtection.kktLayerAllocation72"),
+      ("master_theorem", jStr "Chord.V80.LayerSensitivityProtection.eightLayerProtectionBridge72"),
+      ("nibble_max", jNat l72_3),
+      ("orthogonal_pruning_lb_theorem", jStr "Chord.V80.LayerSensitivityProtection.orthogonalPruningLowerBound72"),
+      ("perm_equivariant_theorem", jStr "Chord.V80.LayerSensitivityProtection.permEquivariant72"),
+      ("policy_coupling_theorem", jStr "Chord.V80.LayerSensitivityProtection.policyCertCoupling72"),
+      ("real_feature_separation_theorem", jStr "Chord.V80.LayerSensitivityProtection.realFeatureSeparation72"),
+      ("shared_divisor", jNat l72_4),
+      ("silu_lip_den", jNat l72_6),
+      ("silu_lip_num", jNat l72_5),
+      ("stage_feature_propagation_theorem", jStr "Chord.V80.LayerSensitivityProtection.stageFeaturePropagation72"),
+      ("swiglu_pruning_blindness_theorem", jStr "Chord.V80.LayerSensitivityProtection.swigluPruningBlindness72"),
+      ("universal_bridge_theorem", jStr "Chord.V80.LayerSensitivityProtection.universalHubLayerProtectionBridge72"),
+      ("w8_code_limit", jNat l72_2),
+      ("wide_cell_constant_slack_cap", jNat l72_7)
     ]),
     ("rope_phase_invariant_m67_spec", Json.mkObj [
       ("all_m67_core_theorems_verified", jBool true),

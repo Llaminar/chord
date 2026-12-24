@@ -65,6 +65,8 @@ class Phase2BMegakernelConfigV80:
     envelope_mode: str = "m66"
     tail_eps: float = 0.05
     bennett_closed_cells: bool = True
+    m67_hybrid_routing: bool = False
+    exact_prefill_backend: str = "megakernel_2launch"
     max_regs: int = 80
     threads_per_block: int = 256
     use_cuda_graph: bool = True
@@ -110,6 +112,11 @@ class Phase2BMegakernelConfigV80:
             raise ValueError(f"rope_scaling_factor must be finite and > 0, got {self.rope_scaling_factor}")
         if self.envelope_mode not in ("m66", "m67_m68"):
             raise ValueError(f"envelope_mode must be 'm66' or 'm67_m68', got {self.envelope_mode!r}")
+        if self.exact_prefill_backend not in ("megakernel_2launch", "sdpa_exact_kv"):
+            raise ValueError(
+                f"exact_prefill_backend must be 'megakernel_2launch' or 'sdpa_exact_kv', "
+                f"got {self.exact_prefill_backend!r}"
+            )
         if not math.isfinite(self.tail_eps) or self.tail_eps < 0.0:
             raise ValueError(f"tail_eps must be finite and >= 0, got {self.tail_eps}")
         if self.max_regs < 32 or self.max_regs > 255:

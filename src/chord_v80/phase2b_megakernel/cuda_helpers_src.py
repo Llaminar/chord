@@ -52,7 +52,7 @@ struct Phase2BTreeArgsV80 {
     int8_t *k_i8, *v_i8;
     float *k_sc, *v_sc, *counts, *k_mean, *v_sum, *radius, *rho_perp, *v_norm_max;
     float *r_par, *r_perp, *r_full, *r_proj_hi;
-    const float *u_basis, *w_k_basis, *k_anchor;
+    const float *u_basis, *w_k_basis, *k_anchor, *k_kv_anchor, *v_kv_anchor;
     const int64_t* lvl_offsets;
     const int8_t *slow_mask, *slow_active;
     int H_kv, D_head, Max_T, sink_len, local_win, page_sz, num_levels, n_nodes;

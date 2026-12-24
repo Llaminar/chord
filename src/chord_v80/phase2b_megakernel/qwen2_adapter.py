@@ -20,6 +20,7 @@ from chord_v80.phase2b_megakernel.config import (
     estimate_phase2b_memory_and_roofline_v80,
 )
 from chord_v80.phase2b_megakernel.cuda_megakernel_src import can_use_cuda_megakernel_v80
+from chord_v80.phase2b_megakernel.fast_prefill import run_phase2b_sdpa_exact_prefill_v80
 from chord_v80.phase2b_megakernel.megakernel_ops import (
     Phase2BGraphRunnerV80,
     Phase2BLayerScratchV80,
@@ -131,6 +132,8 @@ class Phase2BQwen2RunnerV80:
             envelope_mode=config.envelope_mode,
             tail_eps=config.tail_eps,
             bennett_closed_cells=config.bennett_closed_cells,
+            m67_hybrid_routing=config.m67_hybrid_routing,
+            exact_prefill_backend=config.exact_prefill_backend,
             max_regs=config.max_regs,
             threads_per_block=config.threads_per_block,
             use_cuda_graph=config.use_cuda_graph,
@@ -245,6 +248,10 @@ class Phase2BQwen2RunnerV80:
             raise ValueError("input_ids must have T >= 1")
         ids_dev = input_ids.to(device=self.device, dtype=torch.int64)
         cur_pos = self.states[0].host_row_lens[0]
+        use_exact = (not self.config.force_sparse) and (cur_pos + t_tot <= self.config.t_cross)
+        if self.config.exact_prefill_backend == "sdpa_exact_kv" and use_exact:
+            last_h_sdpa = run_phase2b_sdpa_exact_prefill_v80(self, ids_dev, chunk_size=chunk_size)
+            return _rmsnorm_final_v80(last_h_sdpa, self.final_norm_w, self.config.rms_eps)
         last_h: Tensor | None = None
         c_sz = t_tot if chunk_size is None else max(1, int(chunk_size))
         pf_sc: Phase2BLayerScratchV80 | None = None

@@ -35,6 +35,12 @@ from chord_v80.hub.specs_v80_policies import (
     M68_REQUIRED_THEOREMS,
     M69_CANONICAL_POLICY_INTS,
     M69_REQUIRED_THEOREMS,
+    M70_CANONICAL_POLICY_INTS,
+    M70_REQUIRED_THEOREMS,
+    M71_CANONICAL_POLICY_INTS,
+    M71_REQUIRED_THEOREMS,
+    M72_CANONICAL_POLICY_INTS,
+    M72_REQUIRED_THEOREMS,
 )
 from chord_v80.hub.specs_v80_policies import (
     validate_attention_accuracy_scaling_law_section as _validate_attention_accuracy_scaling_law_section,
@@ -494,6 +500,30 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
             M69_REQUIRED_THEOREMS,
             "universal_hub_calibration_m69_spec",
             M69_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#70",
+            "Chord.AutoregressiveTerminationStabilityV80",
+            "Chord.V80.AutoregressiveTerminationStability.policyTuple70",
+            M70_REQUIRED_THEOREMS,
+            "autoregressive_termination_m70_spec",
+            M70_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#71",
+            "Chord.AnisotropicOutlierEnvelopeV80",
+            "Chord.V80.AnisotropicOutlierEnvelope.policyTuple71",
+            M71_REQUIRED_THEOREMS,
+            "anisotropic_outlier_envelope_m71_spec",
+            M71_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#72",
+            "Chord.LayerSensitivityProtectionV80",
+            "Chord.V80.LayerSensitivityProtection.policyTuple72",
+            M72_REQUIRED_THEOREMS,
+            "layer_sensitivity_protection_m72_spec",
+            M72_CANONICAL_POLICY_INTS,
         ),
     ):
         if mod_name not in mod_set:

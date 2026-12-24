@@ -26,13 +26,14 @@ from chord_v80.phase2b_megakernel.m67_m68_cert import (
     classify_rope_three_bands_v80,
     compute_rope_frequencies_v80,
 )
+from chord_v80.phase2b_megakernel.observatory_probe import calibrate_kv_anchor_and_basis_v80
 
 __all__ = [
     "CALIBRATION_POLICY_NAME_V80", "AttentionHubProfileV80", "M69CalibrationPolicyV80",
     "M69CalibrationReportV80", "M69IsoPayloadMaskV80", "M69ScheduleBandCheckV80",
     "M69UcbKktAllocationV80", "allocate_m69_ucb_kkt_v80", "calibrate_hub_heads_m69",
-    "extract_attention_hub_profile", "load_m69_calibration_policy_v80",
-    "select_m69_iso_payload_key_mask_v80", "verify_schedule_band_69_v80",
+    "calibrate_kv_anchor_and_basis_v80", "extract_attention_hub_profile",
+    "load_m69_calibration_policy_v80", "select_m69_iso_payload_key_mask_v80", "verify_schedule_band_69_v80",
 ]
 
 CALIBRATION_POLICY_NAME_V80 = "lean_m69_ucb_kkt"
@@ -269,8 +270,9 @@ def allocate_m69_ucb_kkt_v80(
     sens_range: float = 1.0,
     band_half_span: float = 512.0,
     policy: M69CalibrationPolicyV80 | None = None,
+    var_hat: Sequence[float] | Sequence[Sequence[float]] | Tensor | None = None,
 ) -> M69UcbKktAllocationV80:
-    """Exact `#69` Hoeffding multi-head UCB-KKT allocator (`Sampling69`, `ucbKKTRegret69`, `ScheduleBand69`)."""
+    """Exact `#69/#71` multi-head UCB-KKT allocator (Hoeffding + opt-in `#71` Empirical-Bernstein)."""
     pol = load_m69_calibration_policy_v80() if policy is None else policy
     if int(n_cal) < 1:
         raise ValueError(f"n_cal must be >= 1, got {n_cal}")
@@ -278,23 +280,33 @@ def allocate_m69_ucb_kkt_v80(
         raise ValueError(f"delta must be in (0, 1), got {delta}")
     if not math.isfinite(sens_range) or float(sens_range) <= 0.0:
         raise ValueError(f"sens_range must be > 0, got {sens_range}")
-    if isinstance(s_hat, Tensor):
-        flat_hat = [float(x) for x in s_hat.detach().to("cpu").reshape(-1).tolist()]
-    elif len(s_hat) > 0 and isinstance(s_hat[0], Sequence) and not isinstance(s_hat[0], (str, bytes)):
-        flat_hat = [float(x) for row in s_hat for x in row]  # type: ignore[union-attr]
-    else:
-        flat_hat = [float(x) for x in s_hat]  # type: ignore[arg-type]
+    def _flatten_vals(src: Sequence[float] | Sequence[Sequence[float]] | Tensor) -> list[float]:
+        if isinstance(src, Tensor):
+            return [float(x) for x in src.detach().to("cpu").reshape(-1).tolist()]
+        if len(src) > 0 and isinstance(src[0], Sequence) and not isinstance(src[0], (str, bytes)):
+            return [float(x) for row in src for x in row]  # type: ignore[union-attr]
+        return [float(x) for x in src]  # type: ignore[arg-type]
+
+    flat_hat = _flatten_vals(s_hat)
     n_heads = profile.total_heads
     if len(flat_hat) != n_heads:
         raise ValueError(f"Expected {n_heads} sensitivities for profile (L*H), got {len(flat_hat)}")
     clean_hat = [min(float(sens_range), max(0.0, v)) if math.isfinite(v) else 0.0 for v in flat_hat]
 
-    two_sided = float(pol.hoeffding_two_sided_factor)
-    exp_rate = float(pol.hoeffding_exp_rate_and_regret_factor)
-    r_ucb = float(sens_range) * math.sqrt(
-        math.log(two_sided * float(n_heads) / float(delta)) / (exp_rate * float(n_cal))
-    )
-    flat_ucb = [v + r_ucb for v in clean_hat]
+    two_sided, exp_rate = float(pol.hoeffding_two_sided_factor), float(pol.hoeffding_exp_rate_and_regret_factor)
+    log_t = math.log(two_sided * float(n_heads) / float(delta))
+    r_ucb = float(sens_range) * math.sqrt(log_t / (exp_rate * float(n_cal)))
+    if var_hat is not None:
+        flat_var = _flatten_vals(var_hat)
+        if len(flat_var) != n_heads:
+            raise ValueError(f"Expected {n_heads} variances for profile (L*H), got {len(flat_var)}")
+        lin_eb = (2.0 * float(sens_range) * log_t) / (3.0 * float(n_cal))
+        flat_ucb = [
+            clean_hat[i] + min(r_ucb, math.sqrt(2.0 * max(0.0, flat_var[i]) * log_t / float(n_cal)) + lin_eb)
+            for i in range(n_heads)
+        ]
+    else:
+        flat_ucb = [v + r_ucb for v in clean_hat]
 
     alloc_flat = allocate_kkt_head_b_open_v80(
         flat_ucb, target_mean_b_open=int(target_mean_b_open), b_min=int(b_min),
@@ -481,7 +493,7 @@ def _measure_probe_head_sensitivities_v80(
 
 @dataclass(frozen=True)
 class M69CalibrationReportV80:
-    """Complete `#69` Universal Hub calibration artifact with provenance & certified regret bounds."""
+    """Complete `#69/#71` Universal Hub calibration artifact with provenance & certified regret bounds."""
 
     policy: M69CalibrationPolicyV80
     profile: AttentionHubProfileV80
@@ -490,6 +502,7 @@ class M69CalibrationReportV80:
     cal_context_len: int
     seed: int
     elapsed_sec: float
+    anchor_basis_summary: dict[str, Any] | None = None
 
     def to_provenance_dict(self) -> dict[str, Any]:
         flat_b = [b for row in self.allocation.budgets_2d for b in row]
@@ -503,23 +516,14 @@ class M69CalibrationReportV80:
             ),
             reverse=True,
         )[:12]
-        return {
-            "calibration_policy": CALIBRATION_POLICY_NAME_V80,
-            "lean_master_theorem": self.policy.master_theorem,
-            "lean_specs_path": self.policy.specs_path,
-            "lean_specs_sha256": self.policy.specs_sha256,
-            "policy_ledger_69": list(self.policy.as_tuple()),
-            "hub_profile": self.profile.to_dict(),
-            "n_cal": self.allocation.n_cal,
-            "cal_context_len": self.cal_context_len,
-            "delta": self.allocation.delta,
-            "r_ucb": self.allocation.r_ucb,
-            "b_min": self.allocation.b_min,
-            "b_max": self.allocation.b_max,
-            "target_mean_b_open": self.allocation.target_mean_b_open,
-            "total_budget": self.allocation.total_budget,
-            "exponent_p": self.allocation.exponent_p,
-            "ucb_regret_at_z": self.allocation.ucb_regret_at_z,
+        out: dict[str, Any] = {
+            "calibration_policy": CALIBRATION_POLICY_NAME_V80, "lean_master_theorem": self.policy.master_theorem,
+            "lean_specs_path": self.policy.specs_path, "lean_specs_sha256": self.policy.specs_sha256,
+            "policy_ledger_69": list(self.policy.as_tuple()), "hub_profile": self.profile.to_dict(),
+            "n_cal": self.allocation.n_cal, "cal_context_len": self.cal_context_len, "delta": self.allocation.delta,
+            "r_ucb": self.allocation.r_ucb, "b_min": self.allocation.b_min, "b_max": self.allocation.b_max,
+            "target_mean_b_open": self.allocation.target_mean_b_open, "total_budget": self.allocation.total_budget,
+            "exponent_p": self.allocation.exponent_p, "ucb_regret_at_z": self.allocation.ucb_regret_at_z,
             "ucb_regret_uniform_bound": self.allocation.ucb_regret_uniform_bound,
             "ucb_regret_box_bound": self.allocation.ucb_regret_box_bound,
             "schedule_band_69": self.allocation.schedule_band_check.to_dict(),
@@ -530,9 +534,11 @@ class M69CalibrationReportV80:
                     {"layer": li, "head": hi, "s_hat": float(sh), "b_open": int(bo)} for sh, bo, li, hi in ranked
                 ],
             },
-            "seed": self.seed,
-            "elapsed_sec": self.elapsed_sec,
+            "seed": self.seed, "elapsed_sec": self.elapsed_sec,
         }
+        if self.anchor_basis_summary is not None:
+            out["m71_anchor_basis"] = self.anchor_basis_summary
+        return out
 
 
 @torch.no_grad()
@@ -550,24 +556,36 @@ def calibrate_hub_heads_m69(
     apply_to_runner: bool = True,
     prefill_chunk_size: int | None = None,
     policy: M69CalibrationPolicyV80 | None = None,
+    calibrate_anchor_basis: bool = True,
+    anchor_cal_tokens: int = 512,
 ) -> M69CalibrationReportV80:
-    """Fast zero-backprop `#69` Universal Hub calibration (`n_cal` probes, `< 15s` on L4, 0 gradients)."""
+    """Fast zero-backprop `#69/#71` Universal Hub calibration (`k_kv_anchor + W_k` + Empirical-Bernstein UCB-KKT)."""
     t0 = time.perf_counter()
     pol = load_m69_calibration_policy_v80() if policy is None else policy
     profile = extract_attention_hub_profile(runner.model.config)
+    anc_sum: dict[str, Any] | None = None
+    if calibrate_anchor_basis:
+        anc_res = calibrate_kv_anchor_and_basis_v80(
+            runner, tokenizer, cal_tokens=int(anchor_cal_tokens), apply_to_runner=apply_to_runner
+        )
+        anc_sum = {
+            k: anc_res[k] for k in ("cal_tokens", "key_rank_r", "mean_anchor_norm", "mean_v_anchor_norm", "elapsed_sec")
+        }
     eff_ctx = min(int(cal_context_len), max(96, int(runner.config.max_seq_len) - 16))
     probes = _build_calibration_probes_v80(tokenizer, n_cal=int(n_cal), cal_context_len=eff_ctx, seed=int(seed))
     accum = torch.zeros((runner.n_layers, runner.num_q_heads), device=runner.device, dtype=torch.float32)
+    accum_sq = torch.zeros_like(accum)
     for token_ids, spans in probes:
         ids_t = torch.tensor([token_ids], device=runner.device, dtype=torch.int64)
-        accum = accum + _measure_probe_head_sensitivities_v80(
-            runner, ids_t, spans, prefill_chunk_size=prefill_chunk_size
-        )
-    s_hat_gpu = (accum / float(len(probes))).clamp(0.0, 1.0)
+        s_i = _measure_probe_head_sensitivities_v80(runner, ids_t, spans, prefill_chunk_size=prefill_chunk_size)
+        accum, accum_sq = accum + s_i, accum_sq + (s_i * s_i)
+    n_p = float(len(probes))
+    s_hat_gpu = (accum / n_p).clamp(0.0, 1.0)
+    var_hat_gpu = ((accum_sq - (accum * accum) / n_p) / float(max(1, len(probes) - 1))).clamp_min(0.0)
     alloc = allocate_m69_ucb_kkt_v80(
         profile, s_hat_gpu, n_cal=len(probes), delta=float(delta), target_mean_b_open=int(runner.config.b_open),
         b_min=int(b_min), b_max=int(b_max), exponent_p=float(exponent_p),
-        band_half_span=0.5 * float(max(1, eff_ctx - 1)), policy=pol,
+        band_half_span=0.5 * float(max(1, eff_ctx - 1)), policy=pol, var_hat=var_hat_gpu,
     )
     iso_mask = select_m69_iso_payload_key_mask_v80(profile, alloc.s_ucb_2d, r_ucb=alloc.r_ucb, policy=pol)
     if apply_to_runner:
@@ -576,4 +594,5 @@ def calibrate_hub_heads_m69(
     return M69CalibrationReportV80(
         policy=pol, profile=profile, allocation=alloc, iso_payload_mask=iso_mask,
         cal_context_len=eff_ctx, seed=int(seed), elapsed_sec=float(time.perf_counter() - t0),
+        anchor_basis_summary=anc_sum,
     )

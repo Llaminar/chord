@@ -358,9 +358,9 @@ def test_megakernel_ops_mocked_cuda_and_graph_runner(monkeypatch: pytest.MonkeyP
 
     def _fake_launch_a(*args: Any) -> None:
         launched["a"] += 1
-        row_lens = args[31]
-        h_mid = args[35]
-        t_new = int(args[44])
+        row_lens = args[33]
+        h_mid = args[37]
+        t_new = int(args[46])
         row_lens.add_(t_new)
         h_mid.copy_(args[0].reshape_as(h_mid))
 
@@ -608,6 +608,8 @@ def test_bench_l4_full_branches_mocked(monkeypatch: pytest.MonkeyPatch, capsys: 
             shp = (shp[0], shp[1], 32)
         elif len(shp) == 4 and shp[-1] == 128:
             shp = (shp[0], 2, shp[2], 16)
+        elif shp == (2, 64):
+            shp = (2, 16)
         kw["device"] = cpu_dev
         kw["dtype"] = torch.float32
         return orig_randn(shp, *a, **kw)
@@ -670,7 +672,8 @@ def test_bench_l4_full_branches_mocked(monkeypatch: pytest.MonkeyPatch, capsys: 
     )
 
     st_res = bench_mod.run_phase2b_selftest_v80("cuda", max_regs=80)
-    assert len(st_res["checks"]) == 4 and all(v["pass"] for v in st_res["checks"].values())
+    assert len(st_res["checks"]) == 6 and all(v["pass"] for v in st_res["checks"].values())
+    assert {"bf16_force_sparse_m67_m68", "int8_force_sparse_m67_m68"}.issubset(st_res["checks"].keys())
 
     # 2. run_phase2b_cuda_benchmark_v80 (with prefill_len > 0!)
     b_res = bench_mod.run_phase2b_cuda_benchmark_v80(

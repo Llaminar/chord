@@ -258,9 +258,9 @@ def test_m66_audit_p1_to_p5_regressions_v80() -> None:
     assert "CHORD_GRID_CONST" in CUDA_HELPERS_SRC
     assert "xr0 = fmaf(-z_ri, w0, xr0)" in CUDA_HELPERS_SRC
     assert "const float d0 = q0 - qr0" in CUDA_SPARSE_M63_SRC
-    # P4: full 128-slot frontier capacity (stride 144, <=128 closed nodes)
+    # P4: full frontier capacity (stride 1056 -> <=256 open, <=544 cur, <=1024 closed nodes, 0 silent drops!)
     assert "c_n < 128" in CUDA_SPARSE_M63_SRC
-    assert "2048LL * 144LL" in CUDA_SPARSE_M63_SRC
+    assert "2048LL * 1056LL" in CUDA_SPARSE_M63_SRC
 
     # P2: FP32 cancellation witness k = e_0 + 2^-13 e_1 (BF16/FP32) must NOT yield r_perp = 0 or U_split < true!
     d_h = 8

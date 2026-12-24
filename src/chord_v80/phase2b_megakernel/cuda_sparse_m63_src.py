@@ -479,7 +479,7 @@ __device__ __noinline__ void select_lean_m63_frontier_lists_f32(
     float q0, float q1, float q2, float q3
 ) {
     const float q_norm = sqrtf(fmaxf(warp_sum_f32(fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)))), 0.0f));
-    const int64_t row_s = 2048LL * 144LL, h_off = (int64_t)hq * 144LL;
+    const int64_t row_s = 2048LL * 1056LL, h_off = (int64_t)hq * 1056LL;
     build_m66_frontier_lists_core_f32(
         ta, n_rem_pages, (int64_t)hkv * ta->n_nodes, hkv, b_open, lane, q_norm,
         fr_idx_sc + h_off, fr_idx_sc + row_s + h_off,
@@ -504,7 +504,7 @@ __device__ __noinline__ void run_lean_m63_sparse_frontier_f32(
     const int64_t rem_end = q_pos - ta->local_win + 1;
     const int64_t n_rem_pages = (rem_end > sink_len) ? ((rem_end - sink_len) / page_sz) : 0;
     const int64_t loc_start = sink_len + n_rem_pages * page_sz;
-    const int64_t row_s = 2048LL * 144LL;
+    const int64_t row_s = 2048LL * 1056LL;
     int32_t* __restrict__ out_op = fr_idx_sc + 2 * row_s + w_slot;
     int32_t* __restrict__ out_cl = fr_idx_sc + 3 * row_s + w_slot;
     const float q_norm = sqrtf(fmaxf(warp_sum_f32(fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)))), 0.0f));
@@ -550,11 +550,12 @@ __device__ __noinline__ void run_lean_m63_sparse_frontier_f32(
     }
     const int d4 = lane << 2;
     const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
+    const float* va = (ta->v_kv_anchor != nullptr) ? (ta->v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
     if (d4 + 3 < D_head) {
-        op[d4] = __float2bfloat16_rn(o0 * inv_z);
-        op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
-        op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z);
-        op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+        op[d4] = __float2bfloat16_rn(o0 * inv_z + (va ? va[d4] : 0.0f));
+        op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z + (va ? va[d4 + 1] : 0.0f));
+        op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z + (va ? va[d4 + 2] : 0.0f));
+        op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z + (va ? va[d4 + 3] : 0.0f));
     }
 }
 

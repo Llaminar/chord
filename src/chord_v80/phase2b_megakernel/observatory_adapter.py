@@ -14,7 +14,6 @@ import json
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -24,9 +23,18 @@ from chord_v80.hub.json_strict import dumps_strict_rfc8259
 from chord_v80.phase2b_megakernel import megakernel_ops as _mops
 from chord_v80.phase2b_megakernel import qwen2_adapter as _q2a
 from chord_v80.phase2b_megakernel.config import Phase2BMegakernelConfigV80
-from chord_v80.phase2b_megakernel.hub_calibrator import M69CalibrationReportV80, calibrate_hub_heads_m69
+from chord_v80.phase2b_megakernel.hub_calibrator import (
+    M69CalibrationReportV80,
+    calibrate_hub_heads_m69,
+    calibrate_kv_anchor_and_basis_v80,
+)
 from chord_v80.phase2b_megakernel.m67_m68_cert import _M68_SYM_DIM_V80, allocate_kkt_head_b_open_v80
-from chord_v80.phase2b_megakernel.observatory_probe import collect_phase2b_whitebox_probe_v80
+from chord_v80.phase2b_megakernel.observatory_probe import (
+    HFLongContextSpecV80,
+    collect_phase2b_whitebox_probe_v80,
+    format_observatory_l4_commands_v80,
+    inspect_hf_long_context_config_v80,
+)
 
 __all__ = [
     "HFLongContextSpecV80", "Phase2BObservatoryAdapterV80", "VALID_OBSERVATORY_ARMS_V80",
@@ -36,62 +44,9 @@ __all__ = [
 ]
 
 VALID_OBSERVATORY_ARMS_V80: tuple[str, ...] = (
-    "phase2b_sparse", "phase2b_m67_m68", "phase2b_m69_calibrated", "exact_int8_kv", "exact_bf16",
+    "phase2b_sparse", "phase2b_m67_m68", "phase2b_m69_calibrated",
+    "anchor_centered_int8_kv", "exact_int8_kv", "exact_bf16",
 )
-
-
-@dataclass(frozen=True)
-class HFLongContextSpecV80:
-    """Model-agnostic dynamic inspection of any HF config (native 1M, DCA, YaRN, or standard RoPE)."""
-
-    model_type: str
-    hidden_size: int
-    num_hidden_layers: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    head_dim: int
-    rms_norm_eps: float
-    max_position_embeddings: int
-    rope_theta: float
-    partial_rotary_factor: float
-    rope_scaling_type: str | None
-    rope_scaling_factor: float | None
-    has_dual_chunk_attention: bool
-    dual_chunk_size: int | None
-    dual_local_size: int | None
-    native_1m_capable: bool
-
-
-def inspect_hf_long_context_config_v80(hf_cfg: Any) -> HFLongContextSpecV80:
-    """Dynamically inspect any HF config without hardcoding model constants (strict Rule 7)."""
-    hidden, layers = int(getattr(hf_cfg, "hidden_size", 0)), int(getattr(hf_cfg, "num_hidden_layers", 0))
-    heads = int(getattr(hf_cfg, "num_attention_heads", 0))
-    kv = int(getattr(hf_cfg, "num_key_value_heads", heads))
-    if hidden <= 0 or layers <= 0 or heads <= 0 or kv <= 0:
-        raise ValueError(f"Invalid HF config geometry: hidden={hidden}, layers={layers}, h_q={heads}, h_kv={kv}")
-    max_pos = int(getattr(hf_cfg, "max_position_embeddings", 0))
-    rp_map = raw if isinstance((raw := getattr(hf_cfg, "rope_parameters", None)), Mapping) else {}
-    rs_map = raw if isinstance((raw := getattr(hf_cfg, "rope_scaling", None)), Mapping) else {}
-    raw_theta = rp_map.get("rope_theta", getattr(hf_cfg, "rope_theta", None))
-    sc_map = rp_map if ("rope_type" in rp_map or "factor" in rp_map) else rs_map
-    raw_stype, raw_sfac = sc_map.get("rope_type", sc_map.get("type")), sc_map.get("factor")
-    dca_map = raw if isinstance((raw := getattr(hf_cfg, "dual_chunk_attention_config", None)), Mapping) else {}
-    raw_hd = getattr(hf_cfg, "head_dim", None)
-    return HFLongContextSpecV80(
-        model_type=str(getattr(hf_cfg, "model_type", "unknown")),
-        hidden_size=hidden, num_hidden_layers=layers, num_attention_heads=heads, num_key_value_heads=kv,
-        head_dim=(int(raw_hd) if raw_hd is not None else hidden // heads),
-        rms_norm_eps=float(getattr(hf_cfg, "rms_norm_eps", 1.0e-6)),
-        max_position_embeddings=max_pos,
-        rope_theta=float(raw_theta) if raw_theta is not None else 10_000.0,
-        partial_rotary_factor=float(getattr(hf_cfg, "partial_rotary_factor", 1.0)),
-        rope_scaling_type=str(raw_stype) if raw_stype is not None else None,
-        rope_scaling_factor=float(raw_sfac) if raw_sfac is not None else None,
-        has_dual_chunk_attention=bool(dca_map),
-        dual_chunk_size=int(dca_map["chunk_size"]) if "chunk_size" in dca_map else None,
-        dual_local_size=int(dca_map["local_size"]) if "local_size" in dca_map else None,
-        native_1m_capable=(max_pos >= 1_000_000),
-    )
 
 
 def recommend_prefill_chunk_v80(context_len: int, explicit_chunk: int = 0) -> int | None:
@@ -168,7 +123,8 @@ class _ArmTimerV80:
             self._t1 = time.perf_counter()
 
     def finish(
-        self, gen: list[Tensor], *, state_bytes: int, launches_per_layer: int, total_graph_nodes: int
+        self, gen: list[Tensor], *, state_bytes: int, launches_per_layer: int, total_graph_nodes: int,
+        prefill_backend: str | None = None,
     ) -> dict[str, Any]:
         if self.use_ev:
             ev2 = torch.cuda.Event(True)
@@ -181,14 +137,18 @@ class _ArmTimerV80:
             pf_ms = max(1.0e-6, (self._t1 - self._t0) * 1.0e3)
             dec_ms, peak_gib = max(1.0e-6, (time.perf_counter() - self._t1) * 1.0e3), 0.0
         gen_ids = torch.cat(gen, dim=1)
-        return {
+        out: dict[str, Any] = {
             "generated_ids": gen_ids,
             "gen_lengths": torch.tensor([int(gen_ids.size(1))], device=gen_ids.device, dtype=torch.int64),
             "prefill_ms": pf_ms, "decode_ms": dec_ms,
             "decode_tok_per_s": float(max(0, int(gen_ids.size(1)) - 1)) / (dec_ms / 1.0e3),
             "peak_vram_gib": peak_gib, "state_vram_gib": float(state_bytes) / float(1024**3),
-            "launches_per_layer": int(launches_per_layer), "total_graph_nodes": int(total_graph_nodes),
+            "launches_per_layer": int(launches_per_layer), "decode_launches_per_layer": int(launches_per_layer),
+            "total_graph_nodes": int(total_graph_nodes),
         }
+        if prefill_backend is not None:
+            out["prefill_backend"] = str(prefill_backend)
+        return out
 
 
 class Phase2BObservatoryAdapterV80:
@@ -202,24 +162,29 @@ class Phase2BObservatoryAdapterV80:
         release_source_qkv: bool = True, envelope_mode: str = "m66", tail_eps: float = 0.05,
         bennett_closed_cells: bool = True, cal_n_probes: int = 16, cal_context_len: int = 1024,
         cal_delta: float = 0.05, cal_b_min: int = 4, cal_b_max: int = 96, cal_seed: int = 20260919,
+        prefill_force_sparse: bool = False, m67_hybrid_routing: bool = False,
+        exact_prefill_backend: str = "sdpa_exact_kv",
     ) -> None:
-        self.model, self.tokenizer = model, tokenizer
-        self.spec = inspect_hf_long_context_config_v80(model.config)
+        self.model, self.tokenizer, self.spec = model, tokenizer, inspect_hf_long_context_config_v80(model.config)
         self.prefill_chunk, self.release_source_qkv = int(prefill_chunk), bool(release_source_qkv)
-        self._head_b_open_arg, self._source_qkv_released = head_b_open, False
+        self.prefill_force_sparse, self._head_b_open_arg, self._source_qkv_released = (
+            bool(prefill_force_sparse), head_b_open, False
+        )
         self._runner: _q2a.Phase2BQwen2RunnerV80 | None = None
-        self.cal_n_probes, self.cal_context_len = int(cal_n_probes), int(cal_context_len)
+        self.cal_n_probes, self.cal_context_len, self.cal_seed = int(cal_n_probes), int(cal_context_len), int(cal_seed)
         self.cal_delta, self.cal_b_min, self.cal_b_max = float(cal_delta), int(cal_b_min), int(cal_b_max)
-        self.cal_seed = int(cal_seed)
         self._m69_report: M69CalibrationReportV80 | None = None
         self._m69_active, self._base_head_b_open_2d = False, None
+        self._base_wk_bases: list[Tensor] | None = None
+        self._anchor_cal: dict[str, Any] | None = None
         self.base_config = Phase2BMegakernelConfigV80(
             max_seq_len=max(int(max_seq_len), 256), min_cross_level=int(min_cross_level), b_open=int(b_open),
             beam_width=int(beam_width), max_splits=int(max_splits), t_cross=int(t_cross),
             force_sparse=bool(force_sparse), kv_quant=str(kv_quant), max_regs=int(max_regs),
             use_cuda_megakernel=bool(use_cuda_megakernel), use_cuda_graph=bool(use_cuda_graph),
             envelope_mode=str(envelope_mode), tail_eps=float(tail_eps),
-            bennett_closed_cells=bool(bennett_closed_cells),
+            bennett_closed_cells=bool(bennett_closed_cells), m67_hybrid_routing=bool(m67_hybrid_routing),
+            exact_prefill_backend=str(exact_prefill_backend),
         )
 
     @property
@@ -230,12 +195,9 @@ class Phase2BObservatoryAdapterV80:
         want = self.base_config.envelope_mode if envelope_mode is None else str(envelope_mode)
         if self._runner is None:
             dev, raw = self.device, self._head_b_open_arg
-            hbo_t = (
-                None if raw is None else (
-                    raw.to(device=dev, dtype=torch.int32)
-                    if isinstance(raw, Tensor)
-                    else torch.tensor(list(raw), device=dev, dtype=torch.int32)
-                )
+            hbo_t = None if raw is None else (
+                raw.to(device=dev, dtype=torch.int32)
+                if isinstance(raw, Tensor) else torch.tensor(list(raw), device=dev, dtype=torch.int32)
             )
             cfg0 = dataclasses.replace(self.base_config, envelope_mode=want)
             self._runner = _q2a.Phase2BQwen2RunnerV80(
@@ -283,40 +245,87 @@ class Phase2BObservatoryAdapterV80:
         pf_ck = recommend_prefill_chunk_v80(int(ids.size(1)), self.prefill_chunk)
         runner.reset()
         timer = _ArmTimerV80(runner.device)
-        h_last = runner.prefill(ids, chunk_size=pf_ck)
-        next_tok = _q2a._chunked_argmax_lm_head_v80(h_last[:, 0, :], runner.lm_head).unsqueeze(1)
-        timer.mark_prefill_done()
-        gen = [next_tok]
-        for _ in range(max(0, int(max_new_tokens) - 1)):
-            if int(next_tok[0, 0].item()) in eos_set:
-                break
-            h_step = runner.decode_step(next_tok)
-            next_tok = _q2a._chunked_argmax_lm_head_v80(h_step[:, 0, :], runner.lm_head).unsqueeze(1)
-            gen.append(next_tok)
+        orig_cfg = runner.config
+        m66_clamp = (mode == "m66") and (orig_cfg.beam_width > 6) and (orig_cfg.max_splits <= 112)
+        run_cfg = dataclasses.replace(orig_cfg, beam_width=6) if m66_clamp else orig_cfg
+        try:
+            if m66_clamp:
+                runner.graph_runner.config = run_cfg
+                runner.graph_runner.reset_graph()
+            runner.config = (
+                run_cfg
+                if self.prefill_force_sparse
+                else dataclasses.replace(run_cfg, t_cross=run_cfg.max_seq_len + 1, force_sparse=False)
+            )
+            h_last = runner.prefill(ids, chunk_size=pf_ck)
+            runner.config = run_cfg
+            next_tok = _q2a._chunked_argmax_lm_head_v80(h_last[:, 0, :], runner.lm_head).unsqueeze(1)
+            timer.mark_prefill_done()
+            gen = [next_tok]
+            for _ in range(max(0, int(max_new_tokens) - 1)):
+                if int(next_tok[0, 0].item()) in eos_set:
+                    break
+                h_step = runner.decode_step(next_tok)
+                next_tok = _q2a._chunked_argmax_lm_head_v80(h_step[:, 0, :], runner.lm_head).unsqueeze(1)
+                gen.append(next_tok)
+        finally:
+            runner.config = orig_cfg
+            if m66_clamp:
+                runner.graph_runner.config = orig_cfg
+                runner.graph_runner.reset_graph()
+        pf_be = "megakernel_2launch" if self.prefill_force_sparse else orig_cfg.exact_prefill_backend
         return timer.finish(
             gen, state_bytes=runner.state_nbytes(), launches_per_layer=runner.graph_runner.launches_per_layer,
-            total_graph_nodes=runner.graph_runner.total_graph_nodes,
+            total_graph_nodes=runner.graph_runner.total_graph_nodes, prefill_backend=pf_be,
         )
 
     def _restore_base_head_b_open(self) -> None:
-        if self._m69_active and self._runner is not None and self._base_head_b_open_2d is not None:
+        if self._runner is None:
+            return
+        if self._m69_active and self._base_head_b_open_2d is not None:
             self._runner.set_all_head_b_open(self._base_head_b_open_2d)
             self._m69_active = False
+        if self._base_wk_bases is not None:
+            for st, wk0 in zip(self._runner.states, self._base_wk_bases, strict=True):
+                st.k_kv_anchor.zero_()
+                st.v_kv_anchor.zero_()
+                st.w_k_basis.copy_(wk0)
+
+    def ensure_kv_anchor_calibration(self) -> dict[str, Any]:
+        """Fit (once) and apply causal `#71` `(k_kv_anchor, v_kv_anchor, W_k)` (`0` backprop, KV centering)."""
+        runner = self.ensure_phase2b_runner()
+        if self._base_wk_bases is None:
+            self._base_wk_bases = [st.w_k_basis.detach().clone() for st in runner.states]
+        if self._anchor_cal is None:
+            self._anchor_cal = calibrate_kv_anchor_and_basis_v80(runner, self.tokenizer, apply_to_runner=True)
+        else:
+            for st, anc, v_anc, wk in zip(
+                runner.states, self._anchor_cal["anchors"], self._anchor_cal["v_anchors"],
+                self._anchor_cal["bases"], strict=True,
+            ):
+                st.k_kv_anchor.copy_(anc)
+                st.v_kv_anchor.copy_(v_anc)
+                st.k_anchor.zero_()
+                st.w_k_basis.copy_(wk)
+        return self._anchor_cal
 
     def ensure_m69_calibration(self) -> M69CalibrationReportV80:
-        """Run (once) and apply sealed Lean `#69` Universal Hub UCB-KKT per-head calibration in place."""
+        """Run (once) and apply `#69/#71` `(k_kv_anchor, W_k)` + Empirical-Bernstein UCB-KKT calibration."""
         runner = self.ensure_phase2b_runner(envelope_mode="m67_m68")
         if self._base_head_b_open_2d is None:
             self._base_head_b_open_2d = [
                 [int(v) for v in row.detach().to("cpu").tolist()] for row in runner.graph_runner.head_b_open_per_layer
             ]
+        anc_res = self.ensure_kv_anchor_calibration()
         if self._m69_report is None:
-            self._m69_report = calibrate_hub_heads_m69(
+            rep = calibrate_hub_heads_m69(
                 runner, self.tokenizer, n_cal=self.cal_n_probes, cal_context_len=self.cal_context_len,
                 delta=self.cal_delta, b_min=self.cal_b_min, b_max=self.cal_b_max, seed=self.cal_seed,
-                apply_to_runner=True,
+                apply_to_runner=True, calibrate_anchor_basis=False,
                 prefill_chunk_size=recommend_prefill_chunk_v80(self.cal_context_len, self.prefill_chunk),
             )
+            anc_ks = ("cal_tokens", "key_rank_r", "mean_anchor_norm", "mean_v_anchor_norm", "elapsed_sec")
+            self._m69_report = dataclasses.replace(rep, anchor_basis_summary={k: anc_res[k] for k in anc_ks})
         elif not self._m69_active:
             runner.set_all_head_b_open([list(row) for row in self._m69_report.allocation.budgets_2d])
         self._m69_active = True
@@ -330,8 +339,7 @@ class Phase2BObservatoryAdapterV80:
         del pad_token_id
         self._restore_base_head_b_open()
         return self._generate_phase2b_mode(
-            "m66", input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id
-        )
+            "m66", input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id)
 
     @torch.no_grad()
     def generate_phase2b_m67_m68(
@@ -341,8 +349,7 @@ class Phase2BObservatoryAdapterV80:
         del pad_token_id
         self._restore_base_head_b_open()
         return self._generate_phase2b_mode(
-            "m67_m68", input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id
-        )
+            "m67_m68", input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id)
 
     @torch.no_grad()
     def generate_phase2b_m69_calibrated(
@@ -352,8 +359,20 @@ class Phase2BObservatoryAdapterV80:
         del pad_token_id
         self.ensure_m69_calibration()
         return self._generate_phase2b_mode(
-            "m67_m68", input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id
-        )
+            "m67_m68", input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id)
+
+    @torch.no_grad()
+    def generate_anchor_centered_int8_kv(
+        self, input_ids: Tensor, attention_mask: Tensor | None = None, *, max_new_tokens: int = 32,
+        eos_token_id: int | Sequence[int] | None = None, pad_token_id: int = 0,
+    ) -> dict[str, Any]:
+        del pad_token_id
+        self.ensure_kv_anchor_calibration()
+        try:
+            return self._generate_exact_kv_impl(
+                input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id)
+        finally:
+            self._restore_base_head_b_open()
 
     @torch.no_grad()
     def generate_exact_int8_kv(
@@ -361,6 +380,15 @@ class Phase2BObservatoryAdapterV80:
         eos_token_id: int | Sequence[int] | None = None, pad_token_id: int = 0,
     ) -> dict[str, Any]:
         del pad_token_id
+        self._restore_base_head_b_open()
+        return self._generate_exact_kv_impl(
+            input_ids, attention_mask, max_new_tokens=max_new_tokens, eos_token_id=eos_token_id)
+
+    @torch.no_grad()
+    def _generate_exact_kv_impl(
+        self, input_ids: Tensor, attention_mask: Tensor | None = None, *, max_new_tokens: int = 32,
+        eos_token_id: int | Sequence[int] | None = None,
+    ) -> dict[str, Any]:
         ids = _strip_left_padding_b1_v80(input_ids, attention_mask)
         runner, eos_set = self.ensure_phase2b_runner(), _normalize_eos_ids_v80(eos_token_id)
         pf_ck = recommend_prefill_chunk_v80(int(ids.size(1)), self.prefill_chunk)
@@ -372,7 +400,12 @@ class Phase2BObservatoryAdapterV80:
         ids_dev = ids.to(device=runner.device, dtype=torch.int64)
         t_tot = int(ids_dev.size(1))
         if t_tot > 1:
-            _ = runner.prefill(ids_dev[:, :-1], chunk_size=pf_ck)
+            orig_cfg = runner.config
+            try:
+                runner.config = ex_cfg
+                _ = runner.prefill(ids_dev[:, :-1], chunk_size=pf_ck)
+            finally:
+                runner.config = orig_cfg
         cur_tok, cur_pos, lay0 = ids_dev[:, -1:], t_tot - 1, runner.layer_weights[0]
         sc1 = _mops.Phase2BLayerScratchV80.allocate(
             max_m=1, d_model=runner.d_model, q_dim=lay0.q_dim, d_ff=lay0.d_ff, device=runner.device,
@@ -394,7 +427,10 @@ class Phase2BObservatoryAdapterV80:
                 timer.mark_prefill_done()
             if int(cur_tok[0, 0].item()) in eos_set:
                 break
-        return timer.finish(gen, state_bytes=runner.state_nbytes(), launches_per_layer=2, total_graph_nodes=0)
+        return timer.finish(
+            gen, state_bytes=runner.state_nbytes(), launches_per_layer=2, total_graph_nodes=0,
+            prefill_backend=runner.config.exact_prefill_backend,
+        )
 
     @torch.no_grad()
     def generate_exact_bf16(
@@ -403,9 +439,7 @@ class Phase2BObservatoryAdapterV80:
     ) -> dict[str, Any]:
         del pad_token_id
         if self._source_qkv_released:
-            raise RuntimeError(
-                "exact_bf16 HF SDPA arm must run BEFORE phase2b_sparse when release_source_qkv=True."
-            )
+            raise RuntimeError("exact_bf16 HF SDPA arm must run BEFORE phase2b_sparse when release_source_qkv=True.")
         ids = _strip_left_padding_b1_v80(input_ids, attention_mask).to(device=self.device, dtype=torch.int64)
         eos_set, timer, pkv = _normalize_eos_ids_v80(eos_token_id), _ArmTimerV80(self.device), None
         t_tot = int(ids.size(1))
@@ -432,11 +466,11 @@ class Phase2BObservatoryAdapterV80:
                 step = self.model(input_ids=next_tok, past_key_values=pkv, use_cache=True)
                 pkv, next_tok = step.past_key_values, step.logits[:, -1:, :].argmax(dim=-1)
                 gen.append(next_tok)
-            kv_b = (
-                2 * self.spec.num_hidden_layers * self.spec.num_key_value_heads * self.spec.head_dim
-                * (t_tot + len(gen)) * int(next(self.model.parameters()).element_size())
+            kv_b = (2 * self.spec.num_hidden_layers * self.spec.num_key_value_heads * self.spec.head_dim
+                    * (t_tot + len(gen)) * int(next(self.model.parameters()).element_size()))
+            return timer.finish(
+                gen, state_bytes=kv_b, launches_per_layer=0, total_graph_nodes=0, prefill_backend="hf_sdpa"
             )
-            return timer.finish(gen, state_bytes=kv_b, launches_per_layer=0, total_graph_nodes=0)
         finally:
             del pkv
             if timer.use_ev:
@@ -456,6 +490,7 @@ class Phase2BObservatoryAdapterV80:
             "exact_bf16": self.generate_exact_bf16, "phase2b_sparse": self.generate_phase2b_sparse,
             "phase2b_m67_m68": self.generate_phase2b_m67_m68,
             "phase2b_m69_calibrated": self.generate_phase2b_m69_calibrated,
+            "anchor_centered_int8_kv": self.generate_anchor_centered_int8_kv,
             "exact_int8_kv": self.generate_exact_int8_kv,
         }
         return {a: disp[a] for a in ordered}
@@ -484,53 +519,24 @@ class Phase2BObservatoryAdapterV80:
         return _diag
 
 
-def format_observatory_l4_commands_v80(
-    *, model_id: str = "Qwen/Qwen2.5-7B-Instruct-1M", context_lens: Sequence[int] = (8192, 16384, 32768, 65536, 131072),
-    output_json: str = "benchmarks/v7_0_transport/l4_v80_phase2b_1m_observatory.json",
-) -> dict[str, str]:
-    """Return exact live-L4 CLI commands for 8K->128K Retrieval Observatory on native 1M or standard models."""
-    lens_csv = ",".join(str(int(c)) for c in context_lens)
-    base = (
-        "PYTHONPATH=src python3 -B -m chord_v80.phase2b_megakernel.observatory_adapter "
-        f"--model-id {model_id} --context-lens {lens_csv} --kv-quant int8 --b-open 32 --beam-width 4 "
-        f"--max-splits 112 --min-cross-level 4 --whitebox-probe --output-json {output_json}"
-    )
-    return {
-        "native_1m_full_3arm": f"{base} --arms exact_bf16,phase2b_sparse,exact_int8_kv --n-per-regime 5",
-        "native_1m_128k_l4_safe": f"{base} --arms phase2b_sparse,exact_int8_kv --n-per-regime 3 --release-source-qkv",
-        "native_1m_m67_m68_4arm": (
-            f"{base} --arms exact_bf16,phase2b_sparse,phase2b_m67_m68,exact_int8_kv --n-per-regime 3"
-        ),
-        "native_1m_m67_m68_128k": (
-            f"{base} --arms phase2b_sparse,phase2b_m67_m68,exact_int8_kv --n-per-regime 3 --release-source-qkv"
-        ),
-        "native_1m_m69_5arm": (
-            f"{base} --arms exact_bf16,phase2b_sparse,phase2b_m67_m68,phase2b_m69_calibrated,exact_int8_kv"
-            " --n-per-regime 3"
-        ),
-        "native_1m_m69_128k": (
-            f"{base} --arms phase2b_sparse,phase2b_m67_m68,phase2b_m69_calibrated,exact_int8_kv"
-            " --n-per-regime 3 --release-source-qkv"
-        ),
-    }
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Phase 2B #66-#69 Native-1M Retrieval Observatory CLI")
     for flag, tp, df in (
-        ("--model-id", str, "Qwen/Qwen2.5-7B-Instruct-1M"),
-        ("--context-lens", str, "8192,16384,32768,65536,131072"),
+        ("--model-id", str, "Qwen/Qwen2.5-7B-Instruct-1M"), ("--context-lens", str, "8192,16384,32768,65536,131072"),
         ("--arms", str, "phase2b_sparse,exact_int8_kv"),
         ("--regimes", str, "s_niah,mk_niah,decoy_niah,multi_hop_vt,closed_cell_agg"),
-        ("--n-per-regime", int, 5), ("--b-open", int, 32), ("--beam-width", int, 4),
-        ("--max-splits", int, 112), ("--t-cross", int, 4096), ("--min-cross-level", int, 4),
-        ("--yarn-factor", float, 0.0), ("--prefill-chunk", int, 0), ("--tail-eps", float, 0.05),
-        ("--cal-n-probes", int, 16), ("--cal-context-len", int, 1024), ("--cal-delta", float, 0.05),
-        ("--cal-b-min", int, 4), ("--cal-b-max", int, 96), ("--output-json", str, ""),
+        ("--n-per-regime", int, 5), ("--b-open", int, 32), ("--beam-width", int, 4), ("--max-splits", int, 112),
+        ("--t-cross", int, 4096), ("--min-cross-level", int, 4), ("--yarn-factor", float, 0.0),
+        ("--prefill-chunk", int, 0), ("--tail-eps", float, 0.05), ("--cal-n-probes", int, 16),
+        ("--cal-context-len", int, 1024), ("--cal-delta", float, 0.05), ("--cal-b-min", int, 4),
+        ("--cal-b-max", int, 96), ("--output-json", str, ""),
     ):
         parser.add_argument(flag, type=tp, default=df)
     parser.add_argument("--kv-quant", choices=("bf16", "int8"), default="int8")
-    for bflag in ("--release-source-qkv", "--whitebox-probe", "--print-commands"):
+    parser.add_argument("--exact-prefill-backend", choices=("sdpa_exact_kv", "megakernel_2launch"),
+                        default="sdpa_exact_kv")
+    for bflag in ("--release-source-qkv", "--whitebox-probe", "--prefill-force-sparse",
+                  "--m67-hybrid-routing", "--print-commands"):
         parser.add_argument(bflag, action="store_true")
     args = parser.parse_args(argv)
     ctx_lens = [int(x.strip()) for x in args.context_lens.split(",") if x.strip()]
@@ -552,9 +558,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_splits=args.max_splits, t_cross=args.t_cross, min_cross_level=args.min_cross_level,
         prefill_chunk=args.prefill_chunk, release_source_qkv=rel_qkv, envelope_mode=env_mode, tail_eps=args.tail_eps,
         cal_n_probes=args.cal_n_probes, cal_context_len=args.cal_context_len, cal_delta=args.cal_delta,
-        cal_b_min=args.cal_b_min, cal_b_max=args.cal_b_max,
+        cal_b_min=args.cal_b_min, cal_b_max=args.cal_b_max, prefill_force_sparse=args.prefill_force_sparse,
+        m67_hybrid_routing=args.m67_hybrid_routing, exact_prefill_backend=args.exact_prefill_backend,
     )
-    extra_prov: dict[str, Any] = {"hf_long_context_spec": dataclasses.asdict(spec)}
+    extra_prov: dict[str, Any] = {
+        "hf_long_context_spec": dataclasses.asdict(spec),
+        "prefill_backend": ("megakernel_2launch" if args.prefill_force_sparse else args.exact_prefill_backend),
+        "decode_launches_per_layer": 2,
+    }
     if "phase2b_m69_calibrated" in arms:
         extra_prov["calibration_policy"] = "lean_m69_ucb_kkt"
         extra_prov["m69_calibration"] = adapter.ensure_m69_calibration().to_provenance_dict()

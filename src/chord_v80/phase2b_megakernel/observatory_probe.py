@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -25,7 +27,11 @@ from chord_v80.competency_eval.retrieval_diagnostics import (
 )
 from chord_v80.phase2b_megakernel import megakernel_ops as _mops
 from chord_v80.phase2b_megakernel import qwen2_adapter as _q2a
-from chord_v80.phase2b_megakernel.key_envelope import score_tree_nodes_m66_v80, select_m66_frontier_ref_v80
+from chord_v80.phase2b_megakernel.key_envelope import (
+    build_key_envelope_basis_v80,
+    score_tree_nodes_m66_v80,
+    select_m66_frontier_ref_v80,
+)
 from chord_v80.phase2b_megakernel.m67_m68_cert import (
     eval_bennett_closed_cell_m68_v80,
     score_tree_nodes_m67_v80,
@@ -33,7 +39,11 @@ from chord_v80.phase2b_megakernel.m67_m68_cert import (
 )
 from chord_v80.phase2b_megakernel.projected_moments import eval_lean_m63_closed_cell_v80
 
-__all__ = ["PROBE_KV_CHUNK_TOKENS_V80", "collect_phase2b_whitebox_probe_v80"]
+__all__ = [
+    "HFLongContextSpecV80", "PROBE_KV_CHUNK_TOKENS_V80", "calibrate_kv_anchor_and_basis_v80",
+    "collect_phase2b_whitebox_probe_v80", "format_observatory_l4_commands_v80",
+    "inspect_hf_long_context_config_v80",
+]
 
 PROBE_KV_CHUNK_TOKENS_V80: int = 8192
 
@@ -116,6 +126,7 @@ def _compute_sparse_chord_out_and_frontier_v80(
                 op_pg, op_val, cl_nids, cl_val = select_m67_m68_frontier_ref_v80(
                     st, 0, hkvi, n_rem_pg, qv, qn_t, b_op_t, beam_width=sp_cfg.beam_width,
                     max_splits=sp_cfg.max_splits, tail_eps=sp_cfg.tail_eps, base_m=m_acc[hqi], base_z=z_acc[hqi],
+                    hybrid_routing=sp_cfg.m67_hybrid_routing,
                 )
             else:
                 op_pg, op_val, cl_nids, cl_val = select_m66_frontier_ref_v80(
@@ -186,7 +197,8 @@ def _compute_sparse_chord_out_and_frontier_v80(
             y_acc[hqi] = y_acc[hqi] * a_old + torch.matmul(w_pr, y_cell)
             m_acc[hqi] = m_new
 
-    return y_acc / z_acc.clamp_min(1.0e-20).unsqueeze(-1), opened_mask, op_lv0
+    va_q = st.v_kv_anchor.to(device=dev, dtype=torch.float32).repeat_interleave(g_rep, dim=0)
+    return (y_acc / z_acc.clamp_min(1.0e-20).unsqueeze(-1)) + va_q, opened_mask, op_lv0
 
 
 @torch.no_grad()
@@ -223,7 +235,8 @@ def _diagnose_layer_streaming_v80(
         m_run, l_run, out_num = _online_softmax_update_f64_v80(m_run, l_run, out_num, sc_ck, v_ck[0], h_kv, g_rep)
         del k_ck, v_ck, sc_ck
 
-    out_ref = out_num / l_run.clamp_min(1.0e-300).unsqueeze(-1)
+    va_q64 = st.v_kv_anchor.to(device=dev, dtype=torch.float64).repeat_interleave(g_rep, dim=0)
+    out_ref = (out_num / l_run.clamp_min(1.0e-300).unsqueeze(-1)) + va_q64
     lse = m_run + torch.log(l_run.clamp_min(1.0e-300))
     n_tot = torch.zeros((h_q,), device=dev, dtype=torch.float64)
     n_open = torch.zeros((h_q,), device=dev, dtype=torch.float64)
@@ -264,6 +277,8 @@ def _diagnose_layer_streaming_v80(
             rec["decoy_mass_total_bf16"] = float(d_tot[h].item())
             rec["decoy_mass_opened_bf16"] = float(d_open[h].item())
         if has_int8:
+            # Note: streaming probe compares sparse vs exact over the same dequantized INT8 KV cache;
+            # cross-precision BF16-vs-INT8 delta fields are placeholder zeros (not measured in single-cache probe).
             rec.update({
                 "needle_mass_total_int8": float(n_tot[h].item()),
                 "needle_mass_recall_int8": float(n_rec[h].item()),
@@ -323,9 +338,13 @@ def collect_phase2b_whitebox_probe_v80(
         raise ValueError(f"White-box probe requires T >= 2, got T={t_len}")
     runner.reset()
     cfg, q_pos = runner.config, t_len - 1
-    _ = runner.prefill(ids[:, :-1], chunk_size=prefill_chunk_size)
     sp_cfg = dataclasses.replace(cfg, force_sparse=True, use_cuda_graph=False)
     ex_cfg = dataclasses.replace(cfg, t_cross=cfg.max_seq_len + 1, force_sparse=False, use_cuda_graph=False)
+    try:
+        runner.config = ex_cfg
+        _ = runner.prefill(ids[:, :-1], chunk_size=prefill_chunk_size)
+    finally:
+        runner.config = cfg
     x_last = runner.embed_tokens(ids[:, -1:])
     cos_h, sin_h = runner.compute_rope_half(x_last, torch.full((1, 1), q_pos, device=runner.device, dtype=torch.int64))
     x_sp = x_last
@@ -410,3 +429,153 @@ def collect_phase2b_whitebox_probe_v80(
             "envelope_mode": cfg.envelope_mode, "probed_layers": sorted(probe_set),
         },
     )
+
+
+@dataclass(frozen=True)
+class HFLongContextSpecV80:
+    """Model-agnostic dynamic inspection of any HF config (native 1M, DCA, YaRN, or standard RoPE)."""
+
+    model_type: str
+    hidden_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    rms_norm_eps: float
+    max_position_embeddings: int
+    rope_theta: float
+    partial_rotary_factor: float
+    rope_scaling_type: str | None
+    rope_scaling_factor: float | None
+    has_dual_chunk_attention: bool
+    dual_chunk_size: int | None
+    dual_local_size: int | None
+    native_1m_capable: bool
+
+
+def inspect_hf_long_context_config_v80(hf_cfg: Any) -> HFLongContextSpecV80:
+    """Dynamically inspect any HF config without hardcoding model constants (strict Rule 7)."""
+    hidden, layers = int(getattr(hf_cfg, "hidden_size", 0)), int(getattr(hf_cfg, "num_hidden_layers", 0))
+    heads = int(getattr(hf_cfg, "num_attention_heads", 0))
+    kv = int(getattr(hf_cfg, "num_key_value_heads", heads))
+    if hidden <= 0 or layers <= 0 or heads <= 0 or kv <= 0:
+        raise ValueError(f"Invalid HF config geometry: hidden={hidden}, layers={layers}, h_q={heads}, h_kv={kv}")
+    max_pos = int(getattr(hf_cfg, "max_position_embeddings", 0))
+    rp_map = raw if isinstance((raw := getattr(hf_cfg, "rope_parameters", None)), Mapping) else {}
+    rs_map = raw if isinstance((raw := getattr(hf_cfg, "rope_scaling", None)), Mapping) else {}
+    raw_theta = rp_map.get("rope_theta", getattr(hf_cfg, "rope_theta", None))
+    sc_map = rp_map if ("rope_type" in rp_map or "factor" in rp_map) else rs_map
+    raw_stype, raw_sfac = sc_map.get("rope_type", sc_map.get("type")), sc_map.get("factor")
+    dca_map = raw if isinstance((raw := getattr(hf_cfg, "dual_chunk_attention_config", None)), Mapping) else {}
+    raw_hd = getattr(hf_cfg, "head_dim", None)
+    return HFLongContextSpecV80(
+        model_type=str(getattr(hf_cfg, "model_type", "unknown")),
+        hidden_size=hidden, num_hidden_layers=layers, num_attention_heads=heads, num_key_value_heads=kv,
+        head_dim=(int(raw_hd) if raw_hd is not None else hidden // heads),
+        rms_norm_eps=float(getattr(hf_cfg, "rms_norm_eps", 1.0e-6)),
+        max_position_embeddings=max_pos,
+        rope_theta=float(raw_theta) if raw_theta is not None else 10_000.0,
+        partial_rotary_factor=float(getattr(hf_cfg, "partial_rotary_factor", 1.0)),
+        rope_scaling_type=str(raw_stype) if raw_stype is not None else None,
+        rope_scaling_factor=float(raw_sfac) if raw_sfac is not None else None,
+        has_dual_chunk_attention=bool(dca_map),
+        dual_chunk_size=int(dca_map["chunk_size"]) if "chunk_size" in dca_map else None,
+        dual_local_size=int(dca_map["local_size"]) if "local_size" in dca_map else None,
+        native_1m_capable=(max_pos >= 1_000_000),
+    )
+
+
+def format_observatory_l4_commands_v80(
+    *, model_id: str = "Qwen/Qwen2.5-7B-Instruct-1M", context_lens: Sequence[int] = (8192, 16384, 32768, 65536, 131072),
+    output_json: str = "benchmarks/v7_0_transport/l4_v80_phase2b_1m_observatory.json",
+) -> dict[str, str]:
+    """Return exact live-L4 CLI commands for 8K->128K Retrieval Observatory on native 1M or standard models."""
+    lens_csv = ",".join(str(int(c)) for c in context_lens)
+    base = (
+        "PYTHONPATH=src python3 -B -m chord_v80.phase2b_megakernel.observatory_adapter "
+        f"--model-id {model_id} --context-lens {lens_csv} --kv-quant int8 --b-open 64 --beam-width 16 "
+        f"--max-splits 112 --min-cross-level 4 --whitebox-probe --output-json {output_json}"
+    )
+    return {
+        "native_1m_full_3arm": f"{base} --arms exact_bf16,phase2b_sparse,exact_int8_kv --n-per-regime 5",
+        "native_1m_128k_l4_safe": f"{base} --arms phase2b_sparse,exact_int8_kv --n-per-regime 3 --release-source-qkv",
+        "native_1m_m67_m68_4arm": (
+            f"{base} --arms exact_bf16,phase2b_sparse,phase2b_m67_m68,exact_int8_kv --n-per-regime 3"),
+        "native_1m_m67_m68_128k": (
+            f"{base} --arms phase2b_sparse,phase2b_m67_m68,exact_int8_kv --n-per-regime 3 --release-source-qkv"),
+        "native_1m_m69_5arm": (
+            f"{base} --arms exact_bf16,phase2b_sparse,phase2b_m67_m68,phase2b_m69_calibrated,"
+            "anchor_centered_int8_kv,exact_int8_kv --n-per-regime 3"
+        ),
+        "native_1m_m69_128k": (
+            f"{base} --arms phase2b_sparse,phase2b_m67_m68,phase2b_m69_calibrated,"
+            "anchor_centered_int8_kv,exact_int8_kv --n-per-regime 3 --release-source-qkv"
+        ),
+    }
+
+
+@torch.no_grad()
+def calibrate_kv_anchor_and_basis_v80(
+    runner: Any, tokenizer: Any, *, cal_tokens: int = 512, key_rank_r: int | None = None,
+    apply_to_runner: bool = True,
+) -> dict[str, Any]:
+    """Zero-backprop causal calibration of per-layer `(k_kv_anchor, W_k)` on 1 prose window (`#71`, 0 test peeking)."""
+    t0 = time.perf_counter()
+    prose = (
+        " The observatory chronicle documents atmospheric pressure, tidal velocity, geomagnetic inclination, "
+        "ceramic kiln calibration, maritime cartography, and botanical taxonomy across coastal stations."
+    )
+    toks = list(tokenizer.encode(prose, add_special_tokens=False)) or [10, 11, 12, 13, 14, 15, 16, 17]
+    t_goal = max(16, min(int(cal_tokens), max(16, int(runner.config.max_seq_len) - 16)))
+    cal_ids = torch.tensor([[toks[i % len(toks)] for i in range(t_goal)]], device=runner.device, dtype=torch.int64)
+    x = runner.embed_tokens(cal_ids)
+    pos = torch.arange(t_goal, device=runner.device, dtype=torch.int64).unsqueeze(0)
+    cos_h, sin_h = runner.compute_rope_half(x, pos)
+    h_q, h_kv, d_h = runner.num_q_heads, runner.num_kv_heads, runner.head_dim
+    g_rep, rk = h_q // h_kv, int(runner.config.key_rank_r if key_rank_r is None else key_rank_r)
+    skip_s = min(int(runner.config.sink_len), max(0, t_goal - 4))
+    anchors: list[Tensor] = []
+    v_anchors: list[Tensor] = []
+    bases: list[Tensor] = []
+    norms: list[float] = []
+    v_norms: list[float] = []
+    for lay, st in zip(runner.layer_weights, runner.states, strict=True):
+        xn = _mops._rmsnorm_f32_v80(x, lay.rms_attn_w, runner.config.rms_eps)
+        qkv = torch.nn.functional.linear(xn, lay.w_qkv, lay.b_qkv)
+        q = qkv[..., : lay.q_dim].reshape(1, t_goal, h_q, d_h).transpose(1, 2)
+        k = qkv[..., lay.q_dim : lay.q_dim + lay.kv_dim].reshape(1, t_goal, h_kv, d_h).transpose(1, 2)
+        v = qkv[..., lay.q_dim + lay.kv_dim :].reshape(1, t_goal, h_kv, d_h).transpose(1, 2)
+        q_rot, k_rot = _mops._apply_rope_half_v80(q, cos_h, sin_h), _mops._apply_rope_half_v80(k, cos_h, sin_h)
+        k_rem = k_rot[0, :, skip_s:, :].to(torch.float32)
+        k_anc = k_rem.mean(dim=1).contiguous()
+        v_anc = v[0, :, skip_s:, :].to(torch.float32).mean(dim=1).contiguous()
+        wk = build_key_envelope_basis_v80(
+            h_kv, d_h, min(rk, d_h), k_samples=(k_rem - k_anc.unsqueeze(1)), device=runner.device, dtype=st.acc_dtype
+        )
+        anchors.append(k_anc.to(st.acc_dtype))
+        v_anchors.append(v_anc.to(st.acc_dtype))
+        bases.append(wk)
+        norms.append(float(torch.sqrt((k_anc * k_anc).sum(dim=-1).clamp_min(0.0)).mean().item()))
+        v_norms.append(float(torch.sqrt((v_anc * v_anc).sum(dim=-1).clamp_min(0.0)).mean().item()))
+        if apply_to_runner:
+            st.k_kv_anchor.copy_(k_anc.to(st.acc_dtype))
+            st.v_kv_anchor.copy_(v_anc.to(st.acc_dtype))
+            st.k_anchor.zero_()
+            st.w_k_basis.copy_(wk)
+        ao = torch.nn.functional.scaled_dot_product_attention(
+            q_rot, k_rot.repeat_interleave(g_rep, dim=1), v.repeat_interleave(g_rep, dim=1), is_causal=True
+        )
+        h_mid = x + torch.nn.functional.linear(ao.transpose(1, 2).contiguous().reshape(1, t_goal, lay.q_dim), lay.w_o)
+        hn = _mops._rmsnorm_f32_v80(h_mid, lay.rms_mlp_w, runner.config.rms_eps)
+        act = (
+            torch.nn.functional.silu(torch.nn.functional.linear(hn, lay.w_gate).float())
+            * torch.nn.functional.linear(hn, lay.w_up).float()
+        ).to(x.dtype)
+        x = h_mid + torch.nn.functional.linear(act, lay.w_down)
+    if apply_to_runner:
+        runner.graph_runner.reset_graph()
+    return {
+        "anchors": anchors, "v_anchors": v_anchors, "bases": bases, "cal_tokens": t_goal,
+        "key_rank_r": min(rk, d_h), "mean_anchor_norm": (sum(norms) / max(1, len(norms))),
+        "mean_v_anchor_norm": (sum(v_norms) / max(1, len(v_norms))), "elapsed_sec": float(time.perf_counter() - t0),
+    }

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 
-"""Strict schema validators and registries for Chord v8.0 extended policy sections (Modules #53–#68+)."""
+"""Strict schema validators and registries for Chord v8.0 extended policy sections (Modules #53–#70+)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,25 @@ from chord_v80.hub.json_strict import (
     validate_int_list,
     validate_mapping,
 )
+from chord_v80.hub.specs_v80_policies_ext import (
+    M70_CANONICAL_POLICY_INTS as M70_CANONICAL_POLICY_INTS,
+)
+from chord_v80.hub.specs_v80_policies_ext import (
+    M70_REQUIRED_THEOREMS as M70_REQUIRED_THEOREMS,
+)
+from chord_v80.hub.specs_v80_policies_ext import (
+    M71_CANONICAL_POLICY_INTS as M71_CANONICAL_POLICY_INTS,
+)
+from chord_v80.hub.specs_v80_policies_ext import (
+    M71_REQUIRED_THEOREMS as M71_REQUIRED_THEOREMS,
+)
+from chord_v80.hub.specs_v80_policies_ext import (
+    M72_CANONICAL_POLICY_INTS as M72_CANONICAL_POLICY_INTS,
+)
+from chord_v80.hub.specs_v80_policies_ext import (
+    M72_REQUIRED_THEOREMS as M72_REQUIRED_THEOREMS,
+)
+from chord_v80.hub.specs_v80_policies_ext import validate_m70_plus_policy_specs
 from chord_v80.hub.specs_v80_sections import (
     validate_exact_keys,
     validate_exact_keys_int,
@@ -244,12 +263,15 @@ def validate_cert_policy_spec(
 
 
 def validate_attention_accuracy_scaling_law_section(aasl: Mapping[str, Any]) -> None:
-    """Validate Modules #61/#63/#64/#65/#66/#67/#68/#69 ledgers and certified policy specs."""
+    """Validate Modules #61/#63–#72 ledgers and certified policy specs."""
     validate_exact_keys(
         aasl,
         "attention_accuracy_scaling_law_ledgers",
         {
             "adaptive_work_ledger",
+            "anisotropic_outlier_envelope_m71_spec",
+            "autoregressive_termination_m70_spec",
+            "layer_sensitivity_protection_m72_spec",
             "work_targets",
             "rule6_optimal_head_budget_spec",
             "wide_cell_variance_cert_m63_spec",
@@ -316,6 +338,9 @@ def validate_attention_accuracy_scaling_law_section(aasl: Mapping[str, Any]) -> 
         "fleet_53_to_67_master_theorems_verified",
         "fleet_53_to_68_master_theorems_verified",
         "fleet_53_to_69_master_theorems_verified",
+        "fleet_53_to_70_master_theorems_verified",
+        "fleet_53_to_71_master_theorems_verified",
+        "fleet_53_to_72_master_theorems_verified",
         "strict_optimality_verified",
     )
     validate_exact_keys(
@@ -540,3 +565,4 @@ def validate_attention_accuracy_scaling_law_section(aasl: Mapping[str, Any]) -> 
         nonneg_int_keys=("wide_cell_constant_slack_cap",),
         true_flags=("all_m69_core_theorems_verified",),
     )
+    validate_m70_plus_policy_specs(aasl, validate_cert_policy_spec)

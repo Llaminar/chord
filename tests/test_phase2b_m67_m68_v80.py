@@ -176,6 +176,21 @@ def test_m68_kkt_allocation_and_bennett_exact_sandwich_v80() -> None:
         assert bool((log_hi <= u_cap + 1e-10).all().item())
         assert bool((m_ben >= log_lo - 1e-12).all().item() and (m_ben <= log_hi + 1e-12).all().item())
 
+    # Bug #2: Wide closed cell (a + b > 1.0) MUST use log_lo (zero fake exp(+25) blowup!); tight cell uses midpoint.
+    q_w = torch.zeros((2, 16), dtype=torch.float64)
+    q_w[:, 0] = 1.0
+    w_w = torch.eye(16, dtype=torch.float64)[:, :4]
+    cov_w = torch.zeros((2, 10), dtype=torch.float64)
+    cov_w[:, 0] = 1.0
+    vp_w = torch.full((2,), 0.25, dtype=torch.float64)
+    bar_w = torch.tensor([2.0, 2.0], dtype=torch.float64)
+    lo_w = torch.tensor([1.7, -5.0], dtype=torch.float64)
+    hi_w = torch.tensor([2.3, 52.0], dtype=torch.float64)  # row 0: width=0.6 <= 1.0; row 1: width=57.0 > 1.0
+    llo_w, lhi_w, m_w = eval_bennett_closed_cell_m68_v80(q_w, w_w, cov_w, vp_w, bar_w, lo_w, hi_w)
+    assert abs(float(m_w[0].item()) - 0.5 * (float(llo_w[0].item()) + float(lhi_w[0].item()))) < 1e-12
+    assert abs(float(m_w[1].item()) - float(llo_w[1].item())) < 1e-12
+    assert float(m_w[1].item()) < float(bar_w[1].item()) + 1.0  # zero fake +25 nat blowup!
+
 
 def test_m67_m68_tree_soundness_multineedle_and_4dtype_fakecuda_v80(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify U67 0-violation soundness, multi-needle recall, tail early-stop, 4-dtype FakeCUDA, & config errors."""
@@ -232,17 +247,61 @@ def test_m67_m68_tree_soundness_multineedle_and_4dtype_fakecuda_v80(monkeypatch:
     opened_set = set(int(x) for x in op_pg[op_val].tolist())
     assert 2 in opened_set and 11 in opened_set
 
-    # Early-stop branch: huge base_m/base_z certifies Stop immediately with 0 extra Stage-2 openings (3 vs 6!)
-    op_pg2, op_val2, _, _ = select_m67_m68_frontier_ref_v80(
-        st, 0, 0, n_rem, q_v, qn, torch.tensor(6, dtype=torch.int64),
-        beam_width=1, max_splits=8, tail_eps=0.5,
+    # Bug #3 leaf-widening + Stage-2 early-stop: on n_rem=32 (top_lv=5), b_open=16 with beam_width=4 opens all 16;
+    # with b_open=10 and beam_width=1 (only 1 lv=3 node -> 8 lv=0 leaves < 10), Stage 2 stops at 8 when base_m=80!
+    cfg_w = Phase2BMegakernelConfigV80(
+        max_seq_len=640, sink_len=4, local_window=16, page_size=16, min_cross_level=0,
+        b_open=16, beam_width=4, max_splits=16, rank_r=4, key_rank_r=4,
+        t_cross=32, force_sparse=True, kv_quant="bf16", envelope_mode="m67_m68",
+        tail_eps=0.05, bennett_closed_cells=True, rope_theta=10_000.0,
+        use_cuda_megakernel=False, use_cuda_graph=False,
+    )
+    st_w = ProjectedDyadicStateV80(batch_size=1, num_kv_heads=1, head_dim=16, config=cfg_w, kv_dtype=torch.float32)
+    t_w = 540  # n_rem = (540 - 1 - 16 + 1 - 4) // 16 = 32 remote pages
+    st_w.append_tokens(
+        torch.randn((1, 1, t_w, 16), generator=g, dtype=torch.float32) * 0.1,
+        torch.randn((1, 1, t_w, 16), generator=g, dtype=torch.float32) * 0.1,
+    )
+    _, op_val_wide, _, _ = select_m67_m68_frontier_ref_v80(
+        st_w, 0, 0, 32, q_v, qn, torch.tensor(16, dtype=torch.int64),
+        beam_width=4, max_splits=0, tail_eps=0.5,
+    )
+    assert int(op_val_wide.sum().item()) == 16  # leaf-widening opens all 16 leaves in Stage 1 (not starved to 8!)
+    _, op_val2, _, _ = select_m67_m68_frontier_ref_v80(
+        st_w, 0, 0, 32, q_v, qn, torch.tensor(10, dtype=torch.int64),
+        beam_width=1, max_splits=16, tail_eps=0.5,
         base_m=torch.tensor(80.0), base_z=torch.tensor(10.0),
     )
     _, op_val3, _, _ = select_m67_m68_frontier_ref_v80(
-        st, 0, 0, n_rem, q_v, qn, torch.tensor(6, dtype=torch.int64),
-        beam_width=1, max_splits=8, tail_eps=0.001,
+        st_w, 0, 0, 32, q_v, qn, torch.tensor(10, dtype=torch.int64),
+        beam_width=1, max_splits=16, tail_eps=0.001,
     )
-    assert int(op_val2.sum().item()) == 3 and int(op_val3.sum().item()) > int(op_val2.sum().item())
+    assert int(op_val2.sum().item()) == 8 and int(op_val3.sum().item()) > int(op_val2.sum().item())
+
+    # Also verify opt-in hybrid_routing=True + non-zero k_kv_anchor (exact softmax invariance + >4x smaller k_scale)
+    op_hyb, op_hyb_val, _, _ = select_m67_m68_frontier_ref_v80(
+        st, 0, 0, n_rem, q_v, qn, torch.tensor(6, dtype=torch.int64),
+        beam_width=4, max_splits=16, tail_eps=0.02, hybrid_routing=True,
+    )
+    assert int(op_hyb_val.sum().item()) == 6 and 2 in set(int(x) for x in op_hyb[op_hyb_val].tolist())
+    k_out_bias = k + 50.0  # static +50 outlier offset!
+    st_i8_raw = ProjectedDyadicStateV80(
+        batch_size=1, num_kv_heads=1, head_dim=16,
+        config=Phase2BMegakernelConfigV80(
+            max_seq_len=384, sink_len=4, local_window=16, page_size=16, min_cross_level=0,
+            kv_quant="int8", envelope_mode="m67_m68", use_cuda_megakernel=False, use_cuda_graph=False,
+        ),
+        kv_dtype=torch.float32,
+    )
+    st_i8_anc = ProjectedDyadicStateV80(
+        batch_size=1, num_kv_heads=1, head_dim=16,
+        config=st_i8_raw.config, kv_dtype=torch.float32,
+        k_kv_anchor=torch.full((1, 16), 50.0, dtype=torch.float32),
+    )
+    st_i8_raw.append_tokens(k_out_bias, v)
+    st_i8_anc.append_tokens(k_out_bias, v)
+    raw_sc = float(st_i8_raw.k_scale[:, :, 4:t_len].mean().item())
+    assert float(st_i8_anc.k_scale[:, :, 4:t_len].mean().item()) < 0.25 * raw_sc
 
     # Full PyTorch layer ref with bennett_closed_cells=True and False
     out_ben = _mops._sparse_projected_attn_ref_v80(
@@ -320,7 +379,8 @@ def test_observatory_4arm_m67_m68_kkt_and_m66_bitexact_v80() -> None:
     )
     runners = ad.make_arm_runners(VALID_OBSERVATORY_ARMS_V80)
     assert set(runners.keys()) == {
-        "exact_bf16", "phase2b_sparse", "phase2b_m67_m68", "phase2b_m69_calibrated", "exact_int8_kv"
+        "exact_bf16", "phase2b_sparse", "phase2b_m67_m68", "phase2b_m69_calibrated",
+        "anchor_centered_int8_kv", "exact_int8_kv",
     }
 
     ids = torch.randint(4, 200, (1, 128), dtype=torch.int64, generator=torch.Generator().manual_seed(99))
@@ -368,3 +428,282 @@ def test_observatory_4arm_m67_m68_kkt_and_m66_bitexact_v80() -> None:
         ),
     )
     assert r_direct.config.envelope_mode == "m67_m68" and r_direct.config.rope_scaling_factor == 4.0
+
+
+def test_sdpa_exact_kv_prefill_parity_v_anchor_and_unclamped_kkt_v80(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify #2943: sdpa_exact_kv prefill parity, v_kv_anchor shift-equivariance + v_scale, & b_max=256 KKT."""
+    from types import SimpleNamespace
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from chord_v80.competency_eval import SyntheticByteTokenizerV80
+    from chord_v80.phase2b_megakernel import fast_prefill as _fp
+    from chord_v80.phase2b_megakernel.hub_calibrator import allocate_m69_ucb_kkt_v80, extract_attention_hub_profile
+    from chord_v80.phase2b_megakernel.megakernel_ops import (
+        Phase2BLayerWeightsV80,
+        compute_rope_cos_sin_half_v80,
+        run_phase2b_layer_pytorch_ref_v80,
+    )
+    from chord_v80.phase2b_megakernel.observatory_probe import calibrate_kv_anchor_and_basis_v80
+    from chord_v80.transpile_recipe.synthetic_qwen2 import MiniQwen2ConfigV80, build_mini_qwen2_v80
+
+    # 1. Fail-closed config guard on exact_prefill_backend
+    with pytest.raises(ValueError, match="exact_prefill_backend"):
+        Phase2BMegakernelConfigV80(exact_prefill_backend="bogus").validate()
+
+    # 2. sdpa_exact_kv vs megakernel_2launch parity across BF16 & INT8, chunked & unchunked, with (k_anc, v_anc)
+    model = build_mini_qwen2_v80(
+        MiniQwen2ConfigV80(
+            vocab_size=260, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=8, rope_theta=1_000_000.0,
+        ),
+        seed=91,
+    ).eval()
+    ids = torch.randint(4, 200, (1, 96), dtype=torch.int64, generator=torch.Generator().manual_seed(92))
+    g_anc = torch.Generator().manual_seed(93)
+    k_ancs = [torch.randn((2, 8), generator=g_anc) * 3.0 for _ in range(2)]
+    v_ancs = [torch.randn((2, 8), generator=g_anc) * 2.5 for _ in range(2)]
+
+    for kv_q in ("bf16", "int8"):
+        for ck in (None, 32):
+            cfg_mk = Phase2BMegakernelConfigV80(
+                max_seq_len=256, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+                b_open=4, beam_width=2, t_cross=256, force_sparse=False, kv_quant=kv_q, envelope_mode="m67_m68",
+                exact_prefill_backend="megakernel_2launch", use_cuda_megakernel=False, use_cuda_graph=False,
+            )
+            cfg_sd = Phase2BMegakernelConfigV80(
+                max_seq_len=256, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+                b_open=4, beam_width=2, t_cross=256, force_sparse=False, kv_quant=kv_q, envelope_mode="m67_m68",
+                exact_prefill_backend="sdpa_exact_kv", use_cuda_megakernel=False, use_cuda_graph=False,
+            )
+            r_mk = Phase2BQwen2RunnerV80(model, cfg_mk)
+            r_sd = Phase2BQwen2RunnerV80(model, cfg_sd)
+            for li in range(2):
+                r_mk.states[li].k_kv_anchor.copy_(k_ancs[li])
+                r_mk.states[li].v_kv_anchor.copy_(v_ancs[li])
+                r_sd.states[li].k_kv_anchor.copy_(k_ancs[li])
+                r_sd.states[li].v_kv_anchor.copy_(v_ancs[li])
+            h_mk = r_mk.prefill(ids, chunk_size=ck)
+            h_sd = r_sd.prefill(ids, chunk_size=ck)
+            assert float((h_mk.float() - h_sd.float()).abs().max().item()) < 5.0e-3
+            for li in range(2):
+                st_m, st_s = r_mk.states[li], r_sd.states[li]
+                assert st_m.host_row_lens == st_s.host_row_lens == [96]
+                assert st_m.host_row_leaves == st_s.host_row_leaves
+                k_m, v_m = st_m.read_kv_slice(0, 96, dtype=torch.float32)
+                k_s, v_s = st_s.read_kv_slice(0, 96, dtype=torch.float32)
+                assert float((k_m - k_s).abs().max().item()) < 5.0e-3
+                assert float((v_m - v_s).abs().max().item()) < 5.0e-3
+                assert float((st_m.k_mean - st_s.k_mean).abs().max().item()) < 5.0e-3
+                assert float((st_m.pair_r.float() - st_s.pair_r.float()).abs().max().item()) < 5.0e-3
+
+    # Exercise fast_prefill guards + mocked CUDA launch_a_tree_only_v80 & short-return branches
+    r_guard = Phase2BQwen2RunnerV80(
+        model,
+        Phase2BMegakernelConfigV80(
+            max_seq_len=64, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+            kv_quant="int8", envelope_mode="m67_m68", exact_prefill_backend="sdpa_exact_kv",
+            use_cuda_megakernel=False, use_cuda_graph=False,
+        ),
+    )
+    with pytest.raises(ValueError, match="T >= 1"):
+        _fp.run_phase2b_sdpa_exact_prefill_v80(r_guard, torch.empty((1, 0), dtype=torch.int64))
+    with pytest.raises(ValueError, match="exceeds max_seq_len"):
+        _fp.run_phase2b_sdpa_exact_prefill_v80(r_guard, torch.zeros((1, 80), dtype=torch.int64))
+    _fp.update_dyadic_tree_only_v80(r_guard.states[0], 0, 8, use_cuda_megakernel=False)
+    called_cuda = {"n": 0}
+    fake_ext = SimpleNamespace(
+        launch_a_tree_only_v80=lambda *args: called_cuda.__setitem__("n", called_cuda["n"] + 1)
+    )
+    monkeypatch.setattr(_fp, "can_use_cuda_megakernel_v80", lambda t: True)
+    monkeypatch.setattr(_fp, "load_cuda_megakernel_ext_v80", lambda max_regs=80: fake_ext)
+    _fp.update_dyadic_tree_only_v80(
+        r_guard.states[0], 0, 48, use_cuda_megakernel=True, envelope_mode="m67_m68"
+    )
+    assert called_cuda["n"] == 1
+    monkeypatch.setattr(_fp, "load_cuda_megakernel_ext_v80", lambda max_regs=80: None)
+    _fp.update_dyadic_tree_only_v80(r_guard.states[0], 0, 48, use_cuda_megakernel=True)
+    # Also test BF16 branch of mocked CUDA launch_a_tree_only_v80
+    r_bf = Phase2BQwen2RunnerV80(
+        model,
+        Phase2BMegakernelConfigV80(
+            max_seq_len=64, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+            kv_quant="bf16", envelope_mode="m66", use_cuda_megakernel=False, use_cuda_graph=False,
+        ),
+    )
+    monkeypatch.setattr(_fp, "load_cuda_megakernel_ext_v80", lambda max_regs=80: fake_ext)
+    _fp.update_dyadic_tree_only_v80(r_bf.states[0], 0, 48, use_cuda_megakernel=True, envelope_mode="m66")
+    assert called_cuda["n"] == 2
+
+    # 3. Exact v_kv_anchor shift-equivariance (< 1e-12 in pure FP64; < 2e-5 in FP32 sparse layer) + > 4x v_scale drop!
+    g_v = torch.Generator().manual_seed(97)
+    q64_e = torch.randn((1, 2, 16, 8), generator=g_v, dtype=torch.float64)
+    k64_e = torch.randn((1, 2, 48, 8), generator=g_v, dtype=torch.float64)
+    v64_e = torch.randn((1, 2, 48, 8), generator=g_v, dtype=torch.float64) + 50.0
+    a64_e = v64_e.mean(dim=2, keepdim=True)
+    p64_e = torch.softmax(torch.matmul(q64_e, k64_e.transpose(-1, -2)) / (8.0**0.5), dim=-1)
+    assert float(((torch.matmul(p64_e, v64_e - a64_e) + a64_e) - torch.matmul(p64_e, v64_e)).abs().max().item()) < 1e-12
+    cfg64 = Phase2BMegakernelConfigV80(
+        max_seq_len=128, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+        b_open=2, beam_width=2, t_cross=32, force_sparse=True, kv_quant="bf16", envelope_mode="m67_m68",
+        use_cuda_megakernel=False, use_cuda_graph=False, acc_dtype=torch.float64, proj_dtype=torch.float64,
+    )
+    w_f64 = Phase2BLayerWeightsV80(
+        rms_attn_w=torch.ones((16,), dtype=torch.float64),
+        w_qkv=torch.randn((48, 16), generator=g_v, dtype=torch.float64) * 0.1,
+        b_qkv=torch.cat([
+            torch.zeros((32,), dtype=torch.float64), torch.full((16,), 50.0, dtype=torch.float64)
+        ]),
+        w_o=torch.randn((16, 16), generator=g_v, dtype=torch.float64) * 0.1,
+        rms_mlp_w=torch.ones((16,), dtype=torch.float64),
+        w_gate=torch.randn((32, 16), generator=g_v, dtype=torch.float64) * 0.1,
+        w_up=torch.randn((32, 16), generator=g_v, dtype=torch.float64) * 0.1,
+        w_down=torch.randn((16, 32), generator=g_v, dtype=torch.float64) * 0.1,
+        num_q_heads=2, num_kv_heads=2, head_dim=8,
+    )
+    va_50 = torch.full((2, 8), 50.0, dtype=torch.float64)
+    st_un = ProjectedDyadicStateV80(batch_size=1, num_kv_heads=2, head_dim=8, config=cfg64, kv_dtype=torch.float64)
+    st_va = ProjectedDyadicStateV80(
+        batch_size=1, num_kv_heads=2, head_dim=8, config=cfg64, kv_dtype=torch.float64, v_kv_anchor=va_50
+    )
+    x64 = torch.randn((1, 72, 16), generator=g_v, dtype=torch.float64)
+    c64, s64 = compute_rope_cos_sin_half_v80(torch.arange(72), 8)
+    y_un = run_phase2b_layer_pytorch_ref_v80(x64, w_f64, st_un, c64, s64, cfg64)
+    y_va = run_phase2b_layer_pytorch_ref_v80(x64, w_f64, st_va, c64, s64, cfg64)
+    assert float((y_un - y_va).abs().max().item()) < 2.0e-5
+
+    cfg_i8 = Phase2BMegakernelConfigV80(
+        max_seq_len=128, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+        kv_quant="int8", use_cuda_megakernel=False, use_cuda_graph=False,
+    )
+    st_i8_raw = ProjectedDyadicStateV80(batch_size=1, num_kv_heads=2, head_dim=8, config=cfg_i8)
+    st_i8_cen = ProjectedDyadicStateV80(
+        batch_size=1, num_kv_heads=2, head_dim=8, config=cfg_i8, v_kv_anchor=torch.full((2, 8), 50.0)
+    )
+    k_syn = torch.randn((1, 2, 64, 8), generator=g_v)
+    v_syn = torch.randn((1, 2, 64, 8), generator=g_v) + 50.0
+    st_i8_raw.append_tokens(k_syn, v_syn)
+    st_i8_cen.append_tokens(k_syn, v_syn)
+    v_scale_ratio = float(st_i8_raw.v_scale[:, :, :64].mean().item() / st_i8_cen.v_scale[:, :, :64].mean().item())
+    assert v_scale_ratio > 4.0
+
+    # Verify calibrate_kv_anchor_and_basis_v80 populates v_anchors & mean_v_anchor_norm
+    tok = SyntheticByteTokenizerV80()
+    cal_r = calibrate_kv_anchor_and_basis_v80(r_bf, tok, cal_tokens=32, apply_to_runner=True)
+    assert len(cal_r["v_anchors"]) == 2 and cal_r["mean_v_anchor_norm"] > 0.0
+
+    # 4. Unclamped Empirical-Bernstein KKT: cal_b_max=256, cal_b_min=32, mean=128 yields active std(b_open) > 0!
+    prof = extract_attention_hub_profile(
+        SimpleNamespace(
+            num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+            hidden_size=256, head_dim=64, vocab_size=1024, rope_theta=1_000_000.0,
+        )
+    )
+    s_hat = [[0.95, 0.85, 0.05, 0.01], [0.70, 0.40, 0.02, 0.00]]
+    v_hat = [[0.002] * 4, [0.002] * 4]
+    alloc256 = allocate_m69_ucb_kkt_v80(
+        prof, s_hat, n_cal=16, delta=0.05, target_mean_b_open=128, b_min=32, b_max=256, var_hat=v_hat
+    )
+    flat_b = [b for row in alloc256.budgets_2d for b in row]
+    assert sum(flat_b) == 8 * 128 and min(flat_b) >= 32 and max(flat_b) <= 256
+    assert max(flat_b) > 128 and min(flat_b) < 128
+
+    # 5. Strict 4-dtype FakeTensorMode(allow_non_fake_inputs=False) zero-trap audit on sdpa_exact_kv + v_kv_anchor
+    for dt in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+        with FakeTensorMode(allow_non_fake_inputs=False):
+            q_f = torch.empty((1, 4, 16, 8), dtype=dt)
+            k_f = torch.empty((1, 2, 48, 8), dtype=dt)
+            v_f = torch.empty((1, 2, 48, 8), dtype=dt)
+            o0 = _fp._sdpa_causal_chunk_v80(q_f, k_f[:, :, :16, :], v_f[:, :, :16, :], abs0=0, abs1=16, h_q=4, h_kv=2)
+            o1 = _fp._sdpa_causal_chunk_v80(q_f, k_f, v_f, abs0=32, abs1=48, h_q=4, h_kv=2)
+            assert o0.shape == (1, 4, 16, 8) and o1.shape == (1, 4, 16, 8)
+            assert o0.dtype == dt and o1.dtype == dt
+            st_fk = ProjectedDyadicStateV80(
+                batch_size=1, num_kv_heads=2, head_dim=8,
+                config=Phase2BMegakernelConfigV80(
+                    max_seq_len=64, sink_len=4, local_window=16, page_size=16, min_cross_level=0, rank_r=4,
+                    b_open=256, kv_quant="bf16", envelope_mode="m67_m68",
+                    use_cuda_megakernel=False, use_cuda_graph=False,
+                ),
+                kv_dtype=dt,
+                v_kv_anchor=torch.zeros((2, 8), dtype=torch.float32),
+            )
+            st_fk.append_tokens(torch.zeros((1, 2, 32, 8), dtype=dt), torch.zeros((1, 2, 32, 8), dtype=dt))
+            assert st_fk.v_kv_anchor.shape == (2, 8)
+
+
+def test_astra_p0_partition_conservation_257_and_phi68_large_t_v80() -> None:
+    """Lock down #2954 Astra P0 fixes: P=257/b_open=256 + P=1025/beam=64 100% partition conservation & |t|>40 phi68."""
+    # P0-2: phi68 monotonicity & outward-safe log-domain Bennett bound past |t|=40 (no clamp underestimation!)
+    p40 = float(phi68_bennett_v80(torch.tensor(40.0, dtype=torch.float64)).item())
+    p50 = float(phi68_bennett_v80(torch.tensor(50.0, dtype=torch.float64)).item())
+    p_ovf = float(phi68_bennett_v80(torch.tensor(90.0, dtype=torch.float32)).item())
+    pm40 = float(phi68_bennett_v80(torch.tensor(-40.0, dtype=torch.float64)).item())
+    pm100 = float(phi68_bennett_v80(torch.tensor(-100.0, dtype=torch.float64)).item())
+    assert p50 > p40 * 1.0e3 and math.isinf(p_ovf) and pm100 < pm40
+
+    # Verify Bennett upper/lower soundness at extreme logit spread (a=80, b=50 and b=500, zero inf/nan!)
+    w_k = torch.eye(8, 4, dtype=torch.float64)
+    q_b = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float64)
+    cov_b = torch.zeros((1, 10), dtype=torch.float64)
+    cov_b[0, 0] = 1.0  # var_x = 1.0
+    vp_b = torch.zeros((1,), dtype=torch.float64)
+    lo_50, hi_50, m_50 = eval_bennett_closed_cell_m68_v80(
+        q_b, w_k, cov_b, vp_b,
+        bar_x=torch.tensor([0.0], dtype=torch.float64),
+        lo_x=torch.tensor([-80.0], dtype=torch.float64),
+        u_cap=torch.tensor([50.0], dtype=torch.float64),
+    )
+    true_ben_50 = math.log(1.0 + 1.0 * (math.exp(50.0) - 51.0) / 2500.0)
+    assert float(hi_50.item()) >= true_ben_50 - 1.0e-9 and float(hi_50.item()) <= 50.0
+    assert float(lo_50.item()) <= math.log1p((math.exp(-80.0) + 79.0) / 6400.0) + 1.0e-9
+    assert math.isfinite(float(m_50.item()))
+    lo_500, hi_500, m_500 = eval_bennett_closed_cell_m68_v80(
+        q_b, w_k, cov_b, vp_b,
+        bar_x=torch.tensor([0.0], dtype=torch.float64),
+        lo_x=torch.tensor([-500.0], dtype=torch.float64),
+        u_cap=torch.tensor([500.0], dtype=torch.float64),
+    )
+    assert float(hi_500.item()) > float(hi_50.item()) and float(hi_500.item()) <= 500.0
+    assert math.isfinite(float(lo_500.item())) and math.isfinite(float(m_500.item()))
+
+    # P0-1 & P0-3: Exact 100% partition conservation on P=257 (b_open=256) AND P=1025 (b_open=256, beam_width=64)!
+    def _assert_exact_partition(n_rem_pg: int, b_open: int, beam_width: int) -> None:
+        sink, loc, pg = 4, 16, 16
+        t_tot = sink + n_rem_pg * pg + loc
+        cfg = Phase2BMegakernelConfigV80(
+            max_seq_len=t_tot + 32, sink_len=sink, local_window=loc, page_size=pg, min_cross_level=4, rank_r=4,
+            b_open=b_open, beam_width=beam_width, max_splits=64, kv_quant="bf16", envelope_mode="m67_m68",
+            use_cuda_megakernel=False, use_cuda_graph=False,
+        )
+        st = ProjectedDyadicStateV80(batch_size=1, num_kv_heads=1, head_dim=8, config=cfg, kv_dtype=torch.float32)
+        g = torch.Generator().manual_seed(257 + n_rem_pg)
+        st.append_tokens(torch.randn((1, 1, t_tot, 8), generator=g), torch.randn((1, 1, t_tot, 8), generator=g))
+        qv = torch.randn((8,), generator=g)
+        qn = torch.sqrt((qv * qv).sum())
+        op_pg, op_val, cl_nids, cl_val = select_m67_m68_frontier_ref_v80(
+            st, 0, 0, n_rem_pg, qv, qn, torch.tensor(b_open, dtype=torch.int64),
+            beam_width=beam_width, max_splits=64, tail_eps=0.05,
+        )
+        covered: list[bool] = [False] * n_rem_pg
+        open_toks = 0
+        for p_idx in op_pg[op_val].tolist():
+            assert 0 <= p_idx < n_rem_pg and not covered[p_idx]
+            covered[p_idx] = True
+            open_toks += pg
+        closed_toks = 0
+        for nid in cl_nids[cl_val].tolist():
+            lv = 0
+            while lv + 1 < st.num_levels and nid >= st.level_offsets[lv + 1]:
+                lv += 1
+            loc_i = nid - st.level_offsets[lv]
+            span = 1 << lv
+            for p_idx in range(loc_i * span, (loc_i + 1) * span):
+                assert 0 <= p_idx < n_rem_pg and not covered[p_idx]
+                covered[p_idx] = True
+            closed_toks += span * pg
+        assert open_toks + closed_toks == n_rem_pg * pg
+        assert all(covered), f"Missing remote pages at P={n_rem_pg}: {covered.count(False)} dropped!"
+
+    _assert_exact_partition(257, 256, 32)
+    _assert_exact_partition(1025, 256, 64)

@@ -14,19 +14,13 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from chord_v80.phase2b_megakernel.key_envelope import eval_lean_m66_u_bound_v80
+
 __all__ = [
-    "M68_COV_RANK_V80",
-    "allocate_kkt_head_b_open_v80",
-    "build_rope_band_table_v80",
-    "classify_rope_three_bands_v80",
-    "compute_leaf_m67_m68_stats_v80",
-    "compute_rope_frequencies_v80",
-    "eval_bennett_closed_cell_m68_v80",
-    "eval_u67_anchor_envelope_v80",
-    "merge_m67_m68_stats_v80",
-    "phi68_bennett_v80",
-    "score_tree_nodes_m67_v80",
-    "select_m67_m68_frontier_ref_v80",
+    "M68_COV_RANK_V80", "allocate_kkt_head_b_open_v80", "build_rope_band_table_v80",
+    "classify_rope_three_bands_v80", "compute_leaf_m67_m68_stats_v80", "compute_rope_frequencies_v80",
+    "eval_bennett_closed_cell_m68_v80", "eval_u67_anchor_envelope_v80", "merge_m67_m68_stats_v80",
+    "phi68_bennett_v80", "score_tree_nodes_m67_v80", "select_m67_m68_frontier_ref_v80",
 ]
 
 M68_COV_RANK_V80: int = 4
@@ -244,13 +238,16 @@ def merge_m67_m68_stats_v80(
 
 
 def phi68_bennett_v80(t: Tensor) -> Tensor:
-    """Exact Lean `#68` Bennett kernel `phi(t) = (exp(t) - 1 - t) / t^2` (smooth Taylor `0.5 + t/6 + t^2/24`)."""
-    tc = t.clamp(-40.0, 40.0)
+    """Exact Lean `#68` Bennett kernel `phi(t) = (exp(t) - 1 - t) / t^2` (outward-safe `+inf` past exp overflow)."""
+    hi_lim = 700.0 if t.dtype == torch.float64 else 80.0
+    ovf = t > hi_lim
+    tc = t.clamp_max(hi_lim)
     small = tc.abs() < 1.0e-3
     t_safe = torch.where(small, torch.ones_like(tc), tc)
     exact = (torch.expm1(t_safe) - t_safe) / (t_safe * t_safe)
     taylor = 0.5 + tc * ((1.0 / 6.0) + tc * (1.0 / 24.0))
-    return torch.where(small, taylor, exact).clamp_min(1.0e-30)
+    val = torch.where(small, taylor, exact).clamp_min(1.0e-30)
+    return torch.where(ovf, torch.full_like(val, float("inf")), val)
 
 
 @torch.no_grad()
@@ -291,10 +288,17 @@ def eval_bennett_closed_cell_m68_v80(
     var_hi = (sig_x + sig_y_hi).square().clamp_max(a * b)
 
     log_lo = bx + torch.log1p((phi68_bennett_v80(-a) * var_lo).clamp_min(0.0))
-    log_ben_hi = bx + torch.log1p((phi68_bennett_v80(b) * var_hi).clamp_min(0.0))
+    # Outward-safe log-domain upper bound when b > 40 (avoids exp overflow & preserves monotonicity!)
+    b_small = b.clamp_max(40.0)
+    bh_sm = torch.log1p((phi68_bennett_v80(b_small) * var_hi).clamp_min(0.0))
+    l_hi = b + torch.log(var_hi.clamp_min(1.0e-300)) - 2.0 * torch.log(b.clamp_min(1.0))
+    bh_lg = torch.where(var_hi > 0.0, l_hi.clamp_min(0.0) + torch.log1p(torch.exp(-l_hi.abs())), torch.zeros_like(b))
+    log_ben_hi = bx + torch.where(b <= 40.0, bh_sm, bh_lg)
     log_hi = torch.minimum(log_ben_hi, bx + b)
     log_lo = torch.minimum(log_lo, log_hi)
-    m_ben = 0.5 * (log_lo + log_hi)
+    # Lean #63/#66/#69 wide_cell_constant_slack_cap=0: midpoint ONLY on tight cells (w <= 1.0);
+    # wide cells use certified Bennett lower bound log_lo (0.0000 penalty vs bar_x, zero exp(+11..100) blowup!).
+    m_ben = torch.where((a + b) <= 1.0, 0.5 * (log_lo + log_hi), log_lo)
     return log_lo.to(bar_x.dtype), log_hi.to(bar_x.dtype), m_ben.to(bar_x.dtype)
 
 
@@ -407,20 +411,19 @@ def select_m67_m68_frontier_ref_v80(
     tail_eps: float = 0.05,
     base_m: Tensor | None = None,
     base_z: Tensor | None = None,
+    hybrid_routing: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Static-shape `#67/#68` traversal: `U67` 3-band Additive Beam + `#68` Certified Tail-Mass Stop/Rescue."""
     dev = qv.device
-    max_fr = 128
-    ninf = torch.tensor(float("-inf"), device=dev, dtype=torch.float32)
-    z0 = torch.tensor(0.0, device=dev, dtype=torch.float32)
-    z_i64 = torch.tensor(0, device=dev, dtype=torch.int64)
-    idx_fr = torch.arange(max_fr, device=dev, dtype=torch.int64)
-    cl_nids = torch.zeros((max_fr,), device=dev, dtype=torch.int64)
-    cl_val = torch.zeros((max_fr,), device=dev, dtype=torch.bool)
-    op_pgs = torch.zeros((max_fr,), device=dev, dtype=torch.int64)
-    op_val = torch.zeros((max_fr,), device=dev, dtype=torch.bool)
-    op_cnt = torch.zeros((), device=dev, dtype=torch.int64)
-    cl_cnt = torch.zeros((), device=dev, dtype=torch.int64)
+    max_op, max_fr, max_cl = 256, 544, 1024
+    i64, b_dt, f32 = torch.int64, torch.bool, torch.float32
+    ninf = torch.full((), float("-inf"), device=dev, dtype=f32)
+    z0, z_i64 = torch.zeros((), device=dev, dtype=f32), torch.zeros((), device=dev, dtype=i64)
+    idx_op = torch.arange(max_op, device=dev, dtype=i64)
+    idx_fr, idx_cl = torch.arange(max_fr, device=dev, dtype=i64), torch.arange(max_cl, device=dev, dtype=i64)
+    cl_nids, cl_val = torch.zeros((max_cl,), device=dev, dtype=i64), torch.zeros((max_cl,), device=dev, dtype=b_dt)
+    op_pgs, op_val = torch.zeros((max_op,), device=dev, dtype=i64), torch.zeros((max_op,), device=dev, dtype=b_dt)
+    op_cnt, cl_cnt = torch.zeros((), device=dev, dtype=i64), torch.zeros((), device=dev, dtype=i64)
 
     # Track certified lower bound on opened mass (sink+local exact base + Jensen M0 of opened leaves!)
     m_open_lo = ninf.clone() if base_m is None else base_m.to(device=dev, dtype=torch.float32).reshape(())
@@ -429,8 +432,8 @@ def select_m67_m68_frontier_ref_v80(
     cur_nids = torch.zeros((max_fr,), device=dev, dtype=torch.int64)
     cur_val = torch.zeros((max_fr,), device=dev, dtype=torch.bool)
     rem_mask = torch.zeros((max_fr,), device=dev, dtype=torch.bool)
-    b_t = b_op_t.to(device=dev, dtype=torch.int64).clamp(0, max_fr)
-    k_beam = max(1, min(max_fr // 2, int(beam_width)))
+    b_t = b_op_t.to(device=dev, dtype=torch.int64).clamp(0, max_op)
+    k_beam = max(1, min(64, int(beam_width)))
 
     # Precompute exact dyadic root (at most 1 per level) covering [0, n_rem_pg)
     top_lv = min(state.num_levels - 1, max(0, n_rem_pg.bit_length() - 1)) if n_rem_pg > 0 else 0
@@ -458,88 +461,123 @@ def select_m67_m68_frontier_ref_v80(
             c_cnt = c_cnt + ok.to(torch.int64)
         return c_nids, c_val
 
-    z_b = torch.zeros((max_fr,), device=dev, dtype=torch.bool)
-    z_i = torch.zeros((max_fr,), device=dev, dtype=torch.int64)
-    z_b1 = torch.zeros((max_fr + 1,), device=dev, dtype=torch.bool)
-    z_i1 = torch.zeros((max_fr + 1,), device=dev, dtype=torch.int64)
-    pg_f = float(state.page_size)
+    z_i, z_b1 = torch.zeros((max_fr,), device=dev, dtype=i64), torch.zeros((max_fr + 1,), device=dev, dtype=b_dt)
+    z_i1, z_bo1 = torch.zeros((max_fr + 1,), device=dev, dtype=i64), torch.zeros((max_op + 1,), device=dev, dtype=b_dt)
+    z_io1, z_bc1 = torch.zeros((max_op + 1,), device=dev, dtype=i64), torch.zeros((max_cl + 1,), device=dev, dtype=b_dt)
+    z_ic1, pg_f = torch.zeros((max_cl + 1,), device=dev, dtype=i64), float(state.page_size)
 
     def _safe_exp_sub(a: Tensor, b: Tensor) -> Tensor:
         return torch.where(torch.isfinite(a) & torch.isfinite(b), torch.exp((a - b).clamp_max(0.0)), z0)
 
-    def _push_cl(c_n: Tensor, c_v: Tensor, c_cnt: Tensor, mask: Tensor, src: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    def _push_vec(
+        c_n: Tensor, c_v: Tensor, c_cnt: Tensor, mask: Tensor, src: Tensor, cap: int, zb: Tensor, zi: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
         ord_i = torch.cumsum(mask.to(torch.int64), dim=0) - 1
-        ok = mask & ((c_cnt + ord_i) < max_fr)
-        sl = torch.where(ok, c_cnt + ord_i, max_fr)
-        hit = z_b1.scatter(0, sl, ok)[:max_fr]
-        vals = z_i1.scatter(0, sl, torch.where(ok, src, z_i64))[:max_fr]
-        return torch.where(hit, vals, c_n), (c_v | hit), (c_cnt + mask.to(torch.int64).sum()).clamp_max(max_fr)
+        ok = mask & ((c_cnt + ord_i) < cap)
+        sl = torch.where(ok, c_cnt + ord_i, cap)
+        hit = zb.scatter(0, sl, ok)[:cap]
+        vals = zi.scatter(0, sl, torch.where(ok, src, z_i64))[:cap]
+        return torch.where(hit, vals, c_n), (c_v | hit), (c_cnt + mask.to(torch.int64).sum()).clamp_max(cap)
 
-    # Stage 1: Top-down additive U67 + U_slow beam (zero RoPE BFS collapse through 1M+!)
+    def _push_cl(c_n: Tensor, c_v: Tensor, c_cnt: Tensor, mask: Tensor, src: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        return _push_vec(c_n, c_v, c_cnt, mask, src, max_cl, z_bc1, z_ic1)
+
+    wk_h = state.w_k_basis[hkvi].to(torch.float32) if hybrid_routing else None
+    anc_h = state.k_anchor[hkvi].to(torch.float32) if hybrid_routing else None
+
+    def _tight_u(nids_s: Tensor, u67_s: Tensor) -> Tensor:
+        if not hybrid_routing or wk_h is None or anc_h is None:
+            return u67_s
+        n_s = int(nids_s.size(0))
+        ns = nids_s.clamp(0, state.n_nodes - 1)
+        return eval_lean_m66_u_bound_v80(
+            qv.unsqueeze(0).expand(n_s, -1), wk_h.unsqueeze(0).expand(n_s, -1, -1),
+            anc_h.unsqueeze(0).expand(n_s, -1), u67_s,
+            state.kp_min[bi, hkvi].index_select(0, ns).to(torch.float32),
+            state.kp_max[bi, hkvi].index_select(0, ns).to(torch.float32),
+            state.r_par[bi, hkvi].index_select(0, ns).to(torch.float32),
+            state.r_perp[bi, hkvi].index_select(0, ns).to(torch.float32),
+            state.r_full[bi, hkvi].index_select(0, ns).to(torch.float32),
+        )
+
+    def _rank_desc(scores: Tensor) -> Tensor:
+        ord_i = torch.argsort(scores, descending=True)
+        rk = torch.empty((max_fr,), device=dev, dtype=torch.int64)
+        rk.scatter_(0, ord_i, idx_fr)
+        return rk
+
+    # Stage 1: Decoupled navigation (bar_x or 50/50 hybrid bar_x+U_tight + additive k_sl=1 U_slow) with leaf-widening!
     for lv in range(top_lv, 0, -1):
         cur_nids, cur_val = _append_roots(cur_nids, cur_val, lv)
         lv_t = torch.full((max_fr,), lv, device=dev, dtype=torch.int64)
-        u67, uslow, _ = score_tree_nodes_m67_v80(state, bi, hkvi, cur_nids, lv_t, qv, q_norm)
-        u_dir, u_sl = torch.where(cur_val, u67, ninf), torch.where(cur_val, uslow, ninf)
+        u67_lv, uslow, bar_x = score_tree_nodes_m67_v80(state, bi, hkvi, cur_nids, lv_t, qv, q_norm)
+        bx_dir, u_sl = torch.where(cur_val, bar_x, ninf), torch.where(cur_val, uslow, ninf)
+        max_k_safe = (max_cl - cl_cnt - cur_val.to(i64).sum() - lv).clamp(0, 270)
+        k_raw = (b_t + 1) // 2 if lv == 1 else ((b_t + 3) // 4 if lv == 2 else z_i64)
+        k_lv_t = torch.minimum(torch.clamp_min(k_raw, k_beam).clamp(1, 128), max_k_safe)
+        k_bx = torch.minimum(k_lv_t, torch.clamp_min(k_lv_t // 2, 1)) if hybrid_routing else k_lv_t
+        keep = cur_val & (_rank_desc(bx_dir) < k_bx)
+        if hybrid_routing:
+            rem_u = cur_val & (~keep)
+            ut_dir = torch.where(rem_u, _tight_u(cur_nids, u67_lv), ninf)
+            keep = keep | (rem_u & (_rank_desc(ut_dir) < (k_lv_t - k_bx)))
         lv_has_slow = bool(host_has_slow[lv]) if host_has_slow is not None else True
-        k_sl = 1 if (lv >= 1 and k_beam >= 2 and lv_has_slow) else 0
-        _, top_d = torch.topk(u_dir, k=max(1, k_beam - k_sl), largest=True)
-        keep = z_b.scatter(0, top_d, True) & cur_val
-        if k_sl > 0:
-            _, top_s = torch.topk(torch.where(cur_val & (~keep), u_sl, ninf), k=k_sl, largest=True)
-            keep = keep | (z_b.scatter(0, top_s, True) & cur_val)
+        if lv >= 1 and lv_has_slow:
+            rem_s = cur_val & (~keep)
+            can_sl = (k_lv_t >= 2) & (k_lv_t < 128) & ((k_lv_t + 1) <= max_k_safe) & rem_s.any()
+            top_s = torch.where(rem_s, u_sl, ninf).argmax()
+            keep = keep | ((idx_fr == top_s) & can_sl)
         cl_nids, cl_val, cl_cnt = _push_cl(cl_nids, cl_val, cl_cnt, cur_val & (~keep), cur_nids)
 
         k_ord = torch.cumsum(keep.to(torch.int64), dim=0) - 1
         ch_l = int(state.level_offsets[lv - 1]) + 2 * (cur_nids - int(state.level_offsets[lv])).clamp_min(0)
         ok_l, ok_r = keep & ((2 * k_ord) < max_fr), keep & ((2 * k_ord + 1) < max_fr)
-        sl_l = torch.where(ok_l, 2 * k_ord, max_fr)
-        sl_r = torch.where(ok_r, 2 * k_ord + 1, max_fr)
+        sl_l, sl_r = torch.where(ok_l, 2 * k_ord, max_fr), torch.where(ok_r, 2 * k_ord + 1, max_fr)
         nxt_n = z_i1.scatter(0, sl_l, torch.where(ok_l, ch_l, z_i64))
         nxt_n = nxt_n.scatter(0, sl_r, torch.where(ok_r, ch_l + 1, z_i64))
         nxt_v = z_b1.scatter(0, sl_l, ok_l)[:max_fr] | z_b1.scatter(0, sl_r, ok_r)[:max_fr]
         cur_nids, cur_val = nxt_n[:max_fr], nxt_v
 
-    # Stage 1 leaf selection: append any lv=0 root, open top leaves, push remainder to closed frontier
+    # Stage 1 leaf selection: append any lv=0 root, select by bar_x (or 50/50 hybrid bar_x+U_tight)
     cur_nids, cur_val = _append_roots(cur_nids, cur_val, 0)
-    u_lv0, _, bx_lv0 = score_tree_nodes_m67_v80(state, bi, hkvi, cur_nids, z_i, qv, q_norm)
-    order = torch.argsort(torch.where(cur_val, u_lv0, ninf), descending=True)
-    ord_nids, ord_val = cur_nids.index_select(0, order), cur_val.index_select(0, order)
-    ord_bx = bx_lv0.index_select(0, order)
-    take_op = ord_val & (idx_fr < b_t)
-    op_pgs, op_val, op_cnt = torch.where(take_op, ord_nids, z_i64), take_op, take_op.to(torch.int64).sum()
-    m_new_o = torch.maximum(m_open_lo, torch.where(take_op, ord_bx, ninf).amax())
-    z_add = torch.where(take_op, pg_f * _safe_exp_sub(ord_bx, m_new_o), z0).sum()
+    u67_lv0, _, bx_lv0 = score_tree_nodes_m67_v80(state, bi, hkvi, cur_nids, z_i, qv, q_norm)
+    k_bx0 = (b_t // 2) if hybrid_routing else b_t
+    take_op = cur_val & (_rank_desc(torch.where(cur_val, bx_lv0, ninf)) < k_bx0)
+    if hybrid_routing:
+        rem_0 = cur_val & (~take_op)
+        ut_0 = torch.where(rem_0, _tight_u(cur_nids, u67_lv0), ninf)
+        take_op = take_op | (rem_0 & (_rank_desc(ut_0) < (b_t - k_bx0)))
+    op_pgs, op_val, op_cnt = _push_vec(op_pgs, op_val, op_cnt, take_op, cur_nids, max_op, z_bo1, z_io1)
+    m_new_o = torch.maximum(m_open_lo, torch.where(take_op, bx_lv0, ninf).amax())
+    z_add = torch.where(take_op, pg_f * _safe_exp_sub(bx_lv0, m_new_o), z0).sum()
     z_open_lo, m_open_lo = z_open_lo * _safe_exp_sub(m_open_lo, m_new_o) + z_add, m_new_o
-    cl_nids, cl_val, cl_cnt = _push_cl(cl_nids, cl_val, cl_cnt, ord_val & (~take_op), ord_nids)
+    cl_nids, cl_val, cl_cnt = _push_cl(cl_nids, cl_val, cl_cnt, cur_val & (~take_op), cur_nids)
 
-    # Stage 2 (#68 §2 Certified Closed-Mass Tail Guard): split closed cells ONLY if U_closed/L_open > eps!
-    off_t = torch.tensor(state.level_offsets, device=dev, dtype=torch.int64)
-    eps_t = torch.tensor(max(0.0, float(tail_eps)), device=dev, dtype=torch.float32)
-    for _ in range(min(16, max(0, int(max_splits)))):
+    # Stage 2 (#68 §2 Certified Closed-Mass Tail Guard): certify stop via sound U_tight, pick split by bar_x / U_tight
+    off_t = state.level_offsets_t
+    eps_t = torch.full((), max(0.0, float(tail_eps)), device=dev, dtype=torch.float32)
+    for _ in range(min(64, max(0, int(max_splits)))):
         cl_lvs = ((cl_nids.unsqueeze(1) >= off_t.unsqueeze(0)).to(torch.int64).sum(dim=1) - 1).clamp(
             0, state.num_levels - 1
         )
         u_cl, _, bx_cl = score_tree_nodes_m67_v80(state, bi, hkvi, cl_nids, cl_lvs, qv, q_norm)
+        u_cl = _tight_u(cl_nids, u_cl)
         cnt_cl = state.counts[bi, hkvi].index_select(0, cl_nids.clamp(0, state.n_nodes - 1)).to(torch.float32)
         m_ref = torch.maximum(m_open_lo, torch.where(cl_val, u_cl, ninf).amax())
         u_cl_hi = torch.where(cl_val, cnt_cl * _safe_exp_sub(u_cl, m_ref), z0).sum()
         l_op_sc = z_open_lo * _safe_exp_sub(m_open_lo, m_ref)
         need_more = (u_cl_hi > eps_t * l_op_sc) & (op_cnt < b_t) & cl_val.any()
-        elig = (cl_val & (cl_lvs == 0)) | (cl_val & (cl_lvs > 0) & (cl_cnt < (max_fr - 1)))
-        best_i = torch.where(elig, u_cl, ninf).argmax()
+        elig = (cl_val & (cl_lvs == 0)) | (cl_val & (cl_lvs > 0) & (cl_cnt < max_cl))
+        best_i = torch.where(elig, u_cl if hybrid_routing else bx_cl, ninf).argmax()
         best_1 = best_i.reshape(1)
-        elig_b = elig.index_select(0, best_1).squeeze(0)
-        cl_lv_b = cl_lvs.index_select(0, best_1).squeeze(0)
-        cl_nid_b = cl_nids.index_select(0, best_1).squeeze(0)
-        bx_b = bx_cl.index_select(0, best_1).squeeze(0)
+        elig_b, cl_lv_b = elig.index_select(0, best_1).squeeze(0), cl_lvs.index_select(0, best_1).squeeze(0)
+        cl_nid_b, bx_b = cl_nids.index_select(0, best_1).squeeze(0), bx_cl.index_select(0, best_1).squeeze(0)
         do_act = need_more & elig_b
         is_leaf_act, is_int_act = do_act & (cl_lv_b == 0), do_act & (cl_lv_b > 0)
 
-        op_slot = op_cnt.clamp(0, max_fr - 1)
-        op_pgs = torch.where((idx_fr == op_slot) & is_leaf_act, cl_nid_b, op_pgs)
-        op_val = op_val | ((idx_fr == op_slot) & is_leaf_act)
-        op_cnt = op_cnt + is_leaf_act.to(torch.int64)
+        op_slot = op_cnt.clamp(0, max_op - 1)
+        op_pgs = torch.where((idx_op == op_slot) & is_leaf_act, cl_nid_b, op_pgs)
+        op_val, op_cnt = op_val | ((idx_op == op_slot) & is_leaf_act), op_cnt + is_leaf_act.to(torch.int64)
         m_n2 = torch.where(is_leaf_act, torch.maximum(m_open_lo, bx_b), m_open_lo)
         z_new = z_open_lo * _safe_exp_sub(m_open_lo, m_n2) + pg_f * _safe_exp_sub(bx_b, m_n2)
         z_open_lo, m_open_lo = torch.where(is_leaf_act, z_new, z_open_lo), m_n2
@@ -547,12 +585,11 @@ def select_m67_m68_frontier_ref_v80(
         lv_b = cl_lv_b.clamp_min(1)
         off_cur = off_t.index_select(0, lv_b.reshape(1)).squeeze(0)
         off_ch = off_t.index_select(0, (lv_b - 1).reshape(1)).squeeze(0)
-        ch_l_b = off_ch + 2 * (cl_nid_b - off_cur).clamp_min(0)
-        app_slot = cl_cnt.clamp(0, max_fr - 1)
-        cl_nids = torch.where((idx_fr == best_i) & is_int_act, ch_l_b, cl_nids)
-        cl_nids = torch.where((idx_fr == app_slot) & is_int_act, ch_l_b + 1, cl_nids)
-        cl_val = torch.where((idx_fr == best_i) & is_leaf_act, rem_mask[0], cl_val)
-        cl_val = cl_val | ((idx_fr == app_slot) & is_int_act)
-        cl_cnt = (cl_cnt + is_int_act.to(torch.int64)).clamp_max(max_fr)
+        ch_l_b, app_slot = off_ch + 2 * (cl_nid_b - off_cur).clamp_min(0), cl_cnt.clamp(0, max_cl - 1)
+        cl_nids = torch.where((idx_cl == best_i) & is_int_act, ch_l_b, cl_nids)
+        cl_nids = torch.where((idx_cl == app_slot) & is_int_act, ch_l_b + 1, cl_nids)
+        cl_val = torch.where((idx_cl == best_i) & is_leaf_act, rem_mask[0], cl_val)
+        cl_val = cl_val | ((idx_cl == app_slot) & is_int_act)
+        cl_cnt = (cl_cnt + is_int_act.to(torch.int64)).clamp_max(max_cl)
 
     return op_pgs, op_val, cl_nids, cl_val

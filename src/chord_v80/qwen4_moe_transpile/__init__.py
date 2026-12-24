@@ -90,6 +90,20 @@ from chord_v80.qwen4_moe_transpile.gdn_and_hc import (
     verify_gdn_gauge_and_contraction_v80,
     verify_gdn_two_to_one_fiber_v80,
 )
+from chord_v80.qwen4_moe_transpile.margin_weighted_transpile import (
+    DEFAULT_GAMMA_FLOOR_M70_V80,
+    DEFAULT_MARGIN_HINGE_ALPHA_M70_V80,
+    DEFAULT_MARGIN_SAFETY_RATIO_M70_V80,
+    DEFAULT_MAX_WEIGHT_RATIO_M70_V80,
+    MarginWeightConfigM70V80,
+    allocate_head_effort_m70_v80,
+    compute_chunked_teacher_margin_weights_v80,
+    compute_teacher_margin_weights_v80,
+    compute_teacher_margins_v80,
+    detect_periodic_loop_and_eos_metrics_v80,
+    margin_weighted_kl_and_hinge_loss_v80,
+    verify_two_role_minimax_m70_v80,
+)
 from chord_v80.qwen4_moe_transpile.moe_merge_and_dual import (
     Logical256AliasedMoEV80,
     MixedW8RoutedMoELayerV80,
@@ -163,6 +177,10 @@ from chord_v80.qwen4_moe_transpile.tiered_ple import (
 )
 
 __all__ = [
+    "DEFAULT_GAMMA_FLOOR_M70_V80",
+    "DEFAULT_MARGIN_HINGE_ALPHA_M70_V80",
+    "DEFAULT_MARGIN_SAFETY_RATIO_M70_V80",
+    "DEFAULT_MAX_WEIGHT_RATIO_M70_V80",
     "DEFAULT_QWEN4_MODEL_ID_V80",
     "LEAN_M60_THEOREM_REFS_V80",
     "PLE_PRIME_OFFSETS_V80",
@@ -177,6 +195,7 @@ __all__ = [
     "HyperConnectionRailV80",
     "Logical256AliasedMoEV80",
     "LowRankDownAdapterV80",
+    "MarginWeightConfigM70V80",
     "MixedW8RoutedMoELayerV80",
     "PLEAddressingBuffersV80",
     "QSADyadicIndexerV80",
@@ -199,6 +218,7 @@ __all__ = [
     "W8EmbeddingV80",
     "W8LinearV80",
     "absorb_shared_down_residual_v80",
+    "allocate_head_effort_m70_v80",
     "allocate_qsa_head_budgets_tensor_v80",
     "analyze_qwen4_decode_roofline_v80",
     "apply_qsa_rotary_pos_emb_v80",
@@ -229,10 +249,14 @@ __all__ = [
     "collect_streaming_calibration_v80",
     "compress_qsa_index_keys_v80",
     "compute_chunked_kl_and_agree_v80",
+    "compute_chunked_teacher_margin_weights_v80",
     "compute_ple_ngram_row_ids_v80",
     "compute_qsa_rope_cos_sin_v80",
     "compute_qwen4_option_c_ledger_v80",
+    "compute_teacher_margin_weights_v80",
+    "compute_teacher_margins_v80",
     "dequantize_w8_per_row_v80",
+    "detect_periodic_loop_and_eos_metrics_v80",
     "enforce_qwen4_admission_v80",
     "fast_gdn_decode_step_v80",
     "fast_hc_inject_v80",
@@ -248,6 +272,7 @@ __all__ = [
     "load_triton_qwen4_fast_decode_mod_v80",
     "main_qwen4_fast_decode_v80",
     "main_qwen4_moe_transpile_v80",
+    "margin_weighted_kl_and_hinge_loss_v80",
     "merge_logical_experts_coactivation_v80",
     "merge_moe_layer_coactivation_v80",
     "pack_student_non_expert_w8_v80",
@@ -282,5 +307,6 @@ __all__ = [
     "verify_qwen4_fast_decode_kernels_cuda_v80",
     "verify_qwen4_fast_decode_parity_v80",
     "verify_qwen4_option_c_ledgers_v80",
+    "verify_two_role_minimax_m70_v80",
     "write_safetensors_file_v80",
 ]

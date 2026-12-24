@@ -22,6 +22,10 @@ from chord_v80.phase2b_megakernel.cuda_megakernel_src import (
     can_use_cuda_megakernel_v80,
     load_cuda_megakernel_ext_v80,
 )
+from chord_v80.phase2b_megakernel.fast_prefill import (
+    run_phase2b_sdpa_exact_prefill_v80,
+    update_dyadic_tree_only_v80,
+)
 from chord_v80.phase2b_megakernel.key_envelope import (
     build_key_envelope_basis_v80,
     compute_leaf_key_envelope_v80,
@@ -62,6 +66,7 @@ from chord_v80.phase2b_megakernel.observatory_adapter import (
     load_hf_model_for_observatory_v80,
     recommend_prefill_chunk_v80,
 )
+from chord_v80.phase2b_megakernel.observatory_probe import calibrate_kv_anchor_and_basis_v80
 from chord_v80.phase2b_megakernel.projected_moments import (
     ProjectedDyadicStateV80,
     build_orthonormal_value_basis_v80,
@@ -97,6 +102,7 @@ __all__ = [
     "build_key_envelope_basis_v80",
     "build_orthonormal_value_basis_v80",
     "build_rope_band_table_v80",
+    "calibrate_kv_anchor_and_basis_v80",
     "can_use_cuda_megakernel_v80",
     "classify_rope_three_bands_v80",
     "collect_phase2b_whitebox_probe_v80",
@@ -129,6 +135,8 @@ __all__ = [
     "resolve_head_b_open_v80",
     "run_phase2b_layer_pytorch_ref_v80",
     "run_phase2b_layer_v80",
+    "run_phase2b_sdpa_exact_prefill_v80",
     "score_tree_nodes_m67_v80",
     "select_m67_m68_frontier_ref_v80",
+    "update_dyadic_tree_only_v80",
 ]

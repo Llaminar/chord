@@ -801,6 +801,96 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
             d["chord_file_sha256"].pop("Chord/UniversalHubCalibrationV80.lean", None),
             d.__setitem__("module_count", d["module_count"] - 1),
         ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["autoregressive_termination_m70_spec"].__setitem__(
+            "crit_role_inv_frac", 49
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["autoregressive_termination_m70_spec"].pop(
+            "pinsker_den", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["autoregressive_termination_m70_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["autoregressive_termination_m70_spec"].__setitem__(
+            "master_theorem", "Chord.V80.AutoregressiveTerminationStability.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_70_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove(
+            "Chord.V80.AutoregressiveTerminationStability.eightTerminationStabilityBridge"
+        ),
+        lambda d: d["declared_definitions"].remove(
+            "Chord.V80.AutoregressiveTerminationStability.policyTuple70"
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.AutoregressiveTerminationStabilityV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.AutoregressiveTerminationStabilityV80"),
+            d["chord_file_sha256"].pop("Chord/AutoregressiveTerminationStabilityV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["anisotropic_outlier_envelope_m71_spec"].__setitem__(
+            "ref_planes", 63
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["anisotropic_outlier_envelope_m71_spec"].pop(
+            "sqrt_64_inflation", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["anisotropic_outlier_envelope_m71_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["anisotropic_outlier_envelope_m71_spec"].__setitem__(
+            "master_theorem", "Chord.V80.AnisotropicOutlierEnvelope.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_71_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove(
+            "Chord.V80.AnisotropicOutlierEnvelope.eightAnisotropicOutlierBridge"
+        ),
+        lambda d: d["declared_definitions"].remove(
+            "Chord.V80.AnisotropicOutlierEnvelope.policyTuple71"
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.AnisotropicOutlierEnvelopeV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.AnisotropicOutlierEnvelopeV80"),
+            d["chord_file_sha256"].pop("Chord/AnisotropicOutlierEnvelopeV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["layer_sensitivity_protection_m72_spec"].__setitem__(
+            "w8_code_limit", 126
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["layer_sensitivity_protection_m72_spec"].pop(
+            "bitplane_radix", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["layer_sensitivity_protection_m72_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["layer_sensitivity_protection_m72_spec"].__setitem__(
+            "master_theorem", "Chord.V80.LayerSensitivityProtection.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_72_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove(
+            "Chord.V80.LayerSensitivityProtection.eightLayerProtectionBridge72"
+        ),
+        lambda d: d["declared_definitions"].remove(
+            "Chord.V80.LayerSensitivityProtection.policyTuple72"
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.LayerSensitivityProtectionV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.LayerSensitivityProtectionV80"),
+            d["chord_file_sha256"].pop("Chord/LayerSensitivityProtectionV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)
@@ -874,6 +964,51 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["chord_file_sha256"].__setitem__(
             "UniversalHubCalibrationV80.lean",
             d["chord_file_sha256"].pop("Chord/UniversalHubCalibrationV80.lean"),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.AutoregressiveTerminationStabilityV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove(
+            "Chord.V80.AutoregressiveTerminationStability.policyTuple70"
+        ),
+        lambda d: d["declared_theorems"].remove(
+            "Chord.V80.AutoregressiveTerminationStability.qwen4PairTerminationBridge70"
+        ),
+        lambda d: d["chord_file_sha256"].pop("Chord/AutoregressiveTerminationStabilityV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "AutoregressiveTerminationStabilityV80.lean",
+            d["chord_file_sha256"].pop("Chord/AutoregressiveTerminationStabilityV80.lean"),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.AnisotropicOutlierEnvelopeV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove(
+            "Chord.V80.AnisotropicOutlierEnvelope.policyTuple71"
+        ),
+        lambda d: d["declared_theorems"].remove(
+            "Chord.V80.AnisotropicOutlierEnvelope.operationalWitness71"
+        ),
+        lambda d: d["chord_file_sha256"].pop("Chord/AnisotropicOutlierEnvelopeV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "AnisotropicOutlierEnvelopeV80.lean",
+            d["chord_file_sha256"].pop("Chord/AnisotropicOutlierEnvelopeV80.lean"),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.LayerSensitivityProtectionV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove(
+            "Chord.V80.LayerSensitivityProtection.policyTuple72"
+        ),
+        lambda d: d["declared_theorems"].remove(
+            "Chord.V80.LayerSensitivityProtection.realFeatureSeparation72"
+        ),
+        lambda d: d["chord_file_sha256"].pop("Chord/LayerSensitivityProtectionV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "LayerSensitivityProtectionV80.lean",
+            d["chord_file_sha256"].pop("Chord/LayerSensitivityProtectionV80.lean"),
         ),
     ):
         bad_g2 = copy.deepcopy(live)

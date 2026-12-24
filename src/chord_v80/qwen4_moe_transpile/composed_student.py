@@ -25,6 +25,12 @@ from chord_v80.qwen4_moe_transpile.gdn_and_hc import (
     Qwen4HyperConnectionV80,
     Qwen4TerminalHCMixerV80,
 )
+from chord_v80.qwen4_moe_transpile.margin_weighted_transpile import (
+    DEFAULT_GAMMA_FLOOR_M70_V80,
+    DEFAULT_MARGIN_HINGE_ALPHA_M70_V80,
+    compute_chunked_teacher_margin_weights_v80,
+    margin_weighted_kl_and_hinge_loss_v80,
+)
 from chord_v80.qwen4_moe_transpile.moe_merge_and_dual import Logical256AliasedMoEV80
 from chord_v80.qwen4_moe_transpile.qsa_and_layers import (
     Qwen4QSASparseAttentionV80,
@@ -75,19 +81,29 @@ def _kl_and_agree_strict_v80(teacher_logits: Tensor, student_logits: Tensor) -> 
     return kl, agree
 
 
+def _eval_kl_chunk_v80(
+    t_c: Tensor, s_c: Tensor, use_mw: bool, gamma_floor: float, hinge_alpha: float, w_sub: Tensor | None = None
+) -> tuple[Tensor, float]:
+    if use_mw:
+        loss_c, info_c = margin_weighted_kl_and_hinge_loss_v80(
+            t_c, s_c, gamma_floor=gamma_floor, margin_hinge_alpha=hinge_alpha, token_weights=w_sub
+        )
+        return loss_c, float(info_c["agree"].item())
+    return _kl_and_agree_strict_v80(t_c, s_c)
+
+
 def _kl_chunk_ckpt_v80(
-    t_sub: Tensor,
-    s_sub: Tensor,
-    t_head: Callable[[Tensor], Tensor],
-    s_head: Callable[[Tensor], Tensor],
-    ag: list[float],
+    t_sub: Tensor, s_sub: Tensor, t_head: Callable[[Tensor], Tensor], s_head: Callable[[Tensor], Tensor],
+    ag: list[float], use_mw: bool = False, gamma_floor: float = DEFAULT_GAMMA_FLOOR_M70_V80,
+    hinge_alpha: float = DEFAULT_MARGIN_HINGE_ALPHA_M70_V80, w_sub: Tensor | None = None,
 ) -> Tensor:
     with torch.no_grad():
         t_c = t_head(t_sub)
     s_c = s_head(s_sub)
-    if not ag:
-        kl_c, ag_c = _kl_and_agree_strict_v80(t_c, s_c)
-        ag.append(ag_c)
+    if use_mw or not ag:
+        kl_c, ag_c = _eval_kl_chunk_v80(t_c, s_c, use_mw, gamma_floor, hinge_alpha, w_sub)
+        if not ag:
+            ag.append(ag_c)
         return kl_c
     return _kl_loss_strict_v80(t_c, s_c)
 
@@ -99,33 +115,42 @@ def compute_chunked_kl_and_agree_v80(
     student_lm_head: Callable[[Tensor], Tensor],
     *,
     token_chunk_size: int = 64,
+    use_margin_weighted_kl: bool = False,
+    gamma_floor: float = DEFAULT_GAMMA_FLOOR_M70_V80,
+    margin_hinge_alpha: float = DEFAULT_MARGIN_HINGE_ALPHA_M70_V80,
 ) -> tuple[Tensor, float]:
-    """Exact full-sequence forward-KL & greedy agreement in checkpointed bounded token chunks (zero OOM!)."""
+    """Exact full-sequence forward-KL (or Lean #70 margin-weighted KL+hinge) in bounded token chunks."""
     if teacher_hidden.shape != student_hidden.shape:
         raise ValueError(f"Hidden shape mismatch: {tuple(teacher_hidden.shape)} != {tuple(student_hidden.shape)}")
     if token_chunk_size <= 0:
         raise ValueError(f"token_chunk_size must be positive, got {token_chunk_size}")
-    t_flat = teacher_hidden.reshape(-1, int(teacher_hidden.shape[-1]))
-    s_flat = student_hidden.reshape(-1, int(student_hidden.shape[-1]))
-    n_tok = int(t_flat.shape[0])
-    use_ckpt = bool(torch.is_grad_enabled() and s_flat.requires_grad)
-    kl_acc = torch.zeros((), device=s_flat.device, dtype=torch.float32)
-    agree_acc = 0.0
+    d_m = int(teacher_hidden.shape[-1])
+    t_flat, s_flat = teacher_hidden.reshape(-1, d_m), student_hidden.reshape(-1, d_m)
+    n_tok, use_ckpt = int(t_flat.shape[0]), bool(torch.is_grad_enabled() and s_flat.requires_grad)
+    mw_all: Tensor | None = None
+    if use_margin_weighted_kl:
+        mw_all, _ = compute_chunked_teacher_margin_weights_v80(
+            t_flat, teacher_lm_head, gamma_floor=gamma_floor, token_chunk_size=token_chunk_size
+        )
+    kl_acc, agree_acc = torch.zeros((), device=s_flat.device, dtype=torch.float32), 0.0
     for s in range(0, n_tok, token_chunk_size):
         e = min(s + token_chunk_size, n_tok)
         t_sub, s_sub, w = t_flat[s:e], s_flat[s:e], float(e - s) / float(n_tok)
+        w_sub = None if mw_all is None else mw_all[s:e]
         if use_ckpt:
             ag_box: list[float] = []
             kl_c = _grad_checkpoint(
-                _kl_chunk_ckpt_v80, t_sub, s_sub, teacher_lm_head, student_lm_head, ag_box, use_reentrant=False
+                _kl_chunk_ckpt_v80, t_sub, s_sub, teacher_lm_head, student_lm_head, ag_box,
+                use_margin_weighted_kl, gamma_floor, margin_hinge_alpha, w_sub, use_reentrant=False,
             )
             ag_c = ag_box[0]
         else:
             with torch.no_grad():
                 t_c = teacher_lm_head(t_sub)
-            kl_c, ag_c = _kl_and_agree_strict_v80(t_c, student_lm_head(s_sub))
-        kl_acc = kl_acc + kl_c * w
-        agree_acc += ag_c * w
+            kl_c, ag_c = _eval_kl_chunk_v80(
+                t_c, student_lm_head(s_sub), use_margin_weighted_kl, gamma_floor, margin_hinge_alpha, w_sub
+            )
+        kl_acc, agree_acc = kl_acc + kl_c * w, agree_acc + ag_c * w
     return kl_acc, agree_acc
 
 
@@ -162,19 +187,12 @@ def _build_moe_block_v80(
 ) -> nn.Module:
     if is_teacher:
         return Qwen4TeacherMoELayerV80(
-            cfg.hidden_size,
-            cfg.num_logical_experts,
-            cfg.moe_intermediate_size,
-            top_k=cfg.num_experts_per_tok,
-            dtype=dtype,
+            cfg.hidden_size, cfg.num_logical_experts, cfg.moe_intermediate_size,
+            top_k=cfg.num_experts_per_tok, dtype=dtype,
         )
     return Logical256AliasedMoEV80(
-        cfg.hidden_size,
-        cfg.num_logical_experts,
-        num_physical_experts,
-        cfg.moe_intermediate_size,
-        top_k=cfg.num_experts_per_tok,
-        dtype=dtype,
+        cfg.hidden_size, cfg.num_logical_experts, num_physical_experts, cfg.moe_intermediate_size,
+        top_k=cfg.num_experts_per_tok, dtype=dtype,
     )
 
 
@@ -553,18 +571,12 @@ class Qwen4OptionCModelV80(nn.Module):
                 # Exact HF Qwen4MoeForCausalLM semantics: 0 keeps ALL seq_len logits; k > 0 keeps last min(k, seq_len).
                 eff_keep = seq_len if logits_to_keep == 0 else min(int(logits_to_keep), seq_len)
             logits = self.lm_head(hidden[:, -eff_keep:, :])
-        out: dict[str, Any] = {
-            "logits": logits,
-            "hidden": hidden,
+        return {
+            "logits": logits, "hidden": hidden,
             "cache": {"layers": next_layers, "ple_prev_tokens": next_prev_toks},
-            "ple_cold_mask": ple_cold_mask,
-            "ple_row_ids": row_ids,
-            "logits_to_keep_applied": eff_keep,
+            "ple_cold_mask": ple_cold_mask, "ple_row_ids": row_ids, "logits_to_keep_applied": eff_keep,
+            **({"layer_traces": next_layers, "rails": final_rails} if return_traces else {}),
         }
-        if return_traces:
-            out["layer_traces"] = next_layers
-            out["rails"] = final_rails
-        return out
 
     def draft_mtp(
         self,

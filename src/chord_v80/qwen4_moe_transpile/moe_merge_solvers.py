@@ -266,20 +266,38 @@ def sinkhorn_neuron_align_avg_v80(
 
 
 @torch.no_grad()
+def _resolve_sqrt_token_weights_v80(token_weights: Tensor | None, n_tok: int, dev: torch.device) -> Tensor | None:
+    """Validate and mean-normalize optional 1D token weights ``[N]`` -> ``sqrt(w_norm)`` (FakeCUDA-pure)."""
+    if token_weights is None:
+        return None
+    w = token_weights.detach().to(device=dev, dtype=torch.float32).reshape(-1)
+    if int(w.shape[0]) != n_tok:
+        raise ValueError(f"token_weights length {int(w.shape[0])} != n_tok {n_tok}")
+    w_pos = w.clamp_min(1.0e-6)
+    return torch.sqrt(w_pos / w_pos.mean().clamp_min(1.0e-12))
+
+
+@torch.no_grad()
 def absorb_shared_down_residual_v80(
     calib_x: Tensor,
     residual_target: Tensor,
     shared_gate_weight: Tensor,
     shared_gate_up_weight: Tensor,
     shared_down_weight: Tensor,
+    *,
+    token_weights: Tensor | None = None,
 ) -> dict[str, Any]:
     """Fail-closed closed-form shared_down residual absorption (CV-gated, 0 extra params/FLOPs, FakeCUDA pure)."""
     if calib_x.ndim != 2 or residual_target.shape != calib_x.shape:
         raise ValueError("calib_x and residual_target must be matching 2D [N, d]")
     n_tok, dev = int(calib_x.shape[0]), calib_x.device
+    sw = _resolve_sqrt_token_weights_v80(token_weights, n_tok, dev)
     x32, r32 = calib_x.to(torch.float32), residual_target.to(device=dev, dtype=torch.float32)
     sg, su = F.linear(x32, shared_gate_up_weight.to(dev, torch.float32)).chunk(2, dim=-1)
     phi_sh = torch.sigmoid(F.linear(x32, shared_gate_weight.to(dev, torch.float32))) * (F.silu(sg) * su)
+    if sw is not None:
+        phi_sh = phi_sh * sw.unsqueeze(-1)
+        r32 = r32 * sw.unsqueeze(-1)
     f_sh, d_m = int(phi_sh.shape[1]), int(calib_x.shape[1])
     z0_f32 = torch.zeros((1, f_sh, d_m), device=dev, dtype=torch.float32)
     z0_f64 = torch.zeros((f_sh, d_m), device=dev, dtype=torch.float64)
@@ -329,6 +347,7 @@ def merge_logical_experts_coactivation_v80(
     num_physical: int,
     ridge_lambda: float = 1.0e-2,
     quantize_w8: bool = True,
+    token_weights: Tensor | None = None,
 ) -> dict[str, Any]:
     """Coactivation-aware functional expert merging (spherical Lloyd + Sinkhorn align + per-slot CV ridge)."""
     if gate_up_proj.ndim != 3 or down_proj.ndim != 3:
@@ -345,10 +364,12 @@ def merge_logical_experts_coactivation_v80(
     if ridge_lambda <= 0.0 or not math.isfinite(float(ridge_lambda)):
         raise ValueError("ridge_lambda must be finite > 0")
     dev, x32 = calib_x.device, calib_x.to(torch.float32)
+    sw = _resolve_sqrt_token_weights_v80(token_weights, n_tok, dev)
     ids, w_tok = topk_ids.to(device=dev, dtype=torch.int64), topk_weights.to(device=dev, dtype=torch.float32)
 
     mass = torch.zeros((e_log,), device=dev, dtype=torch.float32)
-    mass.scatter_add_(0, ids.reshape(-1), w_tok.reshape(-1))
+    w_mass = w_tok * sw.square().unsqueeze(-1) if sw is not None else w_tok
+    mass.scatter_add_(0, ids.reshape(-1), w_mass.reshape(-1))
     alias_map, rep_t = cluster_spherical_lloyd_v80(gate_up_proj, down_proj, x32, mass, num_physical)
     gu_aln, dn_aln = sinkhorn_neuron_align_avg_v80(gate_up_proj, down_proj, alias_map, rep_t, mass)
 
@@ -381,7 +402,11 @@ def merge_logical_experts_coactivation_v80(
         y_slot = ((phys_ids.unsqueeze(0) == slot_ids).to(torch.float32).unsqueeze(-1) * w_out_all.unsqueeze(0)).sum(
             dim=2
         )
+        if sw is not None:
+            y_slot = y_slot * sw.view(1, n_tok, 1)
         b_sl = beta[:, c0:c1].transpose(0, 1).unsqueeze(-1)
+        if sw is not None:
+            b_sl = b_sl * sw.view(1, n_tok, 1)
         gu_m_sl = gate_up_proj.index_select(0, rep_t[c0:c1]).detach()
         dn_m_sl = down_proj.index_select(0, rep_t[c0:c1]).detach()
         gu_a_sl, dn_a_sl = gu_aln[c0:c1].clone(), dn_aln[c0:c1].clone()

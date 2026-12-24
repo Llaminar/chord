@@ -217,6 +217,15 @@ def test_ucb_kkt_allocation_schedule_band_69_and_iso_payload_mask_v80() -> None:
     )
     assert alloc_flat.budgets_2d == alloc.budgets_2d == alloc_t.budgets_2d
 
+    # Lean #71 Empirical-Bernstein tightening: low variance strictly shrinks UCB radius vs uniform Hoeffding!
+    alloc_eb = allocate_m69_ucb_kkt_v80(
+        prof, s_hat_2d, n_cal=n_cal, delta=delta, target_mean_b_open=12, b_min=4, b_max=32,
+        band_half_span=2048.0, var_hat=[[0.001] * 4 for _ in range(3)],
+    )
+    assert alloc_eb.s_ucb_2d[0][0] < alloc.s_ucb_2d[0][0]
+    with pytest.raises(ValueError, match="variances"):
+        allocate_m69_ucb_kkt_v80(prof, s_hat_2d, n_cal=n_cal, var_hat=[0.01, 0.02])
+
     # ScheduleBand69 on NoPE (partial_rotary_factor=0.0 -> sum_low == 0) + {0, 1, >=2} coverage
     prof_nope = extract_attention_hub_profile(
         SimpleNamespace(

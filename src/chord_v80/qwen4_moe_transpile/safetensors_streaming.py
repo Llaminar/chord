@@ -34,6 +34,11 @@ from chord_v80.qwen4_moe_transpile.gdn_and_hc import (
     Qwen4TerminalHCMixerV80,
     verify_gdn_two_to_one_fiber_v80,
 )
+from chord_v80.qwen4_moe_transpile.margin_weighted_transpile import (
+    DEFAULT_GAMMA_FLOOR_M70_V80,
+    DEFAULT_MARGIN_HINGE_ALPHA_M70_V80,
+    compute_chunked_teacher_margin_weights_v80,
+)
 from chord_v80.qwen4_moe_transpile.moe_merge_and_dual import (
     quantize_w8_per_row_v80,
     solve_lagrange_dual_slot_allocation_v80,
@@ -100,6 +105,10 @@ def stream_transpile_hf_safetensors_v80(
     heal_eval_interval: int = 1,
     cascade_pass4: bool = True,
     absorb_shared_residual: bool = True,
+    use_margin_weighted_gram: bool = False,
+    use_margin_weighted_kl: bool = False,
+    margin_gamma_floor: float = DEFAULT_GAMMA_FLOOR_M70_V80,
+    margin_hinge_alpha: float = DEFAULT_MARGIN_HINGE_ALPHA_M70_V80,
 ) -> dict[str, Any]:
     """Stream-transpile an HF sharded ``.safetensors`` Qwen4 checkpoint ONE layer at a time (never 71.8 GB teacher)."""
     ckpt_dir = Path(checkpoint_dir)
@@ -248,6 +257,14 @@ def stream_transpile_hf_safetensors_v80(
     t_eval_hidden = t_term_hc(extra_rails["eval"]).detach() if "eval" in extra_rails else t_hidden
     del t_term_hc, extra_rails
 
+    calib_tok_weights: Tensor | None = None
+    if use_margin_weighted_gram:
+        lm_w_tmp = reader.load_tensor(lm_head_key, device=dev).to(dtype)
+        calib_tok_weights, _ = compute_chunked_teacher_margin_weights_v80(
+            t_hidden, functools.partial(F.linear, weight=lm_w_tmp), gamma_floor=float(margin_gamma_floor)
+        )
+        del lm_w_tmp
+
     n_qsa_main = len(j_rows)
     mtp_tr: dict[str, Tensor] | None = None
     if has_mtp and mtp_pfx is not None:
@@ -326,6 +343,7 @@ def stream_transpile_hf_safetensors_v80(
             num_physical=slot_schedule[l_idx],
             text_pfx=text_pfx,
             absorb_shared_residual=absorb_shared_residual,
+            token_weights=calib_tok_weights,
             **io_kw,
         )
         layer_merge_certs.append(cert)
@@ -382,6 +400,9 @@ def stream_transpile_hf_safetensors_v80(
                 lr_schedule="cosine",
                 micro_batch_size=heal_micro_batch_size,
                 eval_interval=int(heal_eval_interval),
+                use_margin_weighted_kl=bool(use_margin_weighted_kl),
+                gamma_floor=float(margin_gamma_floor),
+                margin_hinge_alpha=float(margin_hinge_alpha),
             )
     del lm_w, t_lm_head, t_hidden, t_heal_hidden, t_eval_hidden
     if dev.type == "cuda":
@@ -419,6 +440,8 @@ def stream_transpile_hf_safetensors_v80(
         "num_qsa_main_streamed": n_qsa_main,
         "post_build_kl": kl_val,
         "post_build_greedy_agreement": agree,
+        "use_margin_weighted_gram": bool(use_margin_weighted_gram),
+        "use_margin_weighted_kl": bool(use_margin_weighted_kl),
         "selective_o6_healing": o6_heal,
         "ok": ok_all,
     }

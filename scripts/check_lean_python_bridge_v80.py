@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Source: https://github.com/Llaminar/chord
 
-"""Gate 2 mechanical bridge auditors for Chord v8.0 extended modules (#61, #63, #64, #65, #66, #67, #68, #69+).
+"""Gate 2 mechanical bridge auditors for Chord v8.0 extended modules (#61, #63–#70+).
 
 Extracted from ``scripts/check_lean_python_bridge.py`` so every script in ``scripts/`` stays
 well below the hard 3,000-line ceiling while preserving strict fail-closed verification.
@@ -28,6 +28,12 @@ from chord_v80.hub.specs_schema import (
     M68_REQUIRED_THEOREMS,
     M69_CANONICAL_POLICY_INTS,
     M69_REQUIRED_THEOREMS,
+    M70_CANONICAL_POLICY_INTS,
+    M70_REQUIRED_THEOREMS,
+    M71_CANONICAL_POLICY_INTS,
+    M71_REQUIRED_THEOREMS,
+    M72_CANONICAL_POLICY_INTS,
+    M72_REQUIRED_THEOREMS,
 )
 
 
@@ -37,7 +43,7 @@ def audit_v80_extended_ledgers(
     chk: Callable[[str, Any, Any], None],
     check_fn: Callable[[bool, str], None],
 ) -> None:
-    """Audit Modules #61, #63, #64, #65, #66, #67, #68, and #69 exported kernel ledgers and theorem sets."""
+    """Audit Modules #61, #63–#72 exported kernel ledgers and theorem sets."""
     decl_set_g2 = frozenset(specs["declared_theorems"])
     def_set_g2 = frozenset(specs["declared_definitions"])
     mod_set_g2 = frozenset(specs["chord_modules"])
@@ -112,6 +118,9 @@ def audit_v80_extended_ledgers(
         "fleet_53_to_67_master_theorems_verified",
         "fleet_53_to_68_master_theorems_verified",
         "fleet_53_to_69_master_theorems_verified",
+        "fleet_53_to_70_master_theorems_verified",
+        "fleet_53_to_71_master_theorems_verified",
+        "fleet_53_to_72_master_theorems_verified",
         "strict_optimality_verified",
     ):
         chk(f"m61.rule6.{bk}", True, r6[bk])
@@ -438,3 +447,161 @@ def audit_v80_extended_ledgers(
     )
     for _full in M69_REQUIRED_THEOREMS:
         check_fn(_full in decl_set_g2, f"Module #69 required theorem missing from declared_theorems: {_full}")
+
+    # --- 2T. Module #70 Autoregressive Termination Stability & Role-Weighted KLD ---
+    m70 = aasl["autoregressive_termination_m70_spec"]
+    chk("m70.all_core_verified", True, m70["all_m70_core_theorems_verified"])
+    for pk, exp_val in M70_CANONICAL_POLICY_INTS.items():
+        chk(f"m70.{pk}", exp_val, m70[pk])
+    check_fn(
+        m70["certified_family_count"] == m69["certified_family_count"] == 8
+        and m70["linf_margin_factor"] == m70["pinsker_den"] == m70["swap_obstruction_min_flips"] == 2,
+        "Module #70 certified_family_count / margin / pinsker / swap factor invariant mismatch",
+    )
+    check_fn(
+        m70["crit_role_inv_frac"] == 50
+        and m70["crit_margin_ref"] == 1
+        and m70["bulk_margin_ref"] == 6
+        and m70["crit_margin_ref"] < m70["bulk_margin_ref"],
+        "Module #70 critical/bulk role margin reference invariant mismatch",
+    )
+    check_fn(
+        m70["wide_cell_constant_slack_cap"] == m69["wide_cell_constant_slack_cap"] == 0,
+        "Module #70 wide_cell_constant_slack_cap diverged from zero slack",
+    )
+    m70_expected_thms = {
+        "master_theorem": "Chord.V80.AutoregressiveTerminationStability.eightTerminationStabilityBridge",
+        "policy_coupling_theorem": "Chord.V80.AutoregressiveTerminationStability.policyCertCoupling70",
+        "causal_logits_theorem": "Chord.V80.AutoregressiveTerminationStability.causalLogits70",
+        "delimiter_theorem": "Chord.V80.AutoregressiveTerminationStability.delimiter70",
+        "cycle_lock_theorem": "Chord.V80.AutoregressiveTerminationStability.cycleLock70",
+        "cycle_linf_theorem": "Chord.V80.AutoregressiveTerminationStability.cycleLinf70",
+        "swap_law_theorem": "Chord.V80.AutoregressiveTerminationStability.swapLaw70",
+        "horizon_theorem": "Chord.V80.AutoregressiveTerminationStability.horizon70",
+        "head_effort_theorem": "Chord.V80.AutoregressiveTerminationStability.headEffort70",
+        "split_theorem": "Chord.V80.AutoregressiveTerminationStability.split70",
+        "operational_witness_theorem": (
+            "Chord.V80.AutoregressiveTerminationStability.eightOperationalTerminationWitness70"
+        ),
+        "qwen4_pair_theorem": "Chord.V80.AutoregressiveTerminationStability.qwen4PairTerminationBridge70",
+    }
+    _m70_keys = frozenset(m70_expected_thms) | frozenset(M70_CANONICAL_POLICY_INTS) | {"all_m70_core_theorems_verified"}
+    check_fn(frozenset(m70.keys()) == _m70_keys, f"Module #70 key mismatch: {sorted(m70.keys())}")
+    for tk, exp_name in m70_expected_thms.items():
+        chk(f"m70.{tk}", exp_name, m70[tk])
+        check_fn(m70[tk] in decl_set_g2, f"Module #70 theorem missing from declared_theorems: {m70[tk]}")
+    check_fn(
+        "Chord.AutoregressiveTerminationStabilityV80" in mod_set_g2,
+        "Module #70 missing from chord_modules: Chord.AutoregressiveTerminationStabilityV80",
+    )
+    check_fn(
+        "Chord.V80.AutoregressiveTerminationStability.policyTuple70" in def_set_g2,
+        "Module #70 policyTuple70 missing from declared_definitions",
+    )
+    for _full in M70_REQUIRED_THEOREMS:
+        check_fn(_full in decl_set_g2, f"Module #70 required theorem missing from declared_theorems: {_full}")
+
+    # --- 2U. Module #71 Anisotropic Outlier-Channel Envelope & Calibration Split ---
+    m71 = aasl["anisotropic_outlier_envelope_m71_spec"]
+    chk("m71.all_core_verified", True, m71["all_m71_core_theorems_verified"])
+    for pk, exp_val in M71_CANONICAL_POLICY_INTS.items():
+        chk(f"m71.{pk}", exp_val, m71[pk])
+    check_fn(
+        m71["certified_family_count"] == m69["certified_family_count"] == 8
+        and m71["sqrt_64_inflation"] * m71["sqrt_64_inflation"] == m71["ref_planes"] == 64,
+        "Module #71 certified_family_count / sqrt_64_inflation / ref_planes invariant mismatch",
+    )
+    check_fn(
+        m71["rescue_divisor"] == m71["ucb_factor"] == 2
+        and m71["bernstein_var_scale"] == 4
+        and m71["bernstein_lin_den"] == 3,
+        "Module #71 rescue_divisor / ucb_factor / bernstein constants invariant mismatch",
+    )
+    check_fn(
+        m71["wide_cell_constant_slack_cap"] == m70["wide_cell_constant_slack_cap"] == 0,
+        "Module #71 wide_cell_constant_slack_cap diverged from zero slack",
+    )
+    m71_expected_thms = {
+        "master_theorem": "Chord.V80.AnisotropicOutlierEnvelope.eightAnisotropicOutlierBridge",
+        "universal_bridge_theorem": "Chord.V80.AnisotropicOutlierEnvelope.universalAnisotropicBridge71",
+        "policy_coupling_theorem": "Chord.V80.AnisotropicOutlierEnvelope.policyCertCoupling71",
+        "anchor_elim_theorem": "Chord.V80.AnisotropicOutlierEnvelope.anchorElim71",
+        "anchor_inversion_theorem": "Chord.V80.AnisotropicOutlierEnvelope.anchorInversionWitness71",
+        "aligned_collapse_theorem": "Chord.V80.AnisotropicOutlierEnvelope.alignedCollapse71",
+        "sharp_u67_cell_theorem": "Chord.V80.AnisotropicOutlierEnvelope.sharpU67Cell71",
+        "barx_failure_theorem": "Chord.V80.AnisotropicOutlierEnvelope.barXFailureNecessity71",
+        "calibrated_rescue_theorem": "Chord.V80.AnisotropicOutlierEnvelope.calibratedRescueThreshold71",
+        "bernstein_sampling_theorem": "Chord.V80.AnisotropicOutlierEnvelope.bernsteinSampling71",
+        "calibration_split_theorem": "Chord.V80.AnisotropicOutlierEnvelope.calibrationRegimeSplit71",
+        "operational_witness_theorem": "Chord.V80.AnisotropicOutlierEnvelope.operationalWitness71",
+    }
+    _m71_keys = frozenset(m71_expected_thms) | frozenset(M71_CANONICAL_POLICY_INTS) | {"all_m71_core_theorems_verified"}
+    check_fn(frozenset(m71.keys()) == _m71_keys, f"Module #71 key mismatch: {sorted(m71.keys())}")
+    for tk, exp_name in m71_expected_thms.items():
+        chk(f"m71.{tk}", exp_name, m71[tk])
+        check_fn(m71[tk] in decl_set_g2, f"Module #71 theorem missing from declared_theorems: {m71[tk]}")
+    check_fn(
+        "Chord.AnisotropicOutlierEnvelopeV80" in mod_set_g2,
+        "Module #71 missing from chord_modules: Chord.AnisotropicOutlierEnvelopeV80",
+    )
+    check_fn(
+        "Chord.V80.AnisotropicOutlierEnvelope.policyTuple71" in def_set_g2,
+        "Module #71 policyTuple71 missing from declared_definitions",
+    )
+    for _full in M71_REQUIRED_THEOREMS:
+        check_fn(_full in decl_set_g2, f"Module #71 required theorem missing from declared_theorems: {_full}")
+
+    # --- 2V. Module #72 Layer Sensitivity & Full-Support Bit-Plane Protection ---
+    m72 = aasl["layer_sensitivity_protection_m72_spec"]
+    chk("m72.all_core_verified", True, m72["all_m72_core_theorems_verified"])
+    for pk, exp_val in M72_CANONICAL_POLICY_INTS.items():
+        chk(f"m72.{pk}", exp_val, m72[pk])
+    check_fn(
+        m72["certified_family_count"] == m71["certified_family_count"] == 8
+        and m72["bitplane_radix"] == 16
+        and m72["nibble_max"] == m72["bitplane_radix"] - 1 == 15
+        and m72["w8_code_limit"] == 127,
+        "Module #72 family / bitplane radix / nibble / W8 code limit invariant mismatch",
+    )
+    check_fn(
+        m72["shared_divisor"] == m70["pinsker_den"] == 2
+        and m72["silu_lip_num"] == 11
+        and m72["silu_lip_den"] == 10
+        and m72["wide_cell_constant_slack_cap"] == m71["wide_cell_constant_slack_cap"] == 0,
+        "Module #72 shared divisor / SiLU Lipschitz / zero-slack invariant mismatch",
+    )
+    m72_expected_thms = {
+        "master_theorem": "Chord.V80.LayerSensitivityProtection.eightLayerProtectionBridge72",
+        "universal_bridge_theorem": "Chord.V80.LayerSensitivityProtection.universalHubLayerProtectionBridge72",
+        "policy_coupling_theorem": "Chord.V80.LayerSensitivityProtection.policyCertCoupling72",
+        "kkt_layer_allocation_theorem": "Chord.V80.LayerSensitivityProtection.kktLayerAllocation72",
+        "cauchy_schwarz_gain_theorem": "Chord.V80.LayerSensitivityProtection.cauchySchwarzGain72",
+        "perm_equivariant_theorem": "Chord.V80.LayerSensitivityProtection.permEquivariant72",
+        "fixed_band_blindness_theorem": "Chord.V80.LayerSensitivityProtection.fixedBandBlindness72",
+        "fixed_band_vs_kkt_theorem": "Chord.V80.LayerSensitivityProtection.fixedBandVsKKT72",
+        "orthogonal_pruning_lb_theorem": "Chord.V80.LayerSensitivityProtection.orthogonalPruningLowerBound72",
+        "swiglu_pruning_blindness_theorem": "Chord.V80.LayerSensitivityProtection.swigluPruningBlindness72",
+        "bitplane_orthogonal_invariance_theorem": (
+            "Chord.V80.LayerSensitivityProtection.bitPlaneOrthogonalInvariance72"
+        ),
+        "bitplane_dominates_pruning_theorem": "Chord.V80.LayerSensitivityProtection.bitPlaneDominatesPruning72",
+        "stage_feature_propagation_theorem": "Chord.V80.LayerSensitivityProtection.stageFeaturePropagation72",
+        "real_feature_separation_theorem": "Chord.V80.LayerSensitivityProtection.realFeatureSeparation72",
+        "eight_real_feature_witness_theorem": "Chord.V80.LayerSensitivityProtection.eightRealFeatureWitness72",
+        "diverse_depth_bridge_theorem": "Chord.V80.LayerSensitivityProtection.diverseDepthShiftedBridge72",
+    }
+    _m72_keys = frozenset(m72_expected_thms) | frozenset(M72_CANONICAL_POLICY_INTS) | {"all_m72_core_theorems_verified"}
+    check_fn(frozenset(m72.keys()) == _m72_keys, f"Module #72 key mismatch: {sorted(m72.keys())}")
+    for tk, exp_name in m72_expected_thms.items():
+        chk(f"m72.{tk}", exp_name, m72[tk])
+        check_fn(m72[tk] in decl_set_g2, f"Module #72 theorem missing from declared_theorems: {m72[tk]}")
+    check_fn(
+        "Chord.LayerSensitivityProtectionV80" in mod_set_g2,
+        "Module #72 missing from chord_modules: Chord.LayerSensitivityProtectionV80",
+    )
+    check_fn(
+        "Chord.V80.LayerSensitivityProtection.policyTuple72" in def_set_g2,
+        "Module #72 policyTuple72 missing from declared_definitions",
+    )
+    for _full in M72_REQUIRED_THEOREMS:
+        check_fn(_full in decl_set_g2, f"Module #72 required theorem missing from declared_theorems: {_full}")

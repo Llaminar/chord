@@ -200,21 +200,30 @@ __global__ void chord_v80_launch_a_prefill_kernel(
         const int64_t pos = row_lens[b] + ti;
         const int64_t kv_off = (((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head;
         const int64_t sc_off = ((int64_t)b * H_kv + hkv) * Max_T + pos;
+        const float* ka = (ta.k_kv_anchor != nullptr) ? (ta.k_kv_anchor + (int64_t)hkv * D_head) : nullptr;
+        const float* va = (ta.v_kv_anchor != nullptr) ? (ta.v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
         if (!use_int8) {
             __nv_bfloat16* kp = ta.k_bf16 + kv_off;
             for (int d0 = lane; d0 < half_d; d0 += 32) {
                 const float k0 = __bfloat162float(kp[d0]), k1 = __bfloat162float(kp[d0 + half_d]);
                 const float c = cos_tab[(int64_t)m * half_d + d0], s = sin_tab[(int64_t)m * half_d + d0];
-                kp[d0] = __float2bfloat16_rn(fmaf(k0, c, -k1 * s));
-                kp[d0 + half_d] = __float2bfloat16_rn(fmaf(k1, c, k0 * s));
+                kp[d0] = __float2bfloat16_rn(fmaf(k0, c, -k1 * s) - (ka ? ka[d0] : 0.0f));
+                kp[d0 + half_d] = __float2bfloat16_rn(fmaf(k1, c, k0 * s) - (ka ? ka[d0 + half_d] : 0.0f));
+            }
+            if (va != nullptr) {
+                __nv_bfloat16* vp = ta.v_bf16 + kv_off;
+                for (int d = lane; d < D_head; d += 32) vp[d] = __float2bfloat16_rn(__bfloat162float(vp[d]) - va[d]);
             }
         } else {
             const int64_t tmp_base = ((int64_t)m * H_kv + hkv) * D_head;
             for (int d0 = lane; d0 < half_d; d0 += 32) {
                 const float k0 = kv_tmp_sc[tmp_base + d0], k1 = kv_tmp_sc[tmp_base + d0 + half_d];
                 const float c = cos_tab[(int64_t)m * half_d + d0], s = sin_tab[(int64_t)m * half_d + d0];
-                kv_tmp_sc[tmp_base + d0] = fmaf(k0, c, -k1 * s);
-                kv_tmp_sc[tmp_base + d0 + half_d] = fmaf(k1, c, k0 * s);
+                kv_tmp_sc[tmp_base + d0] = fmaf(k0, c, -k1 * s) - (ka ? ka[d0] : 0.0f);
+                kv_tmp_sc[tmp_base + d0 + half_d] = fmaf(k1, c, k0 * s) - (ka ? ka[d0 + half_d] : 0.0f);
+            }
+            if (va != nullptr) {
+                for (int d = lane; d < D_head; d += 32) kv_tmp_sc[v_stride + tmp_base + d] -= va[d];
             }
             __syncwarp();
             float kl_max = 0.0f, vl_max = 0.0f;
@@ -274,9 +283,12 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                 q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3
             );
             const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
+            const float* va = (ta.v_kv_anchor != nullptr) ? (ta.v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
             if (v4) {
-                op[d4] = __float2bfloat16_rn(o0 * inv_z); op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
-                op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z); op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+                op[d4] = __float2bfloat16_rn(o0 * inv_z + (va ? va[d4] : 0.0f));
+                op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z + (va ? va[d4 + 1] : 0.0f));
+                op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z + (va ? va[d4 + 2] : 0.0f));
+                op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z + (va ? va[d4 + 3] : 0.0f));
             }
         } else {
             const int64_t bhkv_i = (int64_t)b * H_kv + hkv;
@@ -287,7 +299,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                     fr_idx_sc, fr_ub_sc, qp, op, attn_scale, q0, q1, q2, q3
                 );
             } else {
-                const int64_t w_slot = (int64_t)(g_warp & 2047) * 144LL;
+                const int64_t w_slot = (int64_t)(g_warp & 2047) * 1056LL;
                 run_lean_m63_sparse_frontier_f32(
                     &ta, q_pos, bhkv_i, kv_base, hkv, b_op_hq, lane, s_tile,
                     fr_idx_sc, fr_ub_sc, w_slot, op, q0, q1, q2, q3
@@ -341,6 +353,26 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                 h_mid_out[off] = __float2bfloat16_rn(__bfloat162float(x_in[off]) + a0);
             }
         }
+    }
+}
+
+template <bool USE_M67>
+__global__ void chord_v80_update_tree_only_kernel(
+    const CHORD_GRID_CONST Phase2BTreeArgsV80 ta,
+    const CHORD_GRID_CONST Phase2BM67ArgsV80 m67,
+    int B, int64_t old_len0, int64_t new_len0
+) {
+    cg::grid_group grid = cg::this_grid();
+    const int tid = threadIdx.x, lane = tid & 31, warp_in_cta = tid >> 5, warps_per_cta = blockDim.x >> 5;
+    const int g_warp = blockIdx.x * warps_per_cta + warp_in_cta, total_warps = gridDim.x * warps_per_cta;
+    alignas(16) __shared__ float s_rank[8][16];
+    float* s_rk = s_rank[warp_in_cta & 7];
+    update_leaf_key_env_m66_f32(&ta, g_warp, total_warps, lane, B, old_len0, new_len0);
+    update_dyadic_tree_stage_a1c(&ta, g_warp, total_warps, lane, s_rk, B, old_len0, new_len0);
+    if constexpr (USE_M67) {
+        const int64_t p0_m67 = (old_len0 > ta.sink_len) ? ((old_len0 - ta.sink_len) / ta.page_sz) : 0;
+        const int64_t p1_m67 = (new_len0 > ta.sink_len) ? ((new_len0 - ta.sink_len) / ta.page_sz) : 0;
+        update_leaves_and_ancestors_m67_f32(grid, &ta, &m67, B, p0_m67, p1_m67, g_warp, total_warps, lane);
     }
 }
 '''

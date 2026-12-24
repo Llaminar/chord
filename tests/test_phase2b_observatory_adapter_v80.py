@@ -290,6 +290,42 @@ def test_adapter_three_arms_release_guard_and_eos_v80(monkeypatch: pytest.Monkey
     with pytest.raises(RuntimeError, match="must run BEFORE phase2b_sparse"):
         ad1.generate_exact_bf16(prompt, None, max_new_tokens=2)
 
+    # Bug #1 & Exact Prefill Isolation: even with force_sparse=True & envelope_mode="m67_m68",
+    # generate_exact_int8_kv MUST run exact causal prefill (matching exact_bf16 under kv_quant="bf16") and restore cfg,
+    # and both prefill_force_sparse=False (default) and prefill_force_sparse=True paths must run cleanly!
+    m_iso = _make_mini_model(vocab_size=260, n_layers=2, seed=13)
+    ad_iso = Phase2BObservatoryAdapterV80(
+        m_iso, tok, max_seq_len=256, kv_quant="bf16", b_open=2, beam_width=2, max_splits=8, t_cross=32,
+        min_cross_level=0, force_sparse=True, use_cuda_megakernel=False, use_cuda_graph=False,
+        release_source_qkv=False, envelope_mode="m67_m68", prefill_force_sparse=False,
+    )
+    long_p = torch.randint(4, 200, (1, 96), dtype=torch.int64, generator=torch.Generator().manual_seed(19))
+    out_iso_bf16 = ad_iso.generate_exact_bf16(long_p, None, max_new_tokens=3)
+    out_iso_ex = ad_iso.generate_exact_int8_kv(long_p, None, max_new_tokens=3)
+    out_iso_anc = ad_iso.generate_anchor_centered_int8_kv(long_p, None, max_new_tokens=3)
+    out_iso_anc2 = ad_iso.generate_anchor_centered_int8_kv(long_p, None, max_new_tokens=3)
+    assert torch.equal(out_iso_bf16["generated_ids"], out_iso_ex["generated_ids"])
+    assert torch.equal(out_iso_bf16["generated_ids"], out_iso_anc["generated_ids"])
+    assert torch.equal(out_iso_anc["generated_ids"], out_iso_anc2["generated_ids"])
+    assert float(ad_iso.ensure_phase2b_runner().states[0].k_kv_anchor.abs().max().item()) == 0.0
+    assert float(ad_iso.ensure_phase2b_runner().states[0].v_kv_anchor.abs().max().item()) == 0.0
+    assert out_iso_ex["prefill_backend"] == "sdpa_exact_kv"
+    assert out_iso_ex["decode_launches_per_layer"] == 2
+    assert out_iso_bf16["prefill_backend"] == "hf_sdpa"
+    assert ad_iso.ensure_phase2b_runner().config.force_sparse is True
+    out_iso_sp_ex_pf = ad_iso.generate_phase2b_m67_m68(long_p, None, max_new_tokens=2)
+    assert out_iso_sp_ex_pf["gen_lengths"].tolist() == [2]
+    assert ad_iso.ensure_phase2b_runner().config.force_sparse is True
+    ad_iso.prefill_force_sparse = True
+    out_iso_sp_pf = ad_iso.generate_phase2b_m67_m68(long_p, None, max_new_tokens=2)
+    assert out_iso_sp_pf["gen_lengths"].tolist() == [2]
+    # Bug #6: white-box probe also runs exact causal prefill and restores force_sparse=True!
+    probe_iso = collect_phase2b_whitebox_probe_v80(
+        ad_iso.ensure_phase2b_runner(), long_p, needle_token_spans=[(24, 30)], probe_layers=[0]
+    )
+    assert probe_iso["total_envelope_soundness_violations"] == 0
+    assert ad_iso.ensure_phase2b_runner().config.force_sparse is True
+
     # Exercise logits_to_keep=1 path, EOS stop on exact_bf16, Tensor head_b_open, and finally empty_cache branch
     m2 = _LogitsToKeepWrapper(_make_mini_model(vocab_size=260, n_layers=2, seed=12))
     ad2 = Phase2BObservatoryAdapterV80(
@@ -484,6 +520,8 @@ def test_l4_commands_and_cli_main_v80(
     assert rc1 == 0
     cli_rep = loads_strict_rfc8259(capsys.readouterr().out)
     assert cli_rep["schema_version"] == RETRIEVAL_OBSERVATORY_SCHEMA_V80
+    assert cli_rep["run_provenance"]["extra"]["prefill_backend"] == "sdpa_exact_kv"
+    assert cli_rep["run_provenance"]["extra"]["decode_launches_per_layer"] == 2
     assert out_cli.exists()
 
     rc2 = _oa.main(
@@ -499,3 +537,26 @@ def test_l4_commands_and_cli_main_v80(
     assert rc2 == 0
     cli_rep2 = loads_strict_rfc8259(capsys.readouterr().out)
     assert cli_rep2["retrieval_diagnostics"] == {}
+
+    # Regression #2967 P0: phase2b_sparse (#66) with b_open=128, beam_width=32, max_splits=112 MUST clamp beam<=6
+    # during #66 execution (preventing 0-1 page starvation) and restore beam_width=32 cleanly afterwards!
+    m_cl = _make_mini_model(vocab_size=260, n_layers=2, seed=66)
+    ad_cl = Phase2BObservatoryAdapterV80(
+        m_cl, tok, max_seq_len=256, kv_quant="bf16", b_open=128, beam_width=32, max_splits=112, t_cross=32,
+        min_cross_level=0, force_sparse=True, use_cuda_megakernel=False, use_cuda_graph=False,
+        release_source_qkv=False,
+    )
+    p_cl = torch.randint(4, 200, (1, 96), dtype=torch.int64, generator=torch.Generator().manual_seed(66))
+    seen_beams: list[int] = []
+    runner_cl = ad_cl.ensure_phase2b_runner(envelope_mode="m66")
+    orig_dec = runner_cl.decode_step
+
+    def _spy_dec(tok_ids: torch.Tensor) -> torch.Tensor:
+        seen_beams.append(int(runner_cl.graph_runner.config.beam_width))
+        return orig_dec(tok_ids)
+
+    monkeypatch.setattr(runner_cl, "decode_step", _spy_dec)
+    out_cl = ad_cl.generate_phase2b_sparse(p_cl, None, max_new_tokens=2)
+    assert out_cl["gen_lengths"].tolist() == [2]
+    assert seen_beams == [6]
+    assert runner_cl.config.beam_width == 32 and runner_cl.graph_runner.config.beam_width == 32

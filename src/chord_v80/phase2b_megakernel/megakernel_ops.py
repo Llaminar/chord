@@ -61,8 +61,8 @@ class Phase2BLayerScratchV80:
     act_sc: Tensor      # [M, D_ff]
     kv_tmp_sc: Tensor   # [2, M, KV_dim] float32 (L2-resident INT8 quantization staging)
     split_sc: Tensor    # [H_q, 48, D_head + 2] float32 (L2-resident Flash-Decoding Split-K scratch)
-    fr_idx_sc: Tensor   # [2, 2048, 128] int32 (L2-resident per-warp top-down beam frontier ping-pong)
-    fr_ub_sc: Tensor    # [2048, 128] float32 (L2-resident per-warp Box∩Ball upper bounds)
+    fr_idx_sc: Tensor   # [4, 2048, 1056] int32 (L2-resident per-warp frontier/open/closed ping-pong)
+    fr_ub_sc: Tensor    # [4, 2048, 1056] float32 (L2-resident per-warp Box∩Ball / U67 upper bounds)
     dummy_b: Tensor     # [1]
     dummy_i32: Tensor   # [0] int32 (empty sentinel when uniform b_open is used)
     k_stage: Tensor | None = None
@@ -93,8 +93,8 @@ class Phase2BLayerScratchV80:
             act_sc=torch.empty((max_m, d_ff), device=device, dtype=dtype),
             kv_tmp_sc=torch.empty(kv_tmp_shp, device=device, dtype=torch.float32),
             split_sc=torch.empty((int(num_q_heads), 48, int(head_dim) + 2), device=device, dtype=torch.float32),
-            fr_idx_sc=torch.empty((4, 2048, 144), device=device, dtype=torch.int32),
-            fr_ub_sc=torch.empty((4, 2048, 144), device=device, dtype=torch.float32),
+            fr_idx_sc=torch.empty((4, 2048, 1056), device=device, dtype=torch.int32),
+            fr_ub_sc=torch.empty((4, 2048, 1056), device=device, dtype=torch.float32),
             dummy_b=torch.zeros((1,), device=device, dtype=dtype),
             dummy_i32=torch.empty((0,), device=device, dtype=torch.int32),
         )
@@ -167,7 +167,9 @@ def run_phase2b_layer_pytorch_ref_v80(
             q_sc, k_all, v_all, state, old_len, new_len, config, g_rep, head_b_open=head_b_open
         )
 
-    # Stage A3: O-Projection + Residual
+    # Stage A3: Restore exact V anchor (+ v_kv_anchor since sum_t p_t = 1!) + O-Projection + Residual
+    va_rep = state.v_kv_anchor.to(device=attn_out.device, dtype=attn_out.dtype).repeat_interleave(g_rep, dim=0)
+    attn_out = attn_out + va_rep.view(1, h_q, 1, d_h)
     attn_flat = attn_out.to(x_in.dtype).transpose(1, 2).contiguous().reshape(b, tn, q_dim)
     h_mid = x_in + F.linear(attn_flat, weights.w_o)
 
@@ -238,6 +240,7 @@ def _sparse_projected_attn_ref_v80(
                             state, bi, hkvi, n_rem_pg, qv, qn_t, b_op_t,
                             beam_width=config.beam_width, max_splits=config.max_splits,
                             tail_eps=config.tail_eps, base_m=m_acc[bi, hqi], base_z=z_acc[bi, hqi],
+                            hybrid_routing=config.m67_hybrid_routing,
                         )
                     else:
                         op_pg, op_val, cl_nids, cl_val = select_m66_frontier_ref_v80(
@@ -248,8 +251,9 @@ def _sparse_projected_attn_ref_v80(
                     tok_m = (config.sink_len + op_pg.unsqueeze(-1) * config.page_size + p_offs.unsqueeze(0)).clamp(
                         0, max(0, new_len - 1)
                     )
-                    ks_o = k_all[bi, hkvi].index_select(0, tok_m.reshape(-1)).reshape(128, config.page_size, d_h)
-                    vs_o = v_all[bi, hkvi].index_select(0, tok_m.reshape(-1)).reshape(128, config.page_size, d_h)
+                    op_n_sz = int(op_pg.size(0))
+                    ks_o = k_all[bi, hkvi].index_select(0, tok_m.reshape(-1)).reshape(op_n_sz, config.page_size, d_h)
+                    vs_o = v_all[bi, hkvi].index_select(0, tok_m.reshape(-1)).reshape(op_n_sz, config.page_size, d_h)
                     sc_o = torch.where(op_val.unsqueeze(-1), torch.matmul(ks_o, qv), ninf0)
                     m_old = m_acc[bi, hqi]
                     m_new = torch.maximum(m_old, sc_o.amax())
@@ -269,7 +273,8 @@ def _sparse_projected_attn_ref_v80(
                     vsm = state.v_sum[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
                     rho_g = state.rho_perp[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
                     vnm_g = state.v_norm_max[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
-                    q_exp = qv.unsqueeze(0).expand(128, -1)
+                    cl_n_sz = int(cl_nids.size(0))
+                    q_exp = qv.unsqueeze(0).expand(cl_n_sz, -1)
                     bar_x = (q_exp * km).sum(dim=-1)
                     abs_s = (q_exp.abs() * torch.maximum(kmn.abs(), kmx.abs())).sum(dim=-1)
                     dot_eps = (float(d_h + 2) * 1.1920929e-7) * abs_s
@@ -287,7 +292,7 @@ def _sparse_projected_attn_ref_v80(
                     has_cr = (cl_safe >= state.cross_start_offset) & (state.n_cross_nodes > 0)
                     c_slots = (cl_safe - state.cross_start_offset).clamp(0, max(0, state.n_cross_nodes - 1))
                     r_g = state.r_proj_hi[bi, hkvi].index_select(0, c_slots).float()
-                    u_g = u_all[hkvi].unsqueeze(0).expand(128, -1, -1)
+                    u_g = u_all[hkvi].unsqueeze(0).expand(cl_n_sz, -1, -1)
                     m_cert, y_proj, _ = eval_lean_m63_closed_cell_v80(
                         q_exp, r_g, u_g, v_mean, cnt_g, lo_x, bar_x, w_g, rad, rho_g, vnm_g,
                         proj_err_thresh=config.proj_err_thresh,
@@ -371,7 +376,7 @@ def run_phase2b_layer_v80(
                 state.counts, state.k_min, state.k_max, state.k_mean, state.v_sum,
                 state.radius, state.rho_perp, state.v_norm_max,
                 state.kp_min, state.kp_max, state.r_par, state.r_perp, state.r_full,
-                state.r_proj_hi, state.u_basis, state.w_k_basis, state.k_anchor,
+                state.r_proj_hi, state.u_basis, state.w_k_basis, state.k_anchor, state.k_kv_anchor, state.v_kv_anchor,
                 state.level_offsets_t, state.row_lens_t,
                 sc.x_norm_sc, sc.q_rot_sc, sc.attn_sc, sc.h_mid_sc, sc.kv_tmp_sc, sc.split_sc,
                 sc.fr_idx_sc, sc.fr_ub_sc, hbo_t, state.level_slow_mask_i8, state.level_slow_active_i8,
@@ -390,7 +395,7 @@ def run_phase2b_layer_v80(
                     *base_t_args, state.pair_r, state.pair_rho, state.cov_proj, state.var_perp,
                     state.rope_band_table, state.rope_band_has_slow,
                     *base_s_args, float(config.tail_eps), int(config.bennett_closed_cells),
-                    int(config.threads_per_block),
+                    int(config.m67_hybrid_routing), int(config.threads_per_block),
                 )
             else:
                 ext.launch_a_attn_v80(*base_t_args, *base_s_args, int(config.threads_per_block))

@@ -444,6 +444,9 @@ def run_selective_o6_healing_v80(
     lr_schedule: str = "cosine",
     micro_batch_size: int | None = None,
     eval_interval: int = 1,
+    use_margin_weighted_kl: bool = False,
+    gamma_floor: float = 0.5,
+    margin_hinge_alpha: float = 0.25,
 ) -> dict[str, Any]:
     """Run AdamW-free Selective O6 forward-KL healing with checkpointed layers, bounded KL & exact rollback."""
     if steps < 0:
@@ -522,7 +525,9 @@ def run_selective_o6_healing_v80(
                 mb_tr, use_dyadic_box=True, return_logits=False, gradient_checkpointing=gradient_checkpointing
             )["hidden"]
             train_kl, _ = compute_chunked_kl_and_agree_v80(
-                mb_th, s_tr_h, t_head, student.lm_head, token_chunk_size=token_chunk_size
+                mb_th, s_tr_h, t_head, student.lm_head, token_chunk_size=token_chunk_size,
+                use_margin_weighted_kl=use_margin_weighted_kl, gamma_floor=gamma_floor,
+                margin_hinge_alpha=margin_hinge_alpha,
             )
             train_kl.backward()
             grad_norm = opt.step(lr_scale=lr_sc)
@@ -576,6 +581,7 @@ def run_selective_o6_healing_v80(
         "greedy_agree_before": agree_before,
         "greedy_agree_after": agree_after,
         "rolled_back": rolled_back,
+        "use_margin_weighted_kl": bool(use_margin_weighted_kl),
         "loss_trace": loss_trace,
         "ok": bool(math.isfinite(kl_after) and kl_after <= best_eval_kl + float(max_kl_regression) + 1.0e-6),
     }

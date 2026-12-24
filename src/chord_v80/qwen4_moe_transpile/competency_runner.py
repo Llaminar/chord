@@ -42,6 +42,7 @@ from chord_v80.qwen4_moe_transpile.fast_decode_engine import (
     FastQwen4DecodeEngineV80,
     analyze_qwen4_decode_roofline_v80,
 )
+from chord_v80.qwen4_moe_transpile.margin_weighted_transpile import detect_periodic_loop_and_eos_metrics_v80
 from chord_v80.qwen4_moe_transpile.self_test import check_ozaki_fp64_env_v80
 from chord_v80.qwen4_moe_transpile.streaming_builder import (
     build_mini_qwen4_config_v80,
@@ -105,6 +106,9 @@ class Qwen4FastCompetencyAdapterV80:
         self._eng_bn: FastQwen4DecodeEngineV80 | None = None
         self.fast_b1_calls, self.fast_bn_calls, self.generated_tokens_total = 0, 0, 0
         self.prefill_ms_total, self.decode_ms_total = 0.0, 0.0
+        self._gen_records: list[list[int]] = []
+        self._gen_eos_ids: set[int] = set()
+        self._gen_max_new: int = 1
 
     def _get_engine(self, bsz: int) -> FastQwen4DecodeEngineV80:
         if bsz == 1:
@@ -123,15 +127,14 @@ class Qwen4FastCompetencyAdapterV80:
         dec_s = max(self.decode_ms_total / 1000.0, 1.0e-6)
         tok_s = round(float(self.generated_tokens_total) / dec_s, 2) if self.generated_tokens_total > 0 else 0.0
         return {
-            "batch_size": self.batch_size,
-            "max_ctx": self.max_ctx,
-            "cuda_graph_enabled": self.enable_cuda_graph,
-            "fast_b1_calls": self.fast_b1_calls,
-            "fast_bn_calls": self.fast_bn_calls,
+            "batch_size": self.batch_size, "max_ctx": self.max_ctx, "cuda_graph_enabled": self.enable_cuda_graph,
+            "fast_b1_calls": self.fast_b1_calls, "fast_bn_calls": self.fast_bn_calls,
             "generated_tokens_total": self.generated_tokens_total,
-            "prefill_ms_total": round(self.prefill_ms_total, 2),
-            "decode_ms_total": round(self.decode_ms_total, 2),
+            "prefill_ms_total": round(self.prefill_ms_total, 2), "decode_ms_total": round(self.decode_ms_total, 2),
             "effective_decode_tok_s": tok_s,
+            "termination_metrics": detect_periodic_loop_and_eos_metrics_v80(
+                self._gen_records, eos_token_ids=self._gen_eos_ids, max_new_tokens=self._gen_max_new
+            ),
         }
 
     @torch.no_grad()
@@ -230,6 +233,9 @@ class Qwen4FastCompetencyAdapterV80:
         self.prefill_ms_total += prefill_ms
         self.decode_ms_total += decode_ms
         self.generated_tokens_total += sum(len(g) for g in gens)
+        self._gen_records.extend(gens)
+        self._gen_eos_ids.update(eos_set)
+        self._gen_max_new = max(self._gen_max_new, int(max_new_tokens))
         return gens, prefill_ms, decode_ms
 
     @torch.no_grad()
@@ -369,20 +375,12 @@ def run_qwen4_competency_eval_v80(
             probe_packages=(dev.type == "cuda" and not synth_flag),
         )
         return {
-            "ok": status == "completed",
-            "status": status,
-            "synthetic_verification_only": synth_flag,
-            "model_id": model_id,
-            "device": device,
-            "ozaki_env": check_ozaki_fp64_env_v80(),
-            "loaded_student_pt": load_info,
-            "load_elapsed_sec": round(load_sec, 3),
-            "peak_vram_bytes": peak_vram,
+            "ok": status == "completed", "status": status, "synthetic_verification_only": synth_flag,
+            "model_id": model_id, "device": device, "ozaki_env": check_ozaki_fp64_env_v80(),
+            "loaded_student_pt": load_info, "load_elapsed_sec": round(load_sec, 3), "peak_vram_bytes": peak_vram,
             "decode_roofline": analyze_qwen4_decode_roofline_v80(student.cfg),
-            "engine_stats": adapter.stats_summary(),
-            "dataset_revisions": dict(rev_map),
-            "pillars": pillar_results,
-            "run_provenance": prov,
+            "engine_stats": adapter.stats_summary(), "dataset_revisions": dict(rev_map),
+            "pillars": pillar_results, "run_provenance": prov,
         }
 
     for pillar in pillar_list:

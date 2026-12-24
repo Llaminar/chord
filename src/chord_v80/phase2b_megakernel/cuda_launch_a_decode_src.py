@@ -119,21 +119,30 @@ __global__ void chord_v80_launch_a_decode_m1_kernel(
     for (int hkv = g_warp; hkv < H_kv; hkv += total_warps) {
         const int64_t kv_off = ((int64_t)hkv * Max_T + pos0) * D_head;
         const int64_t sc_off = (int64_t)hkv * Max_T + pos0;
+        const float* ka = (ta.k_kv_anchor != nullptr) ? (ta.k_kv_anchor + (int64_t)hkv * D_head) : nullptr;
+        const float* va = (ta.v_kv_anchor != nullptr) ? (ta.v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
         if (!use_int8) {
             __nv_bfloat16* kp = ta.k_bf16 + kv_off;
             for (int d0 = lane; d0 < half_d; d0 += 32) {
                 const float k0 = __bfloat162float(kp[d0]), k1 = __bfloat162float(kp[d0 + half_d]);
                 const float c = cos_tab[d0], s = sin_tab[d0];
-                kp[d0] = __float2bfloat16_rn(fmaf(k0, c, -k1 * s));
-                kp[d0 + half_d] = __float2bfloat16_rn(fmaf(k1, c, k0 * s));
+                kp[d0] = __float2bfloat16_rn(fmaf(k0, c, -k1 * s) - (ka ? ka[d0] : 0.0f));
+                kp[d0 + half_d] = __float2bfloat16_rn(fmaf(k1, c, k0 * s) - (ka ? ka[d0 + half_d] : 0.0f));
+            }
+            if (va != nullptr) {
+                __nv_bfloat16* vp = ta.v_bf16 + kv_off;
+                for (int d = lane; d < D_head; d += 32) vp[d] = __float2bfloat16_rn(__bfloat162float(vp[d]) - va[d]);
             }
         } else {
             const int64_t tmp_base = (int64_t)hkv * D_head;
             for (int d0 = lane; d0 < half_d; d0 += 32) {
                 const float k0 = kv_tmp_sc[tmp_base + d0], k1 = kv_tmp_sc[tmp_base + d0 + half_d];
                 const float c = cos_tab[d0], s = sin_tab[d0];
-                kv_tmp_sc[tmp_base + d0] = fmaf(k0, c, -k1 * s);
-                kv_tmp_sc[tmp_base + d0 + half_d] = fmaf(k1, c, k0 * s);
+                kv_tmp_sc[tmp_base + d0] = fmaf(k0, c, -k1 * s) - (ka ? ka[d0] : 0.0f);
+                kv_tmp_sc[tmp_base + d0 + half_d] = fmaf(k1, c, k0 * s) - (ka ? ka[d0 + half_d] : 0.0f);
+            }
+            if (va != nullptr) {
+                for (int d = lane; d < D_head; d += 32) kv_tmp_sc[KV_dim + tmp_base + d] -= va[d];
             }
             __syncwarp();
             float kl_max = 0.0f, vl_max = 0.0f;
@@ -258,7 +267,7 @@ __global__ void chord_v80_launch_a_decode_m1_kernel(
                             );
                         }
                     } else {
-                        const int32_t* op_lst = fr_idx_sc + (int64_t)(4096 + hq) * 144LL;
+                        const int32_t* op_lst = fr_idx_sc + (int64_t)(4096 + hq) * 1056LL;
                         const int n_op = op_lst[0];
                         for (int oi = sp - 2; oi < n_op; oi += 32) {
                             const int64_t t0 = (int64_t)sink_len + (int64_t)op_lst[1 + oi] * page_sz;
@@ -272,7 +281,7 @@ __global__ void chord_v80_launch_a_decode_m1_kernel(
                     if (lane == 0) { dst[0] = m_acc; dst[1] = z_acc; }
                     if (v4) { dst[2 + d4] = o0; dst[2 + d4 + 1] = o1; dst[2 + d4 + 2] = o2; dst[2 + d4 + 3] = o3; }
                 } else {
-                    const int32_t* cl_lst = fr_idx_sc + (int64_t)(6144 + hq) * 144LL;
+                    const int32_t* cl_lst = fr_idx_sc + (int64_t)(6144 + hq) * 1056LL;
                     if constexpr (USE_M67) {
                         accum_m67_m68_closed_slice_f32(
                             &ta, &m67, cl_lst, sp - 34, 14, cl_lst[0], hkv, lane, s_rk, dst,
@@ -307,10 +316,14 @@ __global__ void chord_v80_launch_a_decode_m1_kernel(
                 }
             }
             const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
+            const int hkv = hq / g_rep;
+            const float* va = (ta.v_kv_anchor != nullptr) ? (ta.v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
             __nv_bfloat16* op = attn_sc + hq * D_head;
             if (v4) {
-                op[d4] = __float2bfloat16_rn(o0 * inv_z); op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
-                op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z); op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+                op[d4] = __float2bfloat16_rn(o0 * inv_z + (va ? va[d4] : 0.0f));
+                op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z + (va ? va[d4 + 1] : 0.0f));
+                op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z + (va ? va[d4 + 2] : 0.0f));
+                op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z + (va ? va[d4 + 3] : 0.0f));
             }
         }
     } else {
@@ -331,9 +344,12 @@ __global__ void chord_v80_launch_a_decode_m1_kernel(
                     q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3
                 );
                 const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
+                const float* va = (ta.v_kv_anchor != nullptr) ? (ta.v_kv_anchor + (int64_t)hkv * D_head) : nullptr;
                 if (v4) {
-                    op[d4] = __float2bfloat16_rn(o0 * inv_z); op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
-                    op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z); op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+                    op[d4] = __float2bfloat16_rn(o0 * inv_z + (va ? va[d4] : 0.0f));
+                    op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z + (va ? va[d4 + 1] : 0.0f));
+                    op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z + (va ? va[d4 + 2] : 0.0f));
+                    op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z + (va ? va[d4 + 3] : 0.0f));
                 }
             } else {
                 const int b_op_hq = (head_b_open != nullptr) ? max(0, (int)head_b_open[hq]) : b_open;
@@ -343,7 +359,7 @@ __global__ void chord_v80_launch_a_decode_m1_kernel(
                         fr_idx_sc, fr_ub_sc, qp, op, attn_scale, q0, q1, q2, q3
                     );
                 } else {
-                    const int64_t w_slot = (int64_t)(g_warp & 2047) * 144LL;
+                    const int64_t w_slot = (int64_t)(g_warp & 2047) * 1056LL;
                     run_lean_m63_sparse_frontier_f32(
                         &ta, pos0, (int64_t)hkv, kv_base, hkv, b_op_hq, lane, s_rk,
                         fr_idx_sc, fr_ub_sc, w_slot, op, q0, q1, q2, q3

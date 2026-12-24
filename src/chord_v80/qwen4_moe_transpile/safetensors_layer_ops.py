@@ -77,6 +77,7 @@ def _merge_moe_into_student_v80(
     num_physical: int,
     ridge_lambda: float,
     absorb_shared_residual: bool = False,
+    token_weights: Tensor | None = None,
 ) -> dict[str, Any]:
     dst_m.router.weight.copy_(src_m.router.weight.detach())
     dst_m.shared_gate.weight.copy_(src_m.shared_gate.weight.detach())
@@ -91,6 +92,7 @@ def _merge_moe_into_student_v80(
         num_physical=num_physical,
         ridge_lambda=ridge_lambda,
         quantize_w8=True,
+        token_weights=token_weights,
     )
     dst_m.load_merged_experts(
         merged["alias_map"],
@@ -105,7 +107,8 @@ def _merge_moe_into_student_v80(
         y_t = src_m(x_3d)[0].reshape(-1, dst_m.d_model)
         y_s = dst_m(x_3d)[0].reshape(-1, dst_m.d_model)
         sh = absorb_shared_down_residual_v80(
-            tr["x"], y_t - y_s, dst_m.shared_gate.weight, dst_m.shared_gate_up.weight, dst_m.shared_down.weight
+            tr["x"], y_t - y_s, dst_m.shared_gate.weight, dst_m.shared_gate_up.weight, dst_m.shared_down.weight,
+            token_weights=token_weights,
         )
         if bool(sh["accepted"]):
             dst_m.shared_down.weight.copy_(sh["shared_down_weight"])
@@ -230,6 +233,7 @@ def _stream_build_single_layer_v80(
     dtype: torch.dtype,
     ridge_lambda: float,
     absorb_shared_residual: bool = True,
+    token_weights: Tensor | None = None,
     load_layer_fn: Any = _load_single_teacher_layer_v80,
 ) -> tuple[dict[str, Any], Tensor | None]:
     """Load strictly ONE teacher layer, transfer + cascade-merge (+ CV shared_down) into student, and destroy."""
@@ -267,6 +271,7 @@ def _stream_build_single_layer_v80(
             num_physical=num_physical,
             ridge_lambda=ridge_lambda,
             absorb_shared_residual=absorb_shared_residual,
+            token_weights=token_weights,
         )
         next_s_rails = dst_l.moe_hc.inject(s_mid, xbm, dst_m(xm)[0]).detach()
         del s_mid, xm, xbm, x_s
@@ -280,6 +285,7 @@ def _stream_build_single_layer_v80(
             num_physical=num_physical,
             ridge_lambda=ridge_lambda,
             absorb_shared_residual=absorb_shared_residual,
+            token_weights=token_weights,
         )
     cert["layer_idx"] = l_idx
     del t_layer
