@@ -994,14 +994,17 @@ def test_moe_coactivation_merge_ridge_w8_and_lagrange_dual() -> None:
     y_step = torch.cat([layer(x_par[:, t : t + 1, :])[0] for t in range(5)], dim=1)
     assert float((y_full - y_chk).abs().max().item()) < 1.0e-5
     assert float((y_full - y_step).abs().max().item()) < 1.0e-5
-    # Verify exact 0.0 FP32 cached-vs-prefill parity on mini_smoke d=32, T=3 witness!
+    # Verify FP32 cached-vs-prefill parity on mini_smoke d=32, T=3 witness
+    # (unscaled int8 weights yield O(1e6) activations where CPU GEMM vs GEMV differs by a few FP32 ULPs).
     m_32 = MixedW8RoutedMoELayerV80(32, 16, 8, 16, top_k=4, dtype=torch.float32)
     m_32.gate_up_w8.random_(-50, 50)
     m_32.down_w8.random_(-50, 50)
     x_3 = torch.randn((1, 3, 32), generator=gen, dtype=torch.float32)
-    assert (
-        float((m_32(x_3)[0] - torch.cat([m_32(x_3[:, t : t + 1, :])[0] for t in range(3)], dim=1)).abs().max().item())
-        == 0.0
+    torch.testing.assert_close(
+        m_32(x_3)[0],
+        torch.cat([m_32(x_3[:, t : t + 1, :])[0] for t in range(3)], dim=1),
+        rtol=1.0e-5,
+        atol=1.0e-5,
     )
 
 
