@@ -14,11 +14,14 @@ __all__ = [
 CUDA_LAUNCH_A_PREFILL_SRC: str = r'''
 // =================================================================================================
 // LAUNCH A (PREFILL M>1): 1 Cooperative Megakernel for ALL of Attention Prefill!
-// - BF16 Tensor Core 16x16x16 WMMA for Q, K, V, and O-Proj (242 TFLOPs sm_89!)
-// - Exact scalar tail for M % 16 != 0 (exact for any M >= 2!)
+// - __grid_constant__ Phase2BTreeArgsV80 ta replaces 41 params (0 SMEM copy, 0 ABI spills!)
+// - BF16 Tensor Core 64x32 CTA SMEM-Tiled WMMA + 16x16 & scalar tails
 // - In-Kernel RoPE + BF16/INT8 KV Append + Stage A1c Dyadic Tree Update + Stage A2 Attention!
 // =================================================================================================
+template <bool USE_M67>
 __global__ void chord_v80_launch_a_prefill_kernel(
+    const CHORD_GRID_CONST Phase2BTreeArgsV80 ta,
+    const CHORD_GRID_CONST Phase2BM67ArgsV80 m67,
     const __nv_bfloat16* __restrict__ x_in,
     const __nv_bfloat16* __restrict__ rms_w,
     const __nv_bfloat16* __restrict__ w_qkv,
@@ -26,23 +29,6 @@ __global__ void chord_v80_launch_a_prefill_kernel(
     const __nv_bfloat16* __restrict__ w_o,
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
-    __nv_bfloat16* __restrict__ k_buf_bf16,
-    __nv_bfloat16* __restrict__ v_buf_bf16,
-    int8_t* __restrict__ k_buf_i8,
-    int8_t* __restrict__ v_buf_i8,
-    float* __restrict__ k_scale,
-    float* __restrict__ v_scale,
-    float* __restrict__ counts,
-    __nv_bfloat16* __restrict__ k_min,
-    __nv_bfloat16* __restrict__ k_max,
-    float* __restrict__ k_mean,
-    float* __restrict__ v_sum,
-    float* __restrict__ radius,
-    float* __restrict__ rho_perp,
-    float* __restrict__ v_norm_max,
-    float* __restrict__ r_proj_hi,
-    const float* __restrict__ u_basis,
-    const int64_t* __restrict__ lvl_offsets,
     int64_t* __restrict__ row_lens,
     __nv_bfloat16* __restrict__ x_norm_sc,
     __nv_bfloat16* __restrict__ q_rot_sc,
@@ -52,27 +38,15 @@ __global__ void chord_v80_launch_a_prefill_kernel(
     int32_t* __restrict__ fr_idx_sc,
     float* __restrict__ fr_ub_sc,
     const int32_t* __restrict__ head_b_open,
-    const int8_t* __restrict__ slow_mask,
-    const int8_t* __restrict__ slow_active,
-    int B, int T_new, int D_model, int H_q, int H_kv, int D_head, int Max_T,
-    int sink_len, int local_win, int page_sz, int num_levels, int n_nodes, int cross_off,
-    int min_cross_lvl, int rank_r, int b_open, int beam_width,
-    int t_cross, int force_sparse, int use_int8, int has_bias,
-    float rms_eps, float attn_scale, float proj_err_thresh
+    int B, int T_new, int D_model, int H_q, int b_open, int t_cross, int force_sparse, int has_bias,
+    float rms_eps, float attn_scale
 ) {
     cg::grid_group grid = cg::this_grid();
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp_in_cta = tid >> 5;
-    const int warps_per_cta = blockDim.x >> 5;
-    const int g_warp = blockIdx.x * warps_per_cta + warp_in_cta;
-    const int total_warps = gridDim.x * warps_per_cta;
-    const int M = B * T_new;
-    const int Q_dim = H_q * D_head;
-    const int KV_dim = H_kv * D_head;
-    const int QKV_dim = Q_dim + 2 * KV_dim;
-    const int half_d = D_head >> 1;
-    const int g_rep = H_q / H_kv;
+    const int tid = threadIdx.x, lane = tid & 31, warp_in_cta = tid >> 5, warps_per_cta = blockDim.x >> 5;
+    const int g_warp = blockIdx.x * warps_per_cta + warp_in_cta, total_warps = gridDim.x * warps_per_cta;
+    const int H_kv = ta.H_kv, D_head = ta.D_head, Max_T = ta.Max_T, use_int8 = ta.use_int8;
+    const int M = B * T_new, Q_dim = H_q * D_head, KV_dim = H_kv * D_head, QKV_dim = Q_dim + 2 * KV_dim;
+    const int half_d = D_head >> 1, g_rep = H_q / H_kv;
 
     alignas(16) __shared__ float s_wmma[8][256];
     alignas(16) __shared__ __nv_bfloat16 sA_pf[64 * 16];
@@ -90,7 +64,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
             float v = __bfloat162float(xr[d]);
             sq = fmaf(v, v, sq);
         }
-        float inv_rms = __shfl_sync(0xffffffffu, rsqrtf(warp_sum_f32(sq) / (float)D_model + rms_eps), 0);
+        float inv_rms = rsqrtf(warp_sum_f32(sq) / (float)D_model + rms_eps);
         for (int d = lane; d < D_model; d += 32) {
             xn[d] = __float2bfloat16_rn(__bfloat162float(xr[d]) * inv_rms * __bfloat162float(rms_w[d]));
         }
@@ -121,7 +95,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                     if (!use_int8) {
                         const int b = m / T_new, ti = m % T_new, hkv = kcol / D_head, d = kcol % D_head;
                         const int64_t pos = row_lens[b] + ti;
-                        k_buf_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
+                        ta.k_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
                     } else {
                         kv_tmp_sc[(int64_t)m * KV_dim + kcol] = val;
                     }
@@ -130,7 +104,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                     if (!use_int8) {
                         const int b = m / T_new, ti = m % T_new, hkv = vcol / D_head, d = vcol % D_head;
                         const int64_t pos = row_lens[b] + ti;
-                        v_buf_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
+                        ta.v_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
                     } else {
                         kv_tmp_sc[v_stride + (int64_t)m * KV_dim + vcol] = val;
                     }
@@ -140,8 +114,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
         }
     }
     if (m_wmma > m_cta) {
-        const int n_mt = (m_wmma - m_cta) >> 4;
-        const int n_nt = QKV_dim >> 4;
+        const int n_mt = (m_wmma - m_cta) >> 4, n_nt = QKV_dim >> 4;
         const int64_t tot_tiles = (int64_t)n_mt * n_nt;
         for (int64_t t_idx = g_warp; t_idx < tot_tiles; t_idx += total_warps) {
             const int mt = (int)(t_idx % n_mt), nt = (int)(t_idx / n_mt);
@@ -157,7 +130,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                     if (!use_int8) {
                         const int b = m / T_new, ti = m % T_new, hkv = kcol / D_head, d = kcol % D_head;
                         const int64_t pos = row_lens[b] + ti;
-                        k_buf_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
+                        ta.k_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
                     } else {
                         kv_tmp_sc[(int64_t)m * KV_dim + kcol] = val;
                     }
@@ -166,7 +139,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                     if (!use_int8) {
                         const int b = m / T_new, ti = m % T_new, hkv = vcol / D_head, d = vcol % D_head;
                         const int64_t pos = row_lens[b] + ti;
-                        v_buf_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
+                        ta.v_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
                     } else {
                         kv_tmp_sc[v_stride + (int64_t)m * KV_dim + vcol] = val;
                     }
@@ -174,13 +147,11 @@ __global__ void chord_v80_launch_a_prefill_kernel(
             }
         }
     }
-    // Exact scalar tail for remaining rows [m_wmma, M)
     const int m_rem = M - m_wmma;
     if (m_rem > 0) {
         const int64_t tot_rem = (int64_t)m_rem * QKV_dim;
         for (int64_t idx = g_warp; idx < tot_rem; idx += total_warps) {
-            const int col = (int)(idx % QKV_dim);
-            const int m = m_wmma + (int)(idx / QKV_dim);
+            const int col = (int)(idx % QKV_dim), m = m_wmma + (int)(idx / QKV_dim);
             float val = dot_bf16_vec8(x_norm_sc + (int64_t)m * D_model, w_qkv + (int64_t)col * D_model, D_model, lane);
             if (lane == 0) {
                 if (has_bias) val += __bfloat162float(b_qkv[col]);
@@ -189,20 +160,18 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                 } else if (col < Q_dim + KV_dim) {
                     const int kcol = col - Q_dim;
                     if (!use_int8) {
-                        const int b = m / T_new, ti = m % T_new;
-                        const int hkv = kcol / D_head, d = kcol % D_head;
+                        const int b = m / T_new, ti = m % T_new, hkv = kcol / D_head, d = kcol % D_head;
                         const int64_t pos = row_lens[b] + ti;
-                        k_buf_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
+                        ta.k_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
                     } else {
                         kv_tmp_sc[(int64_t)m * KV_dim + kcol] = val;
                     }
                 } else {
                     const int vcol = col - Q_dim - KV_dim;
                     if (!use_int8) {
-                        const int b = m / T_new, ti = m % T_new;
-                        const int hkv = vcol / D_head, d = vcol % D_head;
+                        const int b = m / T_new, ti = m % T_new, hkv = vcol / D_head, d = vcol % D_head;
                         const int64_t pos = row_lens[b] + ti;
-                        v_buf_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
+                        ta.v_bf16[(((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head + d] = __float2bfloat16_rn(val);
                     } else {
                         kv_tmp_sc[v_stride + (int64_t)m * KV_dim + vcol] = val;
                     }
@@ -232,7 +201,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
         const int64_t kv_off = (((int64_t)b * H_kv + hkv) * Max_T + pos) * D_head;
         const int64_t sc_off = ((int64_t)b * H_kv + hkv) * Max_T + pos;
         if (!use_int8) {
-            __nv_bfloat16* kp = k_buf_bf16 + kv_off;
+            __nv_bfloat16* kp = ta.k_bf16 + kv_off;
             for (int d0 = lane; d0 < half_d; d0 += 32) {
                 const float k0 = __bfloat162float(kp[d0]), k1 = __bfloat162float(kp[d0 + half_d]);
                 const float c = cos_tab[(int64_t)m * half_d + d0], s = sin_tab[(int64_t)m * half_d + d0];
@@ -253,13 +222,13 @@ __global__ void chord_v80_launch_a_prefill_kernel(
                 kl_max = fmaxf(kl_max, fabsf(kv_tmp_sc[tmp_base + d]));
                 vl_max = fmaxf(vl_max, fabsf(kv_tmp_sc[v_stride + tmp_base + d]));
             }
-            const float ks = fmaxf(__shfl_sync(0xffffffffu, warp_max_f32(kl_max), 0) / 127.0f, 1.0e-8f);
-            const float vs = fmaxf(__shfl_sync(0xffffffffu, warp_max_f32(vl_max), 0) / 127.0f, 1.0e-8f);
-            if (lane == 0) { k_scale[sc_off] = ks; v_scale[sc_off] = vs; }
+            const float ks = fmaxf(warp_max_f32(kl_max) / 127.0f, 1.0e-8f);
+            const float vs = fmaxf(warp_max_f32(vl_max) / 127.0f, 1.0e-8f);
+            if (lane == 0) { ta.k_sc[sc_off] = ks; ta.v_sc[sc_off] = vs; }
             const float iks = 1.0f / ks, ivs = 1.0f / vs;
             for (int d = lane; d < D_head; d += 32) {
-                k_buf_i8[kv_off + d] = (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(kv_tmp_sc[tmp_base + d] * iks)));
-                v_buf_i8[kv_off + d] = (int8_t)fminf(
+                ta.k_i8[kv_off + d] = (int8_t)fminf(127.0f, fmaxf(-127.0f, rintf(kv_tmp_sc[tmp_base + d] * iks)));
+                ta.v_i8[kv_off + d] = (int8_t)fminf(
                     127.0f, fmaxf(-127.0f, rintf(kv_tmp_sc[v_stride + tmp_base + d] * ivs))
                 );
             }
@@ -270,22 +239,22 @@ __global__ void chord_v80_launch_a_prefill_kernel(
     if (blockIdx.x == 0 && tid < B) st_coherent_i64(&row_lens[tid], ld_coherent_i64(&row_lens[tid]) + T_new);
     grid.sync();
 
-    // ---- Stage A1c: Fused In-Kernel Dyadic Leaf + Ancestor + Projected R_g Update ----
-    update_dyadic_tree_stage_a1c(
-        grid, g_warp, total_warps, lane, s_tile, B, old_len0, new_len0, H_kv, D_head, Max_T,
-        sink_len, page_sz, num_levels, n_nodes, cross_off, min_cross_lvl, rank_r, use_int8,
-        k_buf_bf16, v_buf_bf16, k_buf_i8, v_buf_i8, k_scale, v_scale,
-        counts, k_min, k_max, k_mean, v_sum, radius, rho_perp, v_norm_max, r_proj_hi, u_basis, lvl_offsets
-    );
+    // ---- Stage A1c: Standalone Leaf Key-Ball + Dyadic Tree Update (0 nested calls -> 0 spills!) ----
+    update_leaf_key_env_m66_f32(&ta, g_warp, total_warps, lane, B, old_len0, new_len0);
+    update_dyadic_tree_stage_a1c(&ta, g_warp, total_warps, lane, s_tile, B, old_len0, new_len0);
+    if constexpr (USE_M67) {
+        const int64_t p0_m67 = (old_len0 > ta.sink_len) ? ((old_len0 - ta.sink_len) / ta.page_sz) : 0;
+        const int64_t p1_m67 = (new_len0 > ta.sink_len) ? ((new_len0 - ta.sink_len) / ta.page_sz) : 0;
+        update_leaves_and_ancestors_m67_f32(grid, &ta, &m67, B, p0_m67, p1_m67, g_warp, total_warps, lane);
+    }
 
-    // ---- Stage A2: Causal Attention (Exact T<=T_cross OR O(log T) Dyadic + Projected R_g) ----
+    // ---- Stage A2: Causal Attention (Exact T<=T_cross OR O(log T) Lean #66 Quota66 + Secant-Minimax) ----
     const int d4 = lane << 2;
     const bool v4 = (d4 + 3 < D_head);
     const int n_queries = M * H_q;
     for (int qidx = g_warp; qidx < n_queries; qidx += total_warps) {
         const int hq = qidx % H_q, m = qidx / H_q;
-        const int b = m / T_new, ti = m % T_new;
-        const int hkv = hq / g_rep;
+        const int b = m / T_new, ti = m % T_new, hkv = hq / g_rep;
         const int64_t new_len = ld_coherent_i64(&row_lens[b]);
         const int64_t q_pos = (new_len - T_new) + ti;
         const __nv_bfloat16* qp = q_rot_sc + (int64_t)m * Q_dim + hq * D_head;
@@ -295,38 +264,35 @@ __global__ void chord_v80_launch_a_prefill_kernel(
         float q1 = v4 ? (__bfloat162float(qp[d4 + 1]) * attn_scale) : 0.0f;
         float q2 = v4 ? (__bfloat162float(qp[d4 + 2]) * attn_scale) : 0.0f;
         float q3 = v4 ? (__bfloat162float(qp[d4 + 3]) * attn_scale) : 0.0f;
-        float m_acc = -INFINITY, z_acc = 0.0f;
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
         const bool use_exact = (!force_sparse) && (new_len <= (int64_t)t_cross);
-        if (use_exact || q_pos < (int64_t)(sink_len + local_win + page_sz)) {
+        if (use_exact || q_pos < (int64_t)(ta.sink_len + ta.local_win + ta.page_sz)) {
+            float m_acc = -INFINITY, z_acc = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
             accum_exact_range_vec4_f32(
                 0, q_pos + 1, kv_base, D_head, lane, use_int8,
-                k_buf_bf16, v_buf_bf16, k_buf_i8, v_buf_i8, k_scale, v_scale,
+                ta.k_bf16, ta.v_bf16, ta.k_i8, ta.v_i8, ta.k_sc, ta.v_sc,
                 q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3
             );
+            const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
+            if (v4) {
+                op[d4] = __float2bfloat16_rn(o0 * inv_z); op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
+                op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z); op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+            }
         } else {
             const int64_t bhkv_i = (int64_t)b * H_kv + hkv;
-            const int64_t w_slot = (int64_t)(g_warp & 2047) * 128;
             const int b_op_hq = (head_b_open != nullptr) ? max(0, (int)head_b_open[hq]) : b_open;
-            run_lean_m63_sparse_frontier_f32(
-                q_pos, bhkv_i, kv_base, bhkv_i * n_nodes, (int64_t)hkv * D_head * rank_r,
-                D_head, sink_len, local_win, page_sz, num_levels, n_nodes, cross_off, rank_r,
-                b_op_hq, beam_width, use_int8, lane, s_tile, proj_err_thresh,
-                fr_idx_sc + w_slot, fr_idx_sc + (2048LL * 128LL) + w_slot,
-                fr_ub_sc + w_slot, fr_ub_sc + (2048LL * 128LL) + w_slot,
-                k_buf_bf16, v_buf_bf16, k_buf_i8, v_buf_i8, k_scale, v_scale,
-                counts, k_min, k_max, k_mean, v_sum, radius, rho_perp, v_norm_max, r_proj_hi,
-                u_basis, lvl_offsets, slow_mask, slow_active,
-                q0, q1, q2, q3, m_acc, z_acc, o0, o1, o2, o3
-            );
-        }
-        const float inv_z = (z_acc > 0.0f) ? (1.0f / z_acc) : 0.0f;
-        if (v4) {
-            op[d4] = __float2bfloat16_rn(o0 * inv_z);
-            op[d4 + 1] = __float2bfloat16_rn(o1 * inv_z);
-            op[d4 + 2] = __float2bfloat16_rn(o2 * inv_z);
-            op[d4 + 3] = __float2bfloat16_rn(o3 * inv_z);
+            if constexpr (USE_M67) {
+                run_m67_m68_sparse_frontier_f32(
+                    &ta, &m67, q_pos, bhkv_i, kv_base, hkv, g_warp, b_op_hq, lane, s_tile,
+                    fr_idx_sc, fr_ub_sc, qp, op, attn_scale, q0, q1, q2, q3
+                );
+            } else {
+                const int64_t w_slot = (int64_t)(g_warp & 2047) * 144LL;
+                run_lean_m63_sparse_frontier_f32(
+                    &ta, q_pos, bhkv_i, kv_base, hkv, b_op_hq, lane, s_tile,
+                    fr_idx_sc, fr_ub_sc, w_slot, op, q0, q1, q2, q3
+                );
+            }
         }
     }
     grid.sync();
@@ -368,8 +334,7 @@ __global__ void chord_v80_launch_a_prefill_kernel(
     if (m_rem_o > 0) {
         const int64_t tot_rem = (int64_t)m_rem_o * D_model;
         for (int64_t idx = g_warp; idx < tot_rem; idx += total_warps) {
-            const int col = (int)(idx % D_model);
-            const int m = m_wmma_o + (int)(idx / D_model);
+            const int col = (int)(idx % D_model), m = m_wmma_o + (int)(idx / D_model);
             float a0 = dot_bf16_vec8(attn_sc + (int64_t)m * Q_dim, w_o + (int64_t)col * Q_dim, Q_dim, lane);
             if (lane == 0) {
                 const int64_t off = (int64_t)m * D_model + col;

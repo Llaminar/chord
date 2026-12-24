@@ -1,0 +1,81 @@
+{
+  "live_hf": {
+    "synthetic_verification_only": false,
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "device": "NVIDIA L4",
+    "prompt_tokens": 131072,
+    "needle_depth": 0.1,
+    "needle_token_pos": 13111,
+    "passkey_found": true,
+    "max_new_tokens": 24,
+    "kv_quant": "int8",
+    "yarn_factor": 4.0,
+    "t_cross": 4096,
+    "force_sparse": true,
+    "b_open": 32,
+    "beam_width": 4,
+    "prefill_chunk": 1024,
+    "dense_prefill_ms": null,
+    "dense_decode_tok_s": null,
+    "dense_peak_vram_gib": null,
+    "phase2b_prefill_ms": 192724.61,
+    "phase2b_decode_tok_s": 12.52,
+    "phase2b_peak_vram_gib": 21.08,
+    "decode_speedup_vs_dense": null,
+    "launches_per_layer": 2,
+    "total_graph_nodes": 56,
+    "greedy_token_agreement": null,
+    "dense_text": null,
+    "phase2b_text": " The secret passcode for KEY-Z91 is 748291. Explanation: The question directly states",
+    "exact_decode_control_tok_s": 8.28,
+    "exact_decode_control_text": ":\n\nAssistant quick brown fox jumps over the lazy dog in a quiet forest.  The quick brown fox jumps over the lazy",
+    "depth_sweep_recall": "2/5",
+    "depth_sweep": [
+      {
+        "needle_depth": 0.1,
+        "needle_token_pos": 13111,
+        "passkey_found": true,
+        "phase2b_decode_tok_s": 12.52,
+        "phase2b_text": " The secret passcode for KEY-Z91 is 748291. Explanation: The question directly states",
+        "exact_decode_control_passkey_found": false,
+        "exact_decode_control_text": ":\n\nAssistant quick brown fox jumps over the lazy dog in a quiet forest.  The quick brown fox jumps over the lazy"
+      },
+      {
+        "needle_depth": 0.3,
+        "needle_token_pos": 39316,
+        "passkey_found": true,
+        "phase2b_decode_tok_s": 12.51,
+        "phase2b_text": " The secret passcode for KEY-Z91 is 748291. Explanation: The question directly states",
+        "exact_decode_control_passkey_found": true,
+        "exact_decode_control_text": " The secret passcode for KEY-Z91 is 748291.  The quick brown fox jumps"
+      },
+      {
+        "needle_depth": 0.5,
+        "needle_token_pos": 65521,
+        "passkey_found": false,
+        "phase2b_decode_tok_s": 12.51,
+        "phase2b_text": " The provided text does not contain any information about a secret passcode for KEY-Z91. It only contains a repeated",
+        "exact_decode_control_passkey_found": true,
+        "exact_decode_control_text": " The secret passcode for KEY-Z91 is 748291.  The quick brown fox jumps"
+      },
+      {
+        "needle_depth": 0.7,
+        "needle_token_pos": 91725,
+        "passkey_found": false,
+        "phase2b_decode_tok_s": 12.51,
+        "phase2b_text": " There is no 6-digit secret passcode provided in the given text. The text only mentions \"KEY-Z91",
+        "exact_decode_control_passkey_found": false,
+        "exact_decode_control_text": " There quick brown fox jumps over the lazy dog in a quiet forest.  The quick brown fox jumps over the lazy dog"
+      },
+      {
+        "needle_depth": 0.9,
+        "needle_token_pos": 117930,
+        "passkey_found": false,
+        "phase2b_decode_tok_s": 12.52,
+        "phase2b_text": " The provided context does not contain any information about a 6-digit secret passcode for KEY-Z91. To accurately",
+        "exact_decode_control_passkey_found": false,
+        "exact_decode_control_text": " The quick brown fox jumps over the lazy dog in a quiet forest.  The quick brown fox jumps over the lazy dog"
+      }
+    ]
+  }
+}

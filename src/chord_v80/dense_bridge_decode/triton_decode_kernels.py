@@ -360,14 +360,16 @@ def _bridge_decode_pytorch_fallback_v80(
         bx_s, cal_s = torch.where(in_fin, bx_g, 0.0), torch.where(in_fin, cal_g, 0.0)
         v_g = torch.gather(state.v_sum, 2, idx_kv.unsqueeze(-1).expand(-1, -1, -1, d_h)).reshape(b_sz, h_q, q_len, d_h)
 
-        # Lean Module #64 Zero-Slack Surrogate + Sharp Convex Tilt beta_u(1/64) + spread64 (w_i >= 1/64 > 0)
-        narrow_boost64 = torch.where(d_s <= 1.0, (d_s * d_s) * 0.0625, torch.zeros_like(d_s))
-        m_eff64 = bx_s + narrow_boost64 + cal_s
-        a_raw64 = (bx_s - lo_s).clamp_min(0.0)
-        a_dual64 = (n_g.to(torch.float64) - 1.0).clamp_min(0.0) * (d_s - a_raw64).clamp_min(0.0)
-        a_eff64 = torch.minimum(a_raw64, a_dual64)
-        beta_u64 = 1.0 / ((64.0 / 63.0) * a_eff64).clamp_min(1.0)
-        s_tot64 = beta_u64 / n_g.to(torch.float64).clamp_min(1.0)
+        # Lean #66 Zero-Slack Surrogate + Clipped Secant-Minimax Tilt b* = min(b64, sec66(-a_eff, h))
+        m_eff64 = bx_s + torch.where(d_s <= 1.0, (d_s * d_s) * 0.0625, torch.zeros_like(d_s)) + cal_s
+        a_raw64, h_raw64 = (bx_s - lo_s).clamp_min(0.0), (d_s - (bx_s - lo_s).clamp_min(0.0)).clamp_min(0.0)
+        a_eff64 = torch.minimum(a_raw64, (n_g.to(torch.float64) - 1.0).clamp_min(0.0) * h_raw64)
+        b64_64, sum_ah64 = 1.0 / ((64.0 / 63.0) * a_eff64).clamp_min(1.0), a_eff64 + h_raw64
+        sec64 = torch.where(
+            (a_eff64 > 1.0e-12) & (h_raw64 > 1.0e-12),
+            (-torch.expm1(-sum_ah64)) / (h_raw64 * torch.exp(-sum_ah64) + a_eff64).clamp_min(1.0e-30), b64_64,
+        )
+        s_tot64 = torch.minimum(b64_64, sec64) / n_g.to(torch.float64).clamp_min(1.0)
         v_bad = ~torch.isfinite(v_g).all(dim=-1)
         inv_n = 1.0 / n_g.clamp_min(1.0)
         o_cell = torch.where(v_bad.unsqueeze(-1), 0.0, v_g * inv_n.unsqueeze(-1))

@@ -496,7 +496,7 @@ def _select_frontier_core_v80(
     k_open_h = hb_i64 if hb_i64 is not None else torch.full((h_q,), k_open, device=dev, dtype=torch.int64)
     open_mask, op_slots, open_valid = dual_priority_select_per_head_v80(
         pri_sm_f, pri_rt_f, is_leaf, f_starts, k_open, k_open_h,
-        pri_slow=leaf_ulow.to(torch.float64), slow_active=state.level_slow_active_bool[0],
+        pri_slow=leaf_ulow.to(torch.float64), slow_active=state.level_slow_active_bool[0], additive_slow=False,
     )
     open_node_ids = torch.gather(leaf_n, -1, op_slots)
     open_pages = state.leaf_page[open_node_ids].clamp_min(0)

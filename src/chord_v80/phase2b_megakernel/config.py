@@ -51,6 +51,8 @@ class Phase2BMegakernelConfigV80:
     b_open: int = 32
     beam_width: int = 4
     rank_r: int = 8
+    key_rank_r: int = 8
+    max_splits: int = 112
     t_cross: int = 2048
     force_sparse: bool = False
     kv_quant: str = "bf16"
@@ -58,7 +60,11 @@ class Phase2BMegakernelConfigV80:
     rms_eps: float = 1.0e-6
     rope_theta: float = 1_000_000.0
     partial_rotary_factor: float = 1.0
+    rope_scaling_factor: float = 1.0
     rope_interleaved: bool = False
+    envelope_mode: str = "m66"
+    tail_eps: float = 0.05
+    bennett_closed_cells: bool = True
     max_regs: int = 80
     threads_per_block: int = 256
     use_cuda_graph: bool = True
@@ -84,6 +90,10 @@ class Phase2BMegakernelConfigV80:
             raise ValueError(f"beam_width must be >= 1, got {self.beam_width}")
         if self.rank_r < 1:
             raise ValueError(f"rank_r must be >= 1, got {self.rank_r}")
+        if self.key_rank_r < 1 or self.key_rank_r > 16:
+            raise ValueError(f"key_rank_r must be in [1, 16], got {self.key_rank_r}")
+        if self.max_splits < 0 or self.max_splits > 112:
+            raise ValueError(f"max_splits must be in [0, 112], got {self.max_splits}")
         if self.t_cross < 0:
             raise ValueError(f"t_cross must be >= 0, got {self.t_cross}")
         if self.kv_quant not in ("bf16", "int8"):
@@ -96,6 +106,12 @@ class Phase2BMegakernelConfigV80:
             raise ValueError(f"rope_theta must be finite and > 1, got {self.rope_theta}")
         if not math.isfinite(self.partial_rotary_factor) or not (0.0 <= self.partial_rotary_factor <= 1.0):
             raise ValueError(f"partial_rotary_factor must be in [0, 1], got {self.partial_rotary_factor}")
+        if not math.isfinite(self.rope_scaling_factor) or self.rope_scaling_factor <= 0.0:
+            raise ValueError(f"rope_scaling_factor must be finite and > 0, got {self.rope_scaling_factor}")
+        if self.envelope_mode not in ("m66", "m67_m68"):
+            raise ValueError(f"envelope_mode must be 'm66' or 'm67_m68', got {self.envelope_mode!r}")
+        if not math.isfinite(self.tail_eps) or self.tail_eps < 0.0:
+            raise ValueError(f"tail_eps must be finite and >= 0, got {self.tail_eps}")
         if self.max_regs < 32 or self.max_regs > 255:
             raise ValueError(f"max_regs must be in [32, 255], got {self.max_regs}")
         if self.threads_per_block not in (128, 256, 512):
@@ -167,9 +183,11 @@ def estimate_phase2b_memory_and_roofline_v80(
     kv_per_layer = batch_size * num_kv_heads * cfg.max_seq_len * (2 * head_dim * kv_elem_b + kv_scale_b)
     kv_cache_bytes = n_layers * kv_per_layer
 
-    # Tree metadata/node: counts(4)+k_min(2D)+k_max(2D)+k_mean(4D)+v_sum(4D)+rad(4)+rho_perp(4)+v_norm_max(4)+const(1)
-    node_meta_b = 4 + 2 * head_dim + 2 * head_dim + 4 * head_dim + 4 * head_dim + 4 + 4 + 4 + 1
-    tree_meta_bytes = n_layers * batch_size * num_kv_heads * n_nodes * node_meta_b
+    # Tree metadata/node: base + Lean #66 44 B/node coupled projected-key-ball envelope (kp_min/max + 3 radii)
+    key_env_node_b = 2 * 2 * cfg.key_rank_r + 3 * 4
+    node_meta_b = 4 + 2 * head_dim + 2 * head_dim + 4 * head_dim + 4 * head_dim + 4 + 4 + 4 + 1 + key_env_node_b
+    w_k_basis_bytes = n_layers * num_kv_heads * (head_dim * cfg.key_rank_r + head_dim) * 4
+    tree_meta_bytes = n_layers * batch_size * num_kv_heads * n_nodes * node_meta_b + w_k_basis_bytes
 
     # Projected rank-r moment R_g = C_g U ([D, r]) + shared U ([D, r]) vs full D x D FP32 C_g
     proj_elem_b = int(torch.empty((), dtype=cfg.proj_dtype).element_size())
@@ -342,8 +360,8 @@ def compute_rope_cos_sin_half_v80(
 ) -> tuple[Tensor, Tensor]:
     """Compute FP32 half-split RoPE ``(cos, sin)`` with shape ``[M, D_head // 2]`` on ``pos_ids.device``."""
     half_d = int(head_dim) // 2
-    if rope_inv_freq is not None and int(rope_inv_freq.numel()) == half_d:
-        inv_freq = rope_inv_freq.detach().to(device=pos_ids.device, dtype=torch.float32).reshape(half_d)
+    if rope_inv_freq is not None and 0 < int(rope_inv_freq.numel()) <= half_d:
+        inv_freq = rope_inv_freq.detach().to(device=pos_ids.device, dtype=torch.float32).reshape(-1)
     else:
         idx = torch.arange(half_d, device=pos_ids.device, dtype=torch.float32)
         inv_freq = 1.0 / (float(rope_theta) ** (2.0 * idx / float(head_dim)))

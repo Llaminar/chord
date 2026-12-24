@@ -125,6 +125,9 @@ def _audit_fakecuda_4dtype_v80() -> dict[str, Any]:
                     h_pre = t_dec.prefill(inp, cache)
                     h_st = t_dec.step_hidden(tok, cache, active_mask=act)
                     _ = chunked_greedy_argmax_v80(t_dec.lm_head, h_st, vocab_size=v_sz, vocab_chunk_size=v_sz)
+                    _ = chunked_greedy_argmax_v80(
+                        t_dec.lm_head, h_st, vocab_size=v_sz, vocab_chunk_size=v_sz, compute_dtype=dt
+                    )
                     _ = t_dec.generate_batched_gpu(
                         inp, None, max_new_tokens=3, eos_token_id=(0, 1), dtype=dt, early_stop_check_every=0
                     )
@@ -331,6 +334,13 @@ def build_arg_parser_v80() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=16, help="Decode batch size")
     p.add_argument("--max-seq-len", type=int, default=2048, help="Static KV cache length")
     p.add_argument("--vocab-chunk-size", type=int, default=16384, help="Vocab tile size (< V)")
+    p.add_argument("--early-stop-check-every", type=int, default=0, help="EOS check cadence during decode (0=off)")
+    p.add_argument(
+        "--decode-logit-dtype",
+        choices=("bfloat16", "float16", "float32", "float64"),
+        default="float32",
+        help="Greedy decode lm_head dtype (dual-prefix KLD/LSE & causal patching always remain FP64)",
+    )
     p.add_argument("--output-json", default=None, help="Path to write strict RFC-8259 JSON report")
     p.add_argument("--seed", type=int, default=20260801, help="Deterministic seed")
     return p
@@ -361,6 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_id=args.model_id, student_checkpoint=args.student_checkpoint, device=args.device,
             n_problems=args.n_problems, budgets=args.budgets, batch_size=args.batch_size,
             max_seq_len=args.max_seq_len, vocab_chunk_size=args.vocab_chunk_size,
+            early_stop_check_every=args.early_stop_check_every, decode_logit_dtype=args.decode_logit_dtype,
             output_json=args.output_json, seed=args.seed,
         )
     except (RuntimeError, FileNotFoundError, ValueError) as exc:

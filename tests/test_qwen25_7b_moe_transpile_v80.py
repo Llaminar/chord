@@ -1478,6 +1478,369 @@ def test_o6_healing_all_branches_v80() -> None:
         assert res is t_out
 
 
+def test_bitplane_swiglu_v80_all_branches_fakecuda_and_triton() -> None:
+    """Verify Lean #65 Bit-Plane SwiGLU: exact 0.0 recon, 4-dtype FakeCUDA, Triton dispatch, rollback & ledger."""
+    import importlib
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from chord_v80.qwen25_7b_moe_transpile.bitplane_swiglu import (
+        BitPlaneSwiGLUConfigV80,
+        BitPlaneSwiGLULayerV80,
+        compute_bitplane_swiglu_ledger_v80,
+        load_bitplane_triton_kernels_v80,
+        pack_bitplane_w8_int32_v80,
+        pack_w8_transposed_down_v80,
+        transpile_dense_to_bitplane_swiglu_v80,
+    )
+
+    # 1. Config & packer validation errors
+    with pytest.raises(ValueError, match="scheme"):
+        BitPlaneSwiGLUConfigV80(scheme="bad").validate()
+    with pytest.raises(ValueError, match="selector"):
+        BitPlaneSwiGLUConfigV80(selector="bad").validate()
+    with pytest.raises(ValueError, match="active_frac"):
+        BitPlaneSwiGLUConfigV80(active_frac=0.0).validate()
+    with pytest.raises(ValueError, match="active_frac"):
+        BitPlaneSwiGLUConfigV80(active_frac=1.5).validate()
+    with pytest.raises(ValueError, match="group_size"):
+        BitPlaneSwiGLUConfigV80(group_size=12).validate()
+    with pytest.raises(ValueError, match="block_m"):
+        BitPlaneSwiGLUConfigV80(block_m=0).validate()
+    with pytest.raises(ValueError, match="triton_max_batch"):
+        BitPlaneSwiGLUConfigV80(triton_max_batch=0).validate()
+    with pytest.raises(ValueError, match="restore_backup_device"):
+        BitPlaneSwiGLUConfigV80(restore_backup_device="disk").validate()
+    with pytest.raises(ValueError, match="scheme"):
+        pack_bitplane_w8_int32_v80(torch.randn((8, 16)), scheme="bad")
+    with pytest.raises(ValueError, match="multiple of 8"):
+        pack_bitplane_w8_int32_v80(torch.randn((8, 16)), group_size=12)
+    with pytest.raises(ValueError, match="positive"):
+        pack_w8_transposed_down_v80(torch.randn((16, 8)), group_size=0)
+
+    # 2. Exact 0.0 bit-plane reconstruction + #2686 B4 real-weight half-step certificate on edge scales!
+    from chord_v80.qwen25_7b_moe_transpile.bitplane_swiglu import _unpack_int32_nibble_plane_v80
+
+    gen = torch.Generator().manual_seed(20260879)
+    for in_c in (24, 36):  # 36 exercises non-multiple-of-16 padding path cleanly!
+        w_test = torch.randn((32, in_c), generator=gen) * 0.2
+        for sch in ("full_int8", "signed"):
+            hi, lo, sc, err = pack_bitplane_w8_int32_v80(w_test, scheme=sch, group_size=16)
+            assert err == 0.0 and hi.dtype == torch.int32 and lo.dtype == torch.int32 and sc.dtype == torch.float32
+        wd_q, sc_d, wd_n = pack_w8_transposed_down_v80(w_test.transpose(0, 1).contiguous(), group_size=16)
+        assert wd_q.dtype == torch.int8 and sc_d.dtype == torch.float32 and tuple(wd_n.shape) == (32,)
+
+    # #2686/#2696 B4(a) regression: exact-real FP64 check denom*sc >= amax (incl. amax=1.0 & 128 random groups!)
+    w_edge = torch.zeros((4, 16), dtype=torch.float32)
+    w_edge[0, :] = 0.0
+    w_edge[1, 0] = 2.0**-20
+    w_edge[2, 0] = 1.0
+    w_edge[3, 0] = 134.0 * (2.0**-24)
+    w_all = torch.cat((w_edge, torch.randn((128, 16), generator=gen, dtype=torch.float32)), dim=0)
+    for sch, hi_b, lo_b, denom in (("full_int8", 7.53125, 7.5, 127.0), ("signed", 8.0, 8.0, 119.0)):
+        hi_e, lo_e, sc_e, err_e = pack_bitplane_w8_int32_v80(w_all, scheme=sch, group_size=16)
+        assert err_e == 0.0 and bool(torch.isfinite(sc_e).all().item()) and bool((sc_e > 0).all().item())
+        assert bool((sc_e.to(torch.float64) * denom >= w_all.abs().amax(dim=-1, keepdim=True).to(torch.float64)).all())
+        w_rec = _unpack_int32_nibble_plane_v80(hi_e, sc_e, hi_b, 16.0, 16, 16) + _unpack_int32_nibble_plane_v80(
+            lo_e, sc_e, lo_b, 1.0, 16, 16
+        )
+        assert bool(torch.isfinite(w_rec).all().item())
+        assert bool(((w_all - w_rec).abs().to(torch.float64) <= 0.5 * sc_e.to(torch.float64) + 1.0e-12).all().item())
+    wd_qe, sc_de, wd_ne = pack_w8_transposed_down_v80(w_all.transpose(0, 1).contiguous(), group_size=16)
+    assert bool(torch.isfinite(sc_de).all().item()) and bool(torch.isfinite(wd_ne).all().item())
+    assert bool((sc_de.to(torch.float64) * 127.0 >= w_all.abs().amax(dim=-1, keepdim=True).to(torch.float64)).all())
+    wd_err = (w_all - wd_qe.to(torch.float32) * sc_de).abs().to(torch.float64)
+    assert bool((wd_err <= 0.5 * sc_de.to(torch.float64) + 1.0e-12).all().item())
+
+    # 3. Lean #65 ledger exact byte-traffic & speedup check (p=0.34 -> 3.57x, p=0.50 -> 3.00x, p=1.0 -> 2.00x)
+    led34 = compute_bitplane_swiglu_ledger_v80(
+        num_layers=28, d_model=3584, d_ff=18944, non_swiglu_params=1_900_000_000, active_frac=0.34
+    )
+    assert abs(led34["ideal_mlp_hbm_speedup"] - (6.0 / 1.68)) < 1.0e-9
+    assert led34["vram_savings_fraction"] > 0.30
+    led100 = compute_bitplane_swiglu_ledger_v80(
+        num_layers=28, d_model=3584, d_ff=18944, non_swiglu_params=1_900_000_000, active_frac=1.00
+    )
+    assert abs(led100["ideal_mlp_hbm_speedup"] - 2.0) < 1.0e-9
+
+    # 4. Whole-model zero-data transpilation (MiniQwen2), all selectors/schemes/p=1.0 + exact 0.0 rollback
+    model, _, ids = _build_tiny_model()
+    with torch.no_grad():
+        h_ref = forward_text_backbone_hidden_v80(model, ids)
+    for sch, sel, p_a, rb_dev in (
+        ("full_int8", "hist_512", 0.34, "cpu"),
+        ("signed", "exact_topk", 0.50, "same"),
+        ("full_int8", "hist_512", 1.00, "cpu"),
+    ):
+        cfg_bp = BitPlaneSwiGLUConfigV80(
+            scheme=sch, active_frac=p_a, selector=sel, group_size=16, restore_backup_device=rb_dev
+        )
+        with transpile_dense_to_bitplane_swiglu_v80(model, cfg_bp) as hdl:
+            summ = hdl.summary_dict()
+            assert summ["max_bitplane_recon_err"] == 0.0
+            assert summ["num_layers"] == 2
+            with torch.no_grad():
+                h_bp = forward_text_backbone_hidden_v80(model, ids)
+            assert bool(torch.isfinite(h_bp).all().item())
+            if p_a == 1.0:
+                rel = float(torch.linalg.vector_norm(h_ref - h_bp).item() / torch.linalg.vector_norm(h_ref).item())
+                assert rel < 0.05
+            hdl.restore()  # idempotent second restore on __exit__!
+    with torch.no_grad():
+        h_rest = forward_text_backbone_hidden_v80(model, ids)
+    assert float((h_ref - h_rest).abs().amax().item()) == 0.0
+
+    # Exception rollback safety inside transpile_dense_to_bitplane_swiglu_v80 (fail on layer 1 after layer 0 succeeds!)
+    bp_mod = "chord_v80.qwen25_7b_moe_transpile.bitplane_swiglu"
+    real_bp_cls = BitPlaneSwiGLULayerV80
+    call_cnt = {"n": 0}
+
+    def _fail_layer1(*a: object, **kw: object) -> object:
+        call_cnt["n"] += 1
+        if call_cnt["n"] == 2:
+            raise RuntimeError("boom_layer1")
+        return real_bp_cls(*a, **kw)  # type: ignore[arg-type]
+
+    with patch(f"{bp_mod}.BitPlaneSwiGLULayerV80", side_effect=_fail_layer1):
+        with pytest.raises(RuntimeError, match="boom_layer1"):
+            transpile_dense_to_bitplane_swiglu_v80(model)
+    with torch.no_grad():
+        assert float((h_ref - forward_text_backbone_hidden_v80(model, ids)).abs().amax().item()) == 0.0
+
+    # 5. Triton lazy loader & forward_triton_b1 mocked dispatch (zero GPU required, 100% branch coverage!)
+    real_import = importlib.import_module
+
+    def _no_triton(name: str, *a: object, **kw: object) -> object:
+        if name == "triton":
+            raise ImportError("no triton")
+        return real_import(name, *a, **kw)
+
+    with patch("chord_v80.qwen25_7b_moe_transpile.bitplane_swiglu.importlib.import_module", side_effect=_no_triton):
+        assert load_bitplane_triton_kernels_v80(force_reload=True) is None
+        assert load_bitplane_triton_kernels_v80(force_reload=False) is None
+        bp_err = BitPlaneSwiGLULayerV80(
+            torch.randn((16, 20)), torch.randn((16, 20)), torch.randn((20, 16)),
+            cfg=BitPlaneSwiGLUConfigV80(group_size=16, active_frac=0.50),
+        )
+        with pytest.raises(RuntimeError, match="Triton is not installed"):
+            bp_err.forward_triton_b1(torch.randn((20,)))
+        with pytest.raises(RuntimeError, match="Triton is not installed"):
+            bp_err.forward_triton_prefill(torch.randn((4, 20)))
+
+    class _FakeKernel:
+        def __getitem__(self, _grid: object) -> object:
+            return lambda *_a, **_kw: None
+
+    fake_tmod = types.SimpleNamespace(
+        bp_stage1_scan_hist_kernel=_FakeKernel(),
+        bp_hist_select_compact_kernel=_FakeKernel(),
+        bp_stage2_refine_kernel=_FakeKernel(),
+        bp_stage3_sparse_down_kernel=_FakeKernel(),
+        bp_unpack_plane_kernel=_FakeKernel(),
+    )
+    fake_triton_pkg = types.SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b)
+
+    def _with_fake_triton(name: str, *a: object, **kw: object) -> object:
+        if name == "triton":
+            return fake_triton_pkg
+        return real_import(name, *a, **kw)
+
+    with (
+        patch(f"{bp_mod}.load_bitplane_triton_kernels_v80", return_value=fake_tmod),
+        patch(f"{bp_mod}.importlib.import_module", side_effect=_with_fake_triton),
+    ):
+        for sel_m, p_m, dm_m in (
+            ("hist_512", 0.50, 20),
+            ("exact_topk", 0.50, 16),
+            ("hist_512", 1.00, 16),
+            ("exact_topk", 1.00, 20),
+        ):
+            bp_m = BitPlaneSwiGLULayerV80(
+                torch.randn((16, dm_m)), torch.randn((16, dm_m)), torch.randn((dm_m, 16)),
+                cfg=BitPlaneSwiGLUConfigV80(group_size=16, active_frac=p_m, selector=sel_m, triton_max_batch=2),
+            )
+            bp_m._score_buf.zero_()
+            bp_m._part_buf.zero_()
+            y_m = bp_m.forward_triton_b1(torch.randn((dm_m,)))
+            assert tuple(y_m.shape) == (dm_m,)
+            # Batched m_tok > 1 decode path AND prefill path (> triton_max_batch)
+            y_b = bp_m.forward_triton_batched(torch.randn((2, 1, dm_m)))
+            assert tuple(y_b.shape) == (2, 1, dm_m)
+            y_p = bp_m.forward_triton_prefill(torch.randn((2, 3, dm_m)))
+            assert tuple(y_p.shape) == (2, 3, dm_m)
+        # Also test forward() CUDA fast-path dispatch for BOTH batched (M<=2) and prefill (M>2)!
+        x_fake_cu_b = torch.randn((2, 1, 20))
+        x_fake_cu_p = torch.randn((2, 3, 20))
+        with patch.object(torch.Tensor, "is_cuda", new_callable=lambda: property(lambda _self: True)):
+            assert tuple(bp_m(x_fake_cu_b).shape) == (2, 1, 20)
+            assert tuple(bp_m(x_fake_cu_p).shape) == (2, 3, 20)
+        dc = bp_m.dispatch_counts()
+        assert dc["triton_batched"] == 1 and dc["triton_prefill"] == 1 and dc["pytorch"] == 0
+
+    # Exercise spec_from_file_location returning None and fresh cache write on reload!
+    with patch(f"{bp_mod}.importlib.util.spec_from_file_location", return_value=None):
+        assert load_bitplane_triton_kernels_v80(force_reload=True) is None
+    load_bitplane_triton_kernels_v80(force_reload=True)
+
+    # 6. Full 4-dtype FakeCUDA FakeTensorMode purity audit (0 traps, 0 host syncs, 0 torch.linalg!)
+    for dt_fk in (torch.float32, torch.bfloat16, torch.float16, torch.float64):
+        with FakeTensorMode():
+            wg_fk = torch.empty((32, 32), device="cuda", dtype=dt_fk)
+            wu_fk = torch.empty((32, 32), device="cuda", dtype=dt_fk)
+            wd_fk = torch.empty((32, 32), device="cuda", dtype=dt_fk)
+            x_fk = torch.empty((2, 4, 32), device="cuda", dtype=dt_fk)
+            bp_fk = BitPlaneSwiGLULayerV80(
+                wg_fk, wu_fk, wd_fk, cfg=BitPlaneSwiGLUConfigV80(group_size=16, active_frac=0.50)
+            )
+            y_fk = bp_fk(x_fk)
+            assert y_fk.device.type == "cuda" and y_fk.dtype == dt_fk and tuple(y_fk.shape) == (2, 4, 32)
+
+
+def test_bitplane_swiglu_hist512_triton_interpret_exact_parity_v80() -> None:
+    """#2696 B4(b) & #2748 regression: exact PyTorch <-> Triton batched (M=1, M=4) + prefill parity."""
+    import os
+    import subprocess
+    import sys
+
+    from chord_v80.qwen25_7b_moe_transpile.bitplane_swiglu import load_bitplane_triton_kernels_v80
+
+    if load_bitplane_triton_kernels_v80() is None:
+        pytest.skip("triton not installed in zero-TF CI venv")
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["PYTHONPATH"] = "src"
+    code = (
+        "import torch;"
+        "from chord_v80.qwen25_7b_moe_transpile import BitPlaneSwiGLUConfigV80, BitPlaneSwiGLULayerV80;"
+        "g=torch.Generator().manual_seed(20260896);"
+        "wg=torch.randn((64,32),generator=g)*0.1;wu=torch.randn((64,32),generator=g)*0.1;"
+        "wd=torch.randn((32,64),generator=g)*0.1;x1=torch.randn((32,),generator=g)*0.5;"
+        "x4=torch.randn((4,1,32),generator=g)*0.5;xp=torch.randn((2,6,32),generator=g)*0.5;"
+        "cfg=BitPlaneSwiGLUConfigV80(scheme='full_int8',active_frac=0.34,selector='hist_512',group_size=32);"
+        "m=BitPlaneSwiGLULayerV80(wg,wu,wd,cfg=cfg);"
+        "y1_pt=m.forward_pytorch(x1.unsqueeze(0)).squeeze(0);y1_tr=m.forward_triton_b1(x1);"
+        "r1=float(torch.linalg.vector_norm(y1_pt-y1_tr)/torch.linalg.vector_norm(y1_pt));"
+        "assert r1 < 1e-5, f'b1 mismatch: {r1}';"
+        "assert float((y1_tr-m.forward_triton_b1(x1)).abs().amax()) == 0.0;"
+        "y4_pt=m.forward_pytorch(x4);y4_tr=m.forward_triton_batched(x4);"
+        "r4=float(torch.linalg.vector_norm(y4_pt-y4_tr)/torch.linalg.vector_norm(y4_pt));"
+        "assert r4 < 1e-5, f'batched mismatch: {r4}';"
+        "yp_pt=m.forward_pytorch(xp);yp_tr=m.forward_triton_prefill(xp);"
+        "rp=float(torch.linalg.vector_norm(yp_pt-yp_tr)/torch.linalg.vector_norm(yp_pt));"
+        "assert rp < 1e-4, f'prefill mismatch: {rp}';"
+        "print(f'HIST512_PARITY r1={r1:.2e} r4={r4:.2e} rp={rp:.2e}')"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert "HIST512_PARITY " in proc.stdout
+
+
+def test_bitplane_competency_runner_v80_all_branches(tmp_path: Path) -> None:
+    """Exercise all branches of bitplane_competency_runner (smoke, skip-dense, fail-closed, mocked live)."""
+    from chord_v80.competency_eval.backend import resolve_decode_backend_v80
+    from chord_v80.hub.provenance import loads_strict_rfc8259, validate_run_provenance_v80
+    from chord_v80.qwen25_7b_moe_transpile.bitplane_competency_runner import (
+        _build_smoke_suite_v80,
+        _validate_pillars_v80,
+        resolve_bitplane_arm_configs_v80,
+        run_bitplane_competency_suite_v80,
+    )
+    from chord_v80.qwen25_7b_moe_transpile.bitplane_competency_runner import main as bp_comp_main
+
+    with pytest.raises(ValueError, match="At least one Bit-Plane arm"):
+        resolve_bitplane_arm_configs_v80([])
+    with pytest.raises(ValueError, match="Unknown Bit-Plane arm"):
+        resolve_bitplane_arm_configs_v80(["bp_unknown"])
+    assert len(resolve_bitplane_arm_configs_v80(["bp_fullint8_hist_p0.50", "bp_fullint8_hist_p0.34"])) == 2
+
+    with pytest.raises(ValueError, match="At least one benchmark pillar"):
+        _validate_pillars_v80([])
+    with pytest.raises(ValueError, match="Unknown pillar"):
+        _validate_pillars_v80(["bogus"])
+    assert _validate_pillars_v80(["mmlu", "mmlu", "gsm8k"]) == ["mmlu", "gsm8k"]
+
+    with pytest.raises(RuntimeError, match="requires a CUDA device"):
+        run_bitplane_competency_suite_v80(smoke=False, device="cpu")
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        run_bitplane_competency_suite_v80(smoke=True, device="cpu", dtype_str="int8")
+
+    # 1. Smoke full live-dense + paired McNemar across ALL 3 pillars + strict JSON provenance
+    out_p = tmp_path / "bp_comp_smoke.json"
+    res = run_bitplane_competency_suite_v80(
+        smoke=True,
+        device="cpu",
+        dtype_str="float32",
+        pillars=("mmlu", "arc_challenge", "gsm8k"),
+        arms=("bp_fullint8_hist_p0.50",),
+        batch_size=2,
+        out_json=out_p,
+    )
+    assert res["ok"] is True and res["synthetic_verification_only"] is True
+    assert res["dense_source"] == "live_eval"
+    assert len(res["arms"]) == 1
+    assert set(res["arms"][0]["pillars"].keys()) == {"mmlu", "arc_challenge", "gsm8k"}
+    parsed = loads_strict_rfc8259(out_p.read_text(encoding="utf-8"))
+    validate_run_provenance_v80(parsed["provenance"])
+
+    # 2. Smoke with --skip-dense via CLI main() (single-pillar subsets hit all pillar-skip branches + CUDA empty_cache!)
+    for p_sub in ("mmlu", "arc_challenge", "gsm8k"):
+        smoke_argv = [
+            "--smoke", "--device", "cpu", "--dtype", "float32",
+            "--pillars", p_sub, "--arms", "bp_fullint8_hist_p0.34", "--skip-dense",
+        ]
+        assert bp_comp_main(smoke_argv) == 0
+    assert bp_comp_main(["--live-hf", "--device", "cpu"]) == 1
+
+    # 3. Mocked --live-hf branch (covers hf_loader_fn + dataset_loaders + non-smoke path + cuda cache clear!)
+    from chord_v80.qwen25_7b_moe_transpile.bitplane_competency_runner import _empty_device_cache_v80
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.empty_cache") as m_ec,
+    ):
+        _empty_device_cache_v80(torch.device("cuda"))
+        assert m_ec.called
+    sm_model, sm_tok, sm_mmlu, sm_arc, sm_gsm = _build_smoke_suite_v80(torch.device("cpu"), torch.float32)
+
+    def _fake_hf_loader(mid: str, *, model_revision: str, device: str, dtype_str: str) -> tuple[object, object, str]:
+        return sm_model, sm_tok, "a" * 40
+
+    fake_loaders = {
+        "mmlu": lambda **_kw: sm_mmlu,
+        "arc_challenge": lambda **_kw: sm_arc,
+        "gsm8k": lambda **_kw: sm_gsm,
+    }
+    cpu_backend = resolve_decode_backend_v80(require_live=False)
+    bp_comp_mod = "chord_v80.qwen25_7b_moe_transpile.bitplane_competency_runner"
+    real_torch_device = torch.device
+    calls = {"n": 0}
+
+    def _dev_once(arg: object) -> torch.device:
+        calls["n"] += 1
+        return real_torch_device("cuda") if calls["n"] == 1 else real_torch_device("cpu")
+
+    with (
+        patch(f"{bp_comp_mod}.torch.device", side_effect=_dev_once),
+        patch(f"{bp_comp_mod}.resolve_decode_backend_v80", return_value=cpu_backend),
+        patch(f"{bp_comp_mod}._eval_pillars_for_model_v80") as m_eval,
+    ):
+        m_eval.return_value = {
+            "mmlu": {"accuracy": 0.5, "num_correct": 1, "num_items": 2, "outcomes": [True, False], "elapsed_sec": 0.1},
+        }
+        res_live = run_bitplane_competency_suite_v80(
+            smoke=False,
+            device="cuda",
+            dtype_str="float32",
+            pillars=("mmlu",),
+            arms=("bp_fullint8_hist_p0.50",),
+            group_size=16,
+            skip_dense=True,
+            hf_loader_fn=_fake_hf_loader,
+            dataset_loaders=fake_loaders,
+        )
+        assert res_live["ok"] is True and res_live["synthetic_verification_only"] is False
+        assert res_live["resolved_revision"] == "a" * 40
+
+
 def test_cli_live_hf_delegation_mock() -> None:
     fake_payload = {"mode": "live_hf", "passed": True}
     with patch("chord_v80.qwen25_7b_moe_transpile.cli.run_live_hf_step1_v80", return_value=fake_payload):

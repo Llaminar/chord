@@ -27,7 +27,9 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check README and docs Markdown integrity
-        run: python3 -B -Werror scripts/check_readme_markdown.py README.md docs/formal_proofs.md docs/historical_versions.md scripts/reproduce/README.md
+        run: python3 -B -Werror scripts/check_readme_markdown.py README.md AGENTS.md docs/architecture.md experiments/README.md benchmarks/README.md docs/formal_proofs.md docs/historical_versions.md scripts/reproduce/README.md
+      - name: Check reproducible Colab notebooks integrity
+        run: python3 -B -Werror scripts/check_notebooks.py
       - name: Check AGPL-3.0-or-later license headers
         run: python3 -B -Werror scripts/check_license_headers.py
       - name: Check hard <= 3,000 lines/file limit & non-growing legacy ratchet

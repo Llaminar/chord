@@ -20,7 +20,10 @@ from chord_v80.dense_bridge_decode.phase2a_telemetry_v80 import (
 )
 
 __all__ = [
+    "RETRIEVAL_MODE_M66_V80",
+    "RETRIEVAL_MODE_M67_M68_V80",
     "SUPPORTED_DECODE_ARMS_V80",
+    "SUPPORTED_RETRIEVAL_MODES_V80",
     "BridgeDecodeConfigV80",
     "build_rope_slow_masks_v80",
     "compact_dyadic_layout_v80",
@@ -146,6 +149,9 @@ def validate_dtype_hierarchy_v80(kv_dtype: torch.dtype | None, acc_dtype: torch.
 
 
 SUPPORTED_DECODE_ARMS_V80: tuple[str, ...] = ("A5", "A7", "A8")
+RETRIEVAL_MODE_M66_V80: str = "m66"
+RETRIEVAL_MODE_M67_M68_V80: str = "m67_m68"
+SUPPORTED_RETRIEVAL_MODES_V80: tuple[str, ...] = (RETRIEVAL_MODE_M66_V80, RETRIEVAL_MODE_M67_M68_V80)
 
 
 @dataclass(frozen=True)
@@ -180,11 +186,27 @@ class BridgeDecodeConfigV80:
     rope_theta: float | None = None
     partial_rotary_factor: float | None = None
     rope_interleaved: bool = False
+    retrieval_mode: str = RETRIEVAL_MODE_M66_V80
+    m67_slow_cut_rad: float = 0.5 * math.pi
+    m67_fast_cut_rad: float = math.pi
+    m68_tail_eps: float = 0.05
+    m68_bennett_closed: bool = True
 
     def validate(self) -> None:
         """Fail-closed validation of all structural and numerical hyperparameters."""
         if self.arm not in SUPPORTED_DECODE_ARMS_V80:
             raise ValueError(f"Unsupported decode arm {self.arm!r}; expected one of {SUPPORTED_DECODE_ARMS_V80}")
+        if self.retrieval_mode not in SUPPORTED_RETRIEVAL_MODES_V80:
+            raise ValueError(
+                f"Unsupported retrieval_mode {self.retrieval_mode!r}; expected one of {SUPPORTED_RETRIEVAL_MODES_V80}"
+            )
+        sc_rad, fc_rad = float(self.m67_slow_cut_rad), float(self.m67_fast_cut_rad)
+        if not (math.isfinite(sc_rad) and math.isfinite(fc_rad) and 0.0 < sc_rad <= fc_rad <= math.pi):
+            raise ValueError(
+                f"Lean #67 Cuts67 require 0 < m67_slow_cut_rad <= m67_fast_cut_rad <= pi, got {(sc_rad, fc_rad)}"
+            )
+        if not (math.isfinite(float(self.m68_tail_eps)) and float(self.m68_tail_eps) > 0.0):
+            raise ValueError(f"m68_tail_eps must be finite > 0, got {self.m68_tail_eps}")
         if self.max_seq_len < 1:
             raise ValueError(f"max_seq_len must be >= 1, got {self.max_seq_len}")
         if self.sink_len < 0:
@@ -303,6 +325,7 @@ class BridgeDecodeConfigV80:
             **self.to_gate11_binding(seq_len),
             "budget_policy": str(self.budget_policy),
             "has_head_budgets": self.head_budgets is not None,
+            "retrieval_mode": str(self.retrieval_mode),
         }
 
 

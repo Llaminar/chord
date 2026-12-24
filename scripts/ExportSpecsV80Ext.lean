@@ -15,9 +15,20 @@ open Lean
 Extension library imported by `scripts/ExportSpecs.lean` (keeping every source file strictly
 `<= 3,000` lines). Mechanically extracts Module `#61` (`AttentionAccuracyAndScalingLawV80.lean`)
 work-unit ledgers, targets, and Rule 6 sensitivity-weighted optimal per-head adaptive budgeting
-specifications, plus Module `#63` (`WideCellMinimaxBreakdownAndVarianceCertV80.lean`) `K1` capacity
-and guarded beam schedules directly from the `trustLevel = 0` compiled `Chord` kernel environment,
-and verifies master theorem presence across all eleven V80 fleet modules `#53`–`#63`.
+specifications, Module `#63` (`WideCellMinimaxBreakdownAndVarianceCertV80.lean`) `K1` capacity
+and guarded beam schedules, Module `#64` (`RoPEEnvelopeAndTiltGainCertV80.lean`) RoPE envelope
+and sharp tilt ledgers, Module `#65` (`ZeroShotDenseToMoEKLDV80.lean`) zero-shot Dense-to-MoE
+and split-nibble bit-plane policy ledgers, Module `#66` (`HorizonParityAndEnvelopeCertV80.lean`)
+universal `0 → 1M+` horizon parity, coupled projected-ball envelope, and Global Best-First search
+policy ledgers, Module `#67` (`RoPEPhaseInvariantRetrievalV80.lean`) frequency-decoupled
+phase-invariant RoPE retrieval envelope policy ledgers, Module `#68`
+(`RetrievalBudgetAndTailCertV80.lean`) sensitivity-optimal per-head `b_open` reallocation,
+certified closed-mass tail stopping, and clipped second-order moment / selective key-precision
+policy ledgers, and Module `#69` (`UniversalHubCalibrationV80.lean`) universal per-head sensitivity
+calibration, finite-sample Hoeffding concentration, calibrated integer KKT / UCB / top-`k`
+mixed-precision stability, and 8-architecture executable `HubModel` / `evalLogits` policy ledgers
+directly from the `trustLevel = 0` compiled `Chord` kernel environment, and verifies master theorem
+presence across all V80 fleet modules `#53`–`#69`.
 -/
 
 namespace ChordExportSpecsV80Ext
@@ -33,18 +44,19 @@ private def kWhnf (env : Environment) (e : Expr) : Except String Expr :=
   | .ok v => .ok v
   | .error _ => .error s!"kernel reduction failed for `{e}`"
 
-private def kNatFuel (env : Environment) : Nat → Expr → Except String Nat
-  | 0, e => .error s!"kernel Nat reduction fuel exhausted for `{e}`"
-  | fuel + 1, e => do
-    let v ← kWhnf env e
+private def kNat (env : Environment) (e : Expr) : Except String Nat := do
+  let mut cur := e
+  let mut acc := 0
+  for _ in [:100000] do
+    let v ← kWhnf env cur
     match v with
-    | .lit (.natVal n) => .ok n
-    | .const ``Nat.zero _ => .ok 0
-    | .app (.const ``Nat.succ _) k => return (← kNatFuel env fuel k) + 1
-    | other => .error s!"expected kernel Nat literal, got `{other}`"
-
-private def kNat (env : Environment) (e : Expr) : Except String Nat :=
-  kNatFuel env 100000 e
+    | .lit (.natVal n) => return acc + n
+    | .const ``Nat.zero _ => return acc
+    | .app (.const ``Nat.succ _) k =>
+      acc := acc + 1
+      cur := k
+    | other => throw s!"expected kernel Nat literal, got `{other}`"
+  throw s!"kernel Nat reduction fuel exhausted for `{cur}`"
 
 private def kPair {α β : Type} (env : Environment)
     (fa : Expr → Except String α) (fb : Expr → Except String β) (e : Expr) :
@@ -56,24 +68,22 @@ private def kPair {α β : Type} (env : Environment)
   else
     .error s!"expected Prod.mk, got `{v}`"
 
-private def kListFuel {α : Type} (env : Environment)
-    (elemFn : Expr → Except String α) : Nat → Expr → Except String (List α)
-  | 0, e => .error s!"kernel List reduction fuel exhausted for `{e}`"
-  | fuel + 1, e => do
-    let v ← kWhnf env e
+private def kList {α : Type} (env : Environment)
+    (elemFn : Expr → Except String α) (e : Expr) : Except String (List α) := do
+  let mut cur := e
+  let mut acc : Array α := #[]
+  for _ in [:10000] do
+    let v ← kWhnf env cur
     if v.isAppOfArity ``List.nil 1 then
-      .ok []
+      return acc.toList
     else if v.isAppOfArity ``List.cons 3 then
       let args := v.getAppArgs
       let hd ← elemFn args[1]!
-      let tl ← kListFuel env elemFn fuel args[2]!
-      .ok (hd :: tl)
+      acc := acc.push hd
+      cur := args[2]!
     else
-      .error s!"expected List constructor, got `{v}`"
-
-private def kList {α : Type} (env : Environment)
-    (elemFn : Expr → Except String α) (e : Expr) : Except String (List α) :=
-  kListFuel env elemFn 10000 e
+      throw s!"expected List constructor, got `{v}`"
+  throw s!"kernel List reduction fuel exhausted for `{cur}`"
 
 private def kTuple6Nat (env : Environment) (e : Expr) :
     Except String (Nat × Nat × Nat × Nat × Nat × Nat) :=
@@ -93,6 +103,28 @@ private def kTuple5Nat (env : Environment) (e : Expr) :
     (kPair env (kNat env)
       (kPair env (kNat env)
         (kPair env (kNat env) (kNat env)))) e
+
+private def kTuple8Nat (env : Environment) (e : Expr) :
+    Except String (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) :=
+  kPair env (kNat env)
+    (kPair env (kNat env)
+      (kPair env (kNat env)
+        (kPair env (kNat env)
+          (kPair env (kNat env)
+            (kPair env (kNat env)
+              (kPair env (kNat env) (kNat env))))))) e
+
+private def kTuple10Nat (env : Environment) (e : Expr) :
+    Except String (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) :=
+  kPair env (kNat env)
+    (kPair env (kNat env)
+      (kPair env (kNat env)
+        (kPair env (kNat env)
+          (kPair env (kNat env)
+            (kPair env (kNat env)
+              (kPair env (kNat env)
+                (kPair env (kNat env)
+                  (kPair env (kNat env) (kNat env))))))))) e
 
 private def requireTheorem (env : Environment) (nm : Name) : Except String Unit := do
   match env.find? nm with
@@ -254,6 +286,156 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
   if (q0, q1, q2, q3, q4, q5) != pol64RhsVal then
     throw "Module #64 `policyLedger64` kernel LHS/RHS mismatch"
 
+  -- 7. Verify ALL 48 public named theorems of Module #65 (`ZeroShotDenseToMoEKLDV80.lean`)
+  --    and mechanically extract `policyLedger65` via `Kernel.whnf`.
+  let ns65 := `Chord.V80.ZeroShotDenseToMoEKLD
+  let mk65 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns65
+  let req65 : List String := [
+    "floorSplit", "dualFit", "absorb", "halfStep", "quantWins", "w8PayloadDominance",
+    "refineOracle", "excess", "recover", "refinementReversalWitness",
+    "clusterGapBound", "clusterGapWitness", "unitRealized", "affineRouterSwiGLUOblivion",
+    "routedFit", "dualGram", "complete", "sameGram", "topModes", "dualRRR", "jointSchurWitness",
+    "gateFirstSkipBound", "sketchResidual", "sketchScoreBand", "candidateCover",
+    "softGateDistortion", "gateFirstBandwidthSpeedup", "bilinearBandwidthLedger",
+    "bitPlaneSplitSigned", "bitPlaneSplit16", "bitPlaneSplitOffset", "bitPlaneSplitFullInt8",
+    "bitPlaneDotExactAndError", "bitPlaneFullInt8RowBridge", "bitPlaneCertifiedCover",
+    "bitPlaneStorageAndTraffic", "cascadeBound", "cancel", "targetGain", "fisherDP",
+    "starvation", "sourceCap", "sevenZeroShotMoEBridge", "surrogateToDecoding",
+    "sevenGateFirst", "sevenBitPlaneCertified", "policyLedger65", "policyCertCoupling65"
+  ]
+  for shortNm in req65 do
+    requireTheorem env (mk65 shortNm)
+
+  let (pol65Lhs, pol65Rhs) ← thmEqSides env (mk65 "policyLedger65")
+  let (m0, m1, m2, m3, m4, m5, m6, m7, m8, m9) ← kTuple10Nat env pol65Lhs
+  let pol65RhsVal ← kTuple10Nat env pol65Rhs
+  if (m0, m1, m2, m3, m4, m5, m6, m7, m8, m9) != pol65RhsVal then
+    throw "Module #65 `policyLedger65` kernel LHS/RHS mismatch"
+
+  -- 8. Verify ALL 70 public named theorems of Module #66 (`HorizonParityAndEnvelopeCertV80.lean`)
+  --    and mechanically extract `policyLedger66` via `Kernel.whnf`.
+  let ns66 := `Chord.V80.HorizonParity
+  let mk66 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns66
+  let req66 : List String := [
+    "slopeDifference66", "slotCost66", "twinSign66", "quota66", "ratioPeak66",
+    "ratioOrder66", "ratioMinimax66", "clippedMinimax66", "affineTilt66", "closedMass66",
+    "additiveCapacity66", "coordSpread66", "boxDual66", "signedInteraction66", "signThreshold66",
+    "admissibleFloor66", "certifiedUpdate66", "spreadCell66", "pathSurvival66", "quotaSurvival66",
+    "rowEnclosure66", "tvWorse66", "witnessLedger66", "projCap66", "merge66",
+    "project66", "reduction66", "splitBound66", "frames66", "dual66",
+    "gap66", "axes66", "allAxes66", "grow66", "residualEnergy66",
+    "sharpConstant66", "bits66", "expose66", "moving66", "splitVsBall66",
+    "sketch66", "finiteFrames66", "splitProducts66", "joint66", "coupled66",
+    "strictJoint66", "capacity66", "tighten66", "forest66", "persist66",
+    "budget66", "reach66", "separate66", "leaf66", "backtrack66",
+    "oneStep66", "covered66", "forced66", "forcedMono66", "rootsBound66",
+    "slots66", "oneMillion66", "beam66", "collapse66", "example66",
+    "sevenParityCore66", "sevenSearch66", "sevenHorizonParityBridge", "policyLedger66",
+    "policyCertCoupling66"
+  ]
+  for shortNm in req66 do
+    requireTheorem env (mk66 shortNm)
+
+  let (pol66Lhs, pol66Rhs) ← thmEqSides env (mk66 "policyLedger66")
+  let (h0, h1, h2, h3, h4, h5) ← kTuple6Nat env pol66Lhs
+  let pol66RhsVal ← kTuple6Nat env pol66Rhs
+  if (h0, h1, h2, h3, h4, h5) != pol66RhsVal then
+    throw "Module #66 `policyLedger66` kernel LHS/RHS mismatch"
+
+  -- 9. Verify ALL 60 public named theorems of Module #67 (`RoPEPhaseInvariantRetrievalV80.lean`)
+  --    and mechanically extract `policyLedger67` via `Kernel.whnf`.
+  let ns67 := `Chord.V80.RoPEPhaseInvariantRetrieval
+  let mk67 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns67
+  let req67 : List String := [
+    "n2_rot", "n2_nonneg", "n2_sq", "lagrange67", "dot_abs_le67", "dot_le",
+    "chord_sq67", "chord_nonneg67", "displacement67", "chordDot", "chordNorm",
+    "displacement_le67", "arc67", "sharp67", "chord_values67", "crossover67",
+    "arc_relative67", "sector_eval67", "sector_max67", "sector_edge67",
+    "bandPartition67", "bandOrigin67", "bandMigration67", "geomSpectrum67",
+    "bandOrder67", "occupied67", "spectrumWitnesses67", "plane_ext", "plane_rot",
+    "sum_dot", "rephase", "rot_zero", "anchor67", "pairInvariant", "halfSpanMerge67",
+    "merge67", "horizon67", "dyadic67", "local_sound", "U67_upper", "U67_sound",
+    "fastOnly67", "noop67", "fixedAnchorRadius67", "fixedAnchorDominance67",
+    "meanCenteredDominance67", "pairedCS67", "global67", "disjointPlanes67",
+    "separation67", "join_inner67", "Head67.dims", "Head67.meet_le", "Head67.meet_sound",
+    "search67", "sevenRoPEPhaseInvariantBridge", "traceWitness67", "bridgeWitness67",
+    "policyLedger67", "policyCertCoupling67"
+  ]
+  for shortNm in req67 do
+    requireTheorem env (mk67 shortNm)
+
+  let (pol67Lhs, pol67Rhs) ← thmEqSides env (mk67 "policyLedger67")
+  let (r0, r1, r2, r3, r4) ← kTuple5Nat env pol67Lhs
+  let pol67RhsVal ← kTuple5Nat env pol67Rhs
+  if (r0, r1, r2, r3, r4) != pol67RhsVal then
+    throw "Module #67 `policyLedger67` kernel LHS/RHS mismatch"
+
+  -- 10. Verify ALL 86 public named theorems of Module #68 (`RetrievalBudgetAndTailCertV80.lean`)
+  --     and mechanically extract `policyLedger68` via `Kernel.whnf`.
+  let ns68 := `Chord.V80.RetrievalBudgetAndTailCert
+  let mk68 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns68
+  let req68 : List String := [
+    "priceSum", "integerKKT", "swapStrict", "tangent", "powerDiscrete",
+    "clampedKKT", "isoSlots", "powerGain", "pairWitness", "Stop.exactFit",
+    "Stop.truncFit", "Stop.eps", "tauBounds", "Fits.total", "Fits.prob",
+    "Fits.bounds", "tailMass", "Fits.tvExact", "Fits.tvBound", "Fits.output",
+    "truncTV", "reverseKL", "Fits.forwardKL", "Fits.positiveKL", "needles",
+    "singletons", "combined", "starvation", "hops", "trajectory",
+    "uniformTrajectory", "decision", "frontSound", "runCover", "runStop",
+    "refineStep", "monotoneRun68", "finish", "termination", "sevenBudgetTail",
+    "phi68_pos", "phi68_secant", "phi68_strictMono", "phi68_mono", "phi68_exact",
+    "exp_le_bennett68", "bennett_le_exp68", "phi68_deriv_zero", "var68_nonneg", "varMerge68",
+    "momentSandwich68", "clippedForms68", "logMomentSandwich68", "jensenGapRecovery68",
+    "strictUpperTighten68", "aggReadoutError68", "aggStrict68", "aggValue68", "aggRate68",
+    "clipNecessaryWitness68", "gaussianUnsoundWitness68", "quantScorePerturb68",
+    "quantEnvelopeSound68", "keyMarginSurvive68", "keyMarginFlipWitness68", "quantLogZ68",
+    "quantWeightRatio68", "quantKLBound68", "quantTVBound68", "jointQuantTailTV68",
+    "selectivePrecDominance68", "selectivePrecWitness68", "rowMoment68", "rowTail68",
+    "sevenQuantTail68", "sevenRetrievalBudgetAndTailBridge", "policyLedger68",
+    "policyCertCoupling68", "HeadIdx.nonempty", "HeadIdx.card_eq",
+    "AttentionHubProfile.qProjDim_pos", "familyProfileExists68",
+    "HeadRow68.certify", "decode68",
+    "hubBudgetEvalLogits68", "hubBudgetEvalLogitsWitness68"
+  ]
+  for shortNm in req68 do
+    requireTheorem env (mk68 shortNm)
+
+  let (pol68Lhs, pol68Rhs) ← thmEqSides env (mk68 "policyLedger68")
+  let (b0, b1, b2, b3, b4, b5, b6, b7) ← kTuple8Nat env pol68Lhs
+  let pol68RhsVal ← kTuple8Nat env pol68Rhs
+  if (b0, b1, b2, b3, b4, b5, b6, b7) != pol68RhsVal then
+    throw "Module #68 `policyLedger68` kernel LHS/RHS mismatch"
+
+  -- 11. Verify ALL 57 public named theorems of Module #69 (`UniversalHubCalibrationV80.lean`)
+  --     and mechanically extract `policyLedger69` via `Kernel.whnf`.
+  let ns69 := `Chord.V80.UniversalHubCalibration
+  let mk69 (s : String) : Name := (s.splitOn ".").foldl Name.mkStr ns69
+  let req69 : List String := [
+    "universalHubCert69", "denseFullAttnHub_nt", "denseFullAttnHub_ready", "hubQwen2505B_eq",
+    "hubQwen257B1M_mem", "hubQwen257B1M_ready", "family8_accounting", "family8_ready",
+    "family8_big", "profile8_rotary_fit_hub", "profile8_shapes", "profile8_counts",
+    "qwen257B1M_counts", "qwen257B1MRoPESpectrum69", "empSens_range", "empSens_stability",
+    "weightedVariance", "hoeffding", "iidTotal", "iidTail", "multiHeadTail",
+    "ucbSensBounds69", "powerDiminishing69", "affineKKT69", "calibratedKKTAdditive69",
+    "ucbKKTRegret69", "calibratedKKTMult69", "calibratedBeatsUniform69",
+    "calibratedMultBeatsUniform69", "zeroStarvationRanking69", "zeroStarvationPower69",
+    "calibratedUniformWitness69", "calibratedTopKRegret69", "calibratedTopKExact69",
+    "isoPayloadCalibrated69", "calibratedQuantTailTV69", "perturbBiasLogits", "vocabPos69",
+    "terminal69", "coupledOsc69", "mixedCoupledOsc69", "universalBudgetLaw68",
+    "profileBand69", "scheduleBand69", "evalLogitsCalibrated69", "sampling69",
+    "universalCalibrationBridge69", "eightCalibrationBridge", "rowFacts69", "sharpMixed69",
+    "biasWitness69", "strictUniformFailure69", "eightOperationalWitness69", "eightMixedWitness69",
+    "qwen257B1MOperationalBridge69", "policyLedger69", "policyCertCoupling69"
+  ]
+  for shortNm in req69 do
+    requireTheorem env (mk69 shortNm)
+
+  let (pol69Lhs, pol69Rhs) ← thmEqSides env (mk69 "policyLedger69")
+  let (u0, u1, u2, u3, u4, u5, u6, u7) ← kTuple8Nat env pol69Lhs
+  let pol69RhsVal ← kTuple8Nat env pol69Rhs
+  if (u0, u1, u2, u3, u4, u5, u6, u7) != pol69RhsVal then
+    throw "Module #69 `policyLedger69` kernel LHS/RHS mismatch"
+
   let k1Json : List Json := k1RhsRows.map fun (lvls, closedMax, candMax) =>
     Json.mkObj [
       ("k1_cand_max_b4_b64", jNat candMax),
@@ -281,6 +463,11 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
       ("fleet_53_to_62_master_theorems_verified", jBool true),
       ("fleet_53_to_63_master_theorems_verified", jBool true),
       ("fleet_53_to_64_master_theorems_verified", jBool true),
+      ("fleet_53_to_65_master_theorems_verified", jBool true),
+      ("fleet_53_to_66_master_theorems_verified", jBool true),
+      ("fleet_53_to_67_master_theorems_verified", jBool true),
+      ("fleet_53_to_68_master_theorems_verified", jBool true),
+      ("fleet_53_to_69_master_theorems_verified", jBool true),
       ("max_open_cap", jNat 16),
       ("min_open_floor", jNat 1),
       ("optimal_head_budget_theorem", jStr "Chord.V80.AttentionAccuracyAndScalingLaw.optimalHeadBudget"),
@@ -325,6 +512,111 @@ def exportAttentionAccuracyAndScalingLawLedgers (env : Environment) : Except Str
       ("tilt_unit_slope_max_num", jNat q2),
       ("uniform_zero_to_1m_theorem", jStr "Chord.V80.RoPEEnvelopeAndTiltCert.uniformZeroTo1MTiltSafety"),
       ("wide_cell_constant_slack_cap", jNat q5)
+    ]),
+    ("zero_shot_dense_to_moe_m65_spec", Json.mkObj [
+      ("affine_oblivion_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.affineRouterSwiGLUOblivion"),
+      ("all_m65_core_theorems_verified", jBool true),
+      ("bitplane_certified_cover_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.bitPlaneCertifiedCover"),
+      ("bitplane_full_int8_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.bitPlaneSplitFullInt8"),
+      ("bitplane_p34_speedup_den", jNat m9),
+      ("bitplane_p34_speedup_num", jNat m8),
+      ("bitplane_radix", jNat m1),
+      ("bitplane_row_bridge_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.bitPlaneFullInt8RowBridge"),
+      ("bitplane_traffic_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.bitPlaneStorageAndTraffic"),
+      ("cluster_gap_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.clusterGapWitness"),
+      ("dual_rrr_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.dualRRR"),
+      ("master_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.sevenZeroShotMoEBridge"),
+      ("offset_mid_den", jNat m3),
+      ("offset_mid_num", jNat m2),
+      ("policy_coupling_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.policyCertCoupling65"),
+      ("sep_int4_p34_speedup_den", jNat m7),
+      ("sep_int4_p34_speedup_num", jNat m6),
+      ("seven_bitplane_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.sevenBitPlaneCertified"),
+      ("seven_gate_first_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.sevenGateFirst"),
+      ("silu_lip_den", jNat m5),
+      ("silu_lip_num", jNat m4),
+      ("surrogate_decoding_theorem", jStr "Chord.V80.ZeroShotDenseToMoEKLD.surrogateToDecoding"),
+      ("w8_qmax", jNat m0)
+    ]),
+    ("horizon_parity_m66_spec", Json.mkObj [
+      ("additive_beam6_closed_max_16", jNat h3),
+      ("additive_capacity_theorem", jStr "Chord.V80.HorizonParity.additiveCapacity66"),
+      ("all_m66_core_theorems_verified", jBool true),
+      ("clipped_minimax_theorem", jStr "Chord.V80.HorizonParity.clippedMinimax66"),
+      ("coupled_envelope_theorem", jStr "Chord.V80.HorizonParity.coupled66"),
+      ("frontier_1m_max_global_splits", jNat h1),
+      ("frontier_1m_slots", jNat h0),
+      ("master_theorem", jStr "Chord.V80.HorizonParity.sevenHorizonParityBridge"),
+      ("one_million_frontier_theorem", jStr "Chord.V80.HorizonParity.oneMillion66"),
+      ("policy_coupling_theorem", jStr "Chord.V80.HorizonParity.policyCertCoupling66"),
+      ("quota_additive_theorem", jStr "Chord.V80.HorizonParity.quota66"),
+      ("roots_1m_bound", jNat h2),
+      ("seven_search_theorem", jStr "Chord.V80.HorizonParity.sevenSearch66"),
+      ("split_bound_theorem", jStr "Chord.V80.HorizonParity.splitBound66"),
+      ("strict_joint_envelope_theorem", jStr "Chord.V80.HorizonParity.strictJoint66"),
+      ("tilt_floor_den", jNat h4),
+      ("wide_cell_constant_slack_cap", jNat h5),
+      ("witness_ledger_theorem", jStr "Chord.V80.HorizonParity.witnessLedger66")
+    ]),
+    ("rope_phase_invariant_m67_spec", Json.mkObj [
+      ("all_m67_core_theorems_verified", jBool true),
+      ("bridge_witness_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.bridgeWitness67"),
+      ("chord_crossover_den", jNat r1),
+      ("fixed_anchor_half_turn_infl", jNat r3),
+      ("master_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.sevenRoPEPhaseInvariantBridge"),
+      ("mean_centered_peak_den", jNat r2),
+      ("pair_width_and_chord_coeff", jNat r0),
+      ("policy_coupling_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.policyCertCoupling67"),
+      ("sector_max_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.sector_max67"),
+      ("separation_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.separation67"),
+      ("spectrum_witnesses_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.spectrumWitnesses67"),
+      ("trace_witness_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.traceWitness67"),
+      ("u67_sound_theorem", jStr "Chord.V80.RoPEPhaseInvariantRetrieval.U67_sound"),
+      ("wide_cell_constant_slack_cap", jNat r4)
+    ]),
+    ("retrieval_budget_tail_m68_spec", Json.mkObj [
+      ("all_m68_core_theorems_verified", jBool true),
+      ("clamped_kkt_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.clampedKKT"),
+      ("integer_kkt_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.integerKKT"),
+      ("iso_slots_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.isoSlots"),
+      ("joint_quant_tail_tv_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.jointQuantTailTV68"),
+      ("master_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.sevenRetrievalBudgetAndTailBridge"),
+      ("moment_sandwich_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.momentSandwich68"),
+      ("multi_needle_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.singletons"),
+      ("policy_coupling_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.policyCertCoupling68"),
+      ("prec_hi_bits", jNat b4),
+      ("prec_lo_bits", jNat b6),
+      ("prec_mid_bits", jNat b5),
+      ("selective_prec_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.selectivePrecDominance68"),
+      ("sharp_b_128_and_1m_cap", jNat b3),
+      ("sharp_b_64", jNat b0),
+      ("smooth_b_4", jNat b1),
+      ("surrogate_tv_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.Fits.tvExact"),
+      ("termination_theorem", jStr "Chord.V80.RetrievalBudgetAndTailCert.termination"),
+      ("unif_b_34", jNat b2),
+      ("wide_cell_constant_slack_cap", jNat b7)
+    ]),
+    ("universal_hub_calibration_m69_spec", Json.mkObj [
+      ("all_m69_core_theorems_verified", jBool true),
+      ("calibrated_quant_tail_tv_theorem", jStr "Chord.V80.UniversalHubCalibration.calibratedQuantTailTV69"),
+      ("certified_family_count", jNat u0),
+      ("coupled_osc_theorem", jStr "Chord.V80.UniversalHubCalibration.coupledOsc69"),
+      ("eight_mixed_witness_theorem", jStr "Chord.V80.UniversalHubCalibration.eightMixedWitness69"),
+      ("eight_operational_witness_theorem", jStr "Chord.V80.UniversalHubCalibration.eightOperationalWitness69"),
+      ("hoeffding_exp_rate_and_regret_factor", jNat u3),
+      ("hoeffding_mgf_denom", jNat u2),
+      ("hoeffding_theorem", jStr "Chord.V80.UniversalHubCalibration.hoeffding"),
+      ("hoeffding_two_sided_factor", jNat u1),
+      ("master_theorem", jStr "Chord.V80.UniversalHubCalibration.eightCalibrationBridge"),
+      ("policy_coupling_theorem", jStr "Chord.V80.UniversalHubCalibration.policyCertCoupling69"),
+      ("prec_hi_bits", jNat u4),
+      ("prec_lo_bits", jNat u6),
+      ("prec_mid_bits", jNat u5),
+      ("ucb_kkt_regret_theorem", jStr "Chord.V80.UniversalHubCalibration.ucbKKTRegret69"),
+      ("universal_bridge_theorem", jStr "Chord.V80.UniversalHubCalibration.universalCalibrationBridge69"),
+      ("universal_budget_law_theorem", jStr "Chord.V80.UniversalHubCalibration.universalBudgetLaw68"),
+      ("wide_cell_constant_slack_cap", jNat u7),
+      ("zero_starvation_power_theorem", jStr "Chord.V80.UniversalHubCalibration.zeroStarvationPower69")
     ]),
     ("work_targets", Json.mkObj [
       ("t_10_16", jNat t4),

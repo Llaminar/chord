@@ -67,7 +67,7 @@ def test_sm89_and_sm80_zero_spills_sampling_and_spec_verify(monkeypatch: pytest.
 
     monkeypatch.setenv("TRITON_INTERPRET", "0")
     assert hashlib.sha256(TRITON_DECODE_KERNEL_SRC.encode("utf-8")).hexdigest() == (
-        "d0879a5fcbb334120a3b9307c5e37ff3f1328c30a1ec98c67cc51dbcd409a222"
+        "a2f2089d74bdaea6138681bd53f68ccc3ec25462a6a4fe6bb066c9ead3a8bd40"
     )
     ptxas = next(pathlib.Path(triton.__file__).parent.rglob("ptxas"), None)
     assert ptxas is not None

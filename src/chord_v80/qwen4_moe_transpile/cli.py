@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import sys
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -22,8 +21,13 @@ from chord_v80.hub.json_strict import atomic_write_text, dumps_strict_rfc8259
 from chord_v80.hub.provenance import build_run_provenance_v80
 from chord_v80.qwen4_moe_transpile.composed_student import Qwen4OptionCModelV80
 from chord_v80.qwen4_moe_transpile.config_and_ledger import Qwen4OptionCConfigV80
+from chord_v80.qwen4_moe_transpile.fast_decode_bench import benchmark_qwen4_fast_decode_v80
+from chord_v80.qwen4_moe_transpile.fast_decode_engine import (
+    FastQwen4DecodeEngineV80,
+    _eager_greedy_decode_tokens_v80,
+    analyze_qwen4_decode_roofline_v80,
+)
 from chord_v80.qwen4_moe_transpile.safetensors_streaming import stream_transpile_hf_safetensors_v80
-from chord_v80.qwen4_moe_transpile.selective_o6_healing import run_selective_o6_healing_v80
 from chord_v80.qwen4_moe_transpile.self_test import (
     _REAL_TEXT_CALIB_PROMPTS_V80,
     _REAL_TEXT_EVAL_PROMPTS_V80,
@@ -35,11 +39,12 @@ from chord_v80.qwen4_moe_transpile.self_test import (
     run_qwen4_fakecuda_4dtype_audit_v80,
     run_qwen4_moe_transpile_self_test_v80,
 )
-from chord_v80.qwen4_moe_transpile.streaming_builder import (
-    build_mini_qwen4_config_v80,
-    build_mini_qwen4_teacher_v80,
-    build_option_c_student_streaming_v80,
-    plan_hf_33shard_streaming_order_v80,
+from chord_v80.qwen4_moe_transpile.streaming_builder import plan_hf_33shard_streaming_order_v80
+from chord_v80.qwen4_moe_transpile.student_checkpoint import (
+    load_qwen4_student_checkpoint_v80,
+    run_loaded_student_checkpoint_v80,
+    run_qwen4_moe_transpile_smoke_v80,
+    save_qwen4_student_checkpoint_v80,
 )
 
 __all__ = [
@@ -48,6 +53,7 @@ __all__ = [
     "build_qwen4_arg_parser_v80",
     "check_ozaki_fp64_env_v80",
     "generate_greedy_samples_v80",
+    "load_qwen4_student_checkpoint_v80",
     "main_qwen4_moe_transpile_v80",
     "plan_live_hf_qwen4_from_paths_v80",
     "run_live_hf_qwen4_transpile_v80",
@@ -55,6 +61,7 @@ __all__ = [
     "run_qwen4_moe_transpile_self_test_v80",
     "run_qwen4_moe_transpile_smoke_v80",
     "run_safetensors_dir_transpile_v80",
+    "save_qwen4_student_checkpoint_v80",
 ]
 
 DEFAULT_QWEN4_MODEL_ID_V80: str = "Qwen/Qwen4-35B-A3B"
@@ -142,44 +149,36 @@ def generate_greedy_samples_v80(
     *,
     eos_ids: set[int],
     max_new_tokens: int = 32,
+    use_fast_engine: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run cached incremental greedy decoding on real prompts (dynamic EOS stopping, zero hardcoded IDs)."""
+    """Run cached incremental greedy decoding on real prompts (Triton-W8/CUDAGraph fast path + dynamic EOS)."""
     if max_new_tokens < 0:
         raise ValueError(f"max_new_tokens must be non-negative, got {max_new_tokens}")
+    encoded = [_encode_text_ids_v80(tokenizer, p) for p in prompts]
+    if any(not ids for ids in encoded):
+        raise ValueError("Tokenizer returned empty prompt token list")
     dev = student.embed_device
+    engine = (
+        FastQwen4DecodeEngineV80(
+            student,
+            batch_size=1,
+            max_ctx=max(16, max(len(x) for x in encoded) + max_new_tokens + 4),
+            enable_cuda_graph=(dev.type == "cuda"),
+        )
+        if (use_fast_engine and isinstance(student, Qwen4OptionCModelV80) and encoded)
+        else None
+    )
     samples: list[dict[str, Any]] = []
-    for prompt in prompts:
-        p_ids_list = _encode_text_ids_v80(tokenizer, prompt)
-        if not p_ids_list:
-            raise ValueError("Tokenizer returned empty prompt token list")
-        p_ids = torch.tensor([p_ids_list], device=dev, dtype=torch.int64)
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        t0 = time.perf_counter()
-        out = student(p_ids, use_dyadic_box=True, logits_to_keep=1)
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        prefill_ms = (time.perf_counter() - t0) * 1000.0
-        cache = out["cache"]
-        gen_ids: list[int] = []
-        stopped_on_eos = False
-        t1 = time.perf_counter()
-        if max_new_tokens > 0:
-            next_id = int(out["logits"][0, -1, :].argmax(dim=-1).item())
-            for step_i in range(max_new_tokens):
-                gen_ids.append(next_id)
-                if next_id in eos_ids:
-                    stopped_on_eos = True
-                    break
-                if step_i + 1 >= max_new_tokens:
-                    break
-                step_t = torch.tensor([[next_id]], device=dev, dtype=torch.int64)
-                out = student(step_t, cache=cache, use_dyadic_box=True, logits_to_keep=1)
-                cache = out["cache"]
-                next_id = int(out["logits"][0, -1, :].argmax(dim=-1).item())
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        decode_ms = (time.perf_counter() - t1) * 1000.0
+    for prompt, p_ids_list in zip(prompts, encoded, strict=True):
+        if engine is not None:
+            g = engine.generate_greedy_tokens(
+                torch.tensor([p_ids_list], dtype=torch.int64), eos_ids=eos_ids, max_new_tokens=max_new_tokens
+            )
+            used_fast = True
+        else:
+            g = _eager_greedy_decode_tokens_v80(student, p_ids_list, eos_ids=eos_ids, max_new_tokens=max_new_tokens)
+            used_fast = False
+        gen_ids = g["generated_token_ids"]
         gen_text = tokenizer.decode(gen_ids, skip_special_tokens=False) if hasattr(tokenizer, "decode") else ""
         samples.append(
             {
@@ -188,10 +187,12 @@ def generate_greedy_samples_v80(
                 "generated_tokens": len(gen_ids),
                 "generated_token_ids": gen_ids,
                 "generated_text": str(gen_text),
-                "stopped_on_eos": stopped_on_eos,
-                "prefill_ms": round(prefill_ms, 2),
-                "decode_ms": round(decode_ms, 2),
-                "decode_tok_s": round(len(gen_ids) / max(decode_ms / 1000.0, 1.0e-6), 2) if gen_ids else 0.0,
+                "stopped_on_eos": g["stopped_on_eos"],
+                "prefill_ms": g["prefill_ms"],
+                "decode_ms": g["decode_ms"],
+                "decode_tok_s": g["decode_tok_s"],
+                "used_fast_engine": used_fast,
+                "used_cuda_graph": g["used_cuda_graph"],
             }
         )
     return samples
@@ -205,77 +206,6 @@ def _load_real_tokenizer_v80(ckpt: Path, model_id: str) -> Any:
         return auto_tok.from_pretrained(str(compat), trust_remote_code=False)
     src = str(ckpt) if any((ckpt / fn).is_file() for fn in tok_files) else str(model_id)
     return auto_tok.from_pretrained(src, trust_remote_code=False)
-
-
-def run_qwen4_moe_transpile_smoke_v80(
-    *,
-    seed: int = 202660,
-    heal_steps: int = 3,
-    output_json: str | Path | None = None,
-    argv: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Run deterministic miniature Qwen4 Option C smoke pipeline with strict non-regression O6 & provenance."""
-    cfg = build_mini_qwen4_config_v80()
-    teacher = build_mini_qwen4_teacher_v80(cfg, seed=seed, device="cpu", dtype=torch.bfloat16)
-    calib_ids = _make_deterministic_tokens_v80(cfg.vocab_size, bsz=2, seq_len=16, seed=seed + 1)
-    eval_ids = _make_deterministic_tokens_v80(cfg.vocab_size, bsz=2, seq_len=16, seed=seed + 2)
-    built = build_option_c_student_streaming_v80(
-        teacher, calib_ids, quantize_w8=True, enforce_admission=True, ple_eval_ids=eval_ids
-    )
-    student: Qwen4OptionCModelV80 = built["student"]
-
-    with torch.no_grad():
-        o_box = student(eval_ids, use_dyadic_box=True)
-        o_flat = student(eval_ids, use_dyadic_box=False)
-        qsa_diff = float((o_box["logits"].to(torch.float32) - o_flat["logits"].to(torch.float32)).abs().max().item())
-        mtp_o = student.draft_mtp(o_box["hidden"][:, :-1, :], eval_ids[:, 1:], use_dyadic_box=True)
-        mtp_ok = bool(torch.isfinite(mtp_o["draft_logits"]).all().item())
-
-    heal = run_selective_o6_healing_v80(
-        student,
-        teacher,
-        calib_ids,
-        eval_ids,
-        steps=int(heal_steps),
-        lr=2.0e-3,
-        rollback_safe=True,
-        max_kl_regression=0.0,
-    )
-    prov = build_run_provenance_v80(
-        source_paths=["src/chord_v80/qwen4_moe_transpile"],
-        model_id="synthetic://mini-qwen4-option-c",
-        dataset_splits={"calib_tokens": calib_ids.tolist(), "eval_tokens": eval_ids.tolist()},
-        argv=list(argv) if argv is not None else None,
-        entrypoint="chord_v80.qwen4_moe_transpile.cli",
-        seeds={"main": int(seed)},
-        extra={"synthetic_verification_only": True, "lean_module": 60, "rule6_module": 61},
-        probe_packages=False,
-    )
-    report: dict[str, Any] = {
-        "ok": bool(built["ok"] and heal["ok"] and qsa_diff == 0.0 and mtp_ok and heal["kl_after"] <= heal["kl_before"]),
-        "synthetic_verification_only": True,
-        "seed": int(seed),
-        "ozaki_env": check_ozaki_fp64_env_v80(),
-        "slot_schedule": built["slot_allocation"]["slot_allocation"],
-        "head_budget_manifest": built["head_budget_manifest"],
-        "head_budget_validation": built["head_budget_validation"],
-        "ple_prefetch_cert": built["ple_prefetch_cert"],
-        "qsa_dyadic_vs_flat_max_diff": qsa_diff,
-        "mtp_draft_ok": mtp_ok,
-        "post_build_kl": built["post_build_kl"],
-        "post_build_greedy_agreement": built["post_build_greedy_agreement"],
-        "selective_o6_healing": {
-            k: heal[k]
-            for k in (
-                "trainable_param_count o6_state_bytes steps_executed kl_before kl_after kl_delta "
-                "greedy_agree_before greedy_agree_after rolled_back"
-            ).split()
-        },
-        "run_provenance": prov,
-    }
-    if output_json is not None:
-        atomic_write_text(Path(output_json), dumps_strict_rfc8259(report, indent=2) + "\n")
-    return report
 
 
 def plan_live_hf_qwen4_from_paths_v80(
@@ -346,6 +276,9 @@ def run_safetensors_dir_transpile_v80(
     heal_eval_interval: int = 1,
     cascade_pass4: bool = True,
     absorb_shared_residual: bool = True,
+    use_fast_decode: bool = True,
+    bench_decode: bool = False,
+    save_student_pt: str | Path | None = None,
     tokenizer: Any | None = None,
 ) -> dict[str, Any]:
     """Run genuine single-layer streaming safetensors transpilation (+ optional real-text eval & O6 healing)."""
@@ -403,7 +336,19 @@ def run_safetensors_dir_transpile_v80(
     if real_text_eval and tok_obj is not None:
         eos_ids = _resolve_dynamic_eos_ids_v80(tok_obj, cfg)
         greedy_samples = generate_greedy_samples_v80(
-            res["student"], tok_obj, _REAL_TEXT_GEN_PROMPTS_V80, eos_ids=eos_ids, max_new_tokens=int(gen_max_new_tokens)
+            res["student"],
+            tok_obj,
+            _REAL_TEXT_GEN_PROMPTS_V80,
+            eos_ids=eos_ids,
+            max_new_tokens=int(gen_max_new_tokens),
+            use_fast_engine=bool(use_fast_decode),
+        )
+    fast_decode_bench = None
+    if bench_decode:
+        fast_decode_bench = benchmark_qwen4_fast_decode_v80(
+            res["student"],
+            prompt_len=min(16, max(2, cfg.max_resident_context // 4)),
+            max_ctx=min(256, cfg.max_resident_context),
         )
     peak_vram_bytes = int(torch.cuda.max_memory_allocated(dev)) if dev.type == "cuda" else 0
     o6_raw = res.get("selective_o6_healing")
@@ -429,6 +374,10 @@ def run_safetensors_dir_transpile_v80(
         },
         probe_packages=probe_packages,
     )
+    res_keys = (
+        "head_budget_manifest ple_prefetch_cert mtp_transpiled mtp_tensors_supplied mtp_tensors_consumed "
+        "post_build_kl post_build_greedy_agreement cascade_pass4 shared_absorbed_layers"
+    ).split()
     report: dict[str, Any] = {
         "ok": bool(res["ok"]),
         "metadata_plan_only": False,
@@ -444,21 +393,31 @@ def run_safetensors_dir_transpile_v80(
         "peak_vram_bytes": peak_vram_bytes,
         "ozaki_env": ozaki,
         "slot_schedule": res["slot_allocation"]["slot_allocation"],
-        "head_budget_manifest": res["head_budget_manifest"],
-        "ple_prefetch_cert": res["ple_prefetch_cert"],
-        "mtp_transpiled": res["mtp_transpiled"],
-        "mtp_tensors_supplied": res["mtp_tensors_supplied"],
-        "mtp_tensors_consumed": res["mtp_tensors_consumed"],
-        "post_build_kl": res["post_build_kl"],
-        "post_build_greedy_agreement": res["post_build_greedy_agreement"],
-        "cascade_pass4": res["cascade_pass4"],
-        "shared_absorbed_layers": res["shared_absorbed_layers"],
+        **{k: res[k] for k in res_keys},
         "selective_o6_healing": o6_summary,
+        "saved_student_pt": None,
         "greedy_samples": greedy_samples,
+        "fast_decode_benchmark": fast_decode_bench,
+        "decode_roofline": analyze_qwen4_decode_roofline_v80(cfg),
         "run_provenance": prov,
     }
     if output_json is not None:
         atomic_write_text(Path(output_json), dumps_strict_rfc8259(report, indent=2) + "\n")
+    if save_student_pt is not None:
+        report["saved_student_pt"] = save_qwen4_student_checkpoint_v80(
+            res["student"],
+            save_student_pt,
+            source_checkpoint_dir=ckpt,
+            release_student=True,
+            metadata={
+                "model_id": model_id,
+                "synthetic_verification_only": bool(synthetic_verification_only),
+                "post_build_kl": res["post_build_kl"],
+                "selective_o6_healing": o6_summary,
+            },
+        )
+        if output_json is not None:
+            atomic_write_text(Path(output_json), dumps_strict_rfc8259(report, indent=2) + "\n")
     return report
 
 
@@ -504,40 +463,47 @@ def build_qwen4_arg_parser_v80() -> argparse.ArgumentParser:
     grp.add_argument("--smoke", action="store_true", help="Run deterministic miniature Option C smoke pipeline")
     grp.add_argument("--plan-hf", action="store_true", help="Validate HF config.json + safetensors index metadata")
     grp.add_argument("--live-hf", action="store_true", help="Run live CUDA streaming safetensors transpilation")
-    for k in ("--model-id", "--checkpoint-dir", "--config-json", "--index-json", "--output-json"):
+    grp.add_argument("--load-student-pt", type=str, default=None, help="Load saved Qwen4 Option C .pt student")
+    for k in ("--model-id", "--checkpoint-dir", "--config-json", "--index-json", "--output-json", "--save-student-pt"):
         parser.add_argument(k, type=str, default=DEFAULT_QWEN4_MODEL_ID_V80 if k == "--model-id" else None)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--dtype", type=str, choices=("bfloat16", "float16", "float32"), default="bfloat16")
-    parser.add_argument("--seed", type=int, default=202660)
-    parser.add_argument("--heal-steps", type=int, default=None)
+    for flag, dflt in (
+        ("--seed", 202660),
+        ("--heal-steps", None),
+        ("--heal-bsz", 32),
+        ("--heal-micro-bsz", 4),
+        ("--heal-eval-interval", 4),
+        ("--calib-bsz", 16),
+        ("--calib-seq-len", 64),
+        ("--gen-max-new-tokens", 32),
+    ):
+        parser.add_argument(flag, type=int, default=dflt)
     parser.add_argument("--heal-lr", type=float, default=3.0e-5)
-    parser.add_argument("--heal-bsz", type=int, default=32)
-    parser.add_argument("--heal-micro-bsz", type=int, default=4)
-    parser.add_argument("--heal-eval-interval", type=int, default=4)
     parser.add_argument("--ridge-lambda", type=float, default=None)
-    parser.add_argument("--real-text-eval", action="store_true", help="Real-text calib/heal/eval + greedy generation")
-    parser.add_argument("--calib-bsz", type=int, default=16)
-    parser.add_argument("--calib-seq-len", type=int, default=64)
-    parser.add_argument("--gen-max-new-tokens", type=int, default=32)
-    parser.add_argument("--no-cascade-pass4", action="store_true")
-    parser.add_argument("--no-absorb-shared", action="store_true")
+    for flag in ("--real-text-eval", "--no-cascade-pass4", "--no-absorb-shared", "--no-fast-decode", "--bench-decode"):
+        parser.add_argument(flag, action="store_true")
     return parser
 
 
 def main_qwen4_moe_transpile_v80(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning 0 on pass and 1 on fail-closed error."""
-    parser = build_qwen4_arg_parser_v80()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = build_qwen4_arg_parser_v80().parse_args(list(argv) if argv is not None else None)
     try:
         if args.self_test:
             rep = run_qwen4_moe_transpile_self_test_v80(output_json=args.output_json)
             print(dumps_strict_rfc8259(rep))
             return 0 if rep["passed"] else 1
         if args.smoke:
-            smoke_steps = 3 if args.heal_steps is None else int(args.heal_steps)
-            rep = run_qwen4_moe_transpile_smoke_v80(
-                seed=args.seed, heal_steps=smoke_steps, output_json=args.output_json, argv=argv
-            )
+            sm_kw: dict[str, Any] = {
+                "seed": args.seed,
+                "heal_steps": 3 if args.heal_steps is None else int(args.heal_steps),
+                "output_json": args.output_json,
+                "argv": argv,
+            }
+            if args.save_student_pt is not None:
+                sm_kw["save_student_pt"] = args.save_student_pt
+            rep = run_qwen4_moe_transpile_smoke_v80(**sm_kw)
             print(dumps_strict_rfc8259(rep))
             return 0 if rep["ok"] else 1
         if args.plan_hf:
@@ -554,28 +520,50 @@ def main_qwen4_moe_transpile_v80(argv: Sequence[str] | None = None) -> int:
             )
             print(dumps_strict_rfc8259(rep))
             return 0 if rep["ok"] else 1
-        live_steps = 0 if args.heal_steps is None else int(args.heal_steps)
-        rep = run_live_hf_qwen4_transpile_v80(
-            model_id=args.model_id,
-            checkpoint_dir=args.checkpoint_dir,
-            device=args.device,
-            dtype=args.dtype,
-            seed=args.seed,
-            output_json=args.output_json,
-            argv=argv,
-            real_text_eval=bool(args.real_text_eval),
-            calib_bsz=int(args.calib_bsz),
-            calib_seq_len=int(args.calib_seq_len),
-            gen_max_new_tokens=int(args.gen_max_new_tokens),
-            ridge_lambda=args.ridge_lambda,
-            heal_steps=live_steps,
-            heal_lr=float(args.heal_lr),
-            heal_bsz=int(args.heal_bsz),
-            heal_micro_bsz=int(args.heal_micro_bsz),
-            heal_eval_interval=int(args.heal_eval_interval),
-            cascade_pass4=not bool(args.no_cascade_pass4),
-            absorb_shared_residual=not bool(args.no_absorb_shared),
-        )
+        if args.load_student_pt:
+            rep = run_loaded_student_checkpoint_v80(
+                args.load_student_pt,
+                model_id=args.model_id,
+                checkpoint_dir=args.checkpoint_dir,
+                device=args.device,
+                output_json=args.output_json,
+                argv=argv,
+                real_text_eval=bool(args.real_text_eval),
+                gen_max_new_tokens=int(args.gen_max_new_tokens),
+                use_fast_decode=not bool(args.no_fast_decode),
+                bench_decode=bool(args.bench_decode),
+                load_tokenizer_fn=_load_real_tokenizer_v80,
+                resolve_eos_fn=_resolve_dynamic_eos_ids_v80,
+                generate_samples_fn=generate_greedy_samples_v80,
+            )
+            print(dumps_strict_rfc8259(rep))
+            return 0 if rep["ok"] else 1
+        live_kw: dict[str, Any] = {
+            "model_id": args.model_id,
+            "checkpoint_dir": args.checkpoint_dir,
+            "device": args.device,
+            "dtype": args.dtype,
+            "seed": args.seed,
+            "output_json": args.output_json,
+            "argv": argv,
+            "real_text_eval": bool(args.real_text_eval),
+            "calib_bsz": int(args.calib_bsz),
+            "calib_seq_len": int(args.calib_seq_len),
+            "gen_max_new_tokens": int(args.gen_max_new_tokens),
+            "ridge_lambda": args.ridge_lambda,
+            "heal_steps": 0 if args.heal_steps is None else int(args.heal_steps),
+            "heal_lr": float(args.heal_lr),
+            "heal_bsz": int(args.heal_bsz),
+            "heal_micro_bsz": int(args.heal_micro_bsz),
+            "heal_eval_interval": int(args.heal_eval_interval),
+            "cascade_pass4": not bool(args.no_cascade_pass4),
+            "absorb_shared_residual": not bool(args.no_absorb_shared),
+            "use_fast_decode": not bool(args.no_fast_decode),
+            "bench_decode": bool(args.bench_decode),
+        }
+        if args.save_student_pt is not None:
+            live_kw["save_student_pt"] = args.save_student_pt
+        rep = run_live_hf_qwen4_transpile_v80(**live_kw)
         print(dumps_strict_rfc8259(rep))
         return 0 if rep["ok"] else 1
     except Exception as exc:

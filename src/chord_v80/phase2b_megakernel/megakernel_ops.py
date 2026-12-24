@@ -28,6 +28,12 @@ from chord_v80.phase2b_megakernel.cuda_megakernel_src import (
     can_use_cuda_megakernel_v80,
     load_cuda_megakernel_ext_v80,
 )
+from chord_v80.phase2b_megakernel.key_envelope import select_m66_frontier_ref_v80
+from chord_v80.phase2b_megakernel.m67_m68_cert import (
+    eval_bennett_closed_cell_m68_v80,
+    score_tree_nodes_m67_v80,
+    select_m67_m68_frontier_ref_v80,
+)
 from chord_v80.phase2b_megakernel.projected_moments import (
     ProjectedDyadicStateV80,
     eval_lean_m63_closed_cell_v80,
@@ -87,8 +93,8 @@ class Phase2BLayerScratchV80:
             act_sc=torch.empty((max_m, d_ff), device=device, dtype=dtype),
             kv_tmp_sc=torch.empty(kv_tmp_shp, device=device, dtype=torch.float32),
             split_sc=torch.empty((int(num_q_heads), 48, int(head_dim) + 2), device=device, dtype=torch.float32),
-            fr_idx_sc=torch.empty((2, 2048, 128), device=device, dtype=torch.int32),
-            fr_ub_sc=torch.empty((2, 2048, 128), device=device, dtype=torch.float32),
+            fr_idx_sc=torch.empty((4, 2048, 144), device=device, dtype=torch.int32),
+            fr_ub_sc=torch.empty((4, 2048, 144), device=device, dtype=torch.float32),
             dummy_b=torch.zeros((1,), device=device, dtype=dtype),
             dummy_i32=torch.empty((0,), device=device, dtype=torch.int32),
         )
@@ -101,14 +107,16 @@ def _rmsnorm_f32_v80(x: Tensor, w: Tensor, eps: float) -> Tensor:
 
 
 def _apply_rope_half_v80(t: Tensor, cos_h: Tensor, sin_h: Tensor) -> Tensor:
-    # t: [B, H, T, D], cos_h/sin_h: [B*T, D/2]
-    b, h, tn, d = (int(t.size(i)) for i in range(4))
-    hd = d // 2
+    # t: [B, H, T, D], cos_h/sin_h: [B*T, rot_dim/2] (supports full & partial RoPE!)
+    b, _, tn, d = (int(t.size(i)) for i in range(4))
+    rh = int(cos_h.size(-1))
+    rd = 2 * rh
     tf = t.to(torch.float32)
-    c = cos_h.reshape(b, 1, tn, hd)
-    s = sin_h.reshape(b, 1, tn, hd)
-    t0, t1 = tf[..., :hd], tf[..., hd:]
-    out = torch.cat((t0 * c - t1 * s, t1 * c + t0 * s), dim=-1)
+    c = cos_h.reshape(b, 1, tn, rh)
+    s = sin_h.reshape(b, 1, tn, rh)
+    t0, t1 = tf[..., :rh], tf[..., rh:rd]
+    rot = torch.cat((t0 * c - t1 * s, t1 * c + t0 * s), dim=-1)
+    out = rot if rd == d else torch.cat((rot, tf[..., rd:]), dim=-1)
     return out.to(dtype=t.dtype)
 
 
@@ -218,118 +226,87 @@ def _sparse_projected_attn_ref_v80(
         q_norm = torch.sqrt((q_i * q_i).sum(dim=-1).clamp_min(0.0))
         if n_rem_pg > 0:
             u_all = state.u_basis.to(torch.float32)
+            wk_all = state.w_k_basis.to(torch.float32)
+            anc_all = state.k_anchor.to(torch.float32)
             p_offs = torch.arange(config.page_size, device=dev, dtype=torch.int64)
             for bi in range(b):
                 for hqi in range(h_q):
                     hkvi, qv, qn_t, b_op_t = hqi // g_rep, q_i[bi, hqi], q_norm[bi, hqi], hbo[hqi]
-                    cur_idx = torch.empty((0,), device=dev, dtype=torch.int64)
-                    cur_val = torch.empty((0,), device=dev, dtype=torch.bool)
-                    for lvl in range(state.num_levels - 1, -1, -1):
-                        if ((n_rem_pg >> lvl) & 1) == 1 and int(cur_idx.size(0)) < 128:
-                            cur_idx = torch.cat(
-                                (cur_idx, torch.full((1,), (n_rem_pg >> lvl) - 1, device=dev, dtype=torch.int64))
-                            )
-                            cur_val = torch.cat((cur_val, torch.ones((1,), device=dev, dtype=torch.bool)))
-                        cur_n = int(cur_idx.size(0))
-                        if cur_n == 0:
-                            continue
-                        l_off = state.level_offsets[lvl]
-                        nids = cur_idx + l_off
-                        kmn = state.k_min[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        kmx = state.k_max[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        km = state.k_mean[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        rad = state.radius[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        q_exp = qv.unsqueeze(0).expand(cur_n, -1)
-                        bar_x = (q_exp * km).sum(dim=-1)
-                        abs_s = (q_exp.abs() * torch.maximum(kmn.abs(), kmx.abs())).sum(dim=-1)
-                        dot_eps = (float(d_h + 2) * 1.1920929e-7) * abs_s
-                        lo_x = (q_exp * torch.where(q_exp >= 0.0, kmn, kmx)).sum(dim=-1) - dot_eps
-                        u_coords = q_exp * torch.where(q_exp >= 0.0, kmx, kmn)
-                        hi_x = u_coords.sum(dim=-1) + dot_eps
-                        ub = torch.where(cur_val, torch.minimum(hi_x - dot_eps, bar_x + qn_t * rad), ninf0)
-                        order = torch.argsort(ub, descending=True, stable=True)
-                        rank = torch.empty_like(order)
-                        rank.scatter_(0, order, torch.arange(cur_n, device=dev, dtype=torch.int64))
-                        k_lim_t = torch.where(
-                            b_op_t <= 0,
-                            torch.zeros((), device=dev, dtype=torch.int64),
-                            b_op_t if lvl == 0 else (config.beam_width + ((b_op_t - 1) >> lvl)),
+                    use_m67 = (config.envelope_mode == "m67_m68") and (state.envelope_mode == "m67_m68")
+                    if use_m67:
+                        op_pg, op_val, cl_nids, cl_val = select_m67_m68_frontier_ref_v80(
+                            state, bi, hkvi, n_rem_pg, qv, qn_t, b_op_t,
+                            beam_width=config.beam_width, max_splits=config.max_splits,
+                            tail_eps=config.tail_eps, base_m=m_acc[bi, hqi], base_z=z_acc[bi, hqi],
                         )
-                        n_val_t = cur_val.to(torch.int64).sum()
-                        k_sel_t = torch.minimum(n_val_t, k_lim_t)
-                        has_slow_l = state.level_slow_active_bool[lvl]
-                        use_low = has_slow_l & (k_sel_t >= 2) & (k_sel_t < n_val_t)
-                        k_full_t = torch.where(use_low, k_sel_t - 1, k_sel_t)
-                        is_full = cur_val & (rank < k_full_t)
-                        slow_m_l = state.level_slow_mask_bool[lvl].unsqueeze(0)
-                        u_low = torch.where(slow_m_l, u_coords, torch.zeros_like(u_coords)).sum(dim=-1)
-                        u_low_rem = torch.where(cur_val & (~is_full), u_low, ninf0)
-                        best_lo = torch.argsort(u_low_rem, descending=True, stable=True)[:1]
-                        is_low = (
-                            torch.zeros_like(cur_val).scatter(0, best_lo, use_low.unsqueeze(0))
-                            & cur_val
-                            & (~is_full)
+                    else:
+                        op_pg, op_val, cl_nids, cl_val = select_m66_frontier_ref_v80(
+                            state, bi, hkvi, n_rem_pg, qv, qn_t, wk_all[hkvi], anc_all[hkvi], b_op_t,
+                            beam_width=config.beam_width, max_splits=config.max_splits,
                         )
-                        is_sel = is_full | is_low
-                        is_cl = cur_val & (~is_sel)
+                    # Evaluate ALL opened leaf pages (vectorized [128, P] static shape -> 0 FakeCUDA traps!)
+                    tok_m = (config.sink_len + op_pg.unsqueeze(-1) * config.page_size + p_offs.unsqueeze(0)).clamp(
+                        0, max(0, new_len - 1)
+                    )
+                    ks_o = k_all[bi, hkvi].index_select(0, tok_m.reshape(-1)).reshape(128, config.page_size, d_h)
+                    vs_o = v_all[bi, hkvi].index_select(0, tok_m.reshape(-1)).reshape(128, config.page_size, d_h)
+                    sc_o = torch.where(op_val.unsqueeze(-1), torch.matmul(ks_o, qv), ninf0)
+                    m_old = m_acc[bi, hqi]
+                    m_new = torch.maximum(m_old, sc_o.amax())
+                    a_old = torch.where(torch.isfinite(m_old), torch.exp((m_old - m_new).clamp_max(0.0)), z0)
+                    w_o = torch.where(op_val.unsqueeze(-1), torch.exp((sc_o - m_new).clamp_max(0.0)), 0.0)
+                    z_acc[bi, hqi] = z_acc[bi, hqi] * a_old + w_o.sum()
+                    y_acc[bi, hqi] = y_acc[bi, hqi] * a_old + torch.einsum("np,npd->d", w_o, vs_o)
+                    m_acc[bi, hqi] = m_new
 
-                        # 1. Close unselected valid nodes via Lean #63 (m_cert, beta_u, R_g, Pi_{M_u})
-                        cnt_g = state.counts[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        vsm = state.v_sum[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        rho_g = state.rho_perp[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        vnm_g = state.v_norm_max[bi, hkvi].index_select(0, nids).to(torch.float32)
-                        w_g = (hi_x - lo_x).clamp_min(0.0)
-                        v_mean = vsm / cnt_g.clamp_min(1.0).unsqueeze(-1)
-                        if l_off >= state.cross_start_offset and state.n_cross_nodes > 0:
-                            r_g = state.r_proj_hi[bi, hkvi].index_select(0, nids - state.cross_start_offset).float()
-                            u_g = u_all[hkvi].unsqueeze(0).expand(cur_n, -1, -1)
-                            m_cert, y_cell, _ = eval_lean_m63_closed_cell_v80(
-                                q_exp, r_g, u_g, v_mean, cnt_g, lo_x, bar_x, w_g, rad, rho_g, vnm_g,
-                                proj_err_thresh=config.proj_err_thresh,
-                            )
-                        else:
-                            m_cert = bar_x + torch.where(w_g <= 1.0, (w_g * w_g) * 0.0625, torch.zeros_like(w_g))
-                            y_cell = v_mean
-                        m_cl = torch.where(is_cl, m_cert, ninf0)
-                        m_new = torch.maximum(m_acc[bi, hqi], m_cl.amax())
-                        a_old = torch.where(
-                            torch.isfinite(m_acc[bi, hqi]),
-                            torch.exp((m_acc[bi, hqi] - m_new).clamp_max(0.0)),
-                            z0,
+                    # Close ALL remaining frontier nodes (exact disjoint partition, Lean #66 secant-minimax + Pi_{M_u})
+                    cl_safe = cl_nids.clamp(0, state.n_nodes - 1)
+                    kmn = state.k_min[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    kmx = state.k_max[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    km = state.k_mean[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    rad = state.radius[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    cnt_g = state.counts[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    vsm = state.v_sum[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    rho_g = state.rho_perp[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    vnm_g = state.v_norm_max[bi, hkvi].index_select(0, cl_safe).to(torch.float32)
+                    q_exp = qv.unsqueeze(0).expand(128, -1)
+                    bar_x = (q_exp * km).sum(dim=-1)
+                    abs_s = (q_exp.abs() * torch.maximum(kmn.abs(), kmx.abs())).sum(dim=-1)
+                    dot_eps = (float(d_h + 2) * 1.1920929e-7) * abs_s
+                    lo_x = (q_exp * torch.where(q_exp >= 0.0, kmn, kmx)).sum(dim=-1) - dot_eps
+                    hi_x = (q_exp * torch.where(q_exp >= 0.0, kmx, kmn)).sum(dim=-1) + dot_eps
+                    if use_m67:
+                        off_t = state.level_offsets_t
+                        cl_lvs = ((cl_safe.unsqueeze(1) >= off_t.unsqueeze(0)).to(torch.int64).sum(dim=1) - 1).clamp(
+                            0, state.num_levels - 1
                         )
-                        w_pr = torch.where(is_cl, cnt_g * torch.exp((m_cl - m_new).clamp_max(0.0)), 0.0)
-                        z_acc[bi, hqi] = z_acc[bi, hqi] * a_old + w_pr.sum()
-                        y_acc[bi, hqi] = y_acc[bi, hqi] * a_old + torch.matmul(w_pr, y_cell)
-                        m_acc[bi, hqi] = m_new
-
-                        # 2. Descend selected internal nodes OR open exact leaf pages at lvl == 0
-                        if lvl > 0:
-                            top_pos = torch.argsort(is_sel.to(torch.int64), descending=True, stable=True)[
-                                : min(cur_n, 64)
-                            ]
-                            t_idx = cur_idx.index_select(0, top_pos)
-                            t_sel = is_sel.index_select(0, top_pos)
-                            cur_idx = torch.stack((t_idx << 1, (t_idx << 1) + 1), dim=-1).reshape(-1)
-                            cur_val = torch.stack((t_sel, t_sel), dim=-1).reshape(-1)
-                        else:
-                            t0_sel = config.sink_len + cur_idx.unsqueeze(-1) * config.page_size
-                            tok_idx = (t0_sel + p_offs).reshape(-1)
-                            tok_ok = is_sel.unsqueeze(-1).expand(-1, config.page_size).reshape(-1)
-                            ks = k_all[bi, hkvi].index_select(0, tok_idx)
-                            vs = v_all[bi, hkvi].index_select(0, tok_idx)
-                            sc = torch.where(tok_ok, torch.matmul(ks, qv), ninf0)
-                            m_new = torch.maximum(m_acc[bi, hqi], sc.amax())
-                            a_old = torch.where(
-                                torch.isfinite(m_acc[bi, hqi]),
-                                torch.exp((m_acc[bi, hqi] - m_new).clamp_max(0.0)),
-                                z0,
-                            )
-                            w_b = torch.where(tok_ok, torch.exp((sc - m_new).clamp_max(0.0)), 0.0)
-                            z_acc[bi, hqi] = z_acc[bi, hqi] * a_old + w_b.sum()
-                            y_acc[bi, hqi] = y_acc[bi, hqi] * a_old + torch.matmul(w_b, vs)
-                            m_acc[bi, hqi] = m_new
-                            cur_idx = torch.empty((0,), device=dev, dtype=torch.int64)
-                            cur_val = torch.empty((0,), device=dev, dtype=torch.bool)
+                        u67_cl, _, _ = score_tree_nodes_m67_v80(state, bi, hkvi, cl_safe, cl_lvs, qv, qn_t)
+                        hi_x = torch.minimum(hi_x, u67_cl)
+                    w_g = (hi_x - lo_x).clamp_min(0.0)
+                    v_mean = vsm / cnt_g.clamp_min(1.0).unsqueeze(-1)
+                    has_cr = (cl_safe >= state.cross_start_offset) & (state.n_cross_nodes > 0)
+                    c_slots = (cl_safe - state.cross_start_offset).clamp(0, max(0, state.n_cross_nodes - 1))
+                    r_g = state.r_proj_hi[bi, hkvi].index_select(0, c_slots).float()
+                    u_g = u_all[hkvi].unsqueeze(0).expand(128, -1, -1)
+                    m_cert, y_proj, _ = eval_lean_m63_closed_cell_v80(
+                        q_exp, r_g, u_g, v_mean, cnt_g, lo_x, bar_x, w_g, rad, rho_g, vnm_g,
+                        proj_err_thresh=config.proj_err_thresh,
+                    )
+                    if use_m67 and config.bennett_closed_cells:
+                        cp_g = state.cov_proj[bi, hkvi].index_select(0, cl_safe).float()
+                        vp_g = state.var_perp[bi, hkvi].index_select(0, cl_safe).float()
+                        _, _, m_cert = eval_bennett_closed_cell_m68_v80(
+                            q_exp, wk_all[hkvi], cp_g, vp_g, bar_x, lo_x, hi_x
+                        )
+                    y_cell = torch.where(has_cr.unsqueeze(-1), y_proj, v_mean)
+                    m_cl = torch.where(cl_val, m_cert, ninf0)
+                    m_old = m_acc[bi, hqi]
+                    m_new = torch.maximum(m_old, m_cl.amax())
+                    a_old = torch.where(torch.isfinite(m_old), torch.exp((m_old - m_new).clamp_max(0.0)), z0)
+                    w_pr = torch.where(cl_val, cnt_g * torch.exp((m_cl - m_new).clamp_max(0.0)), 0.0)
+                    z_acc[bi, hqi] = z_acc[bi, hqi] * a_old + w_pr.sum()
+                    y_acc[bi, hqi] = y_acc[bi, hqi] * a_old + torch.matmul(w_pr, y_cell)
+                    m_acc[bi, hqi] = m_new
 
         out[:, :, ti, :] = y_acc / z_acc.clamp_min(1.0e-30).unsqueeze(-1)
     return out
@@ -357,7 +334,12 @@ def run_phase2b_layer_v80(
     if tn == 0:
         return x_in.clone() if x_out is None else x_out
 
-    if config.use_cuda_megakernel and can_use_cuda_megakernel_v80(x_in) and weights.head_dim <= 128:
+    if (
+        config.use_cuda_megakernel
+        and can_use_cuda_megakernel_v80(x_in)
+        and weights.head_dim <= 128
+        and int(cos_h.size(-1)) == (weights.head_dim // 2)
+    ):
         ext = load_cuda_megakernel_ext_v80(max_regs=config.max_regs)
         if ext is not None:
             m_tot = b * tn
@@ -382,23 +364,36 @@ def run_phase2b_layer_v80(
                 if head_b_open is None
                 else resolve_head_b_open_v80(weights.num_q_heads, config.b_open, head_b_open, device=x_in.device)
             )
-            ext.launch_a_attn_v80(
+            base_t_args = (
                 x_in.contiguous(), weights.rms_attn_w, weights.w_qkv, b_qkv, weights.w_o,
                 cos_h.contiguous(), sin_h.contiguous(),
                 k_bf16, v_bf16, k_i8, v_i8, state.k_scale, state.v_scale,
                 state.counts, state.k_min, state.k_max, state.k_mean, state.v_sum,
-                state.radius, state.rho_perp, state.v_norm_max, state.r_proj_hi, state.u_basis,
+                state.radius, state.rho_perp, state.v_norm_max,
+                state.kp_min, state.kp_max, state.r_par, state.r_perp, state.r_full,
+                state.r_proj_hi, state.u_basis, state.w_k_basis, state.k_anchor,
                 state.level_offsets_t, state.row_lens_t,
                 sc.x_norm_sc, sc.q_rot_sc, sc.attn_sc, sc.h_mid_sc, sc.kv_tmp_sc, sc.split_sc,
                 sc.fr_idx_sc, sc.fr_ub_sc, hbo_t, state.level_slow_mask_i8, state.level_slow_active_i8,
+            )
+            base_s_args = (
                 b, tn, d_m, weights.num_q_heads, weights.num_kv_heads, weights.head_dim, state.max_seq_len,
                 state.sink_len, config.local_window, state.page_size, state.num_levels, state.n_nodes,
-                state.cross_start_offset, state.min_cross_level, state.rank_r,
-                int(config.b_open), int(config.beam_width), config.t_cross,
+                state.cross_start_offset, state.min_cross_level, state.rank_r, state.key_rank_r,
+                int(config.beam_width), int(config.b_open), int(config.max_splits), config.t_cross,
                 int(config.force_sparse), use_i8,
                 int(weights.b_qkv is not None), float(config.rms_eps), 1.0 / math.sqrt(float(weights.head_dim)),
-                float(config.proj_err_thresh), int(config.threads_per_block),
+                float(config.proj_err_thresh),
             )
+            if config.envelope_mode == "m67_m68" and state.envelope_mode == "m67_m68":
+                ext.launch_a_attn_m67_v80(
+                    *base_t_args, state.pair_r, state.pair_rho, state.cov_proj, state.var_perp,
+                    state.rope_band_table, state.rope_band_has_slow,
+                    *base_s_args, float(config.tail_eps), int(config.bennett_closed_cells),
+                    int(config.threads_per_block),
+                )
+            else:
+                ext.launch_a_attn_v80(*base_t_args, *base_s_args, int(config.threads_per_block))
             ext.launch_b_mlp_v80(
                 sc.h_mid_sc, weights.rms_mlp_w, weights.w_gate, weights.w_up, weights.w_down,
                 sc.x_norm_sc, sc.act_sc, out_buf,

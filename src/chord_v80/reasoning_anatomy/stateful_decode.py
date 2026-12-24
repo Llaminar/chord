@@ -32,6 +32,7 @@ from chord_v80.reasoning_anatomy.types import (
     StatefulHybridCacheV80,
     extract_hybrid_layers_v80,
     iter_vocab_logit_chunks_v80,
+    resolve_decode_logit_dtype_v80,
     resolve_vocab_components_v80,
 )
 
@@ -46,15 +47,21 @@ def chunked_greedy_argmax_v80(
     *,
     vocab_size: int,
     vocab_chunk_size: int = 16384,
+    compute_dtype: torch.dtype | str | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Deterministic smallest-ID chunked greedy argmax (strict ``C < V``, ZERO ``[B, V]`` alloc, NaN-safe)."""
     bsz = int(h_flat.shape[0])
     dev = h_flat.device
-    best_val = torch.full((bsz,), -torch.inf, device=dev, dtype=torch.float64)
+    eff_dt = (
+        (torch.float64 if h_flat.dtype == torch.float64 else torch.float32)
+        if compute_dtype is None
+        else resolve_decode_logit_dtype_v80(compute_dtype)
+    )
+    best_val = torch.full((bsz,), -torch.inf, device=dev, dtype=eff_dt)
     best_id = torch.full((bsz,), int(vocab_size), device=dev, dtype=torch.int64)
     has_fin = torch.zeros((bsz,), device=dev, dtype=torch.bool)
     for ids_c, z_c in iter_vocab_logit_chunks_v80(
-        head, h_flat, vocab_size=vocab_size, vocab_chunk_size=vocab_chunk_size, compute_dtype=torch.float64
+        head, h_flat, vocab_size=vocab_size, vocab_chunk_size=vocab_chunk_size, compute_dtype=eff_dt
     ):
         fin_c = torch.isfinite(z_c)
         z_safe = torch.where(fin_c, z_c, torch.full_like(z_c, -torch.inf))
@@ -82,6 +89,7 @@ class StatefulHybridDecoderV80:
         max_seq_len: int = 2048,
         vocab_chunk_size: int = 16384,
         use_cuda_graph: bool = True,
+        decode_logit_dtype: torch.dtype | str = torch.float32,
     ) -> None:
         self.model = model
         self.layers = extract_hybrid_layers_v80(model)
@@ -91,7 +99,11 @@ class StatefulHybridDecoderV80:
         self.max_seq_len = int(max_seq_len)
         self.vocab_chunk_size = int(vocab_chunk_size)
         self.use_cuda_graph = bool(use_cuda_graph)
+        self.decode_logit_dtype: torch.dtype = resolve_decode_logit_dtype_v80(decode_logit_dtype)
         self._decoder_uid: int = next(_DECODER_UID_COUNTER)
+
+    def _effective_decode_logit_dtype(self, h_post: Tensor) -> torch.dtype:
+        return torch.float64 if h_post.dtype == torch.float64 else self.decode_logit_dtype
 
     def allocate_cache(self, batch_size: int, *, device: torch.device, dtype: torch.dtype) -> StatefulHybridCacheV80:
         state_dt = torch.float64 if dtype == torch.float64 else torch.float32
@@ -203,7 +215,11 @@ class StatefulHybridDecoderV80:
         def _body(tok_in: Tensor, act_in: Tensor) -> tuple[Tensor, Tensor]:
             h_post = self.step_hidden(tok_in, cache, active_mask=act_in, check_capacity=False)
             return chunked_greedy_argmax_v80(
-                self.lm_head, h_post, vocab_size=self.vocab_size, vocab_chunk_size=self.vocab_chunk_size
+                self.lm_head,
+                h_post,
+                vocab_size=self.vocab_size,
+                vocab_chunk_size=self.vocab_chunk_size,
+                compute_dtype=self._effective_decode_logit_dtype(h_post),
             )
 
         if self.use_cuda_graph and can_use_cuda_triton(cache.seq_pos) and not torch.cuda.is_current_stream_capturing():
@@ -218,6 +234,7 @@ class StatefulHybridDecoderV80:
                 self.max_seq_len,
                 self.vocab_chunk_size,
                 self.vocab_size,
+                str(self.decode_logit_dtype),
                 str(dev),
                 stream_id,
             )
@@ -339,8 +356,13 @@ class StatefulHybridDecoderV80:
         pad_id = next((e for e in eos_ids if e < self.vocab_size), 0)
         cache = self.allocate_cache(bsz, device=dev, dtype=dtype)
         h_pref = self.prefill(p_mat, cache, attention_mask=p_mask)
+        h_last = h_pref[:, -1, :]
         next_tok, _ = chunked_greedy_argmax_v80(
-            self.lm_head, h_pref[:, -1, :], vocab_size=self.vocab_size, vocab_chunk_size=self.vocab_chunk_size
+            self.lm_head,
+            h_last,
+            vocab_size=self.vocab_size,
+            vocab_chunk_size=self.vocab_chunk_size,
+            compute_dtype=self._effective_decode_logit_dtype(h_last),
         )
 
         gen_buf = torch.full((bsz, max_new_tokens), pad_id, device=dev, dtype=torch.int64)

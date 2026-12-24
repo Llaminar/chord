@@ -113,6 +113,8 @@ class Phase2BQwen2RunnerV80:
             b_open=config.b_open,
             beam_width=config.beam_width,
             rank_r=config.rank_r,
+            key_rank_r=config.key_rank_r,
+            max_splits=config.max_splits,
             t_cross=config.t_cross,
             force_sparse=config.force_sparse,
             kv_quant=config.kv_quant,
@@ -120,7 +122,15 @@ class Phase2BQwen2RunnerV80:
             rms_eps=rms_eps,
             rope_theta=rope_theta,
             partial_rotary_factor=partial_rotary_factor,
+            rope_scaling_factor=float(
+                (getattr(hf_cfg, "rope_parameters", None) or {}).get(
+                    "factor", (getattr(hf_cfg, "rope_scaling", None) or {}).get("factor", config.rope_scaling_factor)
+                )
+            ),
             rope_interleaved=config.rope_interleaved,
+            envelope_mode=config.envelope_mode,
+            tail_eps=config.tail_eps,
+            bennett_closed_cells=config.bennett_closed_cells,
             max_regs=config.max_regs,
             threads_per_block=config.threads_per_block,
             use_cuda_graph=config.use_cuda_graph,
@@ -214,12 +224,12 @@ class Phase2BQwen2RunnerV80:
     @torch.no_grad()
     def compute_rope_half(self, x: Tensor, pos_ids: Tensor) -> tuple[Tensor, Tensor]:
         """Compute FP32 half-split ``(cos, sin)`` via the loaded model's own ``rotary_emb`` (exact YaRN/NTK/Llama3!)."""
-        half_d = self.head_dim // 2
         if self.rotary_emb is not None:
             cos_full, sin_full = self.rotary_emb(x, pos_ids)
+            rot_half = int(cos_full.size(-1)) // 2
             return (
-                cos_full[..., :half_d].reshape(-1, half_d).to(torch.float32).contiguous(),
-                sin_full[..., :half_d].reshape(-1, half_d).to(torch.float32).contiguous(),
+                cos_full[..., :rot_half].reshape(-1, rot_half).to(torch.float32).contiguous(),
+                sin_full[..., :rot_half].reshape(-1, rot_half).to(torch.float32).contiguous(),
             )
         return compute_rope_cos_sin_half_v80(
             pos_ids, self.head_dim, rope_theta=self.config.rope_theta, rope_inv_freq=self.rope_inv_freq

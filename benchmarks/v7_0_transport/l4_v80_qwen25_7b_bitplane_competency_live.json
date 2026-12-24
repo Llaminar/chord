@@ -1,0 +1,317 @@
+{
+  "arms": [
+    {
+      "allocated_vram_gb": 9.056529998779297,
+      "arm": "bp_fullint8_hist_p0.50",
+      "pillars": {
+        "arc_challenge": {
+          "accuracy": 0.5358361774744027,
+          "by_category": {
+            "STEM": {
+              "accuracy": 0.5358361774744027,
+              "correct": 628,
+              "total": 1172
+            }
+          },
+          "delta_pp": 0.25597269624573205,
+          "dense_accuracy": 0.5332764505119454,
+          "elapsed_sec": 702.4826740040007,
+          "num_correct": 628,
+          "num_items": 1172,
+          "paired_vs_dense": null,
+          "retention_pct": 100.48
+        },
+        "gsm8k": {
+          "accuracy": 0.71,
+          "decode_ms_total": 1705359.935546875,
+          "delta_pp": -9.000000000000007,
+          "dense_accuracy": 0.8,
+          "elapsed_sec": 1759.7954154410036,
+          "extraction_rate": 1.0,
+          "num_correct": 142,
+          "num_problems": 200,
+          "paired_vs_dense": null,
+          "prefill_ms_total": 27499.070343017578,
+          "retention_pct": 88.75
+        },
+        "mmlu": {
+          "accuracy": 0.75,
+          "by_category": {
+            "Humanities": {
+              "accuracy": 0.73,
+              "correct": 73,
+              "total": 100
+            },
+            "Other": {
+              "accuracy": 0.75,
+              "correct": 75,
+              "total": 100
+            },
+            "STEM": {
+              "accuracy": 0.73,
+              "correct": 73,
+              "total": 100
+            },
+            "Social Sciences": {
+              "accuracy": 0.79,
+              "correct": 79,
+              "total": 100
+            }
+          },
+          "delta_pp": 1.0000000000000009,
+          "dense_accuracy": 0.74,
+          "elapsed_sec": 66.02301703899866,
+          "num_correct": 300,
+          "num_items": 400,
+          "paired_vs_dense": null,
+          "retention_pct": 101.35135135135135
+        }
+      },
+      "transpile_summary": {
+        "active_frac": 0.5,
+        "dispatch_counts": {
+          "pytorch": 0,
+          "triton_batched": 684544,
+          "triton_prefill": 67480
+        },
+        "group_size": 128,
+        "ledger": {
+          "bitplane_resident_gb": 8.87366771697998,
+          "dense_resident_gb": 14.18519115447998,
+          "ideal_e2e_hbm_speedup": 1.9970254570129198,
+          "ideal_mlp_hbm_speedup": 3.0,
+          "vram_savings_fraction": 0.3744414424632205
+        },
+        "max_bitplane_recon_err": 0.0,
+        "num_layers": 28,
+        "scheme": "full_int8",
+        "selector": "hist_512",
+        "triton_max_batch": 16
+      },
+      "wall_seconds": 2540.8385289630023
+    },
+    {
+      "allocated_vram_gb": 9.063850402832031,
+      "arm": "bp_fullint8_hist_p0.34",
+      "pillars": {
+        "arc_challenge": {
+          "accuracy": 0.5273037542662116,
+          "by_category": {
+            "STEM": {
+              "accuracy": 0.5273037542662116,
+              "correct": 618,
+              "total": 1172
+            }
+          },
+          "delta_pp": -0.5972696245733822,
+          "dense_accuracy": 0.5332764505119454,
+          "elapsed_sec": 700.3342659159971,
+          "num_correct": 618,
+          "num_items": 1172,
+          "paired_vs_dense": null,
+          "retention_pct": 98.88
+        },
+        "gsm8k": {
+          "accuracy": 0.69,
+          "decode_ms_total": 1548889.6689453125,
+          "delta_pp": -11.00000000000001,
+          "dense_accuracy": 0.8,
+          "elapsed_sec": 1602.161705147002,
+          "extraction_rate": 1.0,
+          "num_correct": 138,
+          "num_problems": 200,
+          "paired_vs_dense": null,
+          "prefill_ms_total": 27415.761657714844,
+          "retention_pct": 86.25
+        },
+        "mmlu": {
+          "accuracy": 0.7275,
+          "by_category": {
+            "Humanities": {
+              "accuracy": 0.73,
+              "correct": 73,
+              "total": 100
+            },
+            "Other": {
+              "accuracy": 0.71,
+              "correct": 71,
+              "total": 100
+            },
+            "STEM": {
+              "accuracy": 0.7,
+              "correct": 70,
+              "total": 100
+            },
+            "Social Sciences": {
+              "accuracy": 0.77,
+              "correct": 77,
+              "total": 100
+            }
+          },
+          "delta_pp": -1.2499999999999956,
+          "dense_accuracy": 0.74,
+          "elapsed_sec": 65.2933801600011,
+          "num_correct": 291,
+          "num_items": 400,
+          "paired_vs_dense": null,
+          "retention_pct": 98.3108108108108
+        }
+      },
+      "transpile_summary": {
+        "active_frac": 0.34,
+        "dispatch_counts": {
+          "pytorch": 0,
+          "triton_batched": 703136,
+          "triton_prefill": 67480
+        },
+        "group_size": 128,
+        "ledger": {
+          "bitplane_resident_gb": 8.87366771697998,
+          "dense_resident_gb": 14.18519115447998,
+          "ideal_e2e_hbm_speedup": 2.170118530591756,
+          "ideal_mlp_hbm_speedup": 3.571428571428571,
+          "vram_savings_fraction": 0.3744414424632205
+        },
+        "max_bitplane_recon_err": 0.0,
+        "num_layers": 28,
+        "scheme": "full_int8",
+        "selector": "hist_512",
+        "triton_max_batch": 16
+      },
+      "wall_seconds": 2380.236387006
+    }
+  ],
+  "backend": "chord_v80.dense_bridge_decode",
+  "dataset_revisions": {
+    "allenai/ai2_arc": "210d026faf9955653af8916fad021475a3f00453",
+    "cais/mmlu": "c30699e8356da336a370243923dbaf21066bb9fe",
+    "openai/gsm8k": "740312add88f781978c0658806c59bc2815b9866"
+  },
+  "dense_reference": {
+    "arc_challenge": {
+      "accuracy": 0.5332764505119454,
+      "artifact": "benchmarks/v7_0_transport/l4_v80_qwen25_7b_p1_m64_arc_challenge.json",
+      "num_correct": 625,
+      "num_items": 1172
+    },
+    "gsm8k": {
+      "accuracy": 0.8,
+      "artifact": "benchmarks/v7_0_transport/l4_v80_qwen25_7b_p1_m64_gsm8k.json",
+      "num_correct": 160,
+      "num_problems": 200
+    },
+    "mmlu": {
+      "accuracy": 0.74,
+      "artifact": "benchmarks/v7_0_transport/l4_v80_qwen25_7b_p1_m64_mmlu400.json",
+      "num_correct": 296,
+      "num_items": 400
+    }
+  },
+  "dense_source": "archived_baseline",
+  "model_id": "Qwen/Qwen2.5-7B-Instruct",
+  "ok": true,
+  "ozaki_env": {
+    "CUBLAS_EMULATE_DOUBLE_PRECISION": "1",
+    "CUBLAS_EMULATION_STRATEGY": "performant",
+    "ozaki_enforced": true
+  },
+  "pillars_requested": [
+    "mmlu",
+    "arc_challenge",
+    "gsm8k"
+  ],
+  "provenance": {
+    "argv": [
+      "/content/chord/src/chord_v80/qwen25_7b_moe_transpile/bitplane_competency_runner.py",
+      "--live-hf",
+      "--model-id",
+      "Qwen/Qwen2.5-7B-Instruct",
+      "--device",
+      "cuda",
+      "--dtype",
+      "bfloat16",
+      "--pillars",
+      "mmlu,arc_challenge,gsm8k",
+      "--arms",
+      "bp_fullint8_hist_p0.50,bp_fullint8_hist_p0.34",
+      "--batch-size",
+      "4",
+      "--triton-max-batch",
+      "16",
+      "--skip-dense",
+      "--out-json",
+      "/content/l4_v80_qwen25_7b_bitplane_competency_live.json"
+    ],
+    "created_utc": "2026-12-24T08:09:09.712597+00:00",
+    "dataset_splits": {},
+    "entrypoint": "chord_v80.qwen25_7b_moe_transpile.bitplane_competency_runner",
+    "extra": {
+      "arms": [
+        "bp_fullint8_hist_p0.50",
+        "bp_fullint8_hist_p0.34"
+      ],
+      "dataset_revisions": {
+        "allenai/ai2_arc": "210d026faf9955653af8916fad021475a3f00453",
+        "cais/mmlu": "c30699e8356da336a370243923dbaf21066bb9fe",
+        "openai/gsm8k": "740312add88f781978c0658806c59bc2815b9866"
+      },
+      "dense_source": "archived_baseline",
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "pillars": [
+        "mmlu",
+        "arc_challenge",
+        "gsm8k"
+      ],
+      "smoke": false
+    },
+    "git": {
+      "git_available": false,
+      "git_branch": null,
+      "git_commit": null,
+      "git_commit_short": null,
+      "git_diff_bytes": 0,
+      "git_diff_sha256": null,
+      "git_dirty": null,
+      "git_status_files": []
+    },
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "model_revisions": {},
+    "runtime": {
+      "cublas_emulate_double_precision": "1",
+      "cublas_emulation_strategy": "performant",
+      "cuda_available": true,
+      "cuda_version": "13.0",
+      "gpu_compute_capability": "8.9",
+      "gpu_count": 1,
+      "gpu_name": "NVIDIA L4",
+      "gpu_total_vram_bytes": 23659151360,
+      "hostname": "f7a79fcd061a",
+      "numpy_version": "2.4.6",
+      "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+      "python_version": "3.13.18",
+      "torch_version": "2.14.1+cu130",
+      "transformers_version": "5.24.1",
+      "triton_version": "3.8.0"
+    },
+    "schema_version": "chord.v8_0.run_provenance.v1",
+    "seeds": {
+      "bitplane_competency_seed": 20260880
+    },
+    "source_manifest": {
+      "file_count": 1,
+      "files": {
+        "src/chord_v80/qwen25_7b_moe_transpile/bitplane_competency_runner.py": {
+          "bytes": 19889,
+          "sha256": "6b7ace4336c35c4494f898ace01129fe245c7dcea2fd601ff93ff6a5bb4df78d"
+        }
+      },
+      "manifest_sha256": "13c93641a077bf9860fd0efbd9eca9aaf0c50d09bc9d38726312dfde5cd69e93"
+    }
+  },
+  "resolved_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+  "schema_version": "chord_v80_step1_bitplane_competency_v2",
+  "synthetic_verification_only": false,
+  "wall_seconds": 4951.178028940994
+}

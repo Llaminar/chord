@@ -392,11 +392,26 @@ def _triton_k2_closed_partial_kernel(
                     u_aff_i = tl.where(mem_adm & in_fin & _is_fin(m_eff) & (vsum_bad == 0), 1, 0).to(tl.int32)
                     nw_i = tl.where(mem_adm, 1, 0).to(tl.int32) - u_aff_i
                     if tl.sum(u_aff_i, axis=0) > 0:
-                        # Lean #64 Sharp Convex Tilt beta_u(1/64) + spread64: w_i >= 1/64 > 0, 1.97x C_g gain!
+                        # Lean #66 Clipped Secant-Minimax Tilt b* = min(b64, sec66(-a_eff, h)): w_i >= 1/64!
                         a_raw = tl.maximum(bx_s - lo_s, zero)
-                        a_dual = tl.maximum(cnt_f - one, zero) * tl.maximum(w_s - a_raw, zero)
-                        a_eff = tl.minimum(a_raw, a_dual)
-                        beta_u = one / tl.maximum(one, tl.full((), 64.0 / 63.0, dtype=tl.float32) * a_eff)
+                        h_raw = tl.maximum(w_s - a_raw, zero)
+                        a_eff = tl.minimum(a_raw, tl.maximum(cnt_f - one, zero) * h_raw)
+                        b64 = one / tl.maximum(one, tl.full((), 64.0 / 63.0, dtype=tl.float32) * a_eff)
+                        sum_ah = a_eff + h_raw
+                        e_d = tl.exp(-sum_ah)
+                        sec_num = tl.where(
+                            sum_ah > tl.full((), 1.0e-4, dtype=tl.float32),
+                            one - e_d,
+                            sum_ah * (one - tl.full((), 0.5, dtype=tl.float32) * sum_ah),
+                        )
+                        sec_den = h_raw * e_d + a_eff
+                        sec_ok = (a_eff > tl.full((), 1.0e-12, dtype=tl.float32)) & (
+                            h_raw > tl.full((), 1.0e-12, dtype=tl.float32)
+                        )
+                        sec_b = tl.where(
+                            sec_ok, sec_num / tl.maximum(sec_den, tl.full((), 1.0e-30, dtype=tl.float32)), b64
+                        )
+                        beta_u = tl.minimum(b64, sec_b)
                         s_tot = tl.where(u_aff_i != 0, beta_u / tl.maximum(cnt_f, one), zero)
                         ba_act = (u_aff_i != 0) & (s_tot > zero)
                         qc_acc = tl.zeros((16, BLOCK_DV), dtype=tl.float32)

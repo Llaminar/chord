@@ -63,8 +63,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.v7_0_transport import lean_bridge_v80 as lb  # noqa: E402
-
-from chord_v80.hub.specs_schema import M64_REQUIRED_THEOREMS  # noqa: E402
+from scripts.check_lean_python_bridge_v80 import audit_v80_extended_ledgers  # noqa: E402
 
 BRIDGE_REPORT_SCHEMA_V80 = "chord.v8_0.lean_python_bridge_report.v1"
 
@@ -1514,143 +1513,8 @@ def run_gate2_ledger_audit(specs: Mapping[str, Any]) -> dict[str, Any]:
     ):
         chk(f"nmk52.{bk}", True, nmk_ec[bk])
 
-    # --- 2N. Module #61 Attention Accuracy, Work Ledger & Rule 6 Optimal Per-Head Budgeting ---
-    aasl = specs["attention_accuracy_scaling_law_ledgers"]
-    aasl_rows = aasl["adaptive_work_ledger"]
-    expected_m61_rows = (
-        (2048, 515, 6, 331, 7, 364),
-        (8192, 575, 8, 349, 9, 382),
-        (32768, 635, 10, 367, 11, 400),
-        (131072, 695, 12, 385, 13, 418),
-        (1048576, 785, 15, 412, 16, 445),
-    )
-    chk("m61.adaptive_work_ledger.len", len(expected_m61_rows), len(aasl_rows))
-    for idx, (exp_t, exp_g, exp_sc1, exp_ru1, exp_sc3, exp_ru3) in enumerate(expected_m61_rows):
-        row = aasl_rows[idx]
-        chk(f"m61.ledger[{idx}].context_len", exp_t, row["context_len"])
-        chk(f"m61.ledger[{idx}].g_units", exp_g, row["g_units"])
-        chk(f"m61.ledger[{idx}].split_cap_b1", exp_sc1, row["split_cap_b1"])
-        chk(f"m61.ledger[{idx}].row_units_b1", exp_ru1, row["row_units_b1"])
-        chk(f"m61.ledger[{idx}].split_cap_b3", exp_sc3, row["split_cap_b3"])
-        chk(f"m61.ledger[{idx}].row_units_b3", exp_ru3, row["row_units_b3"])
-    wt = aasl["work_targets"]
-    chk("m61.targets.t_128_1_1", 128, wt["t_128_1_1"])
-    chk("m61.targets.t_128_2_2", 512, wt["t_128_2_2"])
-    chk("m61.targets.t_128_3_3", 1152, wt["t_128_3_3"])
-    chk("m61.targets.t_28_28", 784, wt["t_28_28"])
-    chk("m61.targets.t_10_16", 160, wt["t_10_16"])
-
-    r6 = aasl["rule6_optimal_head_budget_spec"]
-    chk(
-        "m61.rule6.allocation_law",
-        "B_i = (B_total / sum_j (J_j * C_j)^(1/(p+1))) * (J_i * C_i)^(1/(p+1))",
-        r6["allocation_law"],
-    )
-    chk("m61.rule6.budget_policy_certified", "lean_m61_sensitivity_optimal", r6["budget_policy_certified"])
-    chk("m61.rule6.budget_policy_fallback", "uniform_uncalibrated_fallback", r6["budget_policy_fallback"])
-    chk("m61.rule6.p_num", 2, r6["canonical_exponent_p_num"])
-    chk("m61.rule6.p_den", 1, r6["canonical_exponent_p_den"])
-    chk("m61.rule6.min_open_floor", 1, r6["min_open_floor"])
-    chk("m61.rule6.max_open_cap", 16, r6["max_open_cap"])
-    chk("m61.rule6.total_budget", 16, r6["canonical_reference_total_budget"])
-    chk("m61.rule6.witness_sensitivities", [1, 1, 8, 64], r6["canonical_witness_sensitivities"])
-    chk("m61.rule6.witness_optimal_budgets", [2, 2, 4, 8], r6["canonical_witness_optimal_budgets"])
-    chk("m61.rule6.witness_uniform_budgets", [4, 4, 4, 4], r6["canonical_witness_uniform_budgets"])
-    chk("m61.rule6.opt_cost_num", 2, r6["canonical_witness_opt_cost_num"])
-    chk("m61.rule6.opt_cost_den", 1, r6["canonical_witness_opt_cost_den"])
-    chk("m61.rule6.uniform_cost_num", 37, r6["canonical_witness_uniform_cost_num"])
-    chk("m61.rule6.uniform_cost_den", 8, r6["canonical_witness_uniform_cost_den"])
-    # Exact cross-multiplied strict optimality check: E(a_opt) < E(b_uniform)
-    _check(
-        r6["canonical_witness_opt_cost_num"] * r6["canonical_witness_uniform_cost_den"]
-        < r6["canonical_witness_uniform_cost_num"] * r6["canonical_witness_opt_cost_den"],
-        "Rule 6 witness failed strict optimality E(a_opt) < E(b_uniform)",
-    )
-    for bk in (
-        "all_m61_core_theorems_verified", "fleet_53_to_62_master_theorems_verified",
-        "fleet_53_to_63_master_theorems_verified", "fleet_53_to_64_master_theorems_verified",
-        "strict_optimality_verified",
-    ):
-        chk(f"m61.rule6.{bk}", True, r6[bk])
-    decl_set_g2 = frozenset(specs["declared_theorems"])
-    for tk, exp_name in (
-        ("optimal_head_budget_theorem", "Chord.V80.AttentionAccuracyAndScalingLaw.optimalHeadBudget"),
-        ("stochastic_allocation_theorem", "Chord.V80.AttentionAccuracyAndScalingLaw.chordOptimalAllocationStochastic"),
-        ("power_budget_iff_theorem", "Chord.V80.AttentionAccuracyAndScalingLaw.powerBudgetIff"),
-    ):
-        chk(f"m61.rule6.{tk}", exp_name, r6[tk])
-        _check(r6[tk] in decl_set_g2, f"Rule 6 theorem missing from declared_theorems: {r6[tk]}")
-
-    # --- 2M. Module #63 Wide-Cell Minimax Breakdown, K1 Capacity & Variance/Tilt Certs ---
-    m63 = aasl["wide_cell_variance_cert_m63_spec"]
-    chk("m63.all_core_verified", True, m63["all_m63_core_theorems_verified"])
-    chk("m63.w700_drift_lb_num", 307, m63["wide_cell_w700_drift_lb_num"])
-    chk("m63.w700_drift_lb_den", 100, m63["wide_cell_w700_drift_lb_den"])
-    chk("m63.default_beam_floor", 4, m63["default_beam_floor"])
-    chk("m63.tilt_min_weight_num", 1, m63["tilt_min_weight_num"])
-    chk("m63.tilt_min_weight_den", 2, m63["tilt_min_weight_den"])
-    chk("m63.wide_cell_constant_slack_cap", 0, m63["wide_cell_constant_slack_cap"])
-    chk("m63.quota_1_4_lvl0", 1, m63["quota_1_4_lvl0"])
-    chk("m63.quota_32_2_lvl4", 3, m63["quota_32_2_lvl4"])
-    chk("m63.quota_32_2_lvl5", 2, m63["quota_32_2_lvl5"])
-    chk("m63.guard_32_2_4_lvl5", 4, m63["guard_32_2_4_lvl5"])
-    chk("m63.guard_32_2_4_lvl0", 32, m63["guard_32_2_4_lvl0"])
-    k1_rows = m63["k1_capacity_ledger_b4"]
-    chk("m63.k1_rows.len", 5, len(k1_rows))
-    for idx, lvls in enumerate((13, 14, 15, 16, 17)):
-        row = k1_rows[idx]
-        chk(f"m63.k1[{idx}].lvl_top", lvls, row["lvl_top"])
-        chk(f"m63.k1[{idx}].closed_max", 5 * lvls - 9, row["k1_closed_max_b4_b1"])
-        chk(f"m63.k1[{idx}].cand_max", 71, row["k1_cand_max_b4_b64"])
-    for tk, exp_name in (
-        ("master_theorem", "Chord.V80.WideCellVarianceCert.sevenWideCellVarianceBridge"),
-        ("zero_slack_theorem", "Chord.V80.WideCellVarianceCert.massScoreZeroSlack"),
-        ("policy_coupling_theorem", "Chord.V80.WideCellVarianceCert.policyCertCoupling"),
-    ):
-        chk(f"m63.{tk}", exp_name, m63[tk])
-        _check(m63[tk] in decl_set_g2, f"Module #63 theorem missing from declared_theorems: {m63[tk]}")
-
-    # --- 2N. Module #64 RoPE Band-Spinning Envelope, Slow-Band Protection & Sharp Tilt Certs ---
-    m64 = aasl["rope_envelope_tilt_m64_spec"]
-    chk("m64.all_core_verified", True, m64["all_m64_core_theorems_verified"])
-    chk("m64.tilt_floor_num", 1, m64["tilt_floor_num"])
-    chk("m64.tilt_floor_den", 64, m64["tilt_floor_den"])
-    chk("m64.tilt_unit_slope_max_num", 63, m64["tilt_unit_slope_max_num"])
-    chk("m64.tilt_gain_ratio_vs_m63_num", 63, m64["tilt_gain_ratio_vs_m63_num"])
-    chk("m64.tilt_gain_ratio_vs_m63_den", 32, m64["tilt_gain_ratio_vs_m63_den"])
-    chk("m64.slow_band_protected_slots", 1, m64["slow_band_protected_slots"])
-    chk("m64.wide_cell_constant_slack_cap", 0, m64["wide_cell_constant_slack_cap"])
-    _check(
-        m64["tilt_unit_slope_max_num"] == m64["tilt_floor_den"] - m64["tilt_floor_num"],
-        "Module #64 tilt_unit_slope_max_num != tilt_floor_den - tilt_floor_num",
-    )
-    _check(
-        2 * m64["tilt_gain_ratio_vs_m63_den"] == m64["tilt_floor_den"],
-        "Module #64 gain denominator != tilt_floor_den / 2",
-    )
-    m64_expected_thms = {
-        "master_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.sevenRoPEEnvelopeAndTiltBridge",
-        "policy_coupling_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.policyCertCoupling64",
-        "protected_slot_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.protected64",
-        "spread_tightening_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.spread64",
-        "hybrid_envelope_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.hybrid64",
-        "leaf_spin_cutoff_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.leafSpinCutoffWitness",
-        "one_million_unspun_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.oneMillionUnspunCutoffWitness",
-        "uniform_zero_to_1m_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.uniformZeroTo1MTiltSafety",
-        "spectrum_universal_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.spectrumSlowBandUniversal",
-        "multi_regime_spectrum_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.multiRegimeSpectrumWitnesses",
-    }
-    _m64_keys = frozenset(m64_expected_thms) | {
-        "all_m64_core_theorems_verified", "tilt_floor_num", "tilt_floor_den", "tilt_unit_slope_max_num",
-        "tilt_gain_ratio_vs_m63_num", "tilt_gain_ratio_vs_m63_den", "slow_band_protected_slots",
-        "wide_cell_constant_slack_cap",
-    }
-    _check(frozenset(m64.keys()) == _m64_keys, f"Module #64 key mismatch: {sorted(m64.keys())}")
-    for tk, exp_name in m64_expected_thms.items():
-        chk(f"m64.{tk}", exp_name, m64[tk])
-        _check(m64[tk] in decl_set_g2, f"Module #64 theorem missing from declared_theorems: {m64[tk]}")
-    for _full in M64_REQUIRED_THEOREMS:
-        _check(_full in decl_set_g2, f"Module #64 required theorem missing from declared_theorems: {_full}")
+    # --- 2L–2O. Extended V80 Modules (#61, #63, #64, #65) ---
+    audit_v80_extended_ledgers(specs, chk=chk, check_fn=_check)
 
     return {
         "passed": True,

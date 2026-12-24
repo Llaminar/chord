@@ -501,14 +501,21 @@ def test_exact_fp64_and_fp32_parity_vs_dense_bridge_and_incremental_decode() -> 
             torch.full((1, 1, 1, 1), bx_v, dtype=torch.float64),
             op_m, ov_m, local_window=16, use_cross_moment=True,
         )
-        # Verify exact Lean #64 closed-cell contribution (zero-slack m_cert + beta_u(1/64) + spread64)!
+        # Verify exact Lean #66 closed-cell contribution (zero-slack m_cert + clipped secant-minimax tilt b*)!
         q_sc_m = q_m[0, 0, 0] / math.sqrt(8.0)
         ex_idx = list(range(0, 4)) + list(range(20, 36))
         sc_ex = torch.matmul(k_m[0, 0, ex_idx], q_sc_m)
         m_cell = bx_v + exp_boost
         a_raw = max(bx_v - lo_v, 0.0)
-        a_eff = min(a_raw, 15.0 * max(w_v - a_raw, 0.0))
-        beta_u = 1.0 / max(1.0, (64.0 / 63.0) * a_eff)
+        h_raw = max(w_v - a_raw, 0.0)
+        a_eff = min(a_raw, 15.0 * h_raw)
+        b64_v = 1.0 / max(1.0, (64.0 / 63.0) * a_eff)
+        sec_v = (
+            (-math.expm1(-(a_eff + h_raw))) / max(h_raw * math.exp(-(a_eff + h_raw)) + a_eff, 1.0e-30)
+            if (a_eff > 1.0e-12 and h_raw > 1.0e-12)
+            else b64_v
+        )
+        beta_u = min(b64_v, sec_v)
         c_g = st_m63.c_cent_hi[0, 0, 0]
         v_cell = st_m63.v_sum[0, 0, 0] / 16.0 + (beta_u / 16.0) * torch.matmul(q_sc_m, c_g)
         m_all = max(float(sc_ex.max().item()), m_cell)

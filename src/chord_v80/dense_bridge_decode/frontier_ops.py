@@ -17,7 +17,7 @@ from torch import Tensor
 from chord_v80.dense_bridge.arms import _lookup_calib_bias_v80
 from chord_v80.dense_bridge.minimax_math import PerQueryCoverV80
 from chord_v80.dense_bridge_decode.cache import IncrementalLayerTreeStateV80
-from chord_v80.dense_bridge_decode.config import BridgeDecodeConfigV80
+from chord_v80.dense_bridge_decode.config import RETRIEVAL_MODE_M67_M68_V80, BridgeDecodeConfigV80
 from chord_v80.dense_bridge_decode.decode_frontier_fast import (
     select_decode_frontier_ologt_v80,
     select_decode_frontier_step1_batched_v80,
@@ -36,9 +36,7 @@ from chord_v80.dense_bridge_decode.triton_frontier_ops import triton_select_fron
 from chord_v80.dense_bridge_decode.triton_resident_attn_ops import triton_k2_resident_attn_v80
 from chord_v80.dense_bridge_decode.triton_resident_attn_src import can_use_triton_k2_v80
 
-__all__ = [
-    "run_incremental_bridge_attn_v80",
-]
+__all__ = ["run_incremental_bridge_attn_v80"]
 
 
 def _layer_calib_for_config_v80(
@@ -554,6 +552,13 @@ def run_incremental_bridge_attn_v80(
     t_new = int(q_new.size(2))
     if t_new == 0:
         return torch.empty_like(q_new)
+    if config.retrieval_mode == RETRIEVAL_MODE_M67_M68_V80:
+        from chord_v80.dense_bridge_decode.m67_m68_runtime import run_bridge_attn_m67_m68_v80
+
+        return run_bridge_attn_m67_m68_v80(
+            q_new, state, old_lens, new_lens, layer_idx=layer_idx, n_layers=n_layers,
+            config=config, valid_mask=valid_mask, telemetry=telemetry,
+        )
 
     # Single-step decode (BOTH uniform B=1/B>1 AND heterogeneous B>1 unified in 1 vectorized CUDAGraph path!)
     if t_new == 1:

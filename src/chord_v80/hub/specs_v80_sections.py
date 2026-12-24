@@ -73,23 +73,31 @@ def _validate_keyed_table(
         validate_exact_keys_int(tbl.get(rname), f"{name}.{rname}", row_keys)
 
 
-def _validate_true_flags(mapping: Mapping[str, Any], name: str, keys: Sequence[str]) -> None:
+def validate_true_flags(mapping: Mapping[str, Any], name: str, keys: Sequence[str]) -> None:
+    """Validate that every flag in ``keys`` is present and strictly ``True``."""
     for bk in keys:
         if not validate_bool(mapping.get(bk), f"{name}.{bk}"):
             raise ValueError(f"{name}.{bk} must be True")
 
 
-def _validate_exact_keys(mapping: Mapping[str, Any], name: str, expected: set[str]) -> None:
+def validate_exact_keys(mapping: Mapping[str, Any], name: str, expected: set[str]) -> None:
+    """Validate that ``mapping`` has exact key set ``expected``."""
     keys = set(mapping.keys())
     if keys != expected:
         raise ValueError(f"{name} key mismatch (missing={sorted(expected - keys)}, extra={sorted(keys - expected)})")
 
 
-def _validate_exact_strs(mapping: Mapping[str, Any], name: str, expected: Mapping[str, str]) -> None:
+def validate_exact_strs(mapping: Mapping[str, Any], name: str, expected: Mapping[str, str]) -> None:
+    """Validate that each key in ``expected`` matches its exact non-empty string value."""
     for sk, exp in expected.items():
         val = validate_nonempty_str(mapping.get(sk), f"{name}.{sk}")
         if val != exp:
             raise ValueError(f"{name}.{sk} expected {exp!r}, got {val!r}")
+
+
+_validate_true_flags = validate_true_flags
+_validate_exact_keys = validate_exact_keys
+_validate_exact_strs = validate_exact_strs
 
 
 def _validate_seven_arch_list(archs: Any, name: str) -> None:
@@ -454,144 +462,3 @@ def validate_native_mtp_kernel_section(nmk: Mapping[str, Any]) -> None:
             "seven_native_verified",
         ),
     )
-
-
-def validate_attention_accuracy_scaling_law_section(aasl: Mapping[str, Any]) -> None:
-    """Validate Modules #61/#63/#64 attention ledgers, Rule 6 head-budget, wide-cell, and RoPE tilt specs."""
-    _validate_exact_keys(
-        aasl,
-        "attention_accuracy_scaling_law_ledgers",
-        {
-            "adaptive_work_ledger", "work_targets", "rule6_optimal_head_budget_spec",
-            "wide_cell_variance_cert_m63_spec", "rope_envelope_tilt_m64_spec",
-        },
-    )
-    rows = aasl.get("adaptive_work_ledger")
-    if not isinstance(rows, list) or len(rows) != 5:
-        raise ValueError("attention_accuracy_scaling_law_ledgers.adaptive_work_ledger must be a 5-element list")
-    for idx, row in enumerate(rows):
-        validate_exact_keys_int(
-            row,
-            f"attention_accuracy_scaling_law_ledgers.adaptive_work_ledger[{idx}]",
-            ("context_len", "g_units", "split_cap_b1", "row_units_b1", "split_cap_b3", "row_units_b3"),
-            min_val=1,
-        )
-    validate_exact_keys_int(
-        aasl.get("work_targets"),
-        "attention_accuracy_scaling_law_ledgers.work_targets",
-        ("t_128_1_1", "t_128_2_2", "t_128_3_3", "t_28_28", "t_10_16"),
-        min_val=1,
-    )
-    r6 = validate_mapping(
-        aasl.get("rule6_optimal_head_budget_spec"),
-        "attention_accuracy_scaling_law_ledgers.rule6_optimal_head_budget_spec",
-        non_empty=True,
-    )
-    r6_exact_strs = {
-        "allocation_law": "B_i = (B_total / sum_j (J_j * C_j)^(1/(p+1))) * (J_i * C_i)^(1/(p+1))",
-        "budget_policy_certified": "lean_m61_sensitivity_optimal",
-        "budget_policy_fallback": "uniform_uncalibrated_fallback",
-        "optimal_head_budget_theorem": "Chord.V80.AttentionAccuracyAndScalingLaw.optimalHeadBudget",
-        "stochastic_allocation_theorem": "Chord.V80.AttentionAccuracyAndScalingLaw.chordOptimalAllocationStochastic",
-        "power_budget_iff_theorem": "Chord.V80.AttentionAccuracyAndScalingLaw.powerBudgetIff",
-    }
-    r6_int_keys = (
-        "canonical_exponent_p_num", "canonical_exponent_p_den", "min_open_floor", "max_open_cap",
-        "canonical_reference_total_budget", "canonical_witness_opt_cost_num", "canonical_witness_opt_cost_den",
-        "canonical_witness_uniform_cost_num", "canonical_witness_uniform_cost_den",
-    )
-    r6_list_keys = (
-        "canonical_witness_sensitivities", "canonical_witness_optimal_budgets", "canonical_witness_uniform_budgets",
-    )
-    r6_bool_keys = (
-        "all_m61_core_theorems_verified", "fleet_53_to_62_master_theorems_verified",
-        "fleet_53_to_63_master_theorems_verified", "fleet_53_to_64_master_theorems_verified",
-        "strict_optimality_verified",
-    )
-    _validate_exact_keys(
-        r6,
-        "rule6_optimal_head_budget_spec",
-        set(r6_exact_strs) | set(r6_int_keys) | set(r6_list_keys) | set(r6_bool_keys),
-    )
-    _validate_exact_strs(r6, "rule6_optimal_head_budget_spec", r6_exact_strs)
-    for ik in r6_int_keys:
-        validate_int(r6.get(ik), f"rule6_optimal_head_budget_spec.{ik}", min_val=1)
-    for lk in r6_list_keys:
-        validate_int_list(r6.get(lk), f"rule6_optimal_head_budget_spec.{lk}", min_val=1, exact_len=4)
-    _validate_true_flags(r6, "rule6_optimal_head_budget_spec", r6_bool_keys)
-    m63 = validate_mapping(
-        aasl.get("wide_cell_variance_cert_m63_spec"),
-        "attention_accuracy_scaling_law_ledgers.wide_cell_variance_cert_m63_spec",
-        non_empty=True,
-    )
-    m63_exact_strs = {
-        "master_theorem": "Chord.V80.WideCellVarianceCert.sevenWideCellVarianceBridge",
-        "zero_slack_theorem": "Chord.V80.WideCellVarianceCert.massScoreZeroSlack",
-        "policy_coupling_theorem": "Chord.V80.WideCellVarianceCert.policyCertCoupling",
-    }
-    m63_int_keys = (
-        "default_beam_floor", "guard_32_2_4_lvl0", "guard_32_2_4_lvl5", "quota_1_4_lvl0",
-        "quota_32_2_lvl4", "quota_32_2_lvl5", "tilt_min_weight_num", "tilt_min_weight_den",
-        "wide_cell_w700_drift_lb_num", "wide_cell_w700_drift_lb_den",
-    )
-    _validate_exact_keys(
-        m63,
-        "wide_cell_variance_cert_m63_spec",
-        set(m63_exact_strs) | set(m63_int_keys) | {
-            "wide_cell_constant_slack_cap", "k1_capacity_ledger_b4", "all_m63_core_theorems_verified"
-        },
-    )
-    _validate_exact_strs(m63, "wide_cell_variance_cert_m63_spec", m63_exact_strs)
-    for ik in m63_int_keys:
-        validate_int(m63.get(ik), f"wide_cell_variance_cert_m63_spec.{ik}", min_val=1)
-    validate_int(
-        m63.get("wide_cell_constant_slack_cap"),
-        "wide_cell_variance_cert_m63_spec.wide_cell_constant_slack_cap",
-        min_val=0,
-    )
-    k1_rows = m63.get("k1_capacity_ledger_b4")
-    if not isinstance(k1_rows, list) or len(k1_rows) != 5:
-        raise ValueError("wide_cell_variance_cert_m63_spec.k1_capacity_ledger_b4 must be a 5-element list")
-    for idx, row in enumerate(k1_rows):
-        validate_exact_keys_int(
-            row,
-            f"wide_cell_variance_cert_m63_spec.k1_capacity_ledger_b4[{idx}]",
-            ("lvl_top", "k1_closed_max_b4_b1", "k1_cand_max_b4_b64"),
-            min_val=1,
-        )
-    _validate_true_flags(m63, "wide_cell_variance_cert_m63_spec", ("all_m63_core_theorems_verified",))
-    m64 = validate_mapping(
-        aasl.get("rope_envelope_tilt_m64_spec"),
-        "attention_accuracy_scaling_law_ledgers.rope_envelope_tilt_m64_spec",
-        non_empty=True,
-    )
-    m64_exact_strs = {
-        "master_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.sevenRoPEEnvelopeAndTiltBridge",
-        "policy_coupling_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.policyCertCoupling64",
-        "protected_slot_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.protected64",
-        "spread_tightening_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.spread64",
-        "hybrid_envelope_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.hybrid64",
-        "leaf_spin_cutoff_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.leafSpinCutoffWitness",
-        "one_million_unspun_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.oneMillionUnspunCutoffWitness",
-        "uniform_zero_to_1m_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.uniformZeroTo1MTiltSafety",
-        "spectrum_universal_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.spectrumSlowBandUniversal",
-        "multi_regime_spectrum_theorem": "Chord.V80.RoPEEnvelopeAndTiltCert.multiRegimeSpectrumWitnesses",
-    }
-    m64_int_keys = (
-        "tilt_floor_num", "tilt_floor_den", "tilt_unit_slope_max_num",
-        "tilt_gain_ratio_vs_m63_num", "tilt_gain_ratio_vs_m63_den", "slow_band_protected_slots",
-    )
-    _validate_exact_keys(
-        m64,
-        "rope_envelope_tilt_m64_spec",
-        set(m64_exact_strs) | set(m64_int_keys) | {"wide_cell_constant_slack_cap", "all_m64_core_theorems_verified"},
-    )
-    _validate_exact_strs(m64, "rope_envelope_tilt_m64_spec", m64_exact_strs)
-    for ik in m64_int_keys:
-        validate_int(m64.get(ik), f"rope_envelope_tilt_m64_spec.{ik}", min_val=1)
-    validate_int(
-        m64.get("wide_cell_constant_slack_cap"),
-        "rope_envelope_tilt_m64_spec.wide_cell_constant_slack_cap",
-        min_val=0,
-    )
-    _validate_true_flags(m64, "rope_envelope_tilt_m64_spec", ("all_m64_core_theorems_verified",))

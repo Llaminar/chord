@@ -512,6 +512,7 @@ def dual_priority_select_per_head_v80(
     *,
     pri_slow: Tensor | None = None,
     slow_active: Tensor | None = None,
+    additive_slow: bool = True,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Static-shape per-head Lean #64 tri-priority selection matching K1's ``HEAD_BOPEN_ptr`` ABI (0 GPU sync!)."""
     f_cnt = int(eligible.size(-1))
@@ -537,12 +538,12 @@ def dual_priority_select_per_head_v80(
         k_low_h = torch.where((kh >= 2) & sl_act, torch.ones_like(kh), torch.zeros_like(kh))
     else:
         k_low_h = torch.zeros_like(kh)
-    k_sm_h = kh - k_retr_h - k_low_h
+    # Lean #66 quota66: additive k_low at internal levels (never steals k_sm!), exact b_cap at lvl==0!
+    k_sm_h = (kh - k_retr_h) if additive_slow else (kh - k_retr_h - k_low_h)
     k_retr_max = (b_cap + 1) // 2
+    k_sm_alloc = b_cap - k_retr_max
     k_low_max = 1 if (pri_slow is not None and b_cap >= 2) else 0
-    k_sm_max = b_cap - k_retr_max - k_low_max
-    # When slow_active is False at runtime, slot budget shifts from k_low_h=0 into k_sm_h (up to b_cap - k_retr_max).
-    k_sm_alloc = (b_cap - k_retr_max) if (pri_slow is not None and slow_active is not None) else k_sm_max
+    out_cap = min(b_cap + k_low_max, f_cnt) if additive_slow else b_cap
 
     key0 = torch.where(eligible, node_starts, torch.full_like(node_starts, big_start))
     order0 = torch.argsort(key0, dim=-1, descending=False, stable=True)
@@ -587,9 +588,9 @@ def dual_priority_select_per_head_v80(
         return sel_mask, idx_r, ok_r
     idx_all = torch.cat(idx_parts, dim=-1)
     ok_all = torch.cat(ok_parts, dim=-1)
-    if int(idx_all.size(-1)) > b_cap:
-        # Compact valid selections into exact b_cap width (0 GPU sync, static shape!)
-        ord_v = torch.argsort(ok_all.to(torch.int64), dim=-1, descending=True, stable=True)[..., :b_cap]
+    if int(idx_all.size(-1)) > out_cap:
+        # Compact valid selections into exact out_cap width (0 GPU sync, static shape!)
+        ord_v = torch.argsort(ok_all.to(torch.int64), dim=-1, descending=True, stable=True)[..., :out_cap]
         idx_all = torch.gather(idx_all, -1, ord_v)
         ok_all = torch.gather(ok_all, -1, ord_v)
     return sel_mask, idx_all, ok_all

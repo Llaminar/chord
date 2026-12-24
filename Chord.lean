@@ -69,3 +69,8 @@ import Chord.AttentionAccuracyAndScalingLawV80
 import Chord.Clos3BlackBoxDistillationV80
 import Chord.WideCellMinimaxBreakdownAndVarianceCertV80
 import Chord.RoPEEnvelopeAndTiltGainCertV80
+import Chord.ZeroShotDenseToMoEKLDV80
+import Chord.HorizonParityAndEnvelopeCertV80
+import Chord.RoPEPhaseInvariantRetrievalV80
+import Chord.RetrievalBudgetAndTailCertV80
+import Chord.UniversalHubCalibrationV80

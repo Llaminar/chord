@@ -206,7 +206,11 @@ def run_surgical_causal_patches_gpu_v80(
         gp = _logit_margin_at_pair_f64(head_p, h_p, t1, t2)
         rec = ((gp - gamma_s) * sign_gap / denom).mean()
         arg_p, _ = chunked_greedy_argmax_v80(
-            head_p, h_p, vocab_size=t_dec.vocab_size, vocab_chunk_size=vocab_chunk_size
+            head_p,
+            h_p,
+            vocab_size=t_dec.vocab_size,
+            vocab_chunk_size=vocab_chunk_size,
+            compute_dtype=torch.float64,
         )
         rev = (arg_p == t1).to(dtype=torch.float64).mean()
         return {"margin_recovery_fraction": rec, "flip_reversal_rate": rev, "mean_patched_margin": gp.mean()}
@@ -439,7 +443,11 @@ def run_single_layer_causal_sweep_gpu_v80(
     h_post_b = s_dec.final_norm(h).squeeze(1)
     gammas_b = _logit_margin_at_pair_f64(s_dec.lm_head, h_post_b, t1.expand(n_l), t2.expand(n_l))
     args_b, _ = chunked_greedy_argmax_v80(
-        s_dec.lm_head, h_post_b, vocab_size=s_dec.vocab_size, vocab_chunk_size=vocab_chunk_size
+        s_dec.lm_head,
+        h_post_b,
+        vocab_size=s_dec.vocab_size,
+        vocab_chunk_size=vocab_chunk_size,
+        compute_dtype=torch.float64,
     )
     recs = (gammas_b - gamma_s) * sign_gap / denom
     revs = args_b == t1.expand(n_l)

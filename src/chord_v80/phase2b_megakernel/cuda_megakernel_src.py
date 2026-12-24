@@ -18,6 +18,7 @@ from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
 from chord_v80.phase2b_megakernel.cuda_helpers_src import CUDA_HELPERS_SRC
 from chord_v80.phase2b_megakernel.cuda_launch_a_decode_src import CUDA_LAUNCH_A_DECODE_SRC
 from chord_v80.phase2b_megakernel.cuda_launch_a_src import CUDA_LAUNCH_A_PREFILL_SRC
+from chord_v80.phase2b_megakernel.cuda_m67_m68_src import CUDA_M67_M68_SRC
 from chord_v80.phase2b_megakernel.cuda_sparse_m63_src import CUDA_SPARSE_M63_SRC
 
 __all__ = [
@@ -245,8 +246,8 @@ __global__ void chord_v80_launch_b_prefill_kernel(
 }
 
 static int get_coop_grid_x_v80(const void* fn, int dev, int threads_per_block, int slot) {
-    static int cached_grid[4][16] = {{0}};
-    static int cached_tpb[4][16] = {{0}};
+    static int cached_grid[6][16] = {{0}};
+    static int cached_tpb[6][16] = {{0}};
     if (dev >= 0 && dev < 16 && cached_tpb[slot][dev] == threads_per_block && cached_grid[slot][dev] > 0) {
         return cached_grid[slot][dev];
     }
@@ -255,6 +256,7 @@ static int get_coop_grid_x_v80(const void* fn, int dev, int threads_per_block, i
     int max_blk_sm = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blk_sm, fn, threads_per_block, 0);
     int gx = std::max(1, max_blk_sm * prop.multiProcessorCount);
+    if (slot <= 1 || slot >= 4) gx = std::min(gx, std::max(1, 2048 / std::max(1, threads_per_block / 32)));
     if (dev >= 0 && dev < 16) {
         cached_grid[slot][dev] = gx;
         cached_tpb[slot][dev] = threads_per_block;
@@ -262,24 +264,16 @@ static int get_coop_grid_x_v80(const void* fn, int dev, int threads_per_block, i
     return gx;
 }
 
-void launch_a_attn_v80(
+static void launch_a_attn_dispatch_v80(
+    Phase2BTreeArgsV80& ta, Phase2BM67ArgsV80& m67, bool use_m67,
     torch::Tensor x_in, torch::Tensor rms_w, torch::Tensor w_qkv, torch::Tensor b_qkv,
-    torch::Tensor w_o, torch::Tensor cos_tab, torch::Tensor sin_tab,
-    torch::Tensor k_buf_bf16, torch::Tensor v_buf_bf16,
-    torch::Tensor k_buf_i8, torch::Tensor v_buf_i8,
-    torch::Tensor k_scale, torch::Tensor v_scale,
-    torch::Tensor counts, torch::Tensor k_min, torch::Tensor k_max,
-    torch::Tensor k_mean, torch::Tensor v_sum, torch::Tensor radius,
-    torch::Tensor rho_perp, torch::Tensor v_norm_max, torch::Tensor r_proj_hi, torch::Tensor u_basis,
-    torch::Tensor lvl_offsets, torch::Tensor row_lens,
+    torch::Tensor w_o, torch::Tensor cos_tab, torch::Tensor sin_tab, torch::Tensor row_lens,
     torch::Tensor x_norm_sc, torch::Tensor q_rot_sc, torch::Tensor attn_sc, torch::Tensor h_mid_out,
     torch::Tensor kv_tmp_sc, torch::Tensor split_sc, torch::Tensor fr_idx_sc, torch::Tensor fr_ub_sc,
-    torch::Tensor head_b_open, torch::Tensor slow_mask, torch::Tensor slow_active,
-    int64_t B, int64_t T_new, int64_t D_model, int64_t H_q, int64_t H_kv, int64_t D_head, int64_t Max_T,
-    int64_t sink_len, int64_t local_win, int64_t page_sz, int64_t num_levels, int64_t n_nodes,
-    int64_t cross_off, int64_t min_cross_lvl, int64_t rank_r, int64_t b_open, int64_t beam_width,
-    int64_t t_cross, int64_t force_sparse, int64_t use_int8, int64_t has_bias,
-    double rms_eps, double attn_scale, double proj_err_thresh, int64_t threads_per_block
+    torch::Tensor head_b_open,
+    int64_t B, int64_t T_new, int64_t D_model, int64_t H_q, int64_t b_open, int64_t t_cross,
+    int64_t force_sparse, int64_t use_int8, int64_t has_bias,
+    double rms_eps, double attn_scale, int64_t threads_per_block
 ) {
     int dev = x_in.get_device();
     auto p_x = reinterpret_cast<const __nv_bfloat16*>(x_in.data_ptr());
@@ -289,23 +283,6 @@ void launch_a_attn_v80(
     auto p_wo = reinterpret_cast<const __nv_bfloat16*>(w_o.data_ptr());
     auto p_cos = cos_tab.data_ptr<float>();
     auto p_sin = sin_tab.data_ptr<float>();
-    auto p_kb = use_int8 ? nullptr : reinterpret_cast<__nv_bfloat16*>(k_buf_bf16.data_ptr());
-    auto p_vb = use_int8 ? nullptr : reinterpret_cast<__nv_bfloat16*>(v_buf_bf16.data_ptr());
-    auto p_ki8 = use_int8 ? k_buf_i8.data_ptr<int8_t>() : nullptr;
-    auto p_vi8 = use_int8 ? v_buf_i8.data_ptr<int8_t>() : nullptr;
-    auto p_ks = use_int8 ? k_scale.data_ptr<float>() : nullptr;
-    auto p_vs = use_int8 ? v_scale.data_ptr<float>() : nullptr;
-    auto p_cnt = counts.data_ptr<float>();
-    auto p_kmn = reinterpret_cast<__nv_bfloat16*>(k_min.data_ptr());
-    auto p_kmx = reinterpret_cast<__nv_bfloat16*>(k_max.data_ptr());
-    auto p_km = k_mean.data_ptr<float>();
-    auto p_vsm = v_sum.data_ptr<float>();
-    auto p_rad = radius.data_ptr<float>();
-    auto p_rho = rho_perp.data_ptr<float>();
-    auto p_vnm = v_norm_max.data_ptr<float>();
-    auto p_rph = (r_proj_hi.numel() > 0) ? r_proj_hi.data_ptr<float>() : nullptr;
-    auto p_ub = u_basis.data_ptr<float>();
-    auto p_lo = lvl_offsets.data_ptr<int64_t>();
     auto p_rl = row_lens.data_ptr<int64_t>();
     auto p_xn = reinterpret_cast<__nv_bfloat16*>(x_norm_sc.data_ptr());
     auto p_qr = reinterpret_cast<__nv_bfloat16*>(q_rot_sc.data_ptr());
@@ -316,45 +293,174 @@ void launch_a_attn_v80(
     auto p_fri = fr_idx_sc.data_ptr<int32_t>();
     auto p_fru = fr_ub_sc.data_ptr<float>();
     auto p_hbo = (head_b_open.numel() >= H_q) ? head_b_open.data_ptr<int32_t>() : nullptr;
-    auto p_sm = (slow_mask.numel() >= num_levels * D_head) ? slow_mask.data_ptr<int8_t>() : nullptr;
-    auto p_sa = (slow_active.numel() >= num_levels) ? slow_active.data_ptr<int8_t>() : nullptr;
-
-    int iB = (int)B, iTn = (int)T_new, iDm = (int)D_model, iHq = (int)H_q, iHkv = (int)H_kv;
-    int iDh = (int)D_head, iMt = (int)Max_T, iSk = (int)sink_len, iLw = (int)local_win, iPs = (int)page_sz;
-    int iNl = (int)num_levels, iNn = (int)n_nodes, iCo = (int)cross_off, iMcl = (int)min_cross_lvl;
-    int iRr = (int)rank_r, iBo = (int)b_open, iBm = (int)beam_width;
-    int iTc = (int)t_cross, iFs = (int)force_sparse, iI8 = (int)use_int8, iHb = (int)has_bias;
-    float fEps = (float)rms_eps, fSc = (float)attn_scale, fPt = (float)proj_err_thresh;
-
+    int iB = (int)B, iTn = (int)T_new, iDm = (int)D_model, iHq = (int)H_q;
+    int iBo = (int)b_open, iTc = (int)t_cross, iFs = (int)force_sparse, iHb = (int)has_bias;
+    float fEps = (float)rms_eps, fSc = (float)attn_scale;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
     dim3 block((int)threads_per_block, 1, 1);
     cudaError_t err;
     if (B * T_new == 1) {
-        int gx = get_coop_grid_x_v80((const void*)chord_v80_launch_a_decode_m1_kernel, dev, (int)threads_per_block, 0);
+        const void* fn = use_m67 ? (const void*)chord_v80_launch_a_decode_m1_kernel<true>
+                                 : (const void*)chord_v80_launch_a_decode_m1_kernel<false>;
+        int gx = get_coop_grid_x_v80(fn, dev, (int)threads_per_block, use_m67 ? 4 : 0);
         dim3 grid(gx, 1, 1);
         void* args[] = {
-            &p_x, &p_rw, &p_qkv, &p_bqkv, &p_wo, &p_cos, &p_sin,
-            &p_kb, &p_vb, &p_ki8, &p_vi8, &p_ks, &p_vs,
-            &p_cnt, &p_kmn, &p_kmx, &p_km, &p_vsm, &p_rad, &p_rho, &p_vnm, &p_rph, &p_ub,
-            &p_lo, &p_rl, &p_xn, &p_qr, &p_at, &p_hm, &p_kvt, &p_sp, &p_fri, &p_fru, &p_hbo, &p_sm, &p_sa,
-            &iDm, &iHq, &iHkv, &iDh, &iMt, &iSk, &iLw, &iPs, &iNl, &iNn, &iCo, &iMcl,
-            &iRr, &iBo, &iBm, &iTc, &iFs, &iI8, &iHb, &fEps, &fSc, &fPt
+            &ta, &m67, &p_x, &p_rw, &p_qkv, &p_bqkv, &p_wo, &p_cos, &p_sin,
+            &p_rl, &p_xn, &p_qr, &p_at, &p_hm, &p_kvt, &p_sp, &p_fri, &p_fru, &p_hbo,
+            &iDm, &iHq, &iBo, &iTc, &iFs, &iHb, &fEps, &fSc
         };
-        err = cudaLaunchCooperativeKernel((void*)chord_v80_launch_a_decode_m1_kernel, grid, block, args, 0, stream);
+        err = cudaLaunchCooperativeKernel(fn, grid, block, args, 0, stream);
     } else {
-        int gx = get_coop_grid_x_v80((const void*)chord_v80_launch_a_prefill_kernel, dev, (int)threads_per_block, 1);
+        const void* fn = use_m67 ? (const void*)chord_v80_launch_a_prefill_kernel<true>
+                                 : (const void*)chord_v80_launch_a_prefill_kernel<false>;
+        int gx = get_coop_grid_x_v80(fn, dev, (int)threads_per_block, use_m67 ? 5 : 1);
         dim3 grid(gx, 1, 1);
         void* args[] = {
-            &p_x, &p_rw, &p_qkv, &p_bqkv, &p_wo, &p_cos, &p_sin,
-            &p_kb, &p_vb, &p_ki8, &p_vi8, &p_ks, &p_vs,
-            &p_cnt, &p_kmn, &p_kmx, &p_km, &p_vsm, &p_rad, &p_rho, &p_vnm, &p_rph, &p_ub,
-            &p_lo, &p_rl, &p_xn, &p_qr, &p_at, &p_hm, &p_kvt, &p_fri, &p_fru, &p_hbo, &p_sm, &p_sa,
-            &iB, &iTn, &iDm, &iHq, &iHkv, &iDh, &iMt, &iSk, &iLw, &iPs, &iNl, &iNn, &iCo, &iMcl,
-            &iRr, &iBo, &iBm, &iTc, &iFs, &iI8, &iHb, &fEps, &fSc, &fPt
+            &ta, &m67, &p_x, &p_rw, &p_qkv, &p_bqkv, &p_wo, &p_cos, &p_sin,
+            &p_rl, &p_xn, &p_qr, &p_at, &p_hm, &p_kvt, &p_fri, &p_fru, &p_hbo,
+            &iB, &iTn, &iDm, &iHq, &iBo, &iTc, &iFs, &iHb, &fEps, &fSc
         };
-        err = cudaLaunchCooperativeKernel((void*)chord_v80_launch_a_prefill_kernel, grid, block, args, 0, stream);
+        err = cudaLaunchCooperativeKernel(fn, grid, block, args, 0, stream);
     }
     TORCH_CHECK(err == cudaSuccess, "Launch A cooperative kernel failed: ", cudaGetErrorString(err));
+}
+
+void launch_a_attn_v80(
+    torch::Tensor x_in, torch::Tensor rms_w, torch::Tensor w_qkv, torch::Tensor b_qkv,
+    torch::Tensor w_o, torch::Tensor cos_tab, torch::Tensor sin_tab,
+    torch::Tensor k_buf_bf16, torch::Tensor v_buf_bf16,
+    torch::Tensor k_buf_i8, torch::Tensor v_buf_i8,
+    torch::Tensor k_scale, torch::Tensor v_scale,
+    torch::Tensor counts, torch::Tensor k_min, torch::Tensor k_max,
+    torch::Tensor k_mean, torch::Tensor v_sum, torch::Tensor radius,
+    torch::Tensor rho_perp, torch::Tensor v_norm_max,
+    torch::Tensor kp_min, torch::Tensor kp_max, torch::Tensor r_par, torch::Tensor r_perp, torch::Tensor r_full,
+    torch::Tensor r_proj_hi, torch::Tensor u_basis, torch::Tensor w_k_basis, torch::Tensor k_anchor,
+    torch::Tensor lvl_offsets, torch::Tensor row_lens,
+    torch::Tensor x_norm_sc, torch::Tensor q_rot_sc, torch::Tensor attn_sc, torch::Tensor h_mid_out,
+    torch::Tensor kv_tmp_sc, torch::Tensor split_sc, torch::Tensor fr_idx_sc, torch::Tensor fr_ub_sc,
+    torch::Tensor head_b_open, torch::Tensor slow_mask, torch::Tensor slow_active,
+    int64_t B, int64_t T_new, int64_t D_model, int64_t H_q, int64_t H_kv, int64_t D_head, int64_t Max_T,
+    int64_t sink_len, int64_t local_win, int64_t page_sz, int64_t num_levels, int64_t n_nodes,
+    int64_t cross_off, int64_t min_cross_lvl, int64_t rank_r, int64_t key_rank_r,
+    int64_t beam_width, int64_t b_open, int64_t max_splits,
+    int64_t t_cross, int64_t force_sparse, int64_t use_int8, int64_t has_bias,
+    double rms_eps, double attn_scale, double proj_err_thresh, int64_t threads_per_block
+) {
+    Phase2BTreeArgsV80 ta{};
+    ta.k_bf16 = use_int8 ? nullptr : reinterpret_cast<__nv_bfloat16*>(k_buf_bf16.data_ptr());
+    ta.v_bf16 = use_int8 ? nullptr : reinterpret_cast<__nv_bfloat16*>(v_buf_bf16.data_ptr());
+    ta.k_i8 = use_int8 ? k_buf_i8.data_ptr<int8_t>() : nullptr;
+    ta.v_i8 = use_int8 ? v_buf_i8.data_ptr<int8_t>() : nullptr;
+    ta.k_sc = use_int8 ? k_scale.data_ptr<float>() : nullptr;
+    ta.v_sc = use_int8 ? v_scale.data_ptr<float>() : nullptr;
+    ta.counts = counts.data_ptr<float>();
+    ta.k_min = reinterpret_cast<__nv_bfloat16*>(k_min.data_ptr());
+    ta.k_max = reinterpret_cast<__nv_bfloat16*>(k_max.data_ptr());
+    ta.k_mean = k_mean.data_ptr<float>();
+    ta.v_sum = v_sum.data_ptr<float>();
+    ta.radius = radius.data_ptr<float>();
+    ta.rho_perp = rho_perp.data_ptr<float>();
+    ta.v_norm_max = v_norm_max.data_ptr<float>();
+    ta.kp_min = (kp_min.numel() > 0) ? reinterpret_cast<__nv_bfloat16*>(kp_min.data_ptr()) : nullptr;
+    ta.kp_max = (kp_max.numel() > 0) ? reinterpret_cast<__nv_bfloat16*>(kp_max.data_ptr()) : nullptr;
+    ta.r_par = (r_par.numel() > 0) ? r_par.data_ptr<float>() : nullptr;
+    ta.r_perp = (r_perp.numel() > 0) ? r_perp.data_ptr<float>() : nullptr;
+    ta.r_full = (r_full.numel() > 0) ? r_full.data_ptr<float>() : nullptr;
+    ta.r_proj_hi = (r_proj_hi.numel() > 0) ? r_proj_hi.data_ptr<float>() : nullptr;
+    ta.u_basis = u_basis.data_ptr<float>();
+    ta.w_k_basis = (w_k_basis.numel() > 0) ? w_k_basis.data_ptr<float>() : nullptr;
+    ta.k_anchor = (k_anchor.numel() > 0) ? k_anchor.data_ptr<float>() : nullptr;
+    ta.lvl_offsets = lvl_offsets.data_ptr<int64_t>();
+    ta.slow_mask = (slow_mask.numel() >= num_levels * D_head) ? slow_mask.data_ptr<int8_t>() : nullptr;
+    ta.slow_active = (slow_active.numel() >= num_levels) ? slow_active.data_ptr<int8_t>() : nullptr;
+    ta.H_kv = (int)H_kv; ta.D_head = (int)D_head; ta.Max_T = (int)Max_T;
+    ta.sink_len = (int)sink_len; ta.local_win = (int)local_win; ta.page_sz = (int)page_sz;
+    ta.num_levels = (int)num_levels; ta.n_nodes = (int)n_nodes;
+    ta.cross_off = (int)cross_off; ta.min_cross_lvl = (int)min_cross_lvl;
+    ta.rank_r = (int)rank_r; ta.key_rank_r = (int)key_rank_r;
+    ta.beam_width = (int)beam_width; ta.max_splits = (int)max_splits;
+    ta.use_int8 = (int)use_int8; ta.proj_err_thresh = (float)proj_err_thresh;
+    Phase2BM67ArgsV80 m67{};
+    launch_a_attn_dispatch_v80(
+        ta, m67, false, x_in, rms_w, w_qkv, b_qkv, w_o, cos_tab, sin_tab, row_lens,
+        x_norm_sc, q_rot_sc, attn_sc, h_mid_out, kv_tmp_sc, split_sc, fr_idx_sc, fr_ub_sc, head_b_open,
+        B, T_new, D_model, H_q, b_open, t_cross, force_sparse, use_int8, has_bias,
+        rms_eps, attn_scale, threads_per_block
+    );
+}
+
+void launch_a_attn_m67_v80(
+    torch::Tensor x_in, torch::Tensor rms_w, torch::Tensor w_qkv, torch::Tensor b_qkv,
+    torch::Tensor w_o, torch::Tensor cos_tab, torch::Tensor sin_tab,
+    torch::Tensor k_buf_bf16, torch::Tensor v_buf_bf16,
+    torch::Tensor k_buf_i8, torch::Tensor v_buf_i8,
+    torch::Tensor k_scale, torch::Tensor v_scale,
+    torch::Tensor counts, torch::Tensor k_min, torch::Tensor k_max,
+    torch::Tensor k_mean, torch::Tensor v_sum, torch::Tensor radius,
+    torch::Tensor rho_perp, torch::Tensor v_norm_max,
+    torch::Tensor kp_min, torch::Tensor kp_max, torch::Tensor r_par, torch::Tensor r_perp, torch::Tensor r_full,
+    torch::Tensor r_proj_hi, torch::Tensor u_basis, torch::Tensor w_k_basis, torch::Tensor k_anchor,
+    torch::Tensor lvl_offsets, torch::Tensor row_lens,
+    torch::Tensor x_norm_sc, torch::Tensor q_rot_sc, torch::Tensor attn_sc, torch::Tensor h_mid_out,
+    torch::Tensor kv_tmp_sc, torch::Tensor split_sc, torch::Tensor fr_idx_sc, torch::Tensor fr_ub_sc,
+    torch::Tensor head_b_open, torch::Tensor slow_mask, torch::Tensor slow_active,
+    torch::Tensor pair_r, torch::Tensor pair_rho, torch::Tensor cov_proj, torch::Tensor var_perp,
+    torch::Tensor band_tbl, torch::Tensor band_has_slow,
+    int64_t B, int64_t T_new, int64_t D_model, int64_t H_q, int64_t H_kv, int64_t D_head, int64_t Max_T,
+    int64_t sink_len, int64_t local_win, int64_t page_sz, int64_t num_levels, int64_t n_nodes,
+    int64_t cross_off, int64_t min_cross_lvl, int64_t rank_r, int64_t key_rank_r,
+    int64_t beam_width, int64_t b_open, int64_t max_splits,
+    int64_t t_cross, int64_t force_sparse, int64_t use_int8, int64_t has_bias,
+    double rms_eps, double attn_scale, double proj_err_thresh,
+    double tail_eps, int64_t use_bennett, int64_t threads_per_block
+) {
+    Phase2BTreeArgsV80 ta{};
+    ta.k_bf16 = use_int8 ? nullptr : reinterpret_cast<__nv_bfloat16*>(k_buf_bf16.data_ptr());
+    ta.v_bf16 = use_int8 ? nullptr : reinterpret_cast<__nv_bfloat16*>(v_buf_bf16.data_ptr());
+    ta.k_i8 = use_int8 ? k_buf_i8.data_ptr<int8_t>() : nullptr;
+    ta.v_i8 = use_int8 ? v_buf_i8.data_ptr<int8_t>() : nullptr;
+    ta.k_sc = use_int8 ? k_scale.data_ptr<float>() : nullptr;
+    ta.v_sc = use_int8 ? v_scale.data_ptr<float>() : nullptr;
+    ta.counts = counts.data_ptr<float>();
+    ta.k_min = reinterpret_cast<__nv_bfloat16*>(k_min.data_ptr());
+    ta.k_max = reinterpret_cast<__nv_bfloat16*>(k_max.data_ptr());
+    ta.k_mean = k_mean.data_ptr<float>(); ta.v_sum = v_sum.data_ptr<float>();
+    ta.radius = radius.data_ptr<float>(); ta.rho_perp = rho_perp.data_ptr<float>();
+    ta.v_norm_max = v_norm_max.data_ptr<float>();
+    ta.kp_min = (kp_min.numel() > 0) ? reinterpret_cast<__nv_bfloat16*>(kp_min.data_ptr()) : nullptr;
+    ta.kp_max = (kp_max.numel() > 0) ? reinterpret_cast<__nv_bfloat16*>(kp_max.data_ptr()) : nullptr;
+    ta.r_par = (r_par.numel() > 0) ? r_par.data_ptr<float>() : nullptr;
+    ta.r_perp = (r_perp.numel() > 0) ? r_perp.data_ptr<float>() : nullptr;
+    ta.r_full = (r_full.numel() > 0) ? r_full.data_ptr<float>() : nullptr;
+    ta.r_proj_hi = (r_proj_hi.numel() > 0) ? r_proj_hi.data_ptr<float>() : nullptr;
+    ta.u_basis = u_basis.data_ptr<float>();
+    ta.w_k_basis = (w_k_basis.numel() > 0) ? w_k_basis.data_ptr<float>() : nullptr;
+    ta.k_anchor = (k_anchor.numel() > 0) ? k_anchor.data_ptr<float>() : nullptr;
+    ta.lvl_offsets = lvl_offsets.data_ptr<int64_t>();
+    ta.slow_mask = (slow_mask.numel() >= num_levels * D_head) ? slow_mask.data_ptr<int8_t>() : nullptr;
+    ta.slow_active = (slow_active.numel() >= num_levels) ? slow_active.data_ptr<int8_t>() : nullptr;
+    ta.H_kv = (int)H_kv; ta.D_head = (int)D_head; ta.Max_T = (int)Max_T;
+    ta.sink_len = (int)sink_len; ta.local_win = (int)local_win; ta.page_sz = (int)page_sz;
+    ta.num_levels = (int)num_levels; ta.n_nodes = (int)n_nodes;
+    ta.cross_off = (int)cross_off; ta.min_cross_lvl = (int)min_cross_lvl;
+    ta.rank_r = (int)rank_r; ta.key_rank_r = (int)key_rank_r;
+    ta.beam_width = (int)beam_width; ta.max_splits = (int)max_splits;
+    ta.use_int8 = (int)use_int8; ta.proj_err_thresh = (float)proj_err_thresh;
+    Phase2BM67ArgsV80 m67{};
+    m67.pair_r = (pair_r.numel() > 0) ? reinterpret_cast<__nv_bfloat16*>(pair_r.data_ptr()) : nullptr;
+    m67.pair_rho = (pair_rho.numel() > 0) ? reinterpret_cast<__nv_bfloat16*>(pair_rho.data_ptr()) : nullptr;
+    m67.cov_proj = (cov_proj.numel() > 0) ? cov_proj.data_ptr<float>() : nullptr;
+    m67.var_perp = (var_perp.numel() > 0) ? var_perp.data_ptr<float>() : nullptr;
+    m67.band_tbl = band_tbl.data_ptr<int8_t>();
+    m67.band_has_slow = band_has_slow.data_ptr<int8_t>();
+    m67.tail_eps = (float)tail_eps; m67.use_bennett = (int)use_bennett;
+    launch_a_attn_dispatch_v80(
+        ta, m67, true, x_in, rms_w, w_qkv, b_qkv, w_o, cos_tab, sin_tab, row_lens,
+        x_norm_sc, q_rot_sc, attn_sc, h_mid_out, kv_tmp_sc, split_sc, fr_idx_sc, fr_ub_sc, head_b_open,
+        B, T_new, D_model, H_q, b_open, t_cross, force_sparse, use_int8, has_bias,
+        rms_eps, attn_scale, threads_per_block
+    );
 }
 
 void launch_b_mlp_v80(
@@ -394,6 +500,7 @@ void launch_b_mlp_v80(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_a_attn_v80", &launch_a_attn_v80, "Phase 2B Launch A Cooperative Attention Megakernel");
+    m.def("launch_a_attn_m67_v80", &launch_a_attn_m67_v80, "Phase 2B Launch A #67/#68 Attention Megakernel");
     m.def("launch_b_mlp_v80", &launch_b_mlp_v80, "Phase 2B Launch B Cooperative SwiGLU MLP Megakernel");
 }
 '''
@@ -401,6 +508,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 CUDA_PHASE2B_MEGAKERNEL_SRC: str = (
     CUDA_HELPERS_SRC
     + CUDA_SPARSE_M63_SRC
+    + CUDA_M67_M68_SRC
     + CUDA_LAUNCH_A_DECODE_SRC
     + CUDA_LAUNCH_A_PREFILL_SRC
     + _CUDA_LAUNCH_B_AND_BINDINGS_SRC

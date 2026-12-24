@@ -46,6 +46,38 @@ from chord_v80.qwen4_moe_transpile.config_and_ledger import (
     verify_lean_m60_ledger_parity_v80,
     verify_qwen4_option_c_ledgers_v80,
 )
+from chord_v80.qwen4_moe_transpile.fast_decode_audit import (
+    audit_qwen4_fast_decode_triton_aot_v80,
+    verify_qwen4_fast_decode_fakecuda_v80,
+    verify_qwen4_fast_decode_kernels_cuda_v80,
+    verify_qwen4_fast_decode_parity_v80,
+)
+from chord_v80.qwen4_moe_transpile.fast_decode_bench import (
+    benchmark_qwen4_fast_decode_v80,
+    build_full_scale_option_c_synthetic_v80,
+    build_qwen4_fast_decode_parser_v80,
+    main_qwen4_fast_decode_v80,
+    run_qwen4_fast_decode_self_test_v80,
+)
+from chord_v80.qwen4_moe_transpile.fast_decode_engine import (
+    FastQwen4DecodeEngineV80,
+    analyze_qwen4_decode_roofline_v80,
+)
+from chord_v80.qwen4_moe_transpile.fast_decode_ops import (
+    fast_gdn_decode_step_v80,
+    fast_hc_inject_v80,
+    fast_hc_read_v80,
+    fast_qsa_decode_step_v80,
+    fast_w8_linear_v80,
+    fast_w8_moe_forward_v80,
+)
+from chord_v80.qwen4_moe_transpile.fast_decode_triton_src import (
+    TRITON_QWEN4_FAST_DECODE_KERNEL_SRC,
+    TRITON_QWEN4_FAST_DECODE_SHA256,
+    can_use_triton_qwen4_fast_decode_v80,
+    get_triton_qwen4_fast_decode_mod_if_eligible_v80,
+    load_triton_qwen4_fast_decode_mod_v80,
+)
 from chord_v80.qwen4_moe_transpile.gdn_and_hc import (
     GDNRecurrentLayerV80,
     HyperConnectionRailV80,
@@ -70,6 +102,11 @@ from chord_v80.qwen4_moe_transpile.moe_merge_and_dual import (
     quantize_w8_per_row_v80,
     solve_lagrange_dual_allocation_v80,
     solve_lagrange_dual_slot_allocation_v80,
+)
+from chord_v80.qwen4_moe_transpile.moe_merge_solvers import (
+    absorb_shared_down_residual_v80,
+    batched_pcg_spd_solve_f64_v80,
+    batched_pcg_spd_solve_v80,
 )
 from chord_v80.qwen4_moe_transpile.qsa_dyadic_box import (
     QSADyadicIndexerV80,
@@ -108,6 +145,12 @@ from chord_v80.qwen4_moe_transpile.streaming_builder import (
     enforce_qwen4_admission_v80,
     plan_hf_33shard_streaming_order_v80,
 )
+from chord_v80.qwen4_moe_transpile.student_checkpoint import (
+    STUDENT_CHECKPOINT_FORMAT_V80,
+    load_qwen4_student_checkpoint_v80,
+    run_loaded_student_checkpoint_v80,
+    save_qwen4_student_checkpoint_v80,
+)
 from chord_v80.qwen4_moe_transpile.tiered_ple import (
     PLEAddressingBuffersV80,
     Qwen4PLEInjectionV80,
@@ -123,8 +166,12 @@ __all__ = [
     "DEFAULT_QWEN4_MODEL_ID_V80",
     "LEAN_M60_THEOREM_REFS_V80",
     "PLE_PRIME_OFFSETS_V80",
+    "STUDENT_CHECKPOINT_FORMAT_V80",
+    "TRITON_QWEN4_FAST_DECODE_KERNEL_SRC",
+    "TRITON_QWEN4_FAST_DECODE_SHA256",
     "AdaptedLogicalMoEV80",
     "ChordO6SelectiveOptimizerV80",
+    "FastQwen4DecodeEngineV80",
     "GDNRecurrentLayerV80",
     "HeadBudgetScheduleV80",
     "HyperConnectionRailV80",
@@ -151,16 +198,25 @@ __all__ = [
     "TieredPLETableV80",
     "W8EmbeddingV80",
     "W8LinearV80",
+    "absorb_shared_down_residual_v80",
     "allocate_qsa_head_budgets_tensor_v80",
+    "analyze_qwen4_decode_roofline_v80",
     "apply_qsa_rotary_pos_emb_v80",
+    "audit_qwen4_fast_decode_triton_aot_v80",
+    "batched_pcg_spd_solve_f64_v80",
+    "batched_pcg_spd_solve_v80",
+    "benchmark_qwen4_fast_decode_v80",
+    "build_full_scale_option_c_synthetic_v80",
     "build_mini_qwen4_config_v80",
     "build_mini_qwen4_teacher_v80",
     "build_option_c_slot_schedule_v80",
     "build_option_c_student_streaming_v80",
     "build_qsa_dyadic_box_tree_v80",
     "build_qwen4_arg_parser_v80",
+    "build_qwen4_fast_decode_parser_v80",
     "calibrate_qsa_head_budget_schedule_v80",
     "calibrate_qsa_head_budgets_v80",
+    "can_use_triton_qwen4_fast_decode_v80",
     "certify_coactivation_variance_v80",
     "certify_gdn_gauge_and_contraction_v80",
     "certify_ple_j1_prefetch_v80",
@@ -178,9 +234,19 @@ __all__ = [
     "compute_qwen4_option_c_ledger_v80",
     "dequantize_w8_per_row_v80",
     "enforce_qwen4_admission_v80",
+    "fast_gdn_decode_step_v80",
+    "fast_hc_inject_v80",
+    "fast_hc_read_v80",
+    "fast_qsa_decode_step_v80",
+    "fast_w8_linear_v80",
+    "fast_w8_moe_forward_v80",
     "flatten_decode_cache_v80",
     "gdn_single_step_f32_v80",
     "generate_greedy_samples_v80",
+    "get_triton_qwen4_fast_decode_mod_if_eligible_v80",
+    "load_qwen4_student_checkpoint_v80",
+    "load_triton_qwen4_fast_decode_mod_v80",
+    "main_qwen4_fast_decode_v80",
     "main_qwen4_moe_transpile_v80",
     "merge_logical_experts_coactivation_v80",
     "merge_moe_layer_coactivation_v80",
@@ -194,11 +260,14 @@ __all__ = [
     "read_safetensors_header_v80",
     "restore_decode_cache_v80",
     "run_live_hf_qwen4_transpile_v80",
+    "run_loaded_student_checkpoint_v80",
     "run_qwen4_fakecuda_4dtype_audit_v80",
+    "run_qwen4_fast_decode_self_test_v80",
     "run_qwen4_moe_transpile_self_test_v80",
     "run_qwen4_moe_transpile_smoke_v80",
     "run_safetensors_dir_transpile_v80",
     "run_selective_o6_healing_v80",
+    "save_qwen4_student_checkpoint_v80",
     "select_qsa_topk_groups_exact_v80",
     "solve_lagrange_dual_allocation_v80",
     "solve_lagrange_dual_slot_allocation_v80",
@@ -209,6 +278,9 @@ __all__ = [
     "verify_gdn_two_to_one_fiber_v80",
     "verify_lean_m60_ledger_parity_v80",
     "verify_ple_prime_sieve_v80",
+    "verify_qwen4_fast_decode_fakecuda_v80",
+    "verify_qwen4_fast_decode_kernels_cuda_v80",
+    "verify_qwen4_fast_decode_parity_v80",
     "verify_qwen4_option_c_ledgers_v80",
     "write_safetensors_file_v80",
 ]

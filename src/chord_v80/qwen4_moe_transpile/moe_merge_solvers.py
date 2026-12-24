@@ -18,6 +18,7 @@ from torch._subclasses.fake_tensor import is_fake
 __all__ = (
     "absorb_shared_down_residual_v80",
     "batched_pcg_spd_solve_f64_v80",
+    "batched_pcg_spd_solve_v80",
     "batched_slot_ridge_f64_v80",
     "batched_spd_solve_f64_v80",
     "cluster_spherical_lloyd_v80",
@@ -79,27 +80,87 @@ def batched_spd_solve_f64_v80(a_spd: Tensor, rhs: Tensor) -> Tensor:
     return x_vec
 
 
-def batched_pcg_spd_solve_f64_v80(a_spd: Tensor, rhs: Tensor, *, steps: int = 24) -> Tensor:
-    """Pure-PyTorch batched Jacobi-Preconditioned CG in FP64 (O(1) kernel depth, 0 ``torch.linalg``, FakeCUDA pure)."""
-    a_sym = 0.5 * (a_spd + a_spd.transpose(-1, -2))
-    inv_d = 1.0 / a_sym.diagonal(dim1=-2, dim2=-1).clamp_min(1.0e-30).unsqueeze(-1)
-    x_cg = torch.zeros_like(rhs, dtype=torch.float64)
-    r_vec = rhs.to(torch.float64).clone()
+def batched_pcg_spd_solve_v80(
+    a_spd: Tensor,
+    rhs: Tensor,
+    *,
+    steps: int = 24,
+    dtype: torch.dtype = torch.float64,
+    x_init: Tensor | None = None,
+) -> Tensor:
+    """Pure-PyTorch batched Jacobi-Preconditioned CG (FP32 CV / FP64 refit; O(1) depth, 0 ``torch.linalg``)."""
+    eps = 1.0e-12 if dtype == torch.float32 else 1.0e-30
+    a_t, rhs_t = a_spd.to(dtype), rhs.to(dtype)
+    a_sym = 0.5 * (a_t + a_t.transpose(-1, -2))
+    inv_d = 1.0 / a_sym.diagonal(dim1=-2, dim2=-1).clamp_min(eps).unsqueeze(-1)
+    if x_init is not None:
+        x_cg = x_init.to(dtype).clone()
+        r_vec = rhs_t - torch.bmm(a_sym, x_cg)
+    else:
+        x_cg = torch.zeros_like(rhs_t, dtype=dtype)
+        r_vec = rhs_t.clone()
     z_vec = inv_d * r_vec
     p_vec = z_vec.clone()
     rz = (r_vec * z_vec).sum(dim=1, keepdim=True)
     for _ in range(steps):
         ap = torch.bmm(a_sym, p_vec)
         denom = (p_vec * ap).sum(dim=1, keepdim=True)
-        alpha = torch.where(denom > 1.0e-30, rz / denom.clamp_min(1.0e-30), 0.0)
+        alpha = torch.where(denom > eps, rz / denom.clamp_min(eps), 0.0)
         x_cg = x_cg + alpha * p_vec
         r_vec = r_vec - alpha * ap
         z_vec = inv_d * r_vec
         rz_new = (r_vec * z_vec).sum(dim=1, keepdim=True)
-        beta = torch.where(rz > 1.0e-30, rz_new / rz.clamp_min(1.0e-30), 0.0)
+        beta = torch.where(rz > eps, rz_new / rz.clamp_min(eps), 0.0)
         p_vec = z_vec + beta * p_vec
         rz = rz_new
     return x_cg
+
+
+def batched_pcg_spd_solve_f64_v80(a_spd: Tensor, rhs: Tensor, *, steps: int = 24) -> Tensor:
+    """Pure-PyTorch batched Jacobi-Preconditioned CG in FP64 (O(1) kernel depth, 0 ``torch.linalg``, FakeCUDA pure)."""
+    return batched_pcg_spd_solve_v80(a_spd, rhs, steps=steps, dtype=torch.float64)
+
+
+@torch.no_grad()
+def _precompute_slot_gram_f32_v80(phi_c: Tensor, y_c: Tensor, d0_c: Tensor) -> tuple[bool, Tensor, Tensor, Tensor]:
+    """Precompute FP32 primal/dual Gram & RHS once per candidate for warm-started CV ridge sweeps."""
+    n_tok, f_dim, dev = int(phi_c.shape[1]), int(phi_c.shape[2]), phi_c.device
+    resid = y_c - torch.bmm(phi_c, d0_c)
+    if n_tok <= f_dim:
+        return (
+            True,
+            torch.bmm(phi_c, phi_c.transpose(1, 2)),
+            resid,
+            torch.eye(n_tok, device=dev, dtype=torch.float32).unsqueeze(0),
+        )
+    return (
+        False,
+        torch.bmm(phi_c.transpose(1, 2), phi_c),
+        torch.bmm(phi_c.transpose(1, 2), resid),
+        torch.eye(f_dim, device=dev, dtype=torch.float32).unsqueeze(0),
+    )
+
+
+@torch.no_grad()
+def _step_slot_ridge_f32_v80(
+    phi_c: Tensor,
+    d0_c: Tensor,
+    is_dual: bool,
+    gram_base: Tensor,
+    rhs_base: Tensor,
+    eye_f32: Tensor,
+    lam_c: Tensor,
+    x_init: Tensor | None,
+    *,
+    steps: int = 16,
+) -> tuple[Tensor, Tensor]:
+    """One warm-started FP32 CV ridge step reusing precomputed Gram & RHS (0 redundant matmuls)."""
+    lam_v = lam_c.to(device=phi_c.device, dtype=torch.float32).clamp_min(1.0e-5).view(-1, 1, 1)
+    sol = batched_pcg_spd_solve_v80(
+        gram_base + lam_v * eye_f32, rhs_base, steps=steps, dtype=torch.float32, x_init=x_init
+    )
+    delta = torch.bmm(phi_c.transpose(1, 2), sol) if is_dual else sol
+    return d0_c + delta, sol
 
 
 @torch.no_grad()
@@ -220,31 +281,33 @@ def absorb_shared_down_residual_v80(
     sg, su = F.linear(x32, shared_gate_up_weight.to(dev, torch.float32)).chunk(2, dim=-1)
     phi_sh = torch.sigmoid(F.linear(x32, shared_gate_weight.to(dev, torch.float32))) * (F.silu(sg) * su)
     f_sh, d_m = int(phi_sh.shape[1]), int(calib_x.shape[1])
-    z0 = torch.zeros((f_sh, d_m), device=dev, dtype=torch.float64)
+    z0_f32 = torch.zeros((1, f_sh, d_m), device=dev, dtype=torch.float32)
+    z0_f64 = torch.zeros((f_sh, d_m), device=dev, dtype=torch.float64)
     n_tr, has_val = ((n_tok * 3) // 4, True) if n_tok >= 8 else (n_tok, False)
     base_val = r32[n_tr:].square().sum() if has_val else r32.square().sum()
-    best_val, best_delta = base_val, z0.clone()
-    tr_s, denom = phi_sh[:n_tr].square().sum(), float(max(1, min(n_tr, f_sh)))
-    for mult in (0.25, 1.0, 4.0, 16.0):
-        lam_s = (tr_s * (mult / denom)).clamp_min(1.0e-5)
-        d_tr = batched_slot_ridge_f64_v80(
-            phi_sh[:n_tr].unsqueeze(0), r32[:n_tr].unsqueeze(0), z0.unsqueeze(0), lam_s.unsqueeze(0)
-        ).squeeze(0)
-        if has_val:
-            v_err = (
-                (phi_sh[n_tr:].to(torch.float64) @ d_tr - r32[n_tr:].to(torch.float64)).square().sum().to(torch.float32)
-            )
-            lam_all = (phi_sh.square().sum() * (mult / float(max(1, min(n_tok, f_sh))))).clamp_min(1.0e-5)
-            d_cand = batched_slot_ridge_f64_v80(
-                phi_sh.unsqueeze(0), r32.unsqueeze(0), z0.unsqueeze(0), lam_all.unsqueeze(0)
-            ).squeeze(0)
-        else:
-            v_err = (phi_sh.to(torch.float64) @ d_tr - r32.to(torch.float64)).square().sum().to(torch.float32)
-            d_cand = d_tr
+    best_val = base_val
+    best_lam_all = torch.zeros((), device=dev, dtype=torch.float64)
+    tr_s, tr_all = phi_sh[:n_tr].square().sum().to(torch.float64), phi_sh.square().sum().to(torch.float64)
+    d_tr_den, d_all_den = float(max(1, min(n_tr, f_sh))), float(max(1, min(n_tok, f_sh)))
+    phi_tr_b, r_tr_b = phi_sh[:n_tr].unsqueeze(0), r32[:n_tr].unsqueeze(0)
+    is_dual, g_tr, rhs_tr, eye_tr = _precompute_slot_gram_f32_v80(phi_tr_b, r_tr_b, z0_f32)
+    sol_ws: Tensor | None = None
+    for mult in (16.0, 4.0, 1.0, 0.25):
+        lam_s = (tr_s * (mult / d_tr_den)).clamp_min(1.0e-5)
+        d_tr_b, sol_ws = _step_slot_ridge_f32_v80(
+            phi_tr_b, z0_f32, is_dual, g_tr, rhs_tr, eye_tr, lam_s.unsqueeze(0), sol_ws
+        )
+        d_tr = d_tr_b.squeeze(0)
+        v_err = (phi_sh[n_tr:] @ d_tr - r32[n_tr:]).square().sum() if has_val else (phi_sh @ d_tr - r32).square().sum()
+        lam_all = (tr_all * (mult / d_all_den)).clamp_min(1.0e-5) if has_val else lam_s
         imp = v_err < best_val
         best_val = torch.where(imp, v_err, best_val)
-        best_delta = torch.where(imp, d_cand, best_delta)
+        best_lam_all = torch.where(imp, lam_all, best_lam_all)
     accepted_t = best_val < base_val
+    d_refit = batched_slot_ridge_f64_v80(
+        phi_sh.unsqueeze(0), r32.unsqueeze(0), z0_f64.unsqueeze(0), best_lam_all.clamp_min(1.0e-5).unsqueeze(0)
+    ).squeeze(0)
+    best_delta = torch.where(accepted_t, d_refit, z0_f64)
     new_w = (shared_down_weight.to(dev, torch.float64) + best_delta.transpose(0, 1)).to(shared_down_weight.dtype)
     is_f = is_fake(best_val)
     return {
@@ -308,9 +371,9 @@ def merge_logical_experts_coactivation_v80(
 
     n_tr, has_val = ((n_tok * 3) // 4, True) if n_tok >= 8 else (n_tok, False)
     y_student = torch.zeros((n_tok, d_model), device=dev, dtype=torch.float32)
-    mults = (0.25, 1.0, 4.0, 20.0)
+    mults = (20.0, 4.0, 1.0, 0.25)
     lam_val = float(ridge_lambda)
-    # Write winning slots into gu_aln / dn_aln in-place (0 extra [E_phys] allocation -> ~1.1 GB peak!).
+    # Fast FP32 warm-started CV grid search -> deferred single exact Ozaki FP64 refit per winning slot!
     for c0 in range(0, num_physical, 8):
         c1 = min(num_physical, c0 + 8)
         ch = c1 - c0
@@ -323,7 +386,11 @@ def merge_logical_experts_coactivation_v80(
         dn_m_sl = down_proj.index_select(0, rep_t[c0:c1]).detach()
         gu_a_sl, dn_a_sl = gu_aln[c0:c1].clone(), dn_aln[c0:c1].clone()
         best_err = torch.full((ch,), float("inf"), device=dev, dtype=torch.float32)
-        best_gu, best_dn = gu_m_sl.clone(), dn_m_sl.clone()
+        best_gu = gu_m_sl.clone()
+        best_d0 = torch.zeros((ch, f_dim, d_model), device=dev, dtype=torch.float32)
+        best_phi = torch.zeros((ch, n_tok, f_dim), device=dev, dtype=torch.float32)
+        best_lam_all = torch.zeros((ch,), device=dev, dtype=torch.float64)
+        zero_lam = torch.zeros((ch,), device=dev, dtype=torch.float64)
         for g_cand, d_cand in ((gu_m_sl, dn_m_sl), (gu_a_sl, dn_a_sl)):
             if quantize_w8:
                 gq_c, gs_c = quantize_w8_per_row_v80(g_cand)
@@ -340,38 +407,43 @@ def merge_logical_experts_coactivation_v80(
             tr_all = phi_c.square().sum(dim=(1, 2)).to(torch.float64)
             d_tr_den, d_all_den = float(max(1, min(n_tr, f_dim))), float(max(1, min(n_tok, f_dim)))
             base_lam_c = torch.full((ch,), lam_val, device=dev, dtype=torch.float64)
+            phi_tr, y_tr = phi_c[:, :n_tr, :], y_slot[:, :n_tr, :]
+            is_dual, g_tr, rhs_tr, eye_tr = _precompute_slot_gram_f32_v80(phi_tr, y_tr, d0_s)
             cand_lams: list[tuple[Tensor | None, Tensor | None]] = (
                 [(None, None)] + [(tr_tr * (m / d_tr_den), tr_all * (m / d_all_den)) for m in mults]
                 if has_val
                 else [(base_lam_c, base_lam_c)]
             )
+            sol_ws: Tensor | None = None
             for l_tr, l_all in cand_lams:
-                d_fit_tr = (
-                    d0_s.to(torch.float64)
-                    if l_tr is None
-                    else batched_slot_ridge_f64_v80(
-                        phi_c[:, :n_tr, :], y_slot[:, :n_tr, :], d0_s, l_tr.clamp_min(1.0e-5)
-                    )
-                )
-                if has_val:
-                    ev = (
-                        (torch.bmm(phi_c[:, n_tr:, :], d_fit_tr.to(torch.float32)) - y_slot[:, n_tr:, :])
-                        .square()
-                        .sum(dim=(1, 2))
-                    )
-                    d_fin = (
-                        d0_s.to(torch.float64)
-                        if l_all is None
-                        else batched_slot_ridge_f64_v80(phi_c, y_slot, d0_s, l_all.clamp_min(1.0e-5))
-                    )
+                if l_tr is None:
+                    d_fit_tr = d0_s
                 else:
-                    ev = (torch.bmm(phi_c, d_fit_tr.to(torch.float32)) - y_slot).square().sum(dim=(1, 2))
-                    d_fin = d_fit_tr
+                    d_fit_tr, sol_ws = _step_slot_ridge_f32_v80(
+                        phi_tr, d0_s, is_dual, g_tr, rhs_tr, eye_tr, l_tr, sol_ws
+                    )
+                if has_val:
+                    ev = (torch.bmm(phi_c[:, n_tr:, :], d_fit_tr) - y_slot[:, n_tr:, :]).square().sum(dim=(1, 2))
+                else:
+                    ev = (torch.bmm(phi_c, d_fit_tr) - y_slot).square().sum(dim=(1, 2))
+                cand_lam_fin = zero_lam if l_all is None else l_all.clamp_min(1.0e-5)
                 imp = ev < best_err
+                imp3 = imp.view(ch, 1, 1)
                 best_err = torch.where(imp, ev, best_err)
-                best_gu = torch.where(imp.view(ch, 1, 1), g_cand, best_gu)
-                best_dn = torch.where(imp.view(ch, 1, 1), d_fin.transpose(1, 2).to(dn_m_sl.dtype), best_dn)
-                del d_fit_tr, d_fin, ev, imp
+                best_gu = torch.where(imp3, g_cand, best_gu)
+                best_d0 = torch.where(imp3, d0_s, best_d0)
+                best_phi = torch.where(imp3, phi_c, best_phi)
+                best_lam_all = torch.where(imp, cand_lam_fin, best_lam_all)
+                del d_fit_tr, ev, imp, imp3
+            del phi_c, g_tr, rhs_tr, eye_tr, sol_ws
+        # Single exact Ozaki FP64 refit on the CV-winning (candidate, lambda) per slot.
+        d_refit = batched_slot_ridge_f64_v80(best_phi, y_slot, best_d0, best_lam_all.clamp_min(1.0e-5))
+        best_dn = (
+            torch.where((best_lam_all > 0.0).view(ch, 1, 1), d_refit, best_d0.to(torch.float64))
+            .transpose(1, 2)
+            .to(dn_m_sl.dtype)
+        )
+        del best_d0, best_phi, best_lam_all, d_refit
         gu_aln[c0:c1], dn_aln[c0:c1] = best_gu, best_dn
         if quantize_w8:
             gq_b, gs_b = quantize_w8_per_row_v80(best_gu)

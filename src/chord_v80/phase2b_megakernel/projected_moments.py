@@ -13,8 +13,21 @@ import torch
 from torch import Tensor
 
 from chord_v80.dense_bridge_decode.config import build_rope_slow_masks_v80, compact_dyadic_layout_v80
+from chord_v80.dense_to_hybrid.validators import _is_fake_mode_active
 from chord_v80.numerics.jacobi import top_k_eigh_f64
 from chord_v80.phase2b_megakernel.config import Phase2BMegakernelConfigV80
+from chord_v80.phase2b_megakernel.key_envelope import (
+    build_key_envelope_basis_v80,
+    compute_leaf_key_envelope_v80,
+    eval_clipped_secant_tilt_v80,
+    merge_key_envelope_v80,
+)
+from chord_v80.phase2b_megakernel.m67_m68_cert import (
+    _M68_SYM_DIM_V80,
+    build_rope_band_table_v80,
+    compute_leaf_m67_m68_stats_v80,
+    merge_m67_m68_stats_v80,
+)
 
 __all__ = [
     "ProjectedDyadicStateV80",
@@ -204,10 +217,8 @@ def eval_lean_m63_closed_cell_v80(
     narrow_boost = torch.where(w_a <= 1.0, (w_a * w_a) * 0.0625, torch.zeros_like(w_a))
     m_cert = bx_a + narrow_boost
 
-    a_raw = (bx_a - lo_a).clamp_min(0.0)
-    a_dual = (cnt_a - 1.0).clamp_min(0.0) * (w_a - a_raw).clamp_min(0.0)
-    a_eff = torch.minimum(a_raw, a_dual)
-    beta_u = 1.0 / ((64.0 / 63.0) * a_eff).clamp_min(1.0)
+    # Lean #66 clipped secant-minimax tilt b* = min(b64, sec66(-a_eff, h)): w_i >= 1/64, 0 over-tilt!
+    beta_u = eval_clipped_secant_tilt_v80(cnt_a, lo_a, bx_a, w_a)
     s_tot = beta_u / cnt_a
 
     y_proj, _, need_esc = eval_projected_closed_cell_v80(
@@ -238,6 +249,8 @@ class ProjectedDyadicStateV80:
         device: torch.device | str = "cpu",
         kv_dtype: torch.dtype = torch.bfloat16,
         u_basis: Tensor | None = None,
+        w_k_basis: Tensor | None = None,
+        k_anchor: Tensor | None = None,
         rope_inv_freq: Tensor | tuple[float, ...] | None = None,
     ) -> None:
         config.validate()
@@ -254,6 +267,7 @@ class ProjectedDyadicStateV80:
         self.acc_dtype = config.acc_dtype
         self.proj_dtype = config.proj_dtype
         self.rank_r = int(config.rank_r)
+        self.key_rank_r = min(int(config.key_rank_r), self.head_dim)
         self.max_seq_len = int(config.max_seq_len)
         self.sink_len = int(config.sink_len)
         self.page_size = int(config.page_size)
@@ -277,6 +291,16 @@ class ProjectedDyadicStateV80:
         )
         self.level_slow_mask_i8 = self.level_slow_mask_bool.to(torch.int8).contiguous()
         self.level_slow_active_i8 = self.level_slow_active_bool.to(torch.int8).contiguous()
+        self.envelope_mode = config.envelope_mode
+        bt_cpu, hs_cpu = build_rope_band_table_v80(
+            self.head_dim, self.page_size, self.num_levels, rope_theta=config.rope_theta,
+            partial_rotary_factor=config.partial_rotary_factor, rope_scaling_factor=config.rope_scaling_factor,
+        )
+        self.host_band_has_slow: tuple[bool, ...] = (
+            tuple(bool(x) for x in hs_cpu.tolist()) if not _is_fake_mode_active() else (True,) * self.num_levels
+        )
+        self.rope_band_table = bt_cpu.to(device=self.device).contiguous()
+        self.rope_band_has_slow = hs_cpu.to(device=self.device).contiguous()
         self.n_nodes = n_nodes
         self.cross_start_offset = (
             level_offsets[self.min_cross_level] if self.min_cross_level < self.num_levels else n_nodes
@@ -305,17 +329,51 @@ class ProjectedDyadicStateV80:
         if tuple(self.u_basis.shape) != (hkv, d, self.rank_r):
             raise ValueError(f"u_basis shape {tuple(self.u_basis.shape)} != {(hkv, d, self.rank_r)}")
 
-        self.counts = torch.zeros((b, hkv, n_nodes), device=self.device, dtype=self.acc_dtype)
-        self.k_min = torch.zeros((b, hkv, n_nodes, d), device=self.device, dtype=kv_dtype)
-        self.k_max = torch.zeros((b, hkv, n_nodes, d), device=self.device, dtype=kv_dtype)
-        self.k_mean = torch.zeros((b, hkv, n_nodes, d), device=self.device, dtype=self.acc_dtype)
-        self.v_sum = torch.zeros((b, hkv, n_nodes, d), device=self.device, dtype=self.acc_dtype)
-        self.radius = torch.zeros((b, hkv, n_nodes), device=self.device, dtype=self.acc_dtype)
-        self.rho_perp = torch.zeros((b, hkv, n_nodes), device=self.device, dtype=self.acc_dtype)
-        self.v_norm_max = torch.zeros((b, hkv, n_nodes), device=self.device, dtype=self.acc_dtype)
+        self.w_k_basis = (
+            build_key_envelope_basis_v80(hkv, d, self.key_rank_r, device=self.device, dtype=self.acc_dtype)
+            if w_k_basis is None
+            else w_k_basis.to(device=self.device, dtype=self.acc_dtype).contiguous()
+        )
+        if tuple(self.w_k_basis.shape) != (hkv, d, self.key_rank_r):
+            raise ValueError(f"w_k_basis shape {tuple(self.w_k_basis.shape)} != {(hkv, d, self.key_rank_r)}")
+        if w_k_basis is not None and not _is_fake_mode_active():
+            wf = self.w_k_basis.to(torch.float64)
+            gram = torch.matmul(wf.transpose(-1, -2), wf)
+            eye = torch.eye(self.key_rank_r, device=self.device, dtype=torch.float64).unsqueeze(0)
+            if float((gram - eye).abs().max().item()) > 1.0e-3:
+                raise ValueError("w_k_basis columns must be orthonormal (max |W^T W - I| > 1e-3)")
+        self.k_anchor = (
+            torch.zeros((hkv, d), device=self.device, dtype=self.acc_dtype)
+            if k_anchor is None
+            else k_anchor.to(device=self.device, dtype=self.acc_dtype).contiguous()
+        )
+        if tuple(self.k_anchor.shape) != (hkv, d):
+            raise ValueError(f"k_anchor shape {tuple(self.k_anchor.shape)} != {(hkv, d)}")
+
+        z_acc = (b, hkv, n_nodes)
+        self.counts = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
+        self.k_min = torch.zeros((*z_acc, d), device=self.device, dtype=kv_dtype)
+        self.k_max = torch.zeros((*z_acc, d), device=self.device, dtype=kv_dtype)
+        self.k_mean = torch.zeros((*z_acc, d), device=self.device, dtype=self.acc_dtype)
+        self.v_sum = torch.zeros((*z_acc, d), device=self.device, dtype=self.acc_dtype)
+        self.radius = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
+        self.rho_perp = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
+        self.v_norm_max = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
+        self.kp_min = torch.zeros((*z_acc, self.key_rank_r), device=self.device, dtype=kv_dtype)
+        self.kp_max = torch.zeros((*z_acc, self.key_rank_r), device=self.device, dtype=kv_dtype)
+        self.r_par = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
+        self.r_perp = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
+        self.r_full = torch.zeros(z_acc, device=self.device, dtype=self.acc_dtype)
         self.r_proj_hi = torch.zeros(
             (b, hkv, max(1, self.n_cross_nodes), d, self.rank_r), device=self.device, dtype=self.proj_dtype
         )
+        m67_on = self.envelope_mode == "m67_m68"
+        self.pair_r = torch.zeros((*z_acc, d // 2) if m67_on else (0,), device=self.device, dtype=kv_dtype)
+        self.pair_rho = torch.zeros((*z_acc, d // 2) if m67_on else (0,), device=self.device, dtype=kv_dtype)
+        self.cov_proj = torch.zeros(
+            (*z_acc, _M68_SYM_DIM_V80) if m67_on else (0,), device=self.device, dtype=self.acc_dtype
+        )
+        self.var_perp = torch.zeros(z_acc if m67_on else (0,), device=self.device, dtype=self.acc_dtype)
         self.row_lens_t = torch.zeros((b,), device=self.device, dtype=torch.int64)
         self.row_leaves_t = torch.zeros((b,), device=self.device, dtype=torch.int64)
         self.host_row_lens: list[int] = [0] * b
@@ -323,12 +381,12 @@ class ProjectedDyadicStateV80:
 
     def reset(self) -> None:
         """Zero dynamic counters & tree buffers in place (preserves fixed orthonormal basis U)."""
-        self.counts.zero_()
-        self.rho_perp.zero_()
-        self.v_norm_max.zero_()
-        self.r_proj_hi.zero_()
-        self.row_lens_t.zero_()
-        self.row_leaves_t.zero_()
+        for buf in (
+            self.counts, self.rho_perp, self.v_norm_max, self.kp_min, self.kp_max, self.r_par, self.r_perp,
+            self.r_full, self.r_proj_hi, self.pair_r, self.pair_rho, self.cov_proj, self.var_perp,
+            self.row_lens_t, self.row_leaves_t,
+        ):
+            buf.zero_()
         self.host_row_lens = [0] * self.batch_size
         self.host_row_leaves = [0] * self.batch_size
 
@@ -412,6 +470,20 @@ class ProjectedDyadicStateV80:
         self.radius[:, :, p0:p1] = rad
         self.rho_perp[:, :, p0:p1] = rho_l
         self.v_norm_max[:, :, p0:p1] = vmax_l
+        kp_mn, kp_mx, rp_l, re_l, rf_l = compute_leaf_key_envelope_v80(
+            k_l, self.w_k_basis, self.k_anchor, box_dtype=self.kv_dtype, acc_dtype=self.acc_dtype
+        )
+        self.kp_min[:, :, p0:p1, :] = kp_mn
+        self.kp_max[:, :, p0:p1, :] = kp_mx
+        self.r_par[:, :, p0:p1] = rp_l
+        self.r_perp[:, :, p0:p1] = re_l
+        self.r_full[:, :, p0:p1] = rf_l
+        if self.envelope_mode == "m67_m68":
+            pr_l, prho_l, cov_l, vp_l = compute_leaf_m67_m68_stats_v80(
+                k_l, kmean, self.w_k_basis, box_dtype=self.kv_dtype, acc_dtype=self.acc_dtype
+            )
+            self.pair_r[:, :, p0:p1, :], self.pair_rho[:, :, p0:p1, :] = pr_l, prho_l
+            self.cov_proj[:, :, p0:p1, :], self.var_perp[:, :, p0:p1] = cov_l, vp_l
 
         if self.min_cross_level == 0 and self.n_cross_nodes > 0:
             r_l = torch.matmul(kc.transpose(-1, -2), vt_u)  # [B, H_kv, n_p, D, r]
@@ -462,6 +534,28 @@ class ProjectedDyadicStateV80:
         self.v_norm_max[:, :, dst0:dst1] = torch.maximum(
             self.v_norm_max.index_select(2, idx_l), self.v_norm_max.index_select(2, idx_r)
         )
+        kp_mn_p, kp_mx_p, rp_p, re_p, rf_p = merge_key_envelope_v80(
+            self.kp_min.index_select(2, idx_l), self.kp_min.index_select(2, idx_r),
+            self.kp_max.index_select(2, idx_l), self.kp_max.index_select(2, idx_r),
+            self.r_par.index_select(2, idx_l), self.r_par.index_select(2, idx_r),
+            self.r_perp.index_select(2, idx_l), self.r_perp.index_select(2, idx_r),
+            self.r_full.index_select(2, idx_l), self.r_full.index_select(2, idx_r),
+        )
+        self.kp_min[:, :, dst0:dst1, :] = kp_mn_p
+        self.kp_max[:, :, dst0:dst1, :] = kp_mx_p
+        self.r_par[:, :, dst0:dst1] = rp_p
+        self.r_perp[:, :, dst0:dst1] = re_p
+        self.r_full[:, :, dst0:dst1] = rf_p
+        if self.envelope_mode == "m67_m68":
+            pr_p, prho_p, cov_p, vp_p = merge_m67_m68_stats_v80(
+                self.pair_r.index_select(2, idx_l), self.pair_r.index_select(2, idx_r),
+                self.pair_rho.index_select(2, idx_l), self.pair_rho.index_select(2, idx_r),
+                self.cov_proj.index_select(2, idx_l), self.cov_proj.index_select(2, idx_r),
+                self.var_perp.index_select(2, idx_l), self.var_perp.index_select(2, idx_r),
+                dl, dr, nl, nr, self.w_k_basis, box_dtype=self.kv_dtype, acc_dtype=self.acc_dtype,
+            )
+            self.pair_r[:, :, dst0:dst1, :], self.pair_rho[:, :, dst0:dst1, :] = pr_p, prho_p
+            self.cov_proj[:, :, dst0:dst1, :], self.var_perp[:, :, dst0:dst1] = cov_p, vp_p
 
         if lvl == self.min_cross_level and self.n_cross_nodes > 0:
             span = self.page_size << lvl
@@ -491,8 +585,10 @@ class ProjectedDyadicStateV80:
     def nbytes(self) -> int:
         """Exact resident GPU tensor byte footprint of this layer state."""
         tensors = (
-            self.k_buf, self.v_buf, self.k_scale, self.v_scale, self.u_basis,
-            self.counts, self.k_min, self.k_max, self.k_mean, self.v_sum,
-            self.radius, self.rho_perp, self.v_norm_max, self.r_proj_hi, self.row_lens_t, self.row_leaves_t,
+            self.k_buf, self.v_buf, self.k_scale, self.v_scale, self.u_basis, self.w_k_basis, self.k_anchor,
+            self.counts, self.k_min, self.k_max, self.k_mean, self.v_sum, self.radius, self.rho_perp,
+            self.v_norm_max, self.kp_min, self.kp_max, self.r_par, self.r_perp, self.r_full,
+            self.pair_r, self.pair_rho, self.cov_proj, self.var_perp,
+            self.r_proj_hi, self.row_lens_t, self.row_leaves_t,
         )
         return sum(int(t.numel()) * int(t.element_size()) for t in tensors)

@@ -670,11 +670,216 @@ def test_spec_and_specs_schema_error_branches(tmp_path: Path) -> None:
         lambda d: d["native_mtp_kernel_ledgers"]["native_mtp_exact_constants"].__setitem__(
             "all_75_theorems_verified", False
         ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["zero_shot_dense_to_moe_m65_spec"].__setitem__(
+            "w8_qmax", 126
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["zero_shot_dense_to_moe_m65_spec"].pop(
+            "bitplane_radix", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["zero_shot_dense_to_moe_m65_spec"].__setitem__(
+            "master_theorem", "Chord.V80.ZeroShotDenseToMoEKLD.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"].__setitem__("adaptive_work_ledger", []),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["wide_cell_variance_cert_m63_spec"].__setitem__(
+            "k1_capacity_ledger_b4", []
+        ),
+        lambda d: d["declared_theorems"].remove("Chord.V80.ZeroShotDenseToMoEKLD.sevenBitPlaneCertified"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.ZeroShotDenseToMoEKLD.policyTuple65"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.RoPEEnvelopeAndTiltCert.policyTuple64"),
+        lambda d: (
+            d["chord_modules"].remove("Chord.ZeroShotDenseToMoEKLDV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.ZeroShotDenseToMoEKLDV80"),
+            d["chord_file_sha256"].pop("Chord/ZeroShotDenseToMoEKLDV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["horizon_parity_m66_spec"].__setitem__(
+            "frontier_1m_slots", 127
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["horizon_parity_m66_spec"].pop(
+            "roots_1m_bound", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["horizon_parity_m66_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["horizon_parity_m66_spec"].__setitem__(
+            "master_theorem", "Chord.V80.HorizonParity.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_66_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove("Chord.V80.HorizonParity.clippedMinimax66"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.HorizonParity.policyTuple66"),
+        lambda d: (
+            d["chord_modules"].remove("Chord.HorizonParityAndEnvelopeCertV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.HorizonParityAndEnvelopeCertV80"),
+            d["chord_file_sha256"].pop("Chord/HorizonParityAndEnvelopeCertV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rope_phase_invariant_m67_spec"].__setitem__(
+            "pair_width_and_chord_coeff", 3
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rope_phase_invariant_m67_spec"].pop(
+            "chord_crossover_den", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rope_phase_invariant_m67_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rope_phase_invariant_m67_spec"].__setitem__(
+            "master_theorem", "Chord.V80.RoPEPhaseInvariantRetrieval.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_67_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove("Chord.V80.RoPEPhaseInvariantRetrieval.U67_sound"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.RoPEPhaseInvariantRetrieval.policyTuple67"),
+        lambda d: (
+            d["chord_modules"].remove("Chord.RoPEPhaseInvariantRetrievalV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.RoPEPhaseInvariantRetrievalV80"),
+            d["chord_file_sha256"].pop("Chord/RoPEPhaseInvariantRetrievalV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["retrieval_budget_tail_m68_spec"].__setitem__(
+            "sharp_b_64", 63
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["retrieval_budget_tail_m68_spec"].pop(
+            "prec_hi_bits", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["retrieval_budget_tail_m68_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["retrieval_budget_tail_m68_spec"].__setitem__(
+            "master_theorem", "Chord.V80.RetrievalBudgetAndTailCert.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_68_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove("Chord.V80.RetrievalBudgetAndTailCert.Fits.tvExact"),
+        lambda d: d["declared_theorems"].remove("Chord.V80.Clos3BB.sevenClos3Bridge"),
+        lambda d: d["declared_theorems"].remove("Chord.V80.HadamardQuantAndResidentMegakernel.hubLowered53"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.RetrievalBudgetAndTailCert.policyTuple68"),
+        lambda d: (
+            d["chord_modules"].remove("Chord.RetrievalBudgetAndTailCertV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.RetrievalBudgetAndTailCertV80"),
+            d["chord_file_sha256"].pop("Chord/RetrievalBudgetAndTailCertV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["universal_hub_calibration_m69_spec"].__setitem__(
+            "certified_family_count", 7
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["universal_hub_calibration_m69_spec"].pop(
+            "hoeffding_mgf_denom", None
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["universal_hub_calibration_m69_spec"].__setitem__(
+            "extra_unexpected_key", 1
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["universal_hub_calibration_m69_spec"].__setitem__(
+            "master_theorem", "Chord.V80.UniversalHubCalibration.wrong"
+        ),
+        lambda d: d["attention_accuracy_scaling_law_ledgers"]["rule6_optimal_head_budget_spec"].__setitem__(
+            "fleet_53_to_69_master_theorems_verified", False
+        ),
+        lambda d: d["declared_theorems"].remove("Chord.V80.UniversalHubCalibration.eightCalibrationBridge"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.UniversalHubCalibration.policyTuple69"),
+        lambda d: (
+            d["chord_modules"].remove("Chord.UniversalHubCalibrationV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.UniversalHubCalibrationV80"),
+            d["chord_file_sha256"].pop("Chord/UniversalHubCalibrationV80.lean", None),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
     ):
         bad = copy.deepcopy(live)
         mut_fn(bad)
         with pytest.raises(ValueError):
             specs_schema.validate_specs_schema(bad)
+
+    # Gate 2 extended auditor independently rejects B3 catalogue/definition tampering
+    from scripts.check_lean_python_bridge_v80 import audit_v80_extended_ledgers
+
+    def _chk_strict(label: str, exp: Any, got: Any) -> None:
+        if exp != got:
+            raise AssertionError(f"{label}: {exp!r} != {got!r}")
+
+    def _check_strict(cond: bool, msg: str) -> None:
+        if not cond:
+            raise AssertionError(msg)
+
+    audit_v80_extended_ledgers(live, chk=_chk_strict, check_fn=_check_strict)
+    for g2_mut in (
+        lambda d: (
+            d["chord_modules"].remove("Chord.ZeroShotDenseToMoEKLDV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove("Chord.V80.ZeroShotDenseToMoEKLD.policyTuple65"),
+        lambda d: d["declared_definitions"].remove("Chord.V80.RoPEEnvelopeAndTiltCert.policyTuple64"),
+        lambda d: d["chord_file_sha256"].pop("Chord/ZeroShotDenseToMoEKLDV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "ZeroShotDenseToMoEKLDV80.lean", d["chord_file_sha256"].pop("Chord/ZeroShotDenseToMoEKLDV80.lean")
+        ),
+        lambda d: d["chord_file_sha256"].pop("Chord/RoPEEnvelopeAndTiltGainCertV80.lean", None),
+        lambda d: d["chord_file_sha256"].pop("Chord.lean", None),
+        lambda d: (
+            d["chord_modules"].remove("Chord.HorizonParityAndEnvelopeCertV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove("Chord.V80.HorizonParity.policyTuple66"),
+        lambda d: d["chord_file_sha256"].pop("Chord/HorizonParityAndEnvelopeCertV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "HorizonParityAndEnvelopeCertV80.lean",
+            d["chord_file_sha256"].pop("Chord/HorizonParityAndEnvelopeCertV80.lean"),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.RoPEPhaseInvariantRetrievalV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove("Chord.V80.RoPEPhaseInvariantRetrieval.policyTuple67"),
+        lambda d: d["chord_file_sha256"].pop("Chord/RoPEPhaseInvariantRetrievalV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "RoPEPhaseInvariantRetrievalV80.lean",
+            d["chord_file_sha256"].pop("Chord/RoPEPhaseInvariantRetrievalV80.lean"),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.RetrievalBudgetAndTailCertV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove("Chord.V80.RetrievalBudgetAndTailCert.policyTuple68"),
+        lambda d: d["declared_theorems"].remove("Chord.V80.Clos3BB.sevenClos3Bridge"),
+        lambda d: d["declared_theorems"].remove("Chord.V80.LoopedUniversalHub.sevenLoopedHubBridge"),
+        lambda d: d["chord_file_sha256"].pop("Chord/RetrievalBudgetAndTailCertV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "RetrievalBudgetAndTailCertV80.lean",
+            d["chord_file_sha256"].pop("Chord/RetrievalBudgetAndTailCertV80.lean"),
+        ),
+        lambda d: (
+            d["chord_modules"].remove("Chord.UniversalHubCalibrationV80"),
+            d.__setitem__("module_count", d["module_count"] - 1),
+        ),
+        lambda d: d["declared_definitions"].remove("Chord.V80.UniversalHubCalibration.policyTuple69"),
+        lambda d: d["declared_theorems"].remove("Chord.V80.UniversalHubCalibration.eightMixedWitness69"),
+        lambda d: d["chord_file_sha256"].pop("Chord/UniversalHubCalibrationV80.lean", None),
+        lambda d: d["chord_file_sha256"].__setitem__(
+            "UniversalHubCalibrationV80.lean",
+            d["chord_file_sha256"].pop("Chord/UniversalHubCalibrationV80.lean"),
+        ),
+    ):
+        bad_g2 = copy.deepcopy(live)
+        g2_mut(bad_g2)
+        with pytest.raises(AssertionError):
+            audit_v80_extended_ledgers(bad_g2, chk=_chk_strict, check_fn=_check_strict)
 
     # load_lean_certified_specs non-dict JSON & wrong schema_version & verify_hashes=False
     p_list = tmp_path / "list.json"
@@ -810,7 +1015,7 @@ def test_lean_bridge_discovery_prebuilt_and_error_branches(
             lean_bridge.call_lean_oracle_multi([{"op": "a", "cases": [{}]}], repo_root=tmp_path)
 
 
-def _make_synthetic_lake_repo(root: Path) -> None:
+def _make_synthetic_lake_repo(root: Path, *, extra_chord_mods: tuple[str, ...] = ()) -> None:
     """Build a minimal cryptographically valid synthetic Lake repo for provenance tests."""
     (root / "Chord").mkdir(parents=True)
     (root / "scripts").mkdir(parents=True)
@@ -822,19 +1027,27 @@ def _make_synthetic_lake_repo(root: Path) -> None:
     lake_bin.mkdir(parents=True)
 
     (root / "lakefile.toml").write_text('name = "chord"\n', encoding="utf-8")
-    (root / "Chord.lean").write_text("import Chord.Alpha\n", encoding="utf-8")
+    chord_imports = ["Chord.Alpha", *(f"Chord.{m}" for m in extra_chord_mods)]
+    (root / "Chord.lean").write_text("".join(f"import {m}\n" for m in chord_imports), encoding="utf-8")
     (root / "Chord" / "Alpha.lean").write_text(
         '/- block /- nested -/ -/\n-- line\ndef s := "a\\"b"\ndef c := \'\\\'\'\n',
         encoding="utf-8",
     )
-    (root / "scripts" / "ExportSpecs.lean").write_text("def main : IO Unit := pure ()\n", encoding="utf-8")
+    for m in extra_chord_mods:
+        (root / "Chord" / f"{m}.lean").write_text(f"def mod_{m} : Nat := 1\n", encoding="utf-8")
+    (root / "scripts" / "ExportSpecsV80Ext.lean").write_text("def extVal : Nat := 1\n", encoding="utf-8")
+    (root / "scripts" / "ExportSpecs.lean").write_text(
+        "import ExportSpecsV80Ext\ndef main : IO Unit := pure ()\n", encoding="utf-8"
+    )
     (root / "scripts" / "Oracle.lean").write_text("def main : IO Unit := pure ()\n", encoding="utf-8")
 
     # Precompute .olean bytes and importAllArts hashes
     mod_defs = [
         ("Chord.Alpha", root / "Chord" / "Alpha.lean", Path("Chord") / "Alpha", []),
-        ("Chord", root / "Chord.lean", Path("Chord"), ["Chord.Alpha"]),
-        ("ExportSpecs", root / "scripts" / "ExportSpecs.lean", Path("ExportSpecs"), []),
+        *((f"Chord.{m}", root / "Chord" / f"{m}.lean", Path("Chord") / m, []) for m in extra_chord_mods),
+        ("Chord", root / "Chord.lean", Path("Chord"), chord_imports),
+        ("ExportSpecsV80Ext", root / "scripts" / "ExportSpecsV80Ext.lean", Path("ExportSpecsV80Ext"), []),
+        ("ExportSpecs", root / "scripts" / "ExportSpecs.lean", Path("ExportSpecs"), ["ExportSpecsV80Ext"]),
         ("Oracle", root / "scripts" / "Oracle.lean", Path("Oracle"), []),
     ]
     imp_art: dict[str, str] = {}
@@ -848,7 +1061,7 @@ def _make_synthetic_lake_repo(root: Path) -> None:
         imp_art[mod_name] = f"{provenance.lean_mix_hash(provenance._LEAN_HASH_NIL, int(ol_h, 16)):016x}"
 
         c_out = None
-        if mod_name in ("ExportSpecs", "Oracle"):
+        if mod_name in ("ExportSpecsV80Ext", "ExportSpecs", "Oracle"):
             c_bytes = f"/* C {mod_name} */\n".encode()
             (lake_ir / f"{mod_name}.c").write_bytes(c_bytes)
             ch = provenance.lake_hash_bytes(c_bytes)
@@ -877,9 +1090,11 @@ def _make_synthetic_lake_repo(root: Path) -> None:
             json_strict.dumps_strict_rfc8259(tr), encoding="utf-8"
         )
 
-    for mod_name, exe_name in (("ExportSpecs", "chord_export_specs"), ("Oracle", "chord_oracle")):
+    co_hashes: dict[str, str] = {}
+    for mod_name in ("ExportSpecsV80Ext", "ExportSpecs", "Oracle"):
         co_bytes = f"OBJ:{mod_name}".encode()
         co_h = provenance.lake_hash_bytes(co_bytes)
+        co_hashes[mod_name] = co_h
         (lake_ir / f"{mod_name}.c.o.export").write_bytes(co_bytes)
         co_tr = {
             "synthetic": False,
@@ -890,15 +1105,20 @@ def _make_synthetic_lake_repo(root: Path) -> None:
             json_strict.dumps_strict_rfc8259(co_tr), encoding="utf-8"
         )
 
+    for mod_name, exe_name, link_mods in (
+        ("ExportSpecs", "chord_export_specs", ("ExportSpecs", "ExportSpecsV80Ext")),
+        ("Oracle", "chord_oracle", ("Oracle",)),
+    ):
         exe_bytes = f"#!/bin/sh\n# {exe_name}\n".encode()
         exe_h = provenance.lake_hash_bytes(exe_bytes)
         exe_p = lake_bin / exe_name
         exe_p.write_bytes(exe_bytes)
         exe_p.chmod(0o755)
         (lake_bin / f"{exe_name}.hash").write_text(exe_h + "\n", encoding="utf-8")
+        link_entries = [[f"ir/{lm}.c.o.export", co_hashes[lm]] for lm in link_mods]
         exe_tr = {
             "synthetic": False,
-            "inputs": [[f"{mod_name}:linkInfo", [["Module.moreLinkObjs", [["obj", co_h]]]]]],
+            "inputs": [[f"{mod_name}:linkInfo", [["Module.moreLinkObjs", link_entries]]]],
             "outputs": exe_h,
         }
         (lake_bin / f"{exe_name}.trace").write_text(
@@ -957,7 +1177,8 @@ def test_provenance_full_chain_and_tamper_matrix(tmp_path: Path) -> None:
     rep = provenance.verify_lean_build_provenance(
         repo_root=repo, verify_olean_bytes=True, verify_exe_binaries=True
     )
-    assert rep["verified"] is True and rep["modules_verified"] == 4
+    assert rep["verified"] is True and rep["modules_verified"] == 5
+    assert "ExportSpecsV80Ext" in rep["executables"]["chord_export_specs"]["extension_obj_hashes"]
     assert rep["executables"]["chord_oracle"]["exe_binary_bytes_verified"] is True
 
     # Unknown target_executables rejected
@@ -1181,6 +1402,83 @@ def test_provenance_tamper_error_branches(tmp_path: Path) -> None:
     (r_exeh / ".lake" / "build" / "bin" / "chord_oracle.hash").write_text("0" * 16, encoding="utf-8")
     with pytest.raises(ValueError, match=".hash mismatch"):
         provenance.verify_lean_build_provenance(repo_root=r_exeh)
+
+    # B2: Tamper ExportSpecs -> ExportSpecsV80Ext importAllArts AND compiled C -> obj -> exe linkInfo edges
+    r_ext_imp = _fresh("ext_imp_mismatch")
+    p = r_ext_imp / ".lake" / "build" / "lib" / "lean" / "ExportSpecs.trace"
+    tr = json.loads(p.read_text(encoding="utf-8"))
+    for e in tr["inputs"]:
+        if e[0] == "deps":
+            e[1][0][1][0][1] = "0" * 16
+    p.write_text(json.dumps(tr), encoding="utf-8")
+    with pytest.raises(ValueError, match="Transitive import mismatch in ExportSpecs -> ExportSpecsV80Ext"):
+        provenance.verify_lean_build_provenance(repo_root=r_ext_imp)
+
+    r_ext_c = _fresh("ext_c_mismatch")
+    (r_ext_c / ".lake" / "build" / "ir" / "ExportSpecsV80Ext.c").write_bytes(b"TAMPER_EXT_C")
+    with pytest.raises(ValueError, match="ExportSpecsV80Ext.c hash mismatch"):
+        provenance.verify_lean_build_provenance(repo_root=r_ext_c)
+
+    r_ext_link = _fresh("ext_link_mismatch")
+    p = r_ext_link / ".lake" / "build" / "bin" / "chord_export_specs.trace"
+    tr = json.loads(p.read_text(encoding="utf-8"))
+    tr["inputs"][0][1][0][1][1][1] = "0" * 16
+    p.write_text(json.dumps(tr), encoding="utf-8")
+    with pytest.raises(ValueError, match="linkInfo does not match"):
+        provenance.verify_lean_build_provenance(repo_root=r_ext_link)
+
+    r_nolink = _fresh("missing_link_objs")
+    p = r_nolink / ".lake" / "build" / "bin" / "chord_oracle.trace"
+    tr = json.loads(p.read_text(encoding="utf-8"))
+    tr["inputs"] = []
+    p.write_text(json.dumps(tr), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing Module.moreLinkObjs"):
+        provenance.verify_lean_build_provenance(repo_root=r_nolink)
+
+    # B2 R2: Deleting scripts/ExportSpecsV80Ext.lean while keeping .lake/build/ MUST fail closed!
+    r_del_ext = _fresh("deleted_ext_src")
+    (r_del_ext / "scripts" / "ExportSpecsV80Ext.lean").unlink()
+    with pytest.raises(ValueError, match="Missing Lean bridge script"):
+        provenance.verify_lean_build_provenance(repo_root=r_del_ext)
+
+    # B2 R2: Ghost ExportSpecs* import in ExportSpecs.trace MUST fail closed!
+    r_ghost_ext = _fresh("ghost_ext_trace")
+    p = r_ghost_ext / ".lake" / "build" / "lib" / "lean" / "ExportSpecs.trace"
+    tr = json.loads(p.read_text(encoding="utf-8"))
+    for e in tr["inputs"]:
+        if e[0] == "deps":
+            e[1][0][1].append(["ExportSpecsGhost:importAllArts", "0" * 16])
+    p.write_text(json.dumps(tr), encoding="utf-8")
+    with pytest.raises(ValueError, match="Transitive import mismatch in ExportSpecs -> ExportSpecsGhost"):
+        provenance.verify_lean_build_provenance(repo_root=r_ghost_ext)
+
+    # B1: Deleting a Chord/*.lean module imported by Chord.lean while keeping .lake/build/ MUST fail closed!
+    r_del_chord = tmp_path / "m_deleted_chord_src"
+    _make_synthetic_lake_repo(r_del_chord, extra_chord_mods=("Beta",))
+    (r_del_chord / "Chord" / "Beta.lean").unlink()
+    with pytest.raises(ValueError, match="Transitive import mismatch in Chord -> Chord.Beta"):
+        provenance.verify_lean_build_provenance(repo_root=r_del_chord)
+
+    # B1: Even if Chord.Beta:importAllArts is also stripped from Chord.trace, direct-import check MUST fail closed!
+    p_chord_tr = r_del_chord / ".lake" / "build" / "lib" / "lean" / "Chord.trace"
+    tr = json.loads(p_chord_tr.read_text(encoding="utf-8"))
+    for e in tr["inputs"]:
+        if e[0] == "deps":
+            e[1][0][1] = [x for x in e[1][0][1] if x[0] != "Chord.Beta:importAllArts"]
+    p_chord_tr.write_text(json.dumps(tr), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"missing importAllArts for direct imports.*Chord\.Beta"):
+        provenance.verify_lean_build_provenance(repo_root=r_del_chord)
+
+    # B1: Ghost Chord.MissingLocalModule:importAllArts in Chord.trace MUST fail closed!
+    r_ghost_chord = _fresh("ghost_chord_trace")
+    p = r_ghost_chord / ".lake" / "build" / "lib" / "lean" / "Chord.trace"
+    tr = json.loads(p.read_text(encoding="utf-8"))
+    for e in tr["inputs"]:
+        if e[0] == "deps":
+            e[1][0][1].append(["Chord.MissingLocalModule:importAllArts", "0" * 16])
+    p.write_text(json.dumps(tr), encoding="utf-8")
+    with pytest.raises(ValueError, match="Transitive import mismatch in Chord -> Chord.MissingLocalModule"):
+        provenance.verify_lean_build_provenance(repo_root=r_ghost_chord)
 
 
 def test_run_provenance_git_manifest_splits_and_validation(

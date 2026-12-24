@@ -358,9 +358,9 @@ def test_megakernel_ops_mocked_cuda_and_graph_runner(monkeypatch: pytest.MonkeyP
 
     def _fake_launch_a(*args: Any) -> None:
         launched["a"] += 1
-        row_lens = args[24]
-        h_mid = args[28]
-        t_new = int(args[37])
+        row_lens = args[31]
+        h_mid = args[35]
+        t_new = int(args[44])
         row_lens.add_(t_new)
         h_mid.copy_(args[0].reshape_as(h_mid))
 

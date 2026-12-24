@@ -52,7 +52,8 @@ class IncrementalLayerTreeStateV80:
         self.batch_size, self.num_kv_heads = int(batch_size), int(num_kv_heads)
         self.head_dim, self.max_seq_len = int(head_dim), int(max_seq_len)
         self.sink_len, self.page_size, self.min_cross_level = int(sink_len), int(page_size), int(min_cross_level)
-        self.rope_theta = float(rope_theta)
+        self.rope_theta, self._m67_epoch = float(rope_theta), 0
+        self._rope_spec = (rope_inv_freq, float(partial_rotary_factor), bool(rope_interleaved))
         if self.batch_size < 1 or self.num_kv_heads < 1 or self.head_dim < 1 or self.max_seq_len < 1:
             raise ValueError("batch_size, num_kv_heads, head_dim, and max_seq_len must all be >= 1")
         if self.page_size < 1 or (self.page_size & (self.page_size - 1)) != 0:
@@ -135,6 +136,7 @@ class IncrementalLayerTreeStateV80:
         self.host_row_lens, self.host_row_leaves = [0] * self.batch_size, [0] * self.batch_size
         self.row_lens_t.zero_()
         self.row_leaves_t.zero_()
+        self._m67_epoch += 1
 
     def _compute_leaf_range(self, row_slice: slice, p0: int, p1: int) -> None:
         """Compute exact leaf metadata (and ``c_cent_hi`` if ``min_cross_level == 0``) for pages ``[p0, p1)``."""
@@ -519,6 +521,7 @@ class IncrementalLayerTreeStateV80:
         self.host_row_lens, self.host_row_leaves = list(snap["host_row_lens"]), old_leaves
         self.row_lens_t.copy_(snap["row_lens_t"])
         self.row_leaves_t.copy_(snap["row_leaves_t"])
+        self._m67_epoch += 1
 
 
 class IncrementalDyadicBridgeCacheV80:

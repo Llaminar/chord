@@ -1857,3 +1857,300 @@ def test_lever1_per_slot_cv_sinkhorn_and_shared_absorption_v80() -> None:
                 torch.empty((d_m, f_dim), dtype=torch.bfloat16),
             )
     assert violations == [] and af["shared_down_weight"].is_cuda
+
+
+def test_lever1_fp32_cv_and_single_ozaki_fp64_refit_v80(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify FP32 warm-started inner CV grid + deferred single exact Ozaki FP64 refit per chunk (16x fewer FP64)."""
+    import chord_v80.qwen4_moe_transpile.moe_merge_solvers as solvers_mod
+    from chord_v80.qwen4_moe_transpile.moe_merge_solvers import (
+        absorb_shared_down_residual_v80,
+        batched_pcg_spd_solve_v80,
+        batched_spd_solve_f64_v80,
+        merge_logical_experts_coactivation_v80,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(202693)
+    xm = torch.randn((3, 12, 12), generator=gen, dtype=torch.float64)
+    a_spd = torch.bmm(xm, xm.transpose(1, 2)) + 1.5 * torch.eye(12, dtype=torch.float64).unsqueeze(0)
+    rhs = torch.randn((3, 12, 5), generator=gen, dtype=torch.float64)
+    sol_chol = batched_spd_solve_f64_v80(a_spd, rhs)
+    sol_f32 = batched_pcg_spd_solve_v80(a_spd.to(torch.float32), rhs.to(torch.float32), steps=20, dtype=torch.float32)
+    sol_ws = batched_pcg_spd_solve_v80(
+        a_spd.to(torch.float32), rhs.to(torch.float32), steps=8, dtype=torch.float32, x_init=sol_f32
+    )
+    assert float((sol_chol - sol_f32.to(torch.float64)).abs().max().item()) < 5.0e-5
+    assert float((sol_chol - sol_ws.to(torch.float64)).abs().max().item()) < 1.0e-5
+
+    # Spy batched_slot_ridge_f64_v80: must be called ONCE per 8-slot chunk (not 16x!) and ONCE in shared absorb.
+    f64_calls: list[tuple[int, int, int]] = []
+    orig_f64 = solvers_mod.batched_slot_ridge_f64_v80
+
+    def _spy_f64(phi_c: torch.Tensor, y_c: torch.Tensor, d0_c: torch.Tensor, lam_c: torch.Tensor) -> torch.Tensor:
+        f64_calls.append((int(phi_c.shape[0]), int(phi_c.shape[1]), int(phi_c.shape[2])))
+        return orig_f64(phi_c, y_c, d0_c, lam_c)
+
+    monkeypatch.setattr(solvers_mod, "batched_slot_ridge_f64_v80", _spy_f64)
+    e_log, e_phys, f_dim, d_m, top_k = 16, 10, 8, 12, 4
+    gu = torch.randn((e_log, 2 * f_dim, d_m), generator=gen, dtype=torch.float32) * 0.25
+    dn = torch.randn((e_log, d_m, f_dim), generator=gen, dtype=torch.float32) * 0.25
+    # Test BOTH dual (N_tr = 6 <= f=8) and primal (N_tr = 24 > f=8) CV paths.
+    for n_tok in (8, 32):
+        f64_calls.clear()
+        x_cal = torch.randn((n_tok, d_m), generator=gen, dtype=torch.float32)
+        logits = torch.randn((n_tok, e_log), generator=gen, dtype=torch.float32)
+        w_t, ids_t = torch.topk(torch.softmax(logits, dim=-1), k=top_k, dim=-1, sorted=True)
+        w_t = w_t / w_t.sum(dim=-1, keepdim=True)
+        rep = merge_logical_experts_coactivation_v80(gu, dn, x_cal, ids_t, w_t, num_physical=e_phys)
+        assert f64_calls == [(8, n_tok, f_dim), (2, n_tok, f_dim)]
+        assert rep["val_rel_routed_l2_error"] >= 0.0
+
+        f64_calls.clear()
+        sh_g = torch.randn((1, d_m), generator=gen, dtype=torch.float32) * 0.2
+        sh_gu = torch.randn((2 * f_dim, d_m), generator=gen, dtype=torch.float32) * 0.2
+        sh_dn = torch.randn((d_m, f_dim), generator=gen, dtype=torch.float32) * 0.2
+        res_abs = absorb_shared_down_residual_v80(
+            x_cal, torch.randn((n_tok, d_m), generator=gen, dtype=torch.float32), sh_g, sh_gu, sh_dn
+        )
+        assert f64_calls == [(1, n_tok, f_dim)]
+        assert res_abs["val_err_after"] <= res_abs["val_err_before"] + 1.0e-12
+
+
+def test_student_checkpoint_save_load_and_cli_roundtrip_v80(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bit-exact pre-/post-O6 student .pt persistence, external HF PLE reload, error paths & CLI flags."""
+    import json
+
+    import chord_v80.qwen4_moe_transpile.cli as cli_mod
+    import chord_v80.qwen4_moe_transpile.student_checkpoint as ckpt_mod
+    from chord_v80.qwen4_moe_transpile import (
+        STUDENT_CHECKPOINT_FORMAT_V80,
+        AdaptedLogicalMoEV80,
+        FastQwen4DecodeEngineV80,
+        build_mini_qwen4_config_v80,
+        build_mini_qwen4_teacher_v80,
+        build_option_c_student_streaming_v80,
+        load_qwen4_student_checkpoint_v80,
+        main_qwen4_moe_transpile_v80,
+        run_loaded_student_checkpoint_v80,
+        run_safetensors_dir_transpile_v80,
+        run_selective_o6_healing_v80,
+        save_qwen4_student_checkpoint_v80,
+        write_safetensors_file_v80,
+    )
+
+    cfg = build_mini_qwen4_config_v80()
+    teacher = build_mini_qwen4_teacher_v80(cfg, seed=202694, device="cpu", dtype=torch.bfloat16)
+    gen = torch.Generator(device="cpu").manual_seed(202695)
+    cal_ids = torch.randint(0, cfg.vocab_size, (2, 12), generator=gen, dtype=torch.int64)
+    ev_ids = torch.randint(0, cfg.vocab_size, (2, 12), generator=gen, dtype=torch.int64)
+    built = build_option_c_student_streaming_v80(teacher, cal_ids, quantize_w8=True, enforce_admission=True)
+    student = built["student"]
+
+    # 1. Pre-O6 inline roundtrip: bit-exact logits, hidden & MTP draft logits.
+    pre_pt = tmp_path / "student_pre.pt"
+    sv_pre = save_qwen4_student_checkpoint_v80(student, pre_pt, metadata={"stage": "pre_o6"})
+    assert sv_pre["format_version"] == STUDENT_CHECKPOINT_FORMAT_V80 and sv_pre["ple_backing_inline"] is True
+    assert sv_pre["adapted_layer_count"] == 0 and sv_pre["size_bytes"] > 0
+    re_pre, info_pre = load_qwen4_student_checkpoint_v80(pre_pt, device="cpu")
+    assert info_pre["metadata"]["stage"] == "pre_o6" and info_pre["adapted_layer_count"] == 0
+    with torch.no_grad():
+        o0, o1 = student(ev_ids), re_pre(ev_ids)
+        assert float((o0["logits"].float() - o1["logits"].float()).abs().max().item()) == 0.0
+        assert float((o0["hidden"].float() - o1["hidden"].float()).abs().max().item()) == 0.0
+        m0 = student.draft_mtp(o0["hidden"][:, :-1, :], ev_ids[:, 1:])
+        m1 = re_pre.draft_mtp(o1["hidden"][:, :-1, :], ev_ids[:, 1:])
+        assert float((m0["draft_logits"].float() - m1["draft_logits"].float()).abs().max().item()) == 0.0
+
+    # 2. Post-O6 (with main + MTP AdaptedLogicalMoEV80) roundtrip + FastQwen4DecodeEngineV80 exact parity.
+    run_selective_o6_healing_v80(student, teacher, cal_ids, ev_ids, steps=1, lr=1.0e-3, rollback_safe=False)
+    assert student.mtp_block is not None
+    student.mtp_block.moe_block = AdaptedLogicalMoEV80(student.mtp_block.moe_block, rank=2, num_adapted_slots=2)
+    post_pt = tmp_path / "student_post_o6.pt"
+    sv_post = save_qwen4_student_checkpoint_v80(student, post_pt)
+    assert sv_post["adapted_layer_count"] == cfg.num_hidden_layers
+    re_post, info_post = load_qwen4_student_checkpoint_v80(post_pt, device="cpu")
+    assert info_post["adapted_layer_count"] == cfg.num_hidden_layers
+    assert isinstance(re_post.mtp_block.moe_block, AdaptedLogicalMoEV80)
+    with torch.no_grad():
+        p0, p1 = student(ev_ids), re_post(ev_ids)
+        assert float((p0["logits"].float() - p1["logits"].float()).abs().max().item()) == 0.0
+        eng0 = FastQwen4DecodeEngineV80(student, batch_size=1, max_ctx=32, enable_cuda_graph=False)
+        eng1 = FastQwen4DecodeEngineV80(re_post, batch_size=1, max_ctx=32, enable_cuda_graph=False)
+        g0 = eng0.generate_greedy_tokens(ev_ids[:1, :6], eos_ids=set(), max_new_tokens=4)
+        g1 = eng1.generate_greedy_tokens(ev_ids[:1, :6], eos_ids=set(), max_new_tokens=4)
+        assert g0["generated_token_ids"] == g1["generated_token_ids"]
+
+    # 3. External HF safetensors PLE reference (save_ple_backing=False -> zero 41GB duplication!).
+    hf_ple_dir = tmp_path / "hf_ple_src"
+    hf_ple_dir.mkdir()
+    write_safetensors_file_v80(
+        hf_ple_dir / "model.safetensors",
+        {
+            "model.layers.1.ple.ple_embedding.layer_multipliers": student.ple_layer_multipliers,
+            "model.layers.1.ple.ple_embedding.ngram_heads_offsets": student.ple_ngram_heads_offsets,
+            "model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": student.ple_ngram_heads_vocab_sizes,
+            "model.layers.1.ple.ple_embedding.ngram_embedding.weight": student.ple_table.backing_table,
+        },
+    )
+    ext_pt = tmp_path / "student_ext_ple.pt"
+    orig_hot = student.ple_table.hot_rows.clone()
+    orig_logits_ext = student(ev_ids)["logits"].float().clone()
+    sv_ext = save_qwen4_student_checkpoint_v80(
+        student, ext_pt, source_checkpoint_dir=hf_ple_dir, save_ple_backing=False, release_student=True
+    )
+    assert sv_ext["ple_backing_inline"] is False and sv_ext["hot_rows_omitted"] is True
+    assert int(student.ple_table.backing_table.shape[0]) == 0
+    raw_ext_check = torch.load(ext_pt, map_location="cpu", weights_only=True)
+    assert "ple_table.hot_rows" not in raw_ext_check["state_dict"]
+    re_ext, info_ext = load_qwen4_student_checkpoint_v80(ext_pt, device="cpu")
+    assert info_ext["ple_backing_inline"] is False and info_ext["hot_rows_omitted"] is True
+    assert float((re_ext.ple_table.hot_rows.float() - orig_hot.float()).abs().max().item()) == 0.0
+    with torch.no_grad():
+        assert float((orig_logits_ext - re_ext(ev_ids)["logits"].float()).abs().max().item()) == 0.0
+    # Empty hot-row reconstruction branch & fail-closed state_dict mismatch branch.
+    ckpt_mod._reconstruct_hot_ple_rows_v80(
+        re_ext.ple_table.backing_table,
+        torch.full((int(re_ext.ple_table.backing_table.shape[0]),), -1, dtype=torch.int32),
+        torch.empty((0, int(re_ext.ple_table.backing_table.shape[1])), dtype=re_ext.ple_table.hot_rows.dtype),
+    )
+    bad_sd = tmp_path / "bad_sd.pt"
+    raw_sd = torch.load(pre_pt, map_location="cpu", weights_only=True)
+    raw_sd["state_dict"]["unexpected_key"] = torch.zeros(1)
+    torch.save(raw_sd, bad_sd)
+    with pytest.raises(RuntimeError, match="State dict mismatch"):
+        load_qwen4_student_checkpoint_v80(bad_sd)
+
+    # 4. Fail-closed error branches & helper edge cases.
+    with pytest.raises(TypeError, match="Qwen4OptionCModelV80"):
+        save_qwen4_student_checkpoint_v80(object(), tmp_path / "bad.pt")  # type: ignore[arg-type]
+    with pytest.raises(FileNotFoundError, match="not found"):
+        load_qwen4_student_checkpoint_v80(tmp_path / "missing.pt")
+    bad_fmt = tmp_path / "bad_fmt.pt"
+    torch.save({"format_version": "wrong"}, bad_fmt)
+    with pytest.raises(ValueError, match="Unsupported"):
+        load_qwen4_student_checkpoint_v80(bad_fmt)
+    bad_inline = tmp_path / "bad_inline.pt"
+    raw_in = torch.load(pre_pt, map_location="cpu", weights_only=True)
+    raw_in["ple_backing_table"] = None
+    torch.save(raw_in, bad_inline)
+    with pytest.raises(ValueError, match="missing ple_backing_table"):
+        load_qwen4_student_checkpoint_v80(bad_inline)
+    bad_ext = tmp_path / "bad_ext.pt"
+    raw_ex = torch.load(ext_pt, map_location="cpu", weights_only=True)
+    raw_ex["ple_meta"]["source_checkpoint_dir"] = None
+    torch.save(raw_ex, bad_ext)
+    with pytest.raises(ValueError, match="External PLE backing"):
+        load_qwen4_student_checkpoint_v80(bad_ext)
+    bad_shape = tmp_path / "bad_shape.pt"
+    raw_sh = torch.load(pre_pt, map_location="cpu", weights_only=True)
+    raw_sh["ple_meta"]["backing_shape"] = [1, 1]
+    torch.save(raw_sh, bad_shape)
+    with pytest.raises(ValueError, match="PLE backing mismatch"):
+        load_qwen4_student_checkpoint_v80(bad_shape)
+    no_qsa = type("_NoQSA", (), {"layers": []})()
+    assert ckpt_mod._extract_max_head_budget_v80(no_qsa) is None  # type: ignore[arg-type]
+
+    # 5. CLI --smoke --save-student-pt -> --load-student-pt (--bench-decode + --real-text-eval + mocked CUDA stats).
+    cli_pt, j_sm, j_ld = tmp_path / "cli_smoke.pt", tmp_path / "sm.json", tmp_path / "ld.json"
+    assert (
+        main_qwen4_moe_transpile_v80(
+            ["--smoke", "--heal-steps", "1", "--save-student-pt", str(cli_pt), "--output-json", str(j_sm)]
+        )
+        == 0
+    )
+    assert json.loads(j_sm.read_text(encoding="utf-8"))["saved_student_pt"]["path"] == str(cli_pt)
+    assert (
+        main_qwen4_moe_transpile_v80(
+            ["--load-student-pt", str(cli_pt), "--device", "cpu", "--bench-decode", "--output-json", str(j_ld)]
+        )
+        == 0
+    )
+    ld_rep = json.loads(j_ld.read_text(encoding="utf-8"))
+    assert ld_rep["ok"] is True and ld_rep["fast_decode_benchmark"] is not None
+
+    class _MiniTok:
+        eos_token_id = cfg.eos_token_id
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [((ord(c) + i) % cfg.vocab_size) for i, c in enumerate(text[:8])] or [1]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return " ".join(str(x) for x in ids)
+
+    rep_rt = run_loaded_student_checkpoint_v80(
+        cli_pt,
+        model_id="synthetic://mini",
+        device="cpu",
+        real_text_eval=True,
+        gen_max_new_tokens=3,
+        use_fast_decode=True,
+        bench_decode=False,
+        load_tokenizer_fn=lambda _p, _m: _MiniTok(),
+        resolve_eos_fn=cli_mod._resolve_dynamic_eos_ids_v80,
+        generate_samples_fn=cli_mod.generate_greedy_samples_v80,
+    )
+    assert rep_rt["ok"] is True and rep_rt["greedy_samples"] is not None and len(rep_rt["greedy_samples"]) >= 1
+
+    # Mock CUDA peak-memory path in run_loaded_student_checkpoint_v80 + CLI --live-hf --save-student-pt plumbing.
+    cuda_resets: list[object] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(ckpt_mod.torch.cuda, "reset_peak_memory_stats", cuda_resets.append)
+        mp.setattr(ckpt_mod.torch.cuda, "max_memory_allocated", lambda _d: 8192)
+        mp.setattr(
+            ckpt_mod,
+            "load_qwen4_student_checkpoint_v80",
+            lambda p, **_k: (re_pre, {"path": str(p), "metadata": {"synthetic_verification_only": True}}),
+        )
+        rep_cu = run_loaded_student_checkpoint_v80(
+            cli_pt,
+            model_id="synthetic://mini",
+            device="cuda",
+            tokenizer=_MiniTok(),
+            real_text_eval=True,
+            gen_max_new_tokens=2,
+            load_tokenizer_fn=lambda _p, _m: _MiniTok(),
+            resolve_eos_fn=cli_mod._resolve_dynamic_eos_ids_v80,
+            generate_samples_fn=lambda *_a, **_k: [{"generated_tokens": 2}],
+        )
+        assert rep_cu["peak_vram_bytes"] == 8192 and len(cuda_resets) == 1
+
+        cap_live: list[dict[str, object]] = []
+        mp.setattr(cli_mod, "run_live_hf_qwen4_transpile_v80", lambda **kw: cap_live.append(kw) or {"ok": True})
+        assert main_qwen4_moe_transpile_v80(["--live-hf", "--save-student-pt", str(cli_pt)]) == 0
+        assert cap_live[-1]["save_student_pt"] == str(cli_pt)
+        mp.setattr(cli_mod, "run_loaded_student_checkpoint_v80", lambda *_a, **_k: {"ok": False})
+        assert main_qwen4_moe_transpile_v80(["--load-student-pt", str(cli_pt)]) == 1
+
+        # Verify run_safetensors_dir_transpile_v80 save_student_pt forwarding.
+        mp.setattr(cli_mod.Qwen4OptionCConfigV80, "from_hf_config_json", classmethod(lambda _c, _p: cfg))
+        mp.setattr(
+            cli_mod,
+            "stream_transpile_hf_safetensors_v80",
+            lambda *_a, **_k: {
+                "ok": True,
+                "student": re_pre,
+                "slot_allocation": {"slot_allocation": list(re_pre.main_slot_schedule)},
+                "head_budget_manifest": {},
+                "ple_prefetch_cert": {},
+                "mtp_transpiled": True,
+                "mtp_tensors_supplied": 0,
+                "mtp_tensors_consumed": 0,
+                "post_build_kl": 0.1,
+                "post_build_greedy_agreement": 0.9,
+                "cascade_pass4": True,
+                "shared_absorbed_layers": 0,
+                "selective_o6_healing": None,
+            },
+        )
+        sf_pt, sf_json = tmp_path / "sf_saved.pt", tmp_path / "sf_saved.json"
+        pre_written: list[bool] = []
+        orig_save = cli_mod.save_qwen4_student_checkpoint_v80
+
+        def _spy_save(*a: object, **kw: object) -> dict[str, object]:
+            pre_written.append(sf_json.is_file() and json.loads(sf_json.read_text(encoding="utf-8"))["ok"] is True)
+            return orig_save(*a, **kw)  # type: ignore[arg-type]
+
+        mp.setattr(cli_mod, "save_qwen4_student_checkpoint_v80", _spy_save)
+        rep_sf = run_safetensors_dir_transpile_v80(tmp_path, device="cpu", output_json=sf_json, save_student_pt=sf_pt)
+        assert pre_written == [True]
+        assert rep_sf["saved_student_pt"]["path"] == str(sf_pt) and sf_pt.is_file()
+        assert json.loads(sf_json.read_text(encoding="utf-8"))["saved_student_pt"]["path"] == str(sf_pt)

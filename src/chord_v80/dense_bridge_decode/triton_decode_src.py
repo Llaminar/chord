@@ -183,13 +183,19 @@ def _triton_decode_phase23_kernel(
             bx_f = tl.load(CBARX_ptr + cl_base + fi).to(tl.float32)
             cal_f = tl.load(CCAL_ptr + cl_base + fi).to(tl.float32)
 
-            # Lean Module #64 Zero-Slack Surrogate + Sharp Convex Tilt beta_u(1/64) + spread64 (w_i >= 1/64 > 0)
+            # Lean Module #66 Zero-Slack Surrogate + Clipped Secant-Minimax Tilt b* = min(b64, sec66(-a_eff, h))
             narrow_boost = tl.where(d_f <= 1.0, (d_f * d_f) * 0.0625, 0.0)
             m_g = bx_f + narrow_boost + cal_f
             a_raw = tl.maximum(bx_f - lo_f, 0.0)
-            a_dual = tl.maximum(n_g - 1.0, 0.0) * tl.maximum(d_f - a_raw, 0.0)
-            a_eff = tl.minimum(a_raw, a_dual)
-            beta_f = 1.0 / tl.maximum(1.0, (64.0 / 63.0) * a_eff)
+            h_raw = tl.maximum(d_f - a_raw, 0.0)
+            a_eff = tl.minimum(a_raw, tl.maximum(n_g - 1.0, 0.0) * h_raw)
+            b64_f = 1.0 / tl.maximum(1.0, (64.0 / 63.0) * a_eff)
+            sum_ah = a_eff + h_raw
+            e_d = tl.exp(-sum_ah)
+            sec_num = tl.where(sum_ah > 1.0e-4, 1.0 - e_d, sum_ah * (1.0 - 0.5 * sum_ah))
+            sec_den = h_raw * e_d + a_eff
+            sec_f = tl.where((a_eff > 1.0e-12) & (h_raw > 1.0e-12), sec_num / tl.maximum(sec_den, 1.0e-30), b64_f)
+            beta_f = tl.minimum(b64_f, sec_f)
             wz_g = n_g
             wv_g = v_g
 

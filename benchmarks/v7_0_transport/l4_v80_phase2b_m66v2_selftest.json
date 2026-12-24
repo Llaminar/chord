@@ -1,0 +1,48 @@
+{
+  "self_test": {
+    "device": "NVIDIA L4",
+    "max_regs": 80,
+    "checks": {
+      "bf16_exact_fastpath": {
+        "prefill_max_abs_diff": 0.03125,
+        "tree_kmean_max_abs_diff": 0.0,
+        "tree_rproj_max_abs_diff": 0.00017255544662475586,
+        "tree_vnorm_max_abs_diff": 0.0,
+        "decode_graph_max_abs_diff": 0.015625,
+        "prefill_launches_per_layer": 2,
+        "decode_launches_per_layer": 2,
+        "pass": true
+      },
+      "bf16_force_sparse_m63": {
+        "prefill_max_abs_diff": 0.03125,
+        "tree_kmean_max_abs_diff": 0.0,
+        "tree_rproj_max_abs_diff": 0.00017255544662475586,
+        "tree_vnorm_max_abs_diff": 0.0,
+        "decode_graph_max_abs_diff": 0.015625,
+        "prefill_launches_per_layer": 2,
+        "decode_launches_per_layer": 2,
+        "pass": true
+      },
+      "bf16_force_sparse_rule6_per_head": {
+        "prefill_max_abs_diff": 0.03125,
+        "tree_kmean_max_abs_diff": 0.0,
+        "tree_rproj_max_abs_diff": 0.00017255544662475586,
+        "tree_vnorm_max_abs_diff": 0.0,
+        "decode_graph_max_abs_diff": 0.015625,
+        "prefill_launches_per_layer": 2,
+        "decode_launches_per_layer": 2,
+        "pass": true
+      },
+      "int8_kv_exact": {
+        "prefill_max_abs_diff": 0.03125,
+        "tree_kmean_max_abs_diff": 0.0027208924293518066,
+        "tree_rproj_max_abs_diff": 0.0313570499420166,
+        "tree_vnorm_max_abs_diff": 0.008763313293457031,
+        "decode_graph_max_abs_diff": 0.015625,
+        "prefill_launches_per_layer": 2,
+        "decode_launches_per_layer": 2,
+        "pass": true
+      }
+    }
+  }
+}

@@ -126,7 +126,7 @@ def test_sm89_zero_register_spills_and_ptx_barriers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("TRITON_INTERPRET", "0")
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
     assert hashlib.sha256(TRITON_DECODE_KERNEL_SRC.encode("utf-8")).hexdigest() == (
-        "d0879a5fcbb334120a3b9307c5e37ff3f1328c30a1ec98c67cc51dbcd409a222"
+        "a2f2089d74bdaea6138681bd53f68ccc3ec25462a6a4fe6bb066c9ead3a8bd40"
     )
     ptxas = next(pathlib.Path(triton.__file__).parent.rglob("ptxas"), None)
     assert ptxas is not None
@@ -291,8 +291,8 @@ def test_sm89_zero_register_spills_and_ptx_barriers(monkeypatch: pytest.MonkeyPa
 def test_triton_guards_launchers_and_dispatch_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
     """In-process branch coverage for guards, loaders, strided slices, lvl_top validation, and cache/frontier hooks."""
     assert frontier_workspace_dims_v80(12, 0, 2) == (16, 12, 16)
-    assert frontier_workspace_dims_v80(12, 32, 2) == (64, 32, 32)
-    assert frontier_workspace_dims_v80(12, 64, 2) == (128, 32, 32)
+    assert frontier_workspace_dims_v80(12, 32, 2) == (64, 42, 64)
+    assert frontier_workspace_dims_v80(12, 64, 2) == (128, 42, 64)
 
     t_cpu = torch.zeros((1, 1, 1, 64), dtype=torch.float32)
     monkeypatch.setenv("TRITON_INTERPRET", "0")

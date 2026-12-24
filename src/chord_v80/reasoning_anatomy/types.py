@@ -37,6 +37,25 @@ CANONICAL_POPULATIONS_V80: tuple[str, ...] = (
     "P_wt2",
 )
 
+_DECODE_LOGIT_DTYPE_MAP: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+}
+
+
+def resolve_decode_logit_dtype_v80(spec: str | torch.dtype) -> torch.dtype:
+    """Validate and resolve ``decode_logit_dtype`` name or ``torch.dtype`` to an allowed floating dtype."""
+    if isinstance(spec, torch.dtype):
+        if spec in _DECODE_LOGIT_DTYPE_MAP.values():
+            return spec
+        raise ValueError(f"Unsupported decode_logit_dtype {spec!r}; expected bfloat16/float16/float32/float64")
+    key = str(spec).strip().lower()
+    if key in _DECODE_LOGIT_DTYPE_MAP:
+        return _DECODE_LOGIT_DTYPE_MAP[key]
+    raise ValueError(f"Unsupported decode_logit_dtype {spec!r}; expected bfloat16/float16/float32/float64")
+
 
 @dataclass(frozen=True)
 class ReasoningObservatoryConfigV80:
@@ -51,6 +70,7 @@ class ReasoningObservatoryConfigV80:
     seed: int = 20260801
     use_cuda_graph: bool = True
     early_stop_check_every: int = 0
+    decode_logit_dtype: str = "float32"
     pivot_neighborhood: int = 2
     max_surgical_pivots: int | None = None
     explicit_budgets: tuple[int, ...] | None = None
@@ -74,6 +94,7 @@ class ReasoningObservatoryConfigV80:
             raise ValueError("max_surgical_pivots must be None or >= 1")
         if not self.grassmann_ks or any(k < 1 for k in self.grassmann_ks):
             raise ValueError(f"grassmann_ks must contain positive ints, got {self.grassmann_ks!r}")
+        resolve_decode_logit_dtype_v80(self.decode_logit_dtype)
 
     @property
     def budgets(self) -> tuple[int, ...]:
@@ -94,6 +115,7 @@ class ReasoningObservatoryConfigV80:
             "seed": int(self.seed),
             "use_cuda_graph": bool(self.use_cuda_graph),
             "early_stop_check_every": int(self.early_stop_check_every),
+            "decode_logit_dtype": str(self.decode_logit_dtype).strip().lower(),
             "pivot_neighborhood": int(self.pivot_neighborhood),
             "max_surgical_pivots": None if self.max_surgical_pivots is None else int(self.max_surgical_pivots),
         }

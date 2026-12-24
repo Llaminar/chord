@@ -21,7 +21,22 @@ from chord_v80.hub.json_strict import (
     validate_nonempty_str,
 )
 from chord_v80.hub.provenance import DEFAULT_REPO_ROOT, verify_lean_source_hashes
-from chord_v80.hub.specs_v80_sections import (
+from chord_v80.hub.specs_v80_policies import (
+    FLEET_53_TO_62_REQUIRED_THEOREMS,
+    M64_CANONICAL_POLICY_INTS,
+    M64_REQUIRED_THEOREMS,
+    M65_CANONICAL_POLICY_INTS,
+    M65_REQUIRED_THEOREMS,
+    M66_CANONICAL_POLICY_INTS,
+    M66_REQUIRED_THEOREMS,
+    M67_CANONICAL_POLICY_INTS,
+    M67_REQUIRED_THEOREMS,
+    M68_CANONICAL_POLICY_INTS,
+    M68_REQUIRED_THEOREMS,
+    M69_CANONICAL_POLICY_INTS,
+    M69_REQUIRED_THEOREMS,
+)
+from chord_v80.hub.specs_v80_policies import (
     validate_attention_accuracy_scaling_law_section as _validate_attention_accuracy_scaling_law_section,
 )
 from chord_v80.hub.specs_v80_sections import (
@@ -55,32 +70,6 @@ from chord_v80.hub.specs_v80_sections import (
 SCHEMA_VERSION_V80 = "chord.v8_0.lean_certified_specs.v1"
 DEFAULT_SPECS_FILENAME = "_lean_certified_specs.json"
 DEFAULT_SPECS_PATH = DEFAULT_REPO_ROOT / "benchmarks" / "v7_0_transport" / DEFAULT_SPECS_FILENAME
-
-M64_REQUIRED_THEOREMS: tuple[str, ...] = tuple(
-    f"Chord.V80.RoPEEnvelopeAndTiltCert.{nm}"
-    for nm in (
-        "rotNormSq", "rotRelative", "rotateHalfNormSq", "rotateHalfDot", "planeBoxSharp", "planeBoxSharpWitness",
-        "coupledArcGap", "pairNormOn_nonneg", "pairNormOn_sound", "pairNormMerge", "hybrid64", "hybridPointExact",
-        "multiBandBlindnessAndRescueWitness", "slowPlanesAntitone", "slowPlanesPartialRoPE",
-        "lowSlotsMaskBudgetPartition", "rankSubset64", "protected64", "lowSlotsBudgetPartition",
-        "slowPlanesMonotoneCutoff", "leafSpinCutoffWitness", "oneMillionUnspunCutoffWitness",
-        "multiRegimeSpectrumWitnesses", "reservedSurvivalPath", "policyLedger64", "betaDeltaGreatest",
-        "betaDeltaMono", "tiltGainRecovery", "tiltKLUpperBound", "tiltNaiveKLCounterexample",
-        "policyCertCoupling64", "spread64", "tiltFloor64", "tiltConvexHullNormBound", "tiltPhase2BRadialCompat",
-        "uniformZeroTo1MTiltSafety", "tiltMoment64", "emittedMass64", "emittedNumerator64", "fold64", "driftEq64",
-        "liftWide64", "spectrumSlowBandUniversal", "sevenRoPEEnvelopeAndTiltBridge", "ropeStochasticHorizon",
-        "row64TighteningWitness", "row64Wide700Witness",
-    )
-)
-M64_CANONICAL_POLICY_INTS: dict[str, int] = {
-    "tilt_floor_num": 1,
-    "tilt_floor_den": 64,
-    "tilt_unit_slope_max_num": 63,
-    "tilt_gain_ratio_vs_m63_num": 63,
-    "tilt_gain_ratio_vs_m63_den": 32,
-    "slow_band_protected_slots": 1,
-    "wide_cell_constant_slack_cap": 0,
-}
 
 
 def validate_hub_entry_schema(entry: Any, name: str) -> None:
@@ -278,6 +267,11 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
             raise ValueError(f"chord_file_sha256 invalid relative key: {rel_path!r}")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError(f"chord_file_sha256[{rel_path!r}] must be 64-char lowercase hex, got {digest!r}")
+    expected_mods = sorted(
+        f"Chord.{rel.removeprefix('Chord/').removesuffix('.lean')}" for rel in hashes if rel != "Chord.lean"
+    )
+    if "Chord.lean" not in hashes or mods != expected_mods:
+        raise ValueError("chord_modules must match chord_file_sha256 Chord/*.lean keys exactly")
 
     for decl_key in ("declared_theorems", "declared_definitions"):
         decls = data.get(decl_key)
@@ -450,13 +444,69 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
     )
     _validate_attention_accuracy_scaling_law_section(aasl)
     decl_thm_set = frozenset(data["declared_theorems"])
-    missing_m64 = [t for t in M64_REQUIRED_THEOREMS if t not in decl_thm_set]
-    if missing_m64:
-        raise ValueError(f"declared_theorems missing required Module #64 theorems: {missing_m64}")
-    m64_spec = aasl["rope_envelope_tilt_m64_spec"]
-    for pk, expected_val in M64_CANONICAL_POLICY_INTS.items():
-        if m64_spec[pk] != expected_val:
-            raise ValueError(f"rope_envelope_tilt_m64_spec.{pk} expected {expected_val}, got {m64_spec[pk]!r}")
+    decl_def_set = frozenset(data["declared_definitions"])
+    mod_set = frozenset(mods)
+    for mod_label, mod_name, policy_def, req_thms, spec_key, exp_ints in (
+        (
+            "#64",
+            "Chord.RoPEEnvelopeAndTiltGainCertV80",
+            "Chord.V80.RoPEEnvelopeAndTiltCert.policyTuple64",
+            M64_REQUIRED_THEOREMS,
+            "rope_envelope_tilt_m64_spec",
+            M64_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#65",
+            "Chord.ZeroShotDenseToMoEKLDV80",
+            "Chord.V80.ZeroShotDenseToMoEKLD.policyTuple65",
+            M65_REQUIRED_THEOREMS,
+            "zero_shot_dense_to_moe_m65_spec",
+            M65_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#66",
+            "Chord.HorizonParityAndEnvelopeCertV80",
+            "Chord.V80.HorizonParity.policyTuple66",
+            M66_REQUIRED_THEOREMS,
+            "horizon_parity_m66_spec",
+            M66_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#67",
+            "Chord.RoPEPhaseInvariantRetrievalV80",
+            "Chord.V80.RoPEPhaseInvariantRetrieval.policyTuple67",
+            M67_REQUIRED_THEOREMS,
+            "rope_phase_invariant_m67_spec",
+            M67_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#68",
+            "Chord.RetrievalBudgetAndTailCertV80",
+            "Chord.V80.RetrievalBudgetAndTailCert.policyTuple68",
+            M68_REQUIRED_THEOREMS,
+            "retrieval_budget_tail_m68_spec",
+            M68_CANONICAL_POLICY_INTS,
+        ),
+        (
+            "#69",
+            "Chord.UniversalHubCalibrationV80",
+            "Chord.V80.UniversalHubCalibration.policyTuple69",
+            M69_REQUIRED_THEOREMS,
+            "universal_hub_calibration_m69_spec",
+            M69_CANONICAL_POLICY_INTS,
+        ),
+    ):
+        if mod_name not in mod_set:
+            raise ValueError(f"chord_modules missing required Module {mod_label} entry: {mod_name!r}")
+        if policy_def not in decl_def_set:
+            raise ValueError(f"declared_definitions missing required Module {mod_label} definition: {policy_def!r}")
+        missing = [t for t in req_thms if t not in decl_thm_set]
+        if missing:
+            raise ValueError(f"declared_theorems missing required Module {mod_label} theorems: {missing}")
+        spec_map = aasl[spec_key]
+        for pk, expected_val in exp_ints.items():
+            if spec_map[pk] != expected_val:
+                raise ValueError(f"{spec_key}.{pk} expected {expected_val}, got {spec_map[pk]!r}")
     for sec_key, thm_keys in (
         (
             "rule6_optimal_head_budget_spec",
@@ -468,6 +518,9 @@ def validate_specs_schema(data: Mapping[str, Any]) -> None:
         for tk in thm_keys:
             if sec[tk] not in decl_thm_set:
                 raise ValueError(f"declared_theorems missing {sec_key}.{tk}: {sec[tk]!r}")
+    missing_fleet = [t for t in FLEET_53_TO_62_REQUIRED_THEOREMS if t not in decl_thm_set]
+    if missing_fleet:
+        raise ValueError(f"declared_theorems missing required fleet #53-#62 theorems: {missing_fleet}")
 
 
 def load_lean_certified_specs(

@@ -54,7 +54,8 @@ def frontier_workspace_dims_v80(lvl_top: int, b_open: int, beam_width: int) -> t
         for lvl in range(lt - 1, -1, -1):
             cand_in = carry + 1
             max_cand = max(max_cand, cand_in)
-            k_lim = bh if lvl == 0 else (bm + ((bh - 1) >> lvl))
+            k_base = bh if lvl == 0 else (bm + ((bh - 1) >> lvl))
+            k_lim = k_base + (1 if (lvl >= 1 and k_base >= 2) else 0)
             k_sel = min(k_lim, cand_in)
             cl_h += cand_in - k_sel
             carry = 2 * k_sel
@@ -409,18 +410,19 @@ def _triton_frontier_select_kernel(
 
             if n_cand > 0:
                 is_lvl0 = lvl == 0
-                k_sel = tl.minimum(tl.where(is_lvl0, b_op_h, BEAM_W + ((b_op_h - 1) >> lvl)), n_cand)
+                k_base = tl.where(is_lvl0, b_op_h, BEAM_W + ((b_op_h - 1) >> lvl))
+                has_slow_l = tl.load(SLOW_ACT_ptr + lvl) != 0
+                k_low = tl.where(has_slow_l & (k_base >= 2), 1, 0)
+                k_eff = tl.minimum(k_base if is_lvl0 else (k_base + k_low), n_cand)
                 elig = c_ar < n_cand
                 sel_i32 = tl.zeros((BLOCK_C,), dtype=tl.int32)
-                if k_sel >= n_cand:
+                if k_eff >= n_cand:
                     sel_i32 = tl.where(elig, 1, 0)
                 else:
                     cand_st = tl.load(NODE_START_ptr + cand_n.to(tl.int64), mask=elig, other=big_i32).to(tl.int32)
                     fin_r = _is_fin(cand_hi)
-                    has_slow_l = tl.load(SLOW_ACT_ptr + lvl) != 0
-                    k_retr = (k_sel + 1) // 2
-                    k_low = tl.where(has_slow_l & (k_sel >= 2), 1, 0)
-                    k_sm = k_sel - k_retr - k_low
+                    k_retr = (k_base + 1) // 2
+                    k_sm = (k_base - k_retr - k_low) if is_lvl0 else (k_base - k_retr)
                     for _ in range(0, k_retr):
                         sel_i32 = _pick_one_slot_i32(
                             elig, sel_i32, cand_hi, fin_r, cand_st, c_ar, zero, ninf32, big_i32, BLOCK_C
@@ -459,7 +461,7 @@ def _triton_frontier_select_kernel(
                 if is_lvl0:
                     lp_vec = tl.load(LEAF_PAGE_ptr + cand_n.to(tl.int64), mask=sel_mask, other=big_i32).to(tl.int32)
                     rem_o_i32 = sel_i32
-                    for _ in range(0, k_sel):
+                    for _ in range(0, k_eff):
                         mn_p = tl.min(tl.where(rem_o_i32 != 0, lp_vec, big_i32), axis=0)
                         w_idx = tl.min(tl.where((rem_o_i32 != 0) & (lp_vec == mn_p), c_ar, BLOCK_C), axis=0)
                         tl.store(OP_OUT_ptr + op_base + n_opened, mn_p.to(tl.int64))
@@ -474,7 +476,7 @@ def _triton_frontier_select_kernel(
                     rem_p = sel_mask
                     n_next = 0
                     lvl_c = lvl - 1
-                    for _p in range(0, k_sel):
+                    for _p in range(0, k_eff):
                         j_p = tl.min(tl.where(rem_p, c_ar, BLOCK_C), axis=0)
                         if j_p < BLOCK_C:
                             pm = c_ar == j_p

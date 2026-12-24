@@ -101,6 +101,7 @@ from chord_v80.reasoning_anatomy.types import (
     get_vocab_affine_rows_f64_v80,
     get_vocab_rows_f64_v80,
     iter_vocab_logit_chunks_v80,
+    resolve_decode_logit_dtype_v80,
     resolve_vocab_components_v80,
     unwrap_attn_mixer_v80,
 )
@@ -131,7 +132,8 @@ __all__ = [
     "prefill_full_attn_mixer_v80", "prefill_gdn_mixer_v80",
     "prompt_initial_think_depth_v80", "prompt_opens_think_v80",
     "recensus_arm_records_v80", "recensus_report_file_v80", "recensus_report_v80",
-    "resolve_eos_token_ids_v80", "resolve_immutable_model_revision_v80", "resolve_vocab_components_v80",
+    "resolve_decode_logit_dtype_v80", "resolve_eos_token_ids_v80", "resolve_immutable_model_revision_v80",
+    "resolve_vocab_components_v80",
     "run_observatory_live_hf_v80", "run_observatory_pipeline_v80",
     "run_observatory_self_test_v80", "run_observatory_smoke_v80",
     "run_single_layer_causal_sweep_gpu_v80", "run_single_layer_causal_sweep_v80",

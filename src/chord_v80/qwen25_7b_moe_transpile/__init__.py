@@ -13,6 +13,19 @@ import os
 os.environ.setdefault("CUBLAS_EMULATE_DOUBLE_PRECISION", "1")
 os.environ.setdefault("CUBLAS_EMULATION_STRATEGY", "performant")
 
+from chord_v80.qwen25_7b_moe_transpile.bitplane_swiglu import (
+    BITPLANE_SCHEMES_V80,
+    BITPLANE_SELECTORS_V80,
+    BitPlaneSchemeSpecV80,
+    BitPlaneSwiGLUConfigV80,
+    BitPlaneSwiGLULayerV80,
+    BitPlaneTranspileHandleV80,
+    compute_bitplane_swiglu_ledger_v80,
+    load_bitplane_triton_kernels_v80,
+    pack_bitplane_w8_int32_v80,
+    pack_w8_transposed_down_v80,
+    transpile_dense_to_bitplane_swiglu_v80,
+)
 from chord_v80.qwen25_7b_moe_transpile.cli import build_step1_arg_parser_v80, main
 from chord_v80.qwen25_7b_moe_transpile.config_and_ledger import (
     BUDGET_POLICY_OPTIMAL_V80,
@@ -75,8 +88,15 @@ from chord_v80.qwen25_7b_moe_transpile.transpiler import (
     build_pruned_residual_moe_layer_v80,
     transpile_qwen25_to_chord_moe_v80,
 )
+from chord_v80.qwen25_7b_moe_transpile.triton_bitplane_src import (
+    TRITON_BITPLANE_SWIGLU_SRC_V80,
+    run_bitplane_triton_batched_v80,
+    run_bitplane_triton_prefill_v80,
+)
 
 __all__ = [
+    "BITPLANE_SCHEMES_V80",
+    "BITPLANE_SELECTORS_V80",
     "BUDGET_POLICY_OPTIMAL_V80",
     "BUDGET_POLICY_UNIFORM_V80",
     "CAUSAL_ROUTER_MODES_V80",
@@ -93,6 +113,11 @@ __all__ = [
     "QWEN25_7B_NUM_Q_HEADS_V80",
     "QWEN25_7B_VOCAB_SIZE_V80",
     "STEP1_SCHEMA_VERSION_V80",
+    "TRITON_BITPLANE_SWIGLU_SRC_V80",
+    "BitPlaneSchemeSpecV80",
+    "BitPlaneSwiGLUConfigV80",
+    "BitPlaneSwiGLULayerV80",
+    "BitPlaneTranspileHandleV80",
     "LayerMoEConversionReportV80",
     "O6HealableMoEWrapperV80",
     "Qwen25MoETranspileHandleV80",
@@ -107,20 +132,27 @@ __all__ = [
     "build_step1_arg_parser_v80",
     "calibrate_step1_head_budgets_v80",
     "check_ozaki_fp64_env_v80",
+    "compute_bitplane_swiglu_ledger_v80",
     "compute_chunked_kl_and_top1_v80",
     "compute_ngram_bucket_indices_from_triples_v80",
     "compute_ngram_bucket_indices_v80",
     "compute_step1_param_and_vram_ledger_v80",
     "evaluate_step1_student_vs_dense_v80",
     "fit_lossless_ngram_residual_v80",
+    "load_bitplane_triton_kernels_v80",
     "load_lean_m61_rule6_spec_v80",
     "main",
     "measure_per_head_sensitivities_v80",
+    "pack_bitplane_w8_int32_v80",
+    "pack_w8_transposed_down_v80",
+    "run_bitplane_triton_batched_v80",
+    "run_bitplane_triton_prefill_v80",
     "run_fakecuda_4dtype_step1_audit_v80",
     "run_live_hf_step1_v80",
     "run_step1_o6_selective_healing_v80",
     "run_step1_self_test_v80",
     "run_step1_smoke_v80",
+    "transpile_dense_to_bitplane_swiglu_v80",
     "transpile_qwen25_to_chord_moe_v80",
     "validate_step1_head_budget_manifest_v80",
     "verify_fakecuda_spy_positive_controls_v80",

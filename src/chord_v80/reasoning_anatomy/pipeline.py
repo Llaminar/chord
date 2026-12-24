@@ -80,12 +80,14 @@ def run_observatory_pipeline_v80(
         max_seq_len=cfg.max_seq_len,
         vocab_chunk_size=cfg.vocab_chunk_size,
         use_cuda_graph=cfg.use_cuda_graph,
+        decode_logit_dtype=cfg.decode_logit_dtype,
     )
     s_dec = StatefulHybridDecoderV80(
         student_model,
         max_seq_len=cfg.max_seq_len,
         vocab_chunk_size=cfg.vocab_chunk_size,
         use_cuda_graph=cfg.use_cuda_graph,
+        decode_logit_dtype=cfg.decode_logit_dtype,
     )
     swap_models = build_pointer_shared_swap_models_v80(teacher_model, student_model)
     prompts_all = [[int(x) for x in p["prompt_ids"]] for p in problems]
@@ -159,6 +161,7 @@ def run_observatory_pipeline_v80(
                     max_seq_len=cfg.max_seq_len,
                     vocab_chunk_size=cfg.vocab_chunk_size,
                     use_cuda_graph=cfg.use_cuda_graph,
+                    decode_logit_dtype=cfg.decode_logit_dtype,
                 )
                 gens = batched_generate_all_v80(
                     arm_dec,

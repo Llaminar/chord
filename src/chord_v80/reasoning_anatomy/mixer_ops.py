@@ -163,20 +163,11 @@ def prefill_gdn_mixer_v80(
     d_k, d_v = int(mixer.head_k_dim), int(mixer.head_v_dim)
     q_flat, k_flat, v_flat = torch.split(qkv, (k_dim, k_dim, v_dim), dim=-1)
     work_dt = gdn_state.dtype
+    a_proj = mixer.in_proj_a(xn).to(dtype=work_dt)
+    b_proj = mixer.in_proj_b(xn).to(dtype=work_dt)
     with torch.amp.autocast(device_type=dev.type, enabled=False):
-        xw = xn.to(dtype=work_dt)
-        a_proj = F.linear(
-            xw,
-            mixer.in_proj_a.weight.to(device=dev, dtype=work_dt),
-            None if mixer.in_proj_a.bias is None else mixer.in_proj_a.bias.to(device=dev, dtype=work_dt),
-        )
         log_a = -torch.exp(mixer.A_log.to(device=dev, dtype=work_dt)) * F.softplus(
             a_proj + mixer.dt_bias.to(device=dev, dtype=work_dt)
-        )
-        b_proj = F.linear(
-            xw,
-            mixer.in_proj_b.weight.to(device=dev, dtype=work_dt),
-            None if mixer.in_proj_b.bias is None else mixer.in_proj_b.bias.to(device=dev, dtype=work_dt),
         )
         beta = torch.sigmoid(b_proj)
 
@@ -393,37 +384,35 @@ def step_gdn_mixer_v80(
     z = mixer.in_proj_z(x_step).view(bsz, 1, n_v, d_v)
 
     work_dt = gdn_state.dtype
+    a_proj = mixer.in_proj_a(x_step).squeeze(1).to(dtype=work_dt)
+    b_proj = mixer.in_proj_b(x_step).squeeze(1).to(dtype=work_dt)
     with torch.amp.autocast(device_type=dev.type, enabled=False):
-        xw = x_step.squeeze(1).to(dtype=work_dt)
-        a_proj = F.linear(
-            xw,
-            mixer.in_proj_a.weight.to(device=dev, dtype=work_dt),
-            None if mixer.in_proj_a.bias is None else mixer.in_proj_a.bias.to(device=dev, dtype=work_dt),
-        )
         a_in = a_proj + mixer.dt_bias.to(device=dev, dtype=work_dt)
         a = torch.exp(-torch.exp(mixer.A_log.to(device=dev, dtype=work_dt)) * F.softplus(a_in))
-        b_proj = F.linear(
-            xw,
-            mixer.in_proj_b.weight.to(device=dev, dtype=work_dt),
-            None if mixer.in_proj_b.bias is None else mixer.in_proj_b.bias.to(device=dev, dtype=work_dt),
-        )
         beta = torch.sigmoid(b_proj)
 
         qw = _safe_l2_norm(q.to(dtype=work_dt), 1.0e-6) * (1.0 / math.sqrt(float(d_k)))
         kw = _safe_l2_norm(k.to(dtype=work_dt), 1.0e-6)
         vw = v.to(dtype=work_dt)
         rep = n_v // n_k
-        if rep > 1:
-            qw = qw.repeat_interleave(rep, dim=1)
-            kw = kw.repeat_interleave(rep, dim=1)
-
-        b_vec = torch.einsum("bhvk,bhk->bhv", gdn_state, kw)
-        s_cand = a[..., None, None] * (
-            gdn_state - beta[..., None, None] * b_vec.unsqueeze(-1) * kw.unsqueeze(-2)
-        ) + beta[..., None, None] * vw.unsqueeze(-1) * kw.unsqueeze(-2)
+        st_g = gdn_state.view(bsz, n_k, rep, d_v, d_k)
+        kw_g = kw.unsqueeze(2)
+        qw_g = qw.unsqueeze(2)
+        b_vec = torch.matmul(st_g, kw_g.unsqueeze(-1)).squeeze(-1)
+        a_g = a.view(bsz, n_k, rep, 1, 1)
+        bt_g = beta.view(bsz, n_k, rep, 1, 1)
+        vw_g = vw.view(bsz, n_k, rep, d_v, 1)
+        kw_row = kw_g.unsqueeze(-2)
+        s_cand = (
+            a_g * (st_g - bt_g * b_vec.unsqueeze(-1) * kw_row) + bt_g * vw_g * kw_row
+        ).reshape(bsz, n_v, d_v, d_k)
         s_next = torch.where(act_3d.unsqueeze(-1), s_cand, gdn_state)
         gdn_state.copy_(s_next)
-        r_post = torch.einsum("bhvk,bhk->bhv", s_next, qw).to(dtype=orig_dt).unsqueeze(1)
+        r_post = (
+            torch.matmul(s_next.view(bsz, n_k, rep, d_v, d_k), qw_g.unsqueeze(-1))
+            .reshape(bsz, 1, n_v, d_v)
+            .to(dtype=orig_dt)
+        )
 
     return mixer.out_proj(mixer.norm(r_post, z).reshape(bsz, 1, v_dim))
 
@@ -490,23 +479,23 @@ def step_full_attn_mixer_v80(
         return mixer.o_proj((out_h * torch.sigmoid(gate)).reshape(bsz, 1, n_q * d_h))
 
     rep = n_q // n_kv
-    k_full = k_cache.repeat_interleave(rep, dim=1) if rep > 1 else k_cache
-    v_full = v_cache.repeat_interleave(rep, dim=1) if rep > 1 else v_cache
+    t_use = t_max if (return_attn_weights or t_lim is None or int(t_lim) >= t_max) else max(1, int(t_lim))
+    k_use = k_cache if t_use == t_max else k_cache[:, :, :t_use, :]
+    v_use = v_cache if t_use == t_max else v_cache[:, :, :t_use, :]
+    vis_use = vis if t_use == t_max else vis[:, :t_use]
 
     work_dt = torch.float64 if orig_dt == torch.float64 else torch.float32
     with torch.amp.autocast(device_type=dev.type, enabled=False):
-        qh = q.permute(0, 2, 1, 3).to(dtype=work_dt)
-        kh = k_full.to(dtype=work_dt)
-        vh = v_full.to(dtype=work_dt)
-        scores = torch.matmul(qh, kh.transpose(-1, -2)) * (1.0 / math.sqrt(float(d_h)))
-        vis_4d = vis.view(bsz, 1, 1, t_max)
+        q_g = q.reshape(bsz, n_kv, rep, d_h).to(dtype=k_use.dtype)
+        scores = torch.matmul(q_g, k_use.transpose(-1, -2)).to(dtype=work_dt) * (1.0 / math.sqrt(float(d_h)))
+        vis_4d = vis_use.view(bsz, 1, 1, t_use)
         scores = scores.masked_fill(~vis_4d, -torch.inf)
         has_any = vis_4d.any(dim=-1, keepdim=True)
         scores_safe = torch.where(has_any, scores, torch.zeros_like(scores))
         attn_w = torch.where(has_any, torch.softmax(scores_safe, dim=-1), torch.zeros_like(scores_safe))
-        out_h = torch.matmul(attn_w, vh).to(dtype=orig_dt).permute(0, 2, 1, 3)
+        out_h = torch.matmul(attn_w.to(dtype=v_use.dtype), v_use).reshape(bsz, 1, n_q, d_h).to(dtype=orig_dt)
 
     out = mixer.o_proj((out_h * torch.sigmoid(gate)).reshape(bsz, 1, n_q * d_h))
     if return_attn_weights:
-        return out, attn_w.squeeze(2)
+        return out, attn_w.reshape(bsz, n_q, t_use)
     return out

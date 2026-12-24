@@ -213,6 +213,54 @@ def extract_direct_chord_imports(src_path: Path) -> set[str]:
     return {m.group(1) for m in re.finditer(pattern, cleaned)}
 
 
+def _extract_direct_imports(src_path: Path) -> set[str]:
+    cleaned = strip_lean_comments(src_path.read_text(encoding="utf-8"))
+    ident = r"[A-Za-z_][A-Za-z0-9_']*"
+    pattern = rf"(?m)^\s*(?:(?:public|private|meta)\s+)?import\s+({ident}(?:\.{ident})*)\b"
+    return {m.group(1) for m in re.finditer(pattern, cleaned)}
+
+
+def _verify_compiled_obj_link(
+    lake_ir: Path,
+    mod_name: str,
+    mod_c_hashes: Mapping[str, str],
+    link_obj_entries: list[Any],
+    exe_path: Path,
+) -> tuple[str, str]:
+    c_path = lake_ir / f"{mod_name}.c"
+    co_path = lake_ir / f"{mod_name}.c.o.export"
+    co_tr_path = lake_ir / f"{mod_name}.c.o.export.trace"
+    for req_p in (c_path, co_path, co_tr_path):
+        if not req_p.is_file():
+            raise ValueError(f"Missing Lean executable artifact {req_p}")
+    actual_c_hash = lake_hash_bytes(c_path.read_bytes())
+    if mod_c_hashes.get(mod_name) != actual_c_hash:
+        raise ValueError(f"{mod_name}.c hash mismatch")
+    co_tr = loads_strict_rfc8259(co_tr_path.read_bytes())
+    require_nonsynthetic_trace(co_tr, co_tr_path)
+    co_c_block = _trace_find_pair(co_tr.get("inputs"), lambda k, m=mod_name: k == f"{m}:c")
+    co_c_entries = (
+        _trace_find_pair(co_c_block[0][1], lambda k, m=mod_name: k.endswith(f"/{m}.c"))
+        if len(co_c_block) == 1
+        else []
+    )
+    if len(co_c_entries) != 1 or str(co_c_entries[0][1]).lower() != actual_c_hash:
+        raise ValueError(f"Stale {co_path}: C hash mismatch")
+    actual_co_hash = lake_hash_bytes(co_path.read_bytes())
+    if actual_co_hash != str(co_tr.get("outputs", "")).removesuffix(".o").lower():
+        raise ValueError(f"{co_path} hash mismatch vs trace output")
+    if not any(
+        isinstance(o, list)
+        and len(o) == 2
+        and isinstance(o[0], str)
+        and o[0].endswith(f"/{mod_name}.c.o.export")
+        and str(o[1]).lower() == actual_co_hash
+        for o in link_obj_entries
+    ):
+        raise ValueError(f"Stale {exe_path}: linkInfo does not match {co_path}")
+    return actual_c_hash, actual_co_hash
+
+
 def parse_module_lean_args(entry_key: str, tr_path: Path | str) -> list[str]:
     """Parse Lake's ``Module.leanArgs: #[arg1, arg2, ...]`` string strictly."""
     prefix = "Module.leanArgs: #["
@@ -349,13 +397,22 @@ def verify_lean_build_provenance(
     mod_records: list[tuple[str, Path, Path]] = [("Chord", chord_root, Path("Chord"))]
     for sf in chord_subfiles:
         mod_records.append((f"Chord.{sf.stem}", sf, Path("Chord") / sf.stem))
-    for script_mod in ("ExportSpecs", "Oracle"):
-        sf = root / "scripts" / f"{script_mod}.lean"
+    script_queue = ["ExportSpecs", "Oracle"] + [
+        p.stem for p in sorted((root / "scripts").glob("ExportSpecs?*.lean"))
+    ]
+    seen_scripts: set[str] = set()
+    while script_queue:
+        smod = script_queue.pop(0)
+        if smod in seen_scripts:
+            continue
+        seen_scripts.add(smod)
+        sf = root / "scripts" / f"{smod}.lean"
         if not sf.is_file():
             raise ValueError(f"Missing Lean bridge script {sf}")
-        mod_records.append((script_mod, sf, Path(script_mod)))
-    for ext_sf in sorted((root / "scripts").glob("ExportSpecs?*.lean")):
-        mod_records.append((ext_sf.stem, ext_sf, Path(ext_sf.stem)))
+        mod_records.append((smod, sf, Path(smod)))
+        for imp in sorted(_extract_direct_imports(sf)):
+            if imp.startswith(("ExportSpecs", "Oracle")) and imp not in seen_scripts:
+                script_queue.append(imp)
 
     mod_import_art_hashes: dict[str, str] = {}
     mod_c_hashes: dict[str, str] = {}
@@ -413,11 +470,13 @@ def verify_lean_build_provenance(
         if isinstance(c_out, str) and c_out.endswith(".c"):
             mod_c_hashes[mod_name] = c_out.removesuffix(".c").lower()
 
+    local_mod_names = {m for m, _, _ in mod_records}
+    def _is_local_mod(m: str) -> bool:
+        return m in local_mod_names or m == "Chord" or m.startswith(("Chord.", "ExportSpecs", "Oracle"))
+    local_dep_graph: dict[str, set[str]] = {}
     transitive_links_verified = 0
     for mod_name, src_path, _ in mod_records:
-        if mod_name != "Chord" and not mod_name.startswith("Chord."):
-            continue
-        direct_src_imports = extract_direct_chord_imports(src_path)
+        direct_src_imports = {m for m in _extract_direct_imports(src_path) if _is_local_mod(m)}
         tr = traces_parsed[mod_name]
         deps_pairs = _trace_find_pair(tr["inputs"], lambda k: k == "deps")
         imp_pairs = _trace_find_pair(deps_pairs[0][1], lambda k: k == "imports") if len(deps_pairs) == 1 else []
@@ -437,7 +496,7 @@ def verify_lean_build_provenance(
                     and isinstance(dep_entry[1], str)
                 ):
                     dep_mod = dep_entry[0].removesuffix(":importAllArts")
-                    if dep_mod == "Chord" or dep_mod.startswith("Chord."):
+                    if _is_local_mod(dep_mod):
                         if (
                             dep_mod not in mod_import_art_hashes
                             or dep_entry[1].lower() != mod_import_art_hashes[dep_mod]
@@ -450,6 +509,7 @@ def verify_lean_build_provenance(
         missing_direct = sorted(direct_src_imports - seen_local_deps)
         if missing_direct:
             raise ValueError(f"Module {mod_name} trace missing importAllArts for direct imports: {missing_direct}")
+        local_dep_graph[mod_name] = seen_local_deps
 
     missing_from_chord = sorted({f"Chord.{sf.stem}" for sf in chord_subfiles} - chord_trace_imports)
     if missing_from_chord:
@@ -466,34 +526,12 @@ def verify_lean_build_provenance(
 
     exe_verified: dict[str, dict[str, Any]] = {}
     for mod_name, exe_name in exe_pairs:
-        c_path = lake_ir / f"{mod_name}.c"
-        co_path = lake_ir / f"{mod_name}.c.o.export"
-        co_tr_path = lake_ir / f"{mod_name}.c.o.export.trace"
         exe_path = lake_bin / exe_name
         exe_tr_path = lake_bin / f"{exe_name}.trace"
         exe_hash_path = lake_bin / f"{exe_name}.hash"
-        for req_p in (c_path, co_path, co_tr_path, exe_path, exe_tr_path, exe_hash_path):
+        for req_p in (exe_path, exe_tr_path, exe_hash_path):
             if not req_p.is_file():
                 raise ValueError(f"Missing Lean executable artifact {req_p}")
-
-        actual_c_hash = lake_hash_bytes(c_path.read_bytes())
-        if mod_c_hashes.get(mod_name) != actual_c_hash:
-            raise ValueError(f"{mod_name}.c hash mismatch")
-
-        co_tr = loads_strict_rfc8259(co_tr_path.read_bytes())
-        require_nonsynthetic_trace(co_tr, co_tr_path)
-        co_c_block = _trace_find_pair(co_tr.get("inputs"), lambda k, m=mod_name: k == f"{m}:c")
-        co_c_entries = (
-            _trace_find_pair(co_c_block[0][1], lambda k, m=mod_name: k.endswith(f"/{m}.c"))
-            if len(co_c_block) == 1
-            else []
-        )
-        if len(co_c_entries) != 1 or str(co_c_entries[0][1]).lower() != actual_c_hash:
-            raise ValueError(f"Stale {co_path}: C hash mismatch")
-
-        actual_co_hash = lake_hash_bytes(co_path.read_bytes())
-        if actual_co_hash != str(co_tr.get("outputs", "")).removesuffix(".o").lower():
-            raise ValueError(f"{co_path} hash mismatch vs trace output")
 
         exe_tr = loads_strict_rfc8259(exe_tr_path.read_bytes())
         require_nonsynthetic_trace(exe_tr, exe_tr_path)
@@ -503,10 +541,29 @@ def verify_lean_build_provenance(
             if len(link_blocks) == 1
             else []
         )
-        if len(link_objs) != 1 or not isinstance(link_objs[0][1], list) or not any(
-            isinstance(o, list) and len(o) == 2 and str(o[1]).lower() == actual_co_hash for o in link_objs[0][1]
-        ):
-            raise ValueError(f"Stale {exe_path}: linkInfo does not match {co_path}")
+        if len(link_objs) != 1 or not isinstance(link_objs[0][1], list):
+            raise ValueError(f"Stale {exe_path}: missing Module.moreLinkObjs in linkInfo")
+        link_obj_entries = link_objs[0][1]
+
+        actual_c_hash, actual_co_hash = _verify_compiled_obj_link(
+            lake_ir, mod_name, mod_c_hashes, link_obj_entries, exe_path
+        )
+        ext_mods: list[str] = []
+        queue = sorted(local_dep_graph.get(mod_name, ()))
+        seen_ext: set[str] = {mod_name}
+        while queue:
+            dep = queue.pop(0)
+            if dep in seen_ext:
+                continue
+            seen_ext.add(dep)
+            ext_mods.append(dep)
+            for nxt in sorted(local_dep_graph.get(dep, ())):
+                if nxt not in seen_ext:
+                    queue.append(nxt)
+        ext_obj_hashes: dict[str, str] = {}
+        for ext_mod in ext_mods:
+            _, ext_co_h = _verify_compiled_obj_link(lake_ir, ext_mod, mod_c_hashes, link_obj_entries, exe_path)
+            ext_obj_hashes[ext_mod] = ext_co_h
 
         expected_exe_hash = str(exe_tr.get("outputs", "")).lower()
         if exe_hash_path.read_text(encoding="utf-8").strip().lower() != expected_exe_hash or not re.fullmatch(
@@ -523,6 +580,7 @@ def verify_lean_build_provenance(
         exe_verified[exe_name] = {
             "c_hash": actual_c_hash,
             "obj_hash": actual_co_hash,
+            "extension_obj_hashes": ext_obj_hashes,
             "exe_trace_hash": expected_exe_hash,
             "exe_binary_bytes_verified": exe_bytes_verified,
         }

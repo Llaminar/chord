@@ -30,6 +30,7 @@ from chord_v80.reasoning_anatomy.types import ReasoningObservatoryConfigV80
 from chord_v80.reasoning_anatomy_resume import (
     CHECKPOINT_SCHEMA_V80,
     audit_flush_safe_fakecuda_4dtype_v80,
+    build_resumable_arg_parser_v80,
     collect_layer_geometry_flush_safe_v80,
     compute_stage_checkpoint_fingerprint_v80,
     deserialize_trace_bundle_v80,
@@ -37,6 +38,7 @@ from chord_v80.reasoning_anatomy_resume import (
     run_resumable_observatory_cli_v80,
     run_resumable_observatory_pipeline_v80,
     serialize_trace_bundle_v80,
+    stage_arm_checkpoint_path_v80,
     stage_checkpoint_path_v80,
 )
 
@@ -565,3 +567,156 @@ def test_resumable_cli_inprocess_and_subprocess_v80(tmp_path: Path, monkeypatch:
     )
     assert p_live.returncode == 1
     assert "Rule 1 fail-closed" in p_live.stderr
+
+
+def test_per_arm_stage1_stage3_checkpoints_partial_resume_and_cli_defaults_v80(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify atomic Teacher/Student rollout & per-Stage-3-arm crash-resume parity + early_stop_check_every=16."""
+    # 1. CLI defaults: early_stop_check_every=16 and decode_logit_dtype="float32"
+    parsed_def = build_resumable_arg_parser_v80().parse_args(["--live-hf"])
+    assert parsed_def.early_stop_check_every == 16
+    assert parsed_def.decode_logit_dtype == "float32"
+
+    captured_kw: dict[str, Any] = {}
+    with monkeypatch.context() as mp_cli:
+        def _cap_live(**kw: Any) -> dict[str, Any]:
+            captured_kw.update(kw)
+            return {"schema_version": "chord.v8_0.reasoning_anatomy.v1"}
+
+        mp_cli.setattr("chord_v80.reasoning_anatomy_resume.cli.run_resumable_live_hf_v80", _cap_live)
+        assert (
+            run_resumable_observatory_cli_v80(
+                ["--live-hf", "--device", "cuda", "--early-stop-check-every", "8", "--decode-logit-dtype", "bfloat16"]
+            )
+            == 0
+        )
+    assert captured_kw["early_stop_check_every"] == 8
+    assert captured_kw["decode_logit_dtype"] == "bfloat16"
+
+    # 2. Path validation for stage1_teacher/stage1_student & stage3 arm paths
+    out_p = tmp_path / "per_arm_resume.json"
+    assert stage_checkpoint_path_v80(out_p, 6, "stage1_teacher").name.endswith(".b6.stage1_teacher.json")
+    assert stage_checkpoint_path_v80(out_p, 6, "stage1_student").name.endswith(".b6.stage1_student.json")
+    assert stage_arm_checkpoint_path_v80(out_p, 6, "Swap_FFNOnly").name.endswith(".b6.stage3.Swap_FFNOnly.json")
+    for bad_arm in ("", "../escape", "bad/name", "space arm"):
+        with pytest.raises(ValueError, match="Unsupported Stage 3 checkpoint arm_name"):
+            stage_arm_checkpoint_path_v80(out_p, 6, bad_arm)
+
+    # 3. Baseline sealed run
+    dev = torch.device("cpu")
+    t_mod, s_mod, tok, probs, wt2, cfg = _make_mini_fixture(seed=131)
+    rep_sealed = run_observatory_pipeline_v80(
+        t_mod, s_mod, probs, wt2, tok, cfg, device=dev, dtype=torch.float64,
+        provenance_kwargs={"probe_packages": False}, synthetic_verification_only=True,
+    )
+
+    # 4. Crash after Teacher rollout (before Student rollout completes) -> Teacher checkpoint MUST persist!
+    from chord_v80.reasoning_anatomy.stage1_eval import batched_generate_all_v80 as orig_gen_all
+
+    gen_calls = {"n": 0}
+
+    def _fail_on_student(*args: Any, **kwargs: Any) -> list[list[int]]:
+        gen_calls["n"] += 1
+        if gen_calls["n"] == 2:
+            raise RuntimeError("Simulated crash during Student rollout")
+        return orig_gen_all(*args, **kwargs)
+
+    with monkeypatch.context() as mp_s1:
+        mp_s1.setattr("chord_v80.reasoning_anatomy_resume.arm_checkpoints.batched_generate_all_v80", _fail_on_student)
+        with pytest.raises(RuntimeError, match="Simulated crash during Student rollout"):
+            run_resumable_observatory_pipeline_v80(
+                t_mod, s_mod, probs, wt2, tok, cfg, device=dev, dtype=torch.float64,
+                output_json=out_p, provenance_kwargs={"probe_packages": False}, synthetic_verification_only=True,
+                resume_from_checkpoints=True,
+            )
+    assert stage_checkpoint_path_v80(out_p, 6, "stage1_teacher").is_file()
+    assert not stage_checkpoint_path_v80(out_p, 6, "stage1_student").is_file()
+    assert not stage_checkpoint_path_v80(out_p, 6, "stage1").is_file()
+
+    # 5. Resume from Teacher rollout, then simulate crash after 2 Stage 3 macro-swap arms!
+    gen_calls["n"] = 0
+
+    def _fail_on_third_stage3_arm(*args: Any, **kwargs: Any) -> list[list[int]]:
+        gen_calls["n"] += 1
+        # Call 1 = stage1_student (teacher resumed!), Call 2 = Swap_VocabOnly, Call 3 = Swap_BackboneOnly, Call 4 = boom
+        if gen_calls["n"] == 4:
+            raise RuntimeError("Simulated crash during 3rd Stage 3 macro-swap arm")
+        return orig_gen_all(*args, **kwargs)
+
+    with monkeypatch.context() as mp_s3:
+        mp_s3.setattr(
+            "chord_v80.reasoning_anatomy_resume.arm_checkpoints.batched_generate_all_v80", _fail_on_third_stage3_arm
+        )
+        with pytest.raises(RuntimeError, match="Simulated crash during 3rd Stage 3 macro-swap arm"):
+            run_resumable_observatory_pipeline_v80(
+                t_mod, s_mod, probs, wt2, tok, cfg, device=dev, dtype=torch.float64,
+                output_json=out_p, provenance_kwargs={"probe_packages": False}, synthetic_verification_only=True,
+                resume_from_checkpoints=True,
+            )
+    assert stage_checkpoint_path_v80(out_p, 6, "stage1").is_file()
+    assert stage_checkpoint_path_v80(out_p, 6, "stage2").is_file()
+    assert stage_arm_checkpoint_path_v80(out_p, 6, "Swap_VocabOnly").is_file()
+    assert stage_arm_checkpoint_path_v80(out_p, 6, "Swap_BackboneOnly").is_file()
+    assert not stage_arm_checkpoint_path_v80(out_p, 6, "Swap_FFNOnly").is_file()
+    assert not stage_checkpoint_path_v80(out_p, 6, "stage3").is_file()
+
+    # 6. Final resume: resumes Stage 1, Stage 2, and first 2 Stage 3 arms; runs ONLY remaining 2 arms bit-identically!
+    gen_calls["n"] = 0
+
+    def _count_remaining(*args: Any, **kwargs: Any) -> list[list[int]]:
+        gen_calls["n"] += 1
+        return orig_gen_all(*args, **kwargs)
+
+    with monkeypatch.context() as mp_fin:
+        mp_fin.setattr(
+            "chord_v80.reasoning_anatomy_resume.arm_checkpoints.batched_generate_all_v80", _count_remaining
+        )
+        rep_fin = run_resumable_observatory_pipeline_v80(
+            t_mod, s_mod, probs, wt2, tok, cfg, device=dev, dtype=torch.float64,
+            output_json=out_p, provenance_kwargs={"probe_packages": False}, synthetic_verification_only=True,
+            resume_from_checkpoints=True,
+        )
+    assert gen_calls["n"] == 2
+    assert rep_fin["resumed_stages"] == [
+        "budget_6_stage1",
+        "budget_6_stage2",
+        "budget_6_stage3_Swap_VocabOnly",
+        "budget_6_stage3_Swap_BackboneOnly",
+    ]
+    assert rep_fin["stage1_dual_prefix_and_fcd"] == rep_sealed["stage1_dual_prefix_and_fcd"]
+    assert rep_fin["stage2_subspace_and_state_geometry"] == rep_sealed["stage2_subspace_and_state_geometry"]
+    assert rep_fin["stage3_causal_localization"] == rep_sealed["stage3_causal_localization"]
+
+    # 7. Also verify stage1_teacher + stage1_student resume when stage1.json is removed
+    stage_checkpoint_path_v80(out_p, 6, "stage1").unlink()
+    gen_calls["n"] = 0
+    with monkeypatch.context() as mp_s1_only:
+        mp_s1_only.setattr(
+            "chord_v80.reasoning_anatomy_resume.arm_checkpoints.batched_generate_all_v80", _count_remaining
+        )
+        rep_s1_res = run_resumable_observatory_pipeline_v80(
+            t_mod, s_mod, probs, wt2, tok, cfg, device=dev, dtype=torch.float64,
+            output_json=out_p, provenance_kwargs={"probe_packages": False}, synthetic_verification_only=True,
+            resume_from_checkpoints=True,
+        )
+    assert gen_calls["n"] == 0
+    assert "budget_6_stage1_teacher" in rep_s1_res["resumed_stages"]
+    assert "budget_6_stage1_student" in rep_s1_res["resumed_stages"]
+    assert rep_s1_res["stage1_dual_prefix_and_fcd"] == rep_sealed["stage1_dual_prefix_and_fcd"]
+
+    # 8. Also verify stage1_fn custom hook executes cleanly when stage1 checkpoint is missing
+    stage_checkpoint_path_v80(out_p, 6, "stage1").unlink()
+    hook_hits = {"n": 0}
+
+    def _custom_s1(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        hook_hits["n"] += 1
+        return collect_stage1_for_budget_v80(*args, **kwargs)
+
+    rep_hook = run_resumable_observatory_pipeline_v80(
+        t_mod, s_mod, probs, wt2, tok, cfg, device=dev, dtype=torch.float64,
+        output_json=out_p, provenance_kwargs={"probe_packages": False}, synthetic_verification_only=True,
+        resume_from_checkpoints=True, stage1_fn=_custom_s1,
+    )
+    assert hook_hits["n"] == 1
+    assert rep_hook["stage1_dual_prefix_and_fcd"] == rep_sealed["stage1_dual_prefix_and_fcd"]

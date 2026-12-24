@@ -290,29 +290,39 @@ def collect_stage1_for_budget_v80(
     device: torch.device,
     dtype: torch.dtype,
     eos_id: EosTokenSpecV80,
+    teacher_gens_precomputed: Sequence[Sequence[int]] | None = None,
+    student_gens_precomputed: Sequence[Sequence[int]] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 batched generation, dual-prefix scoring, FCD localization & benign-vs-FCD comparison."""
     _validate_unique_problem_ids_v80(problems)
     prompts = [[int(x) for x in p["prompt_ids"]] for p in problems]
-    t_gens_raw = batched_generate_all_v80(
-        t_dec,
-        prompts,
-        max_new_tokens=budget,
-        eos_token_id=eos_id,
-        batch_size=cfg.batch_size,
-        device=device,
-        dtype=dtype,
-        early_stop_check_every=cfg.early_stop_check_every,
+    t_gens_raw = (
+        [[int(x) for x in g] for g in teacher_gens_precomputed]
+        if teacher_gens_precomputed is not None
+        else batched_generate_all_v80(
+            t_dec,
+            prompts,
+            max_new_tokens=budget,
+            eos_token_id=eos_id,
+            batch_size=cfg.batch_size,
+            device=device,
+            dtype=dtype,
+            early_stop_check_every=cfg.early_stop_check_every,
+        )
     )
-    s_gens_raw = batched_generate_all_v80(
-        s_dec,
-        prompts,
-        max_new_tokens=budget,
-        eos_token_id=eos_id,
-        batch_size=cfg.batch_size,
-        device=device,
-        dtype=dtype,
-        early_stop_check_every=cfg.early_stop_check_every,
+    s_gens_raw = (
+        [[int(x) for x in g] for g in student_gens_precomputed]
+        if student_gens_precomputed is not None
+        else batched_generate_all_v80(
+            s_dec,
+            prompts,
+            max_new_tokens=budget,
+            eos_token_id=eos_id,
+            batch_size=cfg.batch_size,
+            device=device,
+            dtype=dtype,
+            early_stop_check_every=cfg.early_stop_check_every,
+        )
     )
     t_gens = [truncate_at_first_eos_v80(g, eos_id) for g in t_gens_raw]
     s_gens = [truncate_at_first_eos_v80(g, eos_id) for g in s_gens_raw]

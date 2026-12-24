@@ -447,6 +447,8 @@ def build_live_observatory_config_v80(
     max_seq_len: int = 2048,
     vocab_chunk_size: int = 16384,
     use_cuda_graph: bool = True,
+    early_stop_check_every: int = 0,
+    decode_logit_dtype: str = "float32",
     seed: int = 20260801,
 ) -> ReasoningObservatoryConfigV80:
     """Validate and construct ``ReasoningObservatoryConfigV80`` preserving ALL supplied CLI budgets."""
@@ -462,6 +464,8 @@ def build_live_observatory_config_v80(
         max_seq_len=int(max_seq_len),
         vocab_chunk_size=int(vocab_chunk_size),
         use_cuda_graph=bool(use_cuda_graph),
+        early_stop_check_every=int(early_stop_check_every),
+        decode_logit_dtype=str(decode_logit_dtype),
         seed=int(seed),
     )
     cfg.validate()
@@ -481,6 +485,8 @@ def run_observatory_live_hf_v80(
     output_json: str | Path | None = None,
     monitor_interval_s: float = 60.0,
     strict_stop_and_fix: bool = True,
+    early_stop_check_every: int = 0,
+    decode_logit_dtype: str = "float32",
     seed: int = 20260801,
 ) -> dict[str, Any]:
     """Fail-closed live CUDA launcher for ``Qwen/Qwen3.5-4B`` Teacher vs Iter-5 Student on GSM8K + WT2."""
@@ -546,12 +552,9 @@ def run_observatory_live_hf_v80(
     wt2_windows = [wt2_ids[i * wt2_win_len : (i + 1) * wt2_win_len] for i in range(n_wt2)]
 
     cfg = build_live_observatory_config_v80(
-        budgets,
-        batch_size=batch_size,
-        max_seq_len=max_seq_len,
-        vocab_chunk_size=vocab_chunk_size,
-        use_cuda_graph=True,
-        seed=seed,
+        budgets, batch_size=batch_size, max_seq_len=max_seq_len, vocab_chunk_size=vocab_chunk_size,
+        use_cuda_graph=True, early_stop_check_every=early_stop_check_every,
+        decode_logit_dtype=decode_logit_dtype, seed=seed,
     )
     with GPUMonitorThreadV80(
         interval_s=monitor_interval_s,

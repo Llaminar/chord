@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -36,26 +35,27 @@ from chord_v80.reasoning_anatomy.gsm8k_parser import (
 )
 from chord_v80.reasoning_anatomy.stage1_eval import (
     _validate_unique_problem_ids_v80,
-    batched_generate_all_v80,
     collect_stage1_for_budget_v80,
-    evaluate_arm_traces_v80,
 )
 from chord_v80.reasoning_anatomy.stateful_decode import StatefulHybridDecoderV80
 from chord_v80.reasoning_anatomy.types import (
     REASONING_ANATOMY_SCHEMA_V80,
     ReasoningObservatoryConfigV80,
 )
+from chord_v80.reasoning_anatomy_resume.arm_checkpoints import (
+    CHECKPOINT_SCHEMA_V80,  # noqa: F401
+    extract_macro_arm_summary_v80,
+    load_validated_checkpoint_v80,
+    record_step_if_present_v80,
+    run_or_resume_rollout_v80,
+    run_or_resume_stage3_arm_v80,
+    stage_arm_checkpoint_path_v80,  # noqa: F401
+    stage_checkpoint_path_v80,
+    write_atomic_checkpoint_v80,
+)
 from chord_v80.reasoning_anatomy_resume.stage2_flush_safe import collect_layer_geometry_flush_safe_v80
 
-CHECKPOINT_SCHEMA_V80 = "chord.v8_0.reasoning_anatomy_stage_checkpoint.v1"
 _UNSET_EOS: Any = object()
-
-
-def stage_checkpoint_path_v80(output_json: str | Path, budget: int, stage: str) -> Path:
-    """Canonical atomic checkpoint path ``{output_json}.b{budget}.{stage}.json``."""
-    if stage not in ("stage1", "stage2", "stage3"):
-        raise ValueError(f"Unsupported checkpoint stage {stage!r}; expected 'stage1', 'stage2', or 'stage3'")
-    return Path(f"{output_json}.b{int(budget)}.{stage}.json")
 
 
 def compute_stage_checkpoint_fingerprint_v80(
@@ -154,65 +154,6 @@ def deserialize_trace_bundle_v80(
     return out
 
 
-def _load_validated_checkpoint_v80(
-    path: Path,
-    *,
-    expected_stage: str,
-    expected_budget: int,
-    expected_fingerprint: str,
-    on_mismatch: str,
-) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        obj = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC8259 constant {c!r}")),
-        )
-    except Exception as exc:
-        if on_mismatch == "recompute":
-            return None
-        raise ValueError(f"Corrupt stage checkpoint at {path}: {exc}") from exc
-    raw_bud = obj.get("budget") if isinstance(obj, dict) else None
-    bud_match = isinstance(raw_bud, int) and not isinstance(raw_bud, bool) and raw_bud == int(expected_budget)
-    valid = (
-        isinstance(obj, dict)
-        and obj.get("checkpoint_schema_version") == CHECKPOINT_SCHEMA_V80
-        and obj.get("checkpoint_stage") == expected_stage
-        and bud_match
-        and obj.get("checkpoint_fingerprint") == expected_fingerprint
-    )
-    if not valid:
-        if on_mismatch == "recompute":
-            return None
-        raise ValueError(
-            f"Checkpoint mismatch at {path}: expected stage={expected_stage!r} budget={expected_budget} "
-            f"fingerprint={expected_fingerprint[:12]}..."
-        )
-    return obj
-
-
-def _record_step_if_present(monitor: Any, stage_name: str, elapsed_s: float) -> None:
-    if monitor is not None and hasattr(monitor, "record_step"):
-        monitor.record_step(stage_name, elapsed_s)
-
-
-def _extract_macro_arm_summary(arm_eval: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "strict_accuracy": arm_eval["strict_accuracy"],
-        "fallback_accuracy": arm_eval["fallback_accuracy"],
-        "thinking_closure_rate": arm_eval["thinking_closure_rate"],
-        "failure_mode_census": arm_eval["failure_mode_census"],
-        "strict_outcome_counts": arm_eval["strict_outcome_counts"],
-        "strict_truncated_rate": arm_eval["strict_truncated_rate"],
-        "strict_wrong_rate": arm_eval["strict_wrong_rate"],
-        "strict_accuracy_excluding_truncated": arm_eval["strict_accuracy_excluding_truncated"],
-        "unclosed_think_count": arm_eval["unclosed_think_count"],
-        "unclosed_think_rate": arm_eval["unclosed_think_rate"],
-        "unclosed_think_fallback_correct_count": arm_eval["unclosed_think_fallback_correct_count"],
-    }
-
-
 @torch.no_grad()
 def run_resumable_observatory_pipeline_v80(
     teacher_model: nn.Module,
@@ -255,16 +196,17 @@ def run_resumable_observatory_pipeline_v80(
         max_seq_len=cfg.max_seq_len,
         vocab_chunk_size=cfg.vocab_chunk_size,
         use_cuda_graph=cfg.use_cuda_graph,
+        decode_logit_dtype=cfg.decode_logit_dtype,
     )
     s_dec = StatefulHybridDecoderV80(
         student_model,
         max_seq_len=cfg.max_seq_len,
         vocab_chunk_size=cfg.vocab_chunk_size,
         use_cuda_graph=cfg.use_cuda_graph,
+        decode_logit_dtype=cfg.decode_logit_dtype,
     )
     swap_models = build_pointer_shared_swap_models_v80(teacher_model, student_model)
     prompts_all = [[int(x) for x in p["prompt_ids"]] for p in problems]
-    do_stage1 = stage1_fn if stage1_fn is not None else collect_stage1_for_budget_v80
     fp_identity = dict(artifact_identity or {})
     fp_identity.setdefault("dtype", str(dtype))
 
@@ -291,7 +233,7 @@ def run_resumable_observatory_pipeline_v80(
         s3_ckpt_p = stage_checkpoint_path_v80(output_json, b_int, "stage3") if output_json is not None else None
 
         s1_loaded = (
-            _load_validated_checkpoint_v80(
+            load_validated_checkpoint_v80(
                 s1_ckpt_p,
                 expected_stage="stage1",
                 expected_budget=b_int,
@@ -307,13 +249,66 @@ def run_resumable_observatory_pipeline_v80(
             t_s1 = float(s1_loaded.get("stage1_elapsed_s", 0.0))
             resumed_stages.append(f"budget_{b_key}_stage1")
         else:
-            s1_raw = do_stage1(
-                t_dec, s_dec, problems, tokenizer, budget=b_int, cfg=cfg, device=device, dtype=dtype, eos_id=eos_id
-            )
+            if stage1_fn is not None:
+                s1_raw = stage1_fn(
+                    t_dec, s_dec, problems, tokenizer, budget=b_int, cfg=cfg, device=device, dtype=dtype, eos_id=eos_id
+                )
+            else:
+                t_gens_raw, t_tr, t_res = run_or_resume_rollout_v80(
+                    t_dec,
+                    prompts_all,
+                    stage_key="stage1_teacher",
+                    budget=b_int,
+                    cfg=cfg,
+                    device=device,
+                    dtype=dtype,
+                    eos_id=eos_id,
+                    output_json=output_json,
+                    fingerprint=fp,
+                    resume_from_checkpoints=resume_from_checkpoints,
+                    on_checkpoint_mismatch=on_checkpoint_mismatch,
+                    monitor=monitor,
+                    t_start=t_start,
+                )
+                step_timings[f"budget_{b_key}_stage1_teacher_s"] = t_tr
+                if t_res:
+                    resumed_stages.append(f"budget_{b_key}_stage1_teacher")
+                s_gens_raw, t_sr, s_res = run_or_resume_rollout_v80(
+                    s_dec,
+                    prompts_all,
+                    stage_key="stage1_student",
+                    budget=b_int,
+                    cfg=cfg,
+                    device=device,
+                    dtype=dtype,
+                    eos_id=eos_id,
+                    output_json=output_json,
+                    fingerprint=fp,
+                    resume_from_checkpoints=resume_from_checkpoints,
+                    on_checkpoint_mismatch=on_checkpoint_mismatch,
+                    monitor=monitor,
+                    t_start=t_start,
+                )
+                step_timings[f"budget_{b_key}_stage1_student_s"] = t_sr
+                if s_res:
+                    resumed_stages.append(f"budget_{b_key}_stage1_student")
+                s1_raw = collect_stage1_for_budget_v80(
+                    t_dec,
+                    s_dec,
+                    problems,
+                    tokenizer,
+                    budget=b_int,
+                    cfg=cfg,
+                    device=device,
+                    dtype=dtype,
+                    eos_id=eos_id,
+                    teacher_gens_precomputed=t_gens_raw,
+                    student_gens_precomputed=s_gens_raw,
+                )
             t_s1 = time.perf_counter() - tb0
             bundle = s1_raw.pop("_trace_bundle")
             s1 = s1_raw
-            _record_step_if_present(monitor, f"budget_{b_key}_stage1", t_s1)
+            record_step_if_present_v80(monitor, f"budget_{b_key}_stage1", t_s1)
             tot_s = time.perf_counter() - t_start
             print(
                 f"[P0#1-resumable] budget={b_key} stage=1 elapsed={t_s1:.1f}s total={tot_s:.1f}s",
@@ -321,21 +316,22 @@ def run_resumable_observatory_pipeline_v80(
                 flush=True,
             )
             if s1_ckpt_p is not None:
-                ckpt1 = {
-                    "checkpoint_schema_version": CHECKPOINT_SCHEMA_V80,
-                    "checkpoint_stage": "stage1",
-                    "budget": b_int,
-                    "checkpoint_fingerprint": fp,
-                    "stage1_elapsed_s": float(t_s1),
-                    "stage1_report": s1,
-                    "serialized_trace_bundle": serialize_trace_bundle_v80(bundle),
-                }
-                atomic_write_text(s1_ckpt_p, dumps_strict_rfc8259(ckpt1, indent=2) + "\n")
+                write_atomic_checkpoint_v80(
+                    s1_ckpt_p,
+                    stage="stage1",
+                    budget=b_int,
+                    fingerprint=fp,
+                    payload={
+                        "stage1_elapsed_s": float(t_s1),
+                        "stage1_report": s1,
+                        "serialized_trace_bundle": serialize_trace_bundle_v80(bundle),
+                    },
+                )
         step_timings[f"budget_{b_key}_stage1_s"] = float(t_s1)
         stage1_by_budget[b_key] = s1
 
         s2_loaded = (
-            _load_validated_checkpoint_v80(
+            load_validated_checkpoint_v80(
                 s2_ckpt_p,
                 expected_stage="stage2",
                 expected_budget=b_int,
@@ -373,7 +369,7 @@ def run_resumable_observatory_pipeline_v80(
                 flush_fn=flush_fn,
             )
             t_s2 = time.perf_counter() - t2_0
-            _record_step_if_present(monitor, f"budget_{b_key}_stage2", t_s2)
+            record_step_if_present_v80(monitor, f"budget_{b_key}_stage2", t_s2)
             tot_s2 = time.perf_counter() - t_start
             print(
                 f"[P0#1-resumable] budget={b_key} stage=2 elapsed={t_s2:.1f}s total={tot_s2:.1f}s",
@@ -391,20 +387,21 @@ def run_resumable_observatory_pipeline_v80(
             }
             stage2_by_budget[b_key] = s2_rep
             if s2_ckpt_p is not None:
-                ckpt2 = {
-                    "checkpoint_schema_version": CHECKPOINT_SCHEMA_V80,
-                    "checkpoint_stage": "stage2",
-                    "budget": b_int,
-                    "checkpoint_fingerprint": fp,
-                    "stage2_elapsed_s": float(t_s2),
-                    "stage2_report": s2_rep,
-                    "stage3_causal_parts": causal_stage3,
-                }
-                atomic_write_text(s2_ckpt_p, dumps_strict_rfc8259(ckpt2, indent=2) + "\n")
+                write_atomic_checkpoint_v80(
+                    s2_ckpt_p,
+                    stage="stage2",
+                    budget=b_int,
+                    fingerprint=fp,
+                    payload={
+                        "stage2_elapsed_s": float(t_s2),
+                        "stage2_report": s2_rep,
+                        "stage3_causal_parts": causal_stage3,
+                    },
+                )
         step_timings[f"budget_{b_key}_stage2_s"] = float(t_s2)
 
         s3_loaded = (
-            _load_validated_checkpoint_v80(
+            load_validated_checkpoint_v80(
                 s3_ckpt_p,
                 expected_stage="stage3",
                 expected_budget=b_int,
@@ -424,31 +421,37 @@ def run_resumable_observatory_pipeline_v80(
             arm_accs: dict[str, float] = {}
             for arm_nm, arm_mod in swap_models.items():
                 if arm_nm == "T":
-                    arm_eval = s1["teacher"]
+                    macro_arms[arm_nm] = extract_macro_arm_summary_v80(s1["teacher"])
+                    arm_accs[arm_nm] = float(s1["teacher"]["strict_accuracy"])
                 elif arm_nm == "S":
-                    arm_eval = s1["student"]
+                    macro_arms[arm_nm] = extract_macro_arm_summary_v80(s1["student"])
+                    arm_accs[arm_nm] = float(s1["student"]["strict_accuracy"])
                 else:
-                    arm_dec = StatefulHybridDecoderV80(
+                    arm_sum, arm_acc, arm_dt, arm_res = run_or_resume_stage3_arm_v80(
+                        arm_nm,
                         arm_mod,
-                        max_seq_len=cfg.max_seq_len,
-                        vocab_chunk_size=cfg.vocab_chunk_size,
-                        use_cuda_graph=cfg.use_cuda_graph,
-                    )
-                    gens = batched_generate_all_v80(
-                        arm_dec,
                         prompts_all,
-                        max_new_tokens=b_int,
-                        eos_token_id=eos_id,
-                        batch_size=cfg.batch_size,
+                        problems,
+                        tokenizer,
+                        budget=b_int,
+                        cfg=cfg,
                         device=device,
                         dtype=dtype,
-                        early_stop_check_every=cfg.early_stop_check_every,
+                        eos_id=eos_id,
+                        output_json=output_json,
+                        fingerprint=fp,
+                        resume_from_checkpoints=resume_from_checkpoints,
+                        on_checkpoint_mismatch=on_checkpoint_mismatch,
+                        monitor=monitor,
+                        t_start=t_start,
                     )
-                    arm_eval = evaluate_arm_traces_v80(gens, problems, tokenizer, budget=b_int, eos_token_id=eos_id)
-                macro_arms[arm_nm] = _extract_macro_arm_summary(arm_eval)
-                arm_accs[arm_nm] = float(arm_eval["strict_accuracy"])
+                    macro_arms[arm_nm] = arm_sum
+                    arm_accs[arm_nm] = arm_acc
+                    step_timings[f"budget_{b_key}_stage3_{arm_nm}_s"] = arm_dt
+                    if arm_res:
+                        resumed_stages.append(f"budget_{b_key}_stage3_{arm_nm}")
             t_s3 = time.perf_counter() - t3_0
-            _record_step_if_present(monitor, f"budget_{b_key}_stage3", t_s3)
+            record_step_if_present_v80(monitor, f"budget_{b_key}_stage3", t_s3)
             s3_rep = {
                 "macro_swap_arms": macro_arms,
                 "macro_swap_interaction": compute_macro_swap_interaction_v80(arm_accs),
@@ -457,15 +460,13 @@ def run_resumable_observatory_pipeline_v80(
             }
             stage3_by_budget[b_key] = s3_rep
             if s3_ckpt_p is not None:
-                ckpt3 = {
-                    "checkpoint_schema_version": CHECKPOINT_SCHEMA_V80,
-                    "checkpoint_stage": "stage3",
-                    "budget": b_int,
-                    "checkpoint_fingerprint": fp,
-                    "stage3_elapsed_s": float(t_s3),
-                    "stage3_report": s3_rep,
-                }
-                atomic_write_text(s3_ckpt_p, dumps_strict_rfc8259(ckpt3, indent=2) + "\n")
+                write_atomic_checkpoint_v80(
+                    s3_ckpt_p,
+                    stage="stage3",
+                    budget=b_int,
+                    fingerprint=fp,
+                    payload={"stage3_elapsed_s": float(t_s3), "stage3_report": s3_rep},
+                )
         step_timings[f"budget_{b_key}_stage3_s"] = float(t_s3)
         step_timings[f"budget_{b_key}_s"] = float(time.perf_counter() - tb0)
 

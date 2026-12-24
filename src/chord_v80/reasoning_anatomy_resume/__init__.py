@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
-from chord_v80.reasoning_anatomy_resume.checkpoint_runner import (
+from chord_v80.reasoning_anatomy_resume.arm_checkpoints import (
     CHECKPOINT_SCHEMA_V80,
+    stage_arm_checkpoint_path_v80,
+    stage_checkpoint_path_v80,
+)
+from chord_v80.reasoning_anatomy_resume.checkpoint_runner import (
     compute_stage_checkpoint_fingerprint_v80,
     deserialize_trace_bundle_v80,
     run_resumable_observatory_pipeline_v80,
     serialize_trace_bundle_v80,
-    stage_checkpoint_path_v80,
 )
 from chord_v80.reasoning_anatomy_resume.cli import (
     audit_flush_safe_fakecuda_4dtype_v80,
@@ -42,5 +45,6 @@ __all__ = [
     "run_resumable_self_test_v80",
     "run_resumable_smoke_v80",
     "serialize_trace_bundle_v80",
+    "stage_arm_checkpoint_path_v80",
     "stage_checkpoint_path_v80",
 ]

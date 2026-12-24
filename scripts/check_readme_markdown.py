@@ -104,7 +104,12 @@ def find_unescaped_pipes_in_code(line: str) -> list[str]:
     return hits
 
 
-def check_markdown(text: str, repo_root: Path, label: str = "README.md") -> list[str]:
+def check_markdown(
+    text: str,
+    repo_root: Path,
+    label: str = "README.md",
+    base_dir: Path | None = None,
+) -> list[str]:
     """Return a list of human-readable formatting errors for the given Markdown."""
     errors: list[str] = []
     lines = text.splitlines()
@@ -201,12 +206,13 @@ def check_markdown(text: str, repo_root: Path, label: str = "README.md") -> list
                 )
             in_table = False
 
-        # 3. Check local file/directory links.
+        # 3. Check local file/directory links (relative to document directory or repo root).
+        doc_dir = base_dir if base_dir is not None else repo_root
         for link_match in LOCAL_LINK_RE.finditer(line):
             target = link_match.group(1)
             if target.startswith(("http://", "https://", "mailto:", "#")):
                 continue
-            if not (repo_root / target).exists():
+            if not ((doc_dir / target).exists() or (repo_root / target).exists()):
                 errors.append(f"{label}:{idx}: broken local link target {target!r}")
 
     return errors
@@ -228,12 +234,15 @@ def main() -> int:
     all_errors: list[str] = []
     if args.stdin:
         text = sys.stdin.read()
-        all_errors.extend(check_markdown(text, args.repo_root, label=args.label))
+        label_clean = args.label.split(" (", 1)[0].strip()
+        stdin_base = (args.repo_root / label_clean).parent if label_clean else args.repo_root
+        all_errors.extend(check_markdown(text, args.repo_root, label=args.label, base_dir=stdin_base))
     else:
         targets = [Path(f) for f in (args.files or [args.repo_root / "README.md"])]
         for target in targets:
-            text = target.read_text(encoding="utf-8")
-            all_errors.extend(check_markdown(text, args.repo_root, label=str(target)))
+            resolved = target if target.is_absolute() else (args.repo_root / target)
+            text = resolved.read_text(encoding="utf-8")
+            all_errors.extend(check_markdown(text, args.repo_root, label=str(target), base_dir=resolved.parent))
 
     if all_errors:
         print(f"README Markdown check FAILED ({len(all_errors)} issue(s)):", file=sys.stderr)

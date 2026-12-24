@@ -147,6 +147,8 @@ def run_resumable_live_hf_v80(
     on_checkpoint_mismatch: str = "error",
     stage2_site_batch_size: int = 8,
     stage2_prefill_batch_size: int = 6,
+    early_stop_check_every: int = 16,
+    decode_logit_dtype: str = "float32",
     seed: int = 20260801,
     _device_resolver_fn: Callable[[str], torch.device] | None = None,
     _load_teacher_fn: Callable[..., tuple[Any, Any, dict[str, Any]]] | None = None,
@@ -239,6 +241,8 @@ def run_resumable_live_hf_v80(
         max_seq_len=max_seq_len,
         vocab_chunk_size=vocab_chunk_size,
         use_cuda_graph=use_cg,
+        early_stop_check_every=early_stop_check_every,
+        decode_logit_dtype=decode_logit_dtype,
         seed=seed,
     )
     with GPUMonitorThreadV80(
@@ -274,6 +278,8 @@ def run_resumable_live_hf_v80(
                     "resolved_eos_token_ids": list(resolved_eos_ids),
                     "stage2_site_batch_size": int(stage2_site_batch_size),
                     "stage2_prefill_batch_size": int(stage2_prefill_batch_size),
+                    "early_stop_check_every": int(early_stop_check_every),
+                    "decode_logit_dtype": str(cfg.decode_logit_dtype),
                 },
             },
             extra_telemetry=monitor.samples,
@@ -436,6 +442,12 @@ def build_resumable_arg_parser_v80() -> argparse.ArgumentParser:
     p.add_argument("--vocab-chunk-size", type=int, default=16384)
     p.add_argument("--stage2-site-batch-size", type=int, default=8)
     p.add_argument("--stage2-prefill-batch-size", type=int, default=6)
+    p.add_argument("--early-stop-check-every", type=int, default=16)
+    p.add_argument(
+        "--decode-logit-dtype",
+        choices=("bfloat16", "float16", "float32", "float64"),
+        default="float32",
+    )
     p.add_argument("--no-resume", action="store_true")
     p.add_argument("--on-checkpoint-mismatch", choices=("error", "recompute"), default="error")
     p.add_argument("--output-json", default=None)
@@ -471,6 +483,8 @@ def run_resumable_observatory_cli_v80(argv: Sequence[str] | None = None) -> int:
             on_checkpoint_mismatch=args.on_checkpoint_mismatch,
             stage2_site_batch_size=args.stage2_site_batch_size,
             stage2_prefill_batch_size=args.stage2_prefill_batch_size,
+            early_stop_check_every=args.early_stop_check_every,
+            decode_logit_dtype=args.decode_logit_dtype,
             seed=args.seed,
         )
     except (RuntimeError, FileNotFoundError, ValueError) as exc:

@@ -113,9 +113,9 @@ def test_phase2a_ptx_zero_spills_zero_fp64_sm80_sm89(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setenv("TRITON_INTERPRET", "0")
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
-    # Lean #64 decode kernel SHA pin (zero-FP64, zero-slack m_cert, sharp beta_u(1/64) + spread64)
+    # Lean #66 decode kernel SHA pin (zero-FP64, zero-slack m_cert, clipped secant-minimax tilt b*)
     assert hashlib.sha256(TRITON_DECODE_KERNEL_SRC.encode("utf-8")).hexdigest() == (
-        "d0879a5fcbb334120a3b9307c5e37ff3f1328c30a1ec98c67cc51dbcd409a222"
+        "a2f2089d74bdaea6138681bd53f68ccc3ec25462a6a4fe6bb066c9ead3a8bd40"
     )
 
     ptxas = next(pathlib.Path(triton.__file__).parent.rglob("ptxas"), None)
