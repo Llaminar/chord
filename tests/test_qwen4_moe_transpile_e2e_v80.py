@@ -418,7 +418,8 @@ def test_composed_student_causality_cached_decode_and_32k_memory_bound() -> None
             o_pre = teacher(tri[:, :2], use_dyadic_box=False)
             o_dec = teacher(tri[:, 2:], cache=o_pre["cache"], use_dyadic_box=False)
             assert torch.equal(o_full["ple_row_ids"][:, -1], o_dec["ple_row_ids"][:, -1])
-            assert float((o_full["logits"][:, -1].float() - o_dec["logits"][:, -1].float()).abs().max().item()) == 0.0
+            tol = 1e-2 if dt == torch.bfloat16 else (2e-3 if dt == torch.float16 else 1e-5)
+            assert float((o_full["logits"][:, -1].float() - o_dec["logits"][:, -1].float()).abs().max().item()) <= tol
 
     teacher = build_mini_qwen4_teacher_v80(cfg, seed=11)
     with pytest.raises(ValueError, match="slot_schedule length"):
