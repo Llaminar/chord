@@ -240,3 +240,152 @@ def test_coverage_gate_parallel_jobs_parity_and_failure_propagation(tmp_path: Pa
             quiet_pytest=True,
             jobs=2,
         )
+
+
+def test_coverage_gate_matrix_shard_emit_and_merge_parity(tmp_path: Path) -> None:
+    """Verify `--shard-index/--shard-count --emit-cov-data` + `--merge-cov-data` matches full run bit-for-bit."""
+    pkg = tmp_path / "src" / "mini_pkg"
+    tests_dir = tmp_path / "tests"
+    out_dir = tmp_path / "cov_out"
+    pkg.mkdir(parents=True)
+    tests_dir.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "mod.py").write_text(
+        "def classify(x: int) -> str:\n"
+        "    if x > 0:\n"
+        "        return 'pos'\n"
+        "    return 'nonpos'\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_pos.py").write_text(
+        "from mini_pkg.mod import classify\n"
+        "def test_pos() -> None:\n"
+        "    assert classify(3) == 'pos'\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_nonpos.py").write_text(
+        "from mini_pkg.mod import classify\n"
+        "def test_nonpos() -> None:\n"
+        "    assert classify(0) == 'nonpos'\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_unrelated.py").write_text(
+        "def test_unrelated() -> None:\n"
+        "    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+
+    full = check_coverage_gate.run_coverage_gate(
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+        tests="tests",
+        quiet_pytest=True,
+        jobs=2,
+    )
+
+    shard_files: list[Path] = []
+    for idx in range(2):
+        shard_path = out_dir / f"coverage-shard-{idx}.db"
+        rc = check_coverage_gate.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--source",
+                "src/mini_pkg",
+                "--tests",
+                "tests",
+                "--quiet-pytest",
+                "--jobs",
+                "2",
+                "--shard-index",
+                str(idx),
+                "--shard-count",
+                "2",
+                "--emit-cov-data",
+                str(shard_path),
+            ]
+        )
+        assert rc == 0
+        assert shard_path.is_file()
+        shard_files.append(shard_path)
+
+    merged = check_coverage_gate.merge_coverage_data(
+        cov_data_paths=shard_files,
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+    )
+    assert merged == full
+    assert merged["overall"]["line_pct"] == 100.0
+    assert merged["overall"]["branch_pct"] == 100.0
+    # `--keep` preserves emitted shard data files intact for re-runs / diagnostics
+    assert all(p.is_file() for p in shard_files)
+
+    # CLI `--merge-cov-data` returns 0 on passing merged shards
+    assert (
+        check_coverage_gate.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--source",
+                "src/mini_pkg",
+                "--merge-cov-data",
+                *(str(p) for p in shard_files),
+            ]
+        )
+        == 0
+    )
+
+    # Uncovered file under source fails closed even across merged shards
+    (pkg / "dead.py").write_text("def unused(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    shard_files_dead: list[Path] = []
+    for idx in range(2):
+        sp = out_dir / f"coverage-dead-{idx}.db"
+        check_coverage_gate.run_coverage_gate(
+            repo_root=tmp_path,
+            source="src/mini_pkg",
+            tests="tests",
+            quiet_pytest=True,
+            jobs=2,
+            shard_index=idx,
+            shard_count=2,
+            emit_cov_data=sp,
+        )
+        shard_files_dead.append(sp)
+    merged_dead = check_coverage_gate.merge_coverage_data(
+        cov_data_paths=shard_files_dead,
+        repo_root=tmp_path,
+        source="src/mini_pkg",
+    )
+    assert merged_dead["passed"] is False
+    assert any(f["file"] == "src/mini_pkg/dead.py" for f in merged_dead["failed_files"])
+
+    # Invalid shard arguments fail closed
+    with pytest.raises(ValueError, match="--shard-index"):
+        check_coverage_gate.run_coverage_gate(
+            repo_root=tmp_path, source="src/mini_pkg", tests="tests", shard_count=2, shard_index=None
+        )
+    with pytest.raises(ValueError, match="exceeds discovered test file count"):
+        check_coverage_gate.run_coverage_gate(
+            repo_root=tmp_path, source="src/mini_pkg", tests="tests", shard_count=10, shard_index=0
+        )
+    with pytest.raises(FileNotFoundError, match="not found"):
+        check_coverage_gate.merge_coverage_data(
+            cov_data_paths=[out_dir / "missing.db"],
+            repo_root=tmp_path,
+            source="src/mini_pkg",
+        )
+    assert (
+        check_coverage_gate.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--shard-count",
+                "2",
+                "--shard-index",
+                "0",
+                "--merge-cov-data",
+                str(shard_files[0]),
+            ]
+        )
+        == 1
+    )
